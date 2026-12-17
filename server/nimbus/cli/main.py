@@ -39,7 +39,7 @@ from typing import TextIO
 import yaml
 from pydantic import ValidationError
 
-from nimbus.cli import commands, mcp_commands, remote
+from nimbus.cli import bench, commands, mcp_commands, remote
 from nimbus.cli.commands import EXIT_CANCELLED, EXIT_FAILED
 from nimbus.config import Settings
 from nimbus.errors import AppError
@@ -62,6 +62,7 @@ COMMANDS: dict[str, Command] = {
     "models": commands.models,
     "tools": commands.tools,
     "mcp": mcp_commands.mcp,
+    "bench": bench.bench,
     "runs": commands.runs,
     "show": commands.show,
     "promote": commands.promote,
@@ -416,6 +417,61 @@ def build_parser() -> argparse.ArgumentParser:
     )
     mcp_test.add_argument("id", help="the server's id")
 
+    bench_parser = subparsers.add_parser(
+        "bench",
+        parents=[output],
+        help="run a paired Updraft benchmark: dispatch, wait, report",
+        description=(
+            "Dispatch every case x arm of a benchmark file to Updraft (SigV4-signed, from "
+            "your AWS credentials), wait for the jobs, and print the paired report. The "
+            "report is read from the signed-in stack, or here with --local."
+        ),
+    )
+    bench_actions = bench_parser.add_subparsers(
+        dest="bench_command", metavar="ACTION", required=True
+    )
+    bench_init = bench_actions.add_parser(
+        "init", parents=[output], help="write a starter benchmark file"
+    )
+    bench_init.add_argument(
+        "file", nargs="?", type=Path, default=Path("bench.yaml"), help="(default: bench.yaml)"
+    )
+    bench_init.add_argument("--force", action="store_true", help="replace the file if it exists")
+    stack_help = "only jobs from this Updraft stack (the report's `stack` filter)"
+    bench_run = bench_actions.add_parser(
+        "run", parents=[output], help="dispatch a benchmark, wait for it, print the report"
+    )
+    bench_run.add_argument(
+        "--suite", type=Path, required=True, metavar="FILE", help="the benchmark file"
+    )
+    bench_run.add_argument(
+        "--run-id", help="resume this run: cells already dispatched are not run again"
+    )
+    bench_run.add_argument(
+        "--no-wait", action="store_true", help="dispatch, print the run id, and return"
+    )
+    bench_run.add_argument(
+        "--timeout-minutes",
+        type=float,
+        metavar="N",
+        help="how long to wait for the jobs (default: the file's timeout_minutes, else 180)",
+    )
+    bench_run.add_argument("--stack", help=stack_help)
+    bench_report = bench_actions.add_parser(
+        "report", parents=[output], help="print a benchmark run's paired report"
+    )
+    bench_report.add_argument("run_id", metavar="RUN_ID", help="the benchmark run id")
+    bench_report.add_argument(
+        "--since", help="read jobs finished after this ISO time (default: the last 30 days)"
+    )
+    bench_report.add_argument("--stack", help=stack_help)
+    bench_runs = bench_actions.add_parser(
+        "runs", parents=[output], help="list recent benchmark runs"
+    )
+    bench_runs.add_argument("--since", help="only runs finishing after this ISO time")
+    bench_runs.add_argument("--until", help="only runs finishing before this ISO time")
+    bench_runs.add_argument("--stack", help=stack_help)
+
     compare = subparsers.add_parser(
         "compare",
         parents=[output],
@@ -673,6 +729,23 @@ def _prepare_suite(args: argparse.Namespace) -> None:
         raise _suite_problem(args.suite, exc) from None
 
 
+def _prepare_bench(args: argparse.Namespace) -> None:
+    """``bench run``: check the run id and the whole suite file before dispatching anything."""
+    if args.bench_command != "run":
+        return
+    if args.run_id is not None and not bench.ID.match(args.run_id):
+        raise UsageError(
+            f"--run-id {args.run_id!r}: 1-64 letters, digits, '_', '.', '-', "
+            "starting with a letter or digit"
+        )
+    if args.timeout_minutes is not None and args.timeout_minutes <= 0:
+        raise UsageError("--timeout-minutes must be positive")
+    try:
+        args.bench_suite = bench.load_suite(args.suite)
+    except bench.BenchSuiteError as exc:
+        raise UsageError(f"--suite {args.suite}: {exc}") from None
+
+
 def _add_plan_flags(parser: argparse.ArgumentParser, when: str) -> None:
     """``--save`` and ``--max-age-days``: write the comparison's fallback plan."""
     parser.add_argument(
@@ -827,7 +900,7 @@ def _check_required(args: argparse.Namespace) -> None:
 
 #: The commands that run wherever the target is: a signed-in stack, or here.
 TARGETED = frozenset(
-    {"run", "eval", "compare", "runs", "show", "promote", "models", "tools", "mcp"}
+    {"run", "eval", "compare", "runs", "show", "promote", "models", "tools", "mcp", "bench"}
 )
 
 
@@ -869,6 +942,9 @@ def prepare(args: argparse.Namespace, stdin: TextIO) -> None:
     _check_required(args)
     if args.command == "eval" and args.suite is not None:
         _prepare_suite(args)
+        return
+    if args.command == "bench":
+        _prepare_bench(args)
         return
     # `eval --run` grades stored runs, so it needs no prompt of its own; every
     # other run-shaped invocation does.

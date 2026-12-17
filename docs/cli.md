@@ -15,6 +15,7 @@ nimbus <command> [options]
   tools    list the registered toolsets
   runs     list stored runs, newest first
   show     print one stored run or evaluation as JSON
+  bench    run a paired Updraft benchmark: dispatch, wait, report
   login    sign in to a deployed Nimbus stack; commands then run there
   logout   sign out; commands run on this machine again
   whoami   where commands run: which stack, and as whom
@@ -319,6 +320,87 @@ all suites, did not run the same suite, share an arm name, or ran the same model
 `--arm` cannot be combined with `--model`, `--detach`, `--remote`, `--junit` or
 the gate flags (it ranks models, it does not gate one), and it does not run on
 a signed-in stack: add `--local`.
+
+## `nimbus bench`
+
+A paired benchmark runs every case of a file once on every arm (an Updraft agent), so the arms
+are compared on exactly the same work. `nimbus bench` does it end to end: dispatch each case x arm
+to Updraft, wait for the jobs, print the paired report
+([`GET /agent-jobs/benchmarks/{run_id}`](agent-jobs.md)).
+
+```bash
+nimbus bench init                          # write a commented starter bench.yaml
+nimbus bench run --suite bench.yaml        # dispatch, wait, report (the run id is printed first)
+nimbus bench run --suite bench.yaml --no-wait            # dispatch, print the run id, return
+nimbus bench run --suite bench.yaml --run-id <run-id>    # resume: safe to repeat
+nimbus bench report <run-id> [--json]      # the paired report, any time later
+nimbus bench runs                          # recent benchmark runs
+```
+
+The file:
+
+```yaml
+updraft:
+  url: https://<updraft-api>/api/benchmark/jobs   # SigV4-signed (execute-api)
+  region: us-east-1
+repository: owner/benchmark-repo
+workflow: implement            # a published workflow id in the benchmark installation
+actor: allenheltondev          # the GitHub login the jobs run as (Updraft's config must allow it)
+config_version: 12             # optional; pins the tenant config version
+arms:
+  flash:    { agent: vibe-m5-flash }
+  baseline: { agent: claude-opus }
+cases:
+  - id: add-retry-backoff
+    issue: 14
+    hidden_tests: { ref: refs/updraft/hidden/add-retry-backoff, paths: [tests/hidden/], command: "npm test -- tests/hidden" }
+  - id: fix-pagination
+    issue: 15
+timeout_minutes: 180           # optional; how long `run` waits (default 180)
+```
+
+The whole file is checked before anything is dispatched: unknown keys, missing fields, duplicate
+case ids, and ids outside Updraft's pattern (`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`) are all
+reported at once, exit 2. `hidden_tests` is optional and passed to Updraft as `hiddenTests`:
+tests the agent never sees, run against its final head. It is checked by Updraft's own rules, so
+no case is dispatched from a file Updraft would refuse part of: `ref` is a full ref outside
+`refs/heads`, `refs/tags` and `refs/pull`; `paths` holds 1–50 relative paths (no `.`, `..`,
+`.git`, leading `-` or wildcards, 256 characters each); `command` is one line of at most 1000
+characters; `sha`, if given, is a full 40-character lowercase commit SHA.
+
+Updraft runs a case's hidden tests at one commit, and that commit is part of each arm's identity,
+so every arm of a case must get the same one. Without `sha`, `run` resolves each `ref` once with
+`git ls-remote https://github.com/<repository> <ref>` (your own git credentials: the benchmark
+repository is usually private) before dispatching anything; a ref that resolves to nothing is
+an error, exit 2, and nothing is dispatched. The SHA used for each case is recorded with the run
+(below), and a `--run-id` resume reuses it rather than resolving again, so a ref that moved in
+between does not split a case across commits. A resume whose file names a different `sha` or
+`ref` for a case than the run recorded is refused, exit 2.
+
+`run` signs each `POST` with your standard AWS credentials (`AWS_PROFILE`, SSO, environment);
+they must belong to the account Updraft trusts for benchmarks (`BENCHMARK_ACCOUNT_ID`). Dispatch
+runs a few cells at a time and retries a throttled or failed request. Updraft makes it
+idempotent — a repeat answers `duplicate` — so `--run-id` resumes a run without starting
+anything twice. A cell Updraft refuses (`409 benchmark_identity_conflict`, `403`, any other
+`4xx`) is reported and the rest go on; the command then exits 1.
+
+Waiting polls the report on the signed-in stack (or with `--local`, this machine's API, in
+process), naming every dispatched arm and case so unfinished ones show as pending, with a
+progress line of done/pending per arm. When nothing dispatched is pending the report prints:
+the table on stderr — success rate, hidden-test pass rate where hidden tests ran, acceptance,
+rounds, cost per success, median time — and each pair of arms with McNemar's test, then the
+report's warnings; stdout is the report as JSON (`--json`: one `"type": "benchmark_report"`
+document). On timeout it exits 1, lists what is still pending, and prints the command that
+resumes. `--stack` filters on Updraft's stack. Per-arm cost per success is shown only when every decided
+job was costed (otherwise how many were, e.g. `- (1/10 costed)`); each pair also shows both arms'
+cost per success over the cases both costed.
+
+Before dispatching, `run` records the run's arms, cases, stack, start time and hidden-test SHAs in
+`$XDG_DATA_HOME/nimbus/benchmarks/<run-id>.json` (default `~/.local/share/nimbus/...`), beside
+the history. `bench report` and a resumed `run` read it, so the report holds every arm and case
+dispatched, pending until it finishes, and its window starts at the first dispatch. A run with no
+record on this machine is still reported, from what has finished alone: it is marked
+`"observation_only": true`, never `complete`, with a warning on stderr. `--since` sets its window.
 
 ## Running on a deployed stack
 

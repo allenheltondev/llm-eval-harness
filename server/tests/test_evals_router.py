@@ -138,16 +138,25 @@ def determinism_body(**overrides) -> dict:
     return payload
 
 
+#: How long :func:`wait_for_terminal` waits, in wall-clock seconds. A count of
+#: event-loop turns is not a duration: under instrumentation (mutmut) or on a
+#: loaded runner the background evaluation needs more turns, not more time.
+TERMINAL_TIMEOUT_SECONDS = 10.0
+
+
 async def wait_for_terminal(client: httpx.AsyncClient, evaluation_id: str) -> dict:
     """Poll the detail route until the evaluation stops being pending/running."""
-    for _ in range(200):
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + TERMINAL_TIMEOUT_SECONDS
+    while True:
         response = await client.get(f"/api/v1/evaluations/{evaluation_id}")
         assert response.status_code == 200
         payload = response.json()
         if payload["status"] not in ("pending", "running"):
             return payload
-        await asyncio.sleep(0)
-    raise AssertionError("evaluation never reached a terminal status")
+        if loop.time() > deadline:
+            raise AssertionError("evaluation never reached a terminal status")
+        await asyncio.sleep(0.01)
 
 
 async def read_events(client: httpx.AsyncClient, evaluation_id: str) -> list[dict]:
