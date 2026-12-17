@@ -15,6 +15,7 @@ nimbus <command> [options]
   tools    list the registered toolsets
   runs     list stored runs, newest first
   show     print one stored run or evaluation as JSON
+  bench    run a paired Updraft benchmark: dispatch, wait, report
   login    sign in to a deployed Nimbus stack; commands then run there
   logout   sign out; commands run on this machine again
   whoami   where commands run: which stack, and as whom
@@ -317,6 +318,66 @@ all suites, did not run the same suite, share an arm name, or ran the same model
 `--arm` cannot be combined with `--model`, `--detach`, `--remote`, `--junit` or
 the gate flags (it ranks models, it does not gate one), and it does not run on
 a signed-in stack: add `--local`.
+
+## `nimbus bench`
+
+A paired benchmark runs every case of a file once on every arm (an Updraft agent), so the arms
+are compared on exactly the same work. `nimbus bench` does it end to end: dispatch each case x arm
+to Updraft, wait for the jobs, print the paired report
+([`GET /agent-jobs/benchmarks/{run_id}`](agent-jobs.md)).
+
+```bash
+nimbus bench init                          # write a commented starter bench.yaml
+nimbus bench run --suite bench.yaml        # dispatch, wait, report (the run id is printed first)
+nimbus bench run --suite bench.yaml --no-wait            # dispatch, print the run id, return
+nimbus bench run --suite bench.yaml --run-id <run-id>    # resume: safe to repeat
+nimbus bench report <run-id> [--json]      # the paired report, any time later
+nimbus bench runs                          # recent benchmark runs
+```
+
+The file:
+
+```yaml
+updraft:
+  url: https://<updraft-api>/api/benchmark/jobs   # SigV4-signed (execute-api)
+  region: us-east-1
+repository: owner/benchmark-repo
+workflow: implement            # a published workflow id in the benchmark installation
+actor: allenheltondev          # the GitHub login the jobs run as (Updraft's config must allow it)
+config_version: 12             # optional; pins the tenant config version
+arms:
+  flash:    { agent: vibe-m5-flash }
+  baseline: { agent: claude-opus }
+cases:
+  - id: add-retry-backoff
+    issue: 14
+    hidden_tests: { ref: refs/updraft/hidden/add-retry-backoff, paths: [tests/hidden/], command: "npm test -- tests/hidden" }
+  - id: fix-pagination
+    issue: 15
+timeout_minutes: 180           # optional; how long `run` waits (default 180)
+```
+
+The whole file is checked before anything is dispatched: unknown keys, missing fields, duplicate
+case ids, and ids outside Updraft's pattern (`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`) are all
+reported at once, exit 2. `hidden_tests` is optional and passed to Updraft as `hiddenTests`:
+tests the agent never sees, run against its final head.
+
+`run` signs each `POST` with your standard AWS credentials (`AWS_PROFILE`, SSO, environment);
+they must belong to the account Updraft trusts for benchmarks (`BENCHMARK_ACCOUNT_ID`). Dispatch
+runs a few cells at a time and retries a throttled or failed request. Updraft makes it
+idempotent — a repeat answers `duplicate` — so `--run-id` resumes a run without starting
+anything twice. A cell Updraft refuses (`409 benchmark_identity_conflict`, `403`, any other
+`4xx`) is reported and the rest go on; the command then exits 1.
+
+Waiting polls the report on the signed-in stack (or with `--local`, this machine's API, in
+process), naming every dispatched arm and case so unfinished ones show as pending, with a
+progress line of done/pending per arm. When nothing dispatched is pending the report prints:
+the table on stderr — success rate, hidden-test pass rate where hidden tests ran, acceptance,
+rounds, cost per success, median time — and each pair of arms with McNemar's test, then the
+report's warnings; stdout is the report as JSON (`--json`: one `"type": "benchmark_report"`
+document). On timeout it exits 1, lists what is still pending, and prints the command that
+resumes. A generated run id carries its start time, which bounds the window the report reads;
+`bench report --since` sets it for a run id you chose. `--stack` filters on Updraft's stack.
 
 ## Running on a deployed stack
 

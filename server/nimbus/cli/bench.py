@@ -1,0 +1,676 @@
+"""``nimbus bench``: a paired Updraft benchmark, end to end.
+
+``bench run`` dispatches every case x arm of a suite file to Updraft's
+``POST /api/benchmark/jobs`` (SigV4-signed, service ``execute-api``), waits for
+the jobs to finish by polling the harness's paired report
+(``GET /agent-jobs/benchmarks/{run_id}``), and prints it. ``bench report`` and
+``bench runs`` read the same routes later.
+
+Dispatch is idempotent on Updraft's side -- the job id is derived from the
+run id, case and arm, and a repeat answers ``disposition: duplicate`` -- so
+``--run-id`` resumes a run safely. A cell Updraft refuses (``409
+benchmark_identity_conflict``, any other 4xx) is reported and the rest go on.
+
+The report is read through the same client as every other targeted command:
+the signed-in stack, or with ``--local`` (or no login) this machine's own API,
+served in-process.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import contextlib
+import json
+import re
+import secrets
+import time
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from importlib import resources
+from pathlib import Path
+from typing import Any, TextIO
+from urllib.parse import urlencode
+
+import httpx
+import yaml
+
+from nimbus.cli import remote, render
+from nimbus.config import Settings
+from nimbus.errors import AppError
+
+EXIT_OK = 0
+EXIT_FAILED = 1
+
+#: Updraft's benchmark identity pattern (run id, case id, arm): benchmarks/config.ts.
+ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+#: What Updraft's dispatch accepts for these fields: benchmarks/dispatch.ts.
+_REPOSITORY = re.compile(r"^[\w.-]{1,100}/[\w.-]{1,100}$")
+_AGENT = re.compile(r"^[\w.-]{1,64}$")
+_ACTOR = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}$")
+
+_TOP_KEYS = {
+    "updraft",
+    "repository",
+    "workflow",
+    "actor",
+    "config_version",
+    "arms",
+    "cases",
+    "timeout_minutes",
+}
+_REQUIRED = ("updraft", "repository", "workflow", "actor", "arms", "cases")
+_UPDRAFT_KEYS = {"url", "region"}
+_ARM_KEYS = {"agent"}
+_CASE_KEYS = {"id", "issue", "hidden_tests"}
+_HIDDEN_KEYS = {"ref", "paths", "command"}
+
+DEFAULT_TIMEOUT_MINUTES = 180
+#: How many dispatch requests are in flight at once.
+DISPATCH_CONCURRENCY = 4
+#: A throttled (429), failed (5xx) or unreachable dispatch is retried this many
+#: times -- safe, because dispatch is idempotent -- after these pauses.
+DISPATCH_RETRY_SECONDS = (2.0, 5.0)
+#: The report is polled at this interval, growing by half each time up to the cap.
+POLL_INITIAL_SECONDS = 15.0
+POLL_MAX_SECONDS = 120.0
+#: The longest window the report routes read.
+MAX_WINDOW_DAYS = 366
+
+STARTER_BENCH = "bench-starter.yaml"
+
+
+class BenchSuiteError(Exception):
+    """A suite file that cannot be run, with every problem found in it."""
+
+
+@dataclass
+class Suite:
+    url: str
+    region: str
+    repository: str
+    workflow: str
+    actor: str
+    arms: dict[str, str]
+    cases: list[dict[str, Any]]
+    config_version: int | None = None
+    timeout_minutes: float = DEFAULT_TIMEOUT_MINUTES
+
+
+@dataclass
+class Cell:
+    """One case x arm, and what Updraft said to dispatching it."""
+
+    case_id: str
+    arm: str
+    status: int | None = None
+    disposition: str | None = None
+    job_id: str | None = None
+    message: str | None = None
+
+    @property
+    def dispatched(self) -> bool:
+        return self.status is not None and 200 <= self.status < 300
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "case_id": self.case_id,
+            "arm": self.arm,
+            "status": self.status,
+            "disposition": self.disposition,
+            "job_id": self.job_id,
+            "message": self.message,
+        }
+
+
+# --------------------------------------------------------------------------- #
+# The suite file
+# --------------------------------------------------------------------------- #
+
+
+def _positive_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+
+def _unknown(keys: Any, allowed: set[str], where: str, problems: list[str]) -> None:
+    for key in sorted(set(keys) - allowed, key=str):
+        problems.append(f"{where}unknown key {key!r} (expected: {', '.join(sorted(allowed))})")
+
+
+def _hidden_tests(raw: Any, where: str, problems: list[str]) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        problems.append(f"{where}: expected a mapping of ref, paths, command")
+        return None
+    _unknown(raw, _HIDDEN_KEYS, f"{where}: ", problems)
+    for key in sorted(_HIDDEN_KEYS - set(raw)):
+        problems.append(f"{where}: missing {key!r}")
+    if "ref" in raw and not (isinstance(raw["ref"], str) and raw["ref"].strip()):
+        problems.append(f"{where}.ref: expected a git ref")
+    if "command" in raw and not (isinstance(raw["command"], str) and raw["command"].strip()):
+        problems.append(f"{where}.command: expected a command")
+    paths = raw.get("paths")
+    if "paths" in raw and (
+        not isinstance(paths, list)
+        or not paths
+        or not all(isinstance(path, str) and path.strip() for path in paths)
+    ):
+        problems.append(f"{where}.paths: expected a list of paths")
+    elif isinstance(paths, list):
+        for path in paths:
+            if path.startswith("/") or ".." in Path(path).parts:
+                problems.append(f"{where}.paths: {path!r} must be relative, with no '..'")
+    return dict(raw)
+
+
+def parse_suite(spec: Any) -> Suite:
+    """Validate a parsed suite file, collecting every problem before giving up."""
+    if not isinstance(spec, dict):
+        raise BenchSuiteError("expected a mapping at the top level")
+    problems: list[str] = []
+    _unknown(spec, _TOP_KEYS, "", problems)
+    for key in _REQUIRED:
+        if key not in spec:
+            problems.append(f"missing {key!r}")
+
+    updraft = spec.get("updraft")
+    url = region = ""
+    if "updraft" in spec:
+        if not isinstance(updraft, dict):
+            problems.append("updraft: expected a mapping of url and region")
+        else:
+            _unknown(updraft, _UPDRAFT_KEYS, "updraft: ", problems)
+            url, region = updraft.get("url"), updraft.get("region")
+            if not (isinstance(url, str) and url.startswith("https://") and len(url) > 8):
+                problems.append("updraft.url: expected the https:// URL of /api/benchmark/jobs")
+            if not (isinstance(region, str) and region.strip()):
+                problems.append("updraft.region: expected an AWS region, e.g. us-east-1")
+
+    repository, workflow, actor = spec.get("repository"), spec.get("workflow"), spec.get("actor")
+    if "repository" in spec and not (isinstance(repository, str) and _REPOSITORY.match(repository)):
+        problems.append("repository: expected owner/name")
+    if "workflow" in spec and not (isinstance(workflow, str) and 1 <= len(workflow) <= 160):
+        problems.append("workflow: expected a published workflow id")
+    if "actor" in spec and not (isinstance(actor, str) and _ACTOR.match(actor)):
+        problems.append("actor: expected a GitHub login")
+    config_version = spec.get("config_version")
+    if config_version is not None and not _positive_int(config_version):
+        problems.append("config_version: expected a positive integer")
+    timeout = spec.get("timeout_minutes", DEFAULT_TIMEOUT_MINUTES)
+    if isinstance(timeout, bool) or not isinstance(timeout, int | float) or timeout <= 0:
+        problems.append("timeout_minutes: expected a positive number")
+
+    arms: dict[str, str] = {}
+    raw_arms = spec.get("arms")
+    if "arms" in spec:
+        if not isinstance(raw_arms, dict) or not raw_arms:
+            problems.append("arms: expected a mapping of arm name to { agent: ... }")
+        else:
+            for name, arm in raw_arms.items():
+                where = f"arms.{name}"
+                if not (isinstance(name, str) and ID.match(name)):
+                    problems.append(f"{where}: an arm name is 1-64 letters, digits, '_', '.', '-'")
+                if not isinstance(arm, dict):
+                    problems.append(f"{where}: expected {{ agent: ... }}")
+                    continue
+                _unknown(arm, _ARM_KEYS, f"{where}: ", problems)
+                agent = arm.get("agent")
+                if not (isinstance(agent, str) and _AGENT.match(agent)):
+                    problems.append(f"{where}.agent: expected an Updraft agent id")
+                else:
+                    arms[str(name)] = agent
+
+    cases: list[dict[str, Any]] = []
+    raw_cases = spec.get("cases")
+    if "cases" in spec:
+        if not isinstance(raw_cases, list) or not raw_cases:
+            problems.append("cases: expected a list of { id, issue }")
+        else:
+            seen: set[str] = set()
+            for index, case in enumerate(raw_cases):
+                where = f"cases[{index}]"
+                if not isinstance(case, dict):
+                    problems.append(f"{where}: expected {{ id, issue }}")
+                    continue
+                _unknown(case, _CASE_KEYS, f"{where}: ", problems)
+                case_id = case.get("id")
+                if not (isinstance(case_id, str) and ID.match(case_id)):
+                    problems.append(f"{where}.id: a case id is 1-64 letters, digits, '_', '.', '-'")
+                elif case_id in seen:
+                    problems.append(f"{where}.id: duplicate case id {case_id!r}")
+                else:
+                    seen.add(case_id)
+                if not _positive_int(case.get("issue")):
+                    problems.append(f"{where}.issue: expected an issue number")
+                entry = {"id": case_id, "issue": case.get("issue")}
+                if "hidden_tests" in case:
+                    entry["hidden_tests"] = _hidden_tests(
+                        case["hidden_tests"], f"{where}.hidden_tests", problems
+                    )
+                cases.append(entry)
+
+    if problems:
+        raise BenchSuiteError("; ".join(problems))
+    return Suite(
+        url=url,
+        region=region,
+        repository=repository,
+        workflow=workflow,
+        actor=actor,
+        arms=arms,
+        cases=cases,
+        config_version=config_version,
+        timeout_minutes=float(timeout),
+    )
+
+
+def load_suite(path: Path) -> Suite:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise BenchSuiteError(exc.strerror or str(exc)) from None
+    try:
+        spec = yaml.safe_load(text)
+    except yaml.YAMLError:
+        raise BenchSuiteError("not valid YAML or JSON") from None
+    return parse_suite(spec)
+
+
+def new_run_id() -> str:
+    """``bench-20261217T153000Z-1a2b3c``: sortable, and inside Updraft's id pattern."""
+    return f"bench-{datetime.now(UTC):%Y%m%dT%H%M%SZ}-{secrets.token_hex(3)}"
+
+
+# --------------------------------------------------------------------------- #
+# Dispatch
+# --------------------------------------------------------------------------- #
+
+
+def dispatch_body(suite: Suite, run_id: str, case: dict[str, Any], arm: str) -> dict[str, Any]:
+    """The ``POST /api/benchmark/jobs`` body for one case x arm."""
+    body: dict[str, Any] = {
+        "repository": suite.repository,
+        "issue": case["issue"],
+        "workflow": suite.workflow,
+        "agent": suite.arms[arm],
+        "actor": suite.actor,
+    }
+    if suite.config_version is not None:
+        body["configVersion"] = suite.config_version
+    body["benchmark"] = {"runId": run_id, "caseId": case["id"], "arm": arm}
+    if case.get("hidden_tests") is not None:
+        body["hiddenTests"] = case["hidden_tests"]
+    return body
+
+
+def aws_credentials() -> Any:
+    """The standard AWS credential chain, frozen; tests replace this."""
+    import botocore.session
+
+    credentials = botocore.session.Session().get_credentials()
+    if credentials is None:
+        raise AppError(
+            "no AWS credentials: Updraft's benchmark route is IAM-authenticated "
+            "(set AWS_PROFILE, or run `aws sso login`)"
+        )
+    return credentials.get_frozen_credentials()
+
+
+def signed_headers(url: str, region: str, payload: bytes, credentials: Any) -> dict[str, str]:
+    """SigV4 headers (service ``execute-api``) for a JSON ``POST`` of ``payload``."""
+    from botocore.auth import SigV4Auth
+    from botocore.awsrequest import AWSRequest
+
+    request = AWSRequest(
+        method="POST", url=url, data=payload, headers={"Content-Type": "application/json"}
+    )
+    SigV4Auth(credentials, "execute-api", region).add_auth(request)
+    return dict(request.headers.items())
+
+
+async def _dispatch_one(
+    http: httpx.AsyncClient, suite: Suite, credentials: Any, cell: Cell, body: dict[str, Any]
+) -> None:
+    payload = json.dumps(body).encode()
+    for attempt in range(len(DISPATCH_RETRY_SECONDS) + 1):
+        headers = signed_headers(suite.url, suite.region, payload, credentials)
+        try:
+            response = await http.post(suite.url, content=payload, headers=headers)
+        except httpx.HTTPError as exc:
+            cell.status, cell.disposition, cell.message = None, "unreachable", str(exc)
+        else:
+            try:
+                answer = response.json()
+            except ValueError:
+                answer = {}
+            answer = answer if isinstance(answer, dict) else {}
+            cell.status = response.status_code
+            cell.disposition = answer.get("disposition") or answer.get("message")
+            cell.job_id = answer.get("jobId")
+            cell.message = answer.get("message") or answer.get("reason")
+            if response.status_code != 429 and response.status_code < 500:
+                return
+        if attempt < len(DISPATCH_RETRY_SECONDS):
+            await asyncio.sleep(DISPATCH_RETRY_SECONDS[attempt])
+
+
+def _cell_line(cell: Cell) -> str:
+    where = f"{cell.case_id} x {cell.arm}"
+    if cell.dispatched:
+        return f"| {where}: {cell.disposition or 'dispatched'} {cell.job_id or ''}".rstrip()
+    status = "" if cell.status is None else f"{cell.status} "
+    detail = f" ({cell.message})" if cell.message and cell.message != cell.disposition else ""
+    return f"| {where}: FAILED {status}{cell.disposition or 'error'}{detail}"
+
+
+async def dispatch(suite: Suite, run_id: str, err: TextIO) -> list[Cell]:
+    """Dispatch every case x arm, a few at a time; a refused cell does not stop the rest."""
+    credentials = aws_credentials()
+    gate = asyncio.Semaphore(DISPATCH_CONCURRENCY)
+    cells: list[Cell] = []
+
+    async def one(http: httpx.AsyncClient, case: dict[str, Any], arm: str) -> None:
+        cell = Cell(case["id"], arm)
+        cells.append(cell)
+        async with gate:
+            await _dispatch_one(
+                http, suite, credentials, cell, dispatch_body(suite, run_id, case, arm)
+            )
+        _write(err, _cell_line(cell) + "\n")
+
+    async with remote.http_client() as http:
+        await asyncio.gather(*(one(http, case, arm) for case in suite.cases for arm in suite.arms))
+    order = {(case["id"], arm): i for i, (case, arm) in enumerate(_grid(suite))}
+    cells.sort(key=lambda cell: order[(cell.case_id, cell.arm)])
+    return cells
+
+
+def _grid(suite: Suite) -> list[tuple[dict[str, Any], str]]:
+    return [(case, arm) for case in suite.cases for arm in suite.arms]
+
+
+# --------------------------------------------------------------------------- #
+# The report
+# --------------------------------------------------------------------------- #
+
+
+def _local_app() -> Any:
+    """This machine's API, served in-process (tests replace this)."""
+    from nimbus.main import create_app
+
+    return create_app()
+
+
+@contextlib.asynccontextmanager
+async def report_api(args: argparse.Namespace, err: TextIO) -> AsyncIterator[remote.RemoteApi]:
+    """The signed-in stack's API, or this machine's, behind the same client."""
+    target: remote.Login | None = getattr(args, "target", None)
+    if target is not None:
+        who = f" as {target.email}" if target.email else ""
+        _write(err, f"| on {target.url}{who}\n")
+        async with remote.http_client() as http:
+            yield remote.RemoteApi(http, target)
+        return
+    transport = httpx.ASGITransport(app=_local_app())
+    async with httpx.AsyncClient(transport=transport) as http:
+        yield remote.RemoteApi(http, remote.Login(url="http://localhost"))
+
+
+async def fetch_report(
+    api: remote.RemoteApi,
+    run_id: str,
+    *,
+    stack: str | None = None,
+    since: str | None = None,
+    arms: list[str] | None = None,
+    cases: list[str] | None = None,
+) -> dict[str, Any]:
+    """``GET /agent-jobs/benchmarks/{run_id}``.
+
+    ``arm`` and ``case`` repeat once per dispatched arm and case: they are what
+    makes a cell with no finished job yet show as ``pending`` rather than not
+    at all. ``since`` bounds the window the server reads (default: 30 days).
+    """
+    query = [("since", since), ("stack", stack)]
+    query += [("arm", arm) for arm in arms or []]
+    query += [("case", case) for case in cases or []]
+    given = urlencode([(key, value) for key, value in query if value is not None])
+    path = f"/agent-jobs/benchmarks/{run_id}"
+    return await api.get(f"{path}?{given}" if given else path)
+
+
+#: Jobs finish after they are dispatched; this much slack covers clock skew.
+SINCE_SLACK = timedelta(minutes=10)
+_RUN_ID_TIME = re.compile(r"^bench-(\d{8}T\d{6}Z)-")
+
+
+def run_since(run_id: str, now: datetime) -> str | None:
+    """The report window's start for a run: when it was first dispatched.
+
+    A generated run id carries its creation time, so a resumed run still reads
+    the jobs its first dispatch started. Any other id leaves the server's
+    default window (the last 30 days).
+    """
+    match = _RUN_ID_TIME.match(run_id)
+    if match:
+        started = datetime.strptime(match.group(1), "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
+        if timedelta(0) <= now - started <= timedelta(days=MAX_WINDOW_DAYS):
+            return (started - SINCE_SLACK).isoformat()
+        return None
+    return None
+
+
+def _outcome(report: dict[str, Any] | None, case_id: str, arm: str) -> str:
+    for case in (report or {}).get("cases") or []:
+        if case.get("case_id") == case_id:
+            result = (case.get("results") or {}).get(arm) or {}
+            return str(result.get("outcome") or "pending")
+    return "pending"
+
+
+def pending_cells(report: dict[str, Any] | None, cells: list[Cell]) -> list[Cell]:
+    """The dispatched cells the report does not have a decided outcome for yet.
+
+    The report's own ``complete`` settles it; otherwise each dispatched cell is
+    looked up, because a cell Updraft refused stays ``pending`` there forever.
+    """
+    if (report or {}).get("complete") is True:
+        return []
+    return [
+        cell
+        for cell in cells
+        if cell.dispatched and _outcome(report, cell.case_id, cell.arm) == "pending"
+    ]
+
+
+def progress_line(report: dict[str, Any] | None, cells: list[Cell], elapsed: float) -> str:
+    waiting = {id(cell) for cell in pending_cells(report, cells)}
+    parts = []
+    for arm in dict.fromkeys(cell.arm for cell in cells):
+        mine = [cell for cell in cells if cell.arm == arm and cell.dispatched]
+        done = sum(1 for cell in mine if id(cell) not in waiting)
+        parts.append(f"{arm} {done}/{len(mine)} done")
+    return f"| waiting ({int(elapsed // 60)}m): " + ", ".join(parts)
+
+
+async def wait_for_report(
+    api: remote.RemoteApi,
+    run_id: str,
+    cells: list[Cell],
+    timeout_seconds: float,
+    stack: str | None,
+    err: TextIO,
+    since: str | None = None,
+) -> tuple[dict[str, Any] | None, list[Cell]]:
+    """Poll the report until no dispatched cell is pending, or the timeout passes."""
+    started = time.monotonic()
+    interval = POLL_INITIAL_SECONDS
+    last_line = None
+    report: dict[str, Any] | None = None
+    while True:
+        # Before the first job of a run is ingested the stack may not know the
+        # run at all: that is "everything pending", not an error.
+        with contextlib.suppress(remote.RemoteNotFoundError):
+            report = await fetch_report(
+                api,
+                run_id,
+                stack=stack,
+                since=since,
+                arms=list(dict.fromkeys(cell.arm for cell in cells)),
+                cases=list(dict.fromkeys(cell.case_id for cell in cells)),
+            )
+        waiting = pending_cells(report, cells)
+        elapsed = time.monotonic() - started
+        line = progress_line(report, cells, elapsed)
+        if line != last_line:
+            _write(err, line + "\n")
+            last_line = line
+        if not waiting or elapsed >= timeout_seconds:
+            return report, waiting
+        await asyncio.sleep(min(interval, max(0.0, timeout_seconds - elapsed)))
+        interval = min(interval * 1.5, POLL_MAX_SECONDS)
+
+
+def _present(args: argparse.Namespace, report: dict[str, Any], out: TextIO, err: TextIO) -> None:
+    """The report: JSON on stdout, the human table on stderr (as `compare` does)."""
+    if args.json:
+        _write(out, json.dumps({"type": "benchmark_report", **report}, default=str) + "\n")
+        return
+    for line in render.benchmark_report_lines(report):
+        _write(err, line + "\n")
+    _write(out, render.dumps(report) + "\n")
+
+
+# --------------------------------------------------------------------------- #
+# The commands
+# --------------------------------------------------------------------------- #
+
+
+def _write(stream: TextIO, text: str) -> None:
+    stream.write(text)
+    stream.flush()
+
+
+def starter() -> str:
+    return resources.files("nimbus.cli").joinpath(STARTER_BENCH).read_text(encoding="utf-8")
+
+
+async def _init(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
+    path = args.file
+    if path.exists() and not args.force:
+        raise AppError(f"{path} already exists; pass --force to replace it")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(starter(), encoding="utf-8")
+    if args.json:
+        _write(out, render.dumps({"path": str(path)}) + "\n")
+    _write(err, f"| wrote {path}: two cases on two arms; fill in updraft, repository, actor\n")
+    _write(err, f"| run it:   nimbus bench run --suite {path}\n")
+    return EXIT_OK
+
+
+async def _run(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
+    suite: Suite = args.bench_suite
+    run_id = args.run_id or new_run_id()
+    cells_total = len(suite.cases) * len(suite.arms)
+    _write(
+        err, f"| benchmark run {run_id}: {len(suite.cases)} case(s) x {len(suite.arms)} arm(s)\n"
+    )
+    cells = await dispatch(suite, run_id, err)
+    failed = [cell for cell in cells if not cell.dispatched]
+    duplicates = sum(1 for cell in cells if cell.dispatched and cell.disposition == "duplicate")
+    _write(
+        err,
+        f"| dispatched {cells_total - len(failed)} of {cells_total}"
+        + (f" ({duplicates} already dispatched)" if duplicates else "")
+        + (f"; {len(failed)} failed" if failed else "")
+        + "\n",
+    )
+    dispatch_summary = [cell.as_dict() for cell in cells]
+
+    if args.no_wait or len(failed) == cells_total:
+        if args.json:
+            _write(out, json.dumps({"run_id": run_id, "dispatch": dispatch_summary}) + "\n")
+        else:
+            _write(out, run_id + "\n")
+            if not failed:
+                _write(err, f"| report later: nimbus bench report {run_id}\n")
+        return EXIT_FAILED if failed else EXIT_OK
+
+    timeout = (
+        args.timeout_minutes if args.timeout_minutes is not None else suite.timeout_minutes
+    ) * 60
+    async with report_api(args, err) as api:
+        since = run_since(run_id, datetime.now(UTC))
+        report, waiting = await wait_for_report(
+            api, run_id, cells, timeout, args.stack, err, since=since
+        )
+    if report is not None:
+        _present(args, report, out, err)
+    elif args.json:
+        _write(out, json.dumps({"run_id": run_id, "dispatch": dispatch_summary}) + "\n")
+    for cell in failed:
+        _write(err, _cell_line(cell).replace("| ", "| not dispatched: ", 1) + "\n")
+    if waiting:
+        _write(err, f"| timed out with {len(waiting)} job(s) still pending:\n")
+        for cell in waiting:
+            _write(err, f"|   {cell.case_id} x {cell.arm} {cell.job_id or ''}".rstrip() + "\n")
+        _write(err, f"| resume: nimbus bench run --suite {args.suite} --run-id {run_id}\n")
+    return EXIT_FAILED if (waiting or failed) else EXIT_OK
+
+
+async def _report(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
+    async with report_api(args, err) as api:
+        try:
+            report = await fetch_report(
+                api,
+                args.run_id,
+                stack=args.stack,
+                since=args.since or run_since(args.run_id, datetime.now(UTC)),
+            )
+        except remote.RemoteNotFoundError:
+            raise AppError(f"no benchmark run {args.run_id!r} has reported yet") from None
+    _present(args, report, out, err)
+    return EXIT_OK
+
+
+def _when(value: Any) -> str:
+    if value is None:
+        return "-"
+    try:
+        return datetime.fromisoformat(str(value)).isoformat(timespec="seconds")
+    except ValueError:
+        return str(value)
+
+
+async def _runs(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
+    async with report_api(args, err) as api:
+        page = await api.get(
+            "/agent-jobs/benchmarks",
+            {"since": args.since, "until": args.until, "stack": args.stack},
+        )
+    items = (page or {}).get("items") or []
+    if args.json:
+        _write(out, render.dumps(page) + "\n")
+        return EXIT_OK
+    rows = [
+        [
+            str(item.get("run_id", "")),
+            ",".join(item.get("arms") or []),
+            str(item.get("case_count", "-")),
+            _when(item.get("first_finished_at")),
+            _when(item.get("last_finished_at")),
+        ]
+        for item in items
+    ]
+    if rows:
+        _write(out, render.table(rows, ["RUN", "ARMS", "CASES", "FIRST", "LAST"]) + "\n")
+    else:
+        _write(err, "| no benchmark runs reported in this window\n")
+    return EXIT_OK
+
+
+_ACTIONS = {"init": _init, "run": _run, "report": _report, "runs": _runs}
+
+
+async def bench(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO) -> int:
+    return await _ACTIONS[args.bench_command](args, out, err)

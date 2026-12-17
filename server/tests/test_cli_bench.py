@@ -1,0 +1,616 @@
+"""``nimbus bench``: suite validation, signed dispatch to Updraft, waiting, the report.
+
+Nothing here touches the network: Updraft and the harness are both answered by
+one ``httpx.MockTransport`` swapped in through ``remote.transport``, AWS
+credentials are fixed, and the wait loop runs on a fake clock.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import types
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import httpx
+import pytest
+import yaml
+from botocore.credentials import Credentials
+from fastapi import FastAPI
+
+from nimbus.cli import bench, remote, render
+from nimbus.cli.main import main
+from nimbus.errors import AppError
+
+UPDRAFT = "https://updraft.example.com/api/benchmark/jobs"
+STACK = "https://harness.example.com"
+
+SUITE = {
+    "updraft": {"url": UPDRAFT, "region": "us-east-1"},
+    "repository": "owner/benchmark-repo",
+    "workflow": "implement",
+    "actor": "allenheltondev",
+    "config_version": 12,
+    "arms": {"flash": {"agent": "vibe-m5-flash"}, "baseline": {"agent": "claude-opus"}},
+    "cases": [
+        {
+            "id": "add-retry-backoff",
+            "issue": 14,
+            "hidden_tests": {
+                "ref": "refs/updraft/hidden/add-retry-backoff",
+                "paths": ["tests/hidden/"],
+                "command": "npm test -- tests/hidden",
+            },
+        },
+        {"id": "fix-pagination", "issue": 15},
+    ],
+    "timeout_minutes": 30,
+}
+
+
+def report(run_id: str, outcomes: dict[tuple[str, str], str]) -> dict[str, Any]:
+    """A #76-shaped report; a (case, arm) missing from ``outcomes`` has no job yet."""
+    arms = ["flash", "baseline"]
+    cases = []
+    for case_id in ("add-retry-backoff", "fix-pagination"):
+        results = {}
+        for arm in arms:
+            outcome = outcomes.get((case_id, arm), "pending")
+            results[arm] = {
+                "job_id": None if outcome == "pending" else f"job_{case_id}_{arm}",
+                "outcome": outcome,
+                "excluded_reason": None,
+                "hidden_tests": None,
+                "acceptance": None,
+                "rounds": 1,
+                "merged": False,
+                "cost_usd": 0.12,
+                "duration_ms": 61000,
+            }
+        cases.append({"case_id": case_id, "results": results})
+    summary = {
+        arm: {
+            "success_rate": {"rate": 0.5, "interval": [0.09, 0.91], "successes": 1, "trials": 2},
+            "hidden_test_pass_rate": {
+                "rate": 1.0,
+                "interval": [0.34, 1.0],
+                "successes": 2,
+                "trials": 2,
+            },
+            "headline": "hidden_test_pass_rate",
+            "acceptance_met_rate": None,
+            "mean_rounds": 1.0,
+            "cost_per_success": 0.24,
+            "median_duration_ms": 61000,
+            "completed": sum(1 for (_, a), o in outcomes.items() if a == arm and o != "pending"),
+            "pending": 2 - sum(1 for (_, a), o in outcomes.items() if a == arm and o != "pending"),
+        }
+        for arm in arms
+    }
+    pending = sum(
+        1 for case in cases for result in case["results"].values() if result["outcome"] == "pending"
+    )
+    return {
+        "run_id": run_id,
+        "basis": "paired",
+        "complete": pending == 0,
+        "pending": pending,
+        "window": {"since": "2026-12-01T00:00:00+00:00", "until": "2026-12-17T00:00:00+00:00"},
+        "truncated": False,
+        "arms": arms,
+        "cases": cases,
+        "summary": summary,
+        "pairs": [
+            {
+                "a": "flash",
+                "b": "baseline",
+                "metric": "hidden_test_pass_rate",
+                "a_only": 0,
+                "b_only": 1,
+                "both": 1,
+                "neither": 0,
+                "mcnemar_p": 1.0,
+                "distinguishable": False,
+            }
+        ],
+        "warnings": ["2 paired cases: too few to tell the arms apart"],
+    }
+
+
+ALL_DONE = {
+    ("add-retry-backoff", "flash"): "success",
+    ("add-retry-backoff", "baseline"): "success",
+    ("fix-pagination", "flash"): "failure",
+    ("fix-pagination", "baseline"): "success",
+}
+
+
+class World:
+    """Updraft's dispatch route and the harness's report routes, from memory."""
+
+    def __init__(self) -> None:
+        self.dispatched: list[tuple[dict[str, Any], httpx.Headers]] = []
+        self.harness: list[httpx.Request] = []
+        #: (caseId, arm) -> (status, body) overrides; default 200 launched.
+        self.refuse: dict[tuple[str, str], list[tuple[int, dict[str, Any]]]] = {}
+        self.seen: set[tuple[str, str, str]] = set()
+        #: Successive answers to the report route: a dict, or 404.
+        self.reports: list[dict[str, Any] | int] = []
+        self.runs_page: dict[str, Any] = {"items": []}
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        if request.url.host == "updraft.example.com":
+            body = json.loads(request.content)
+            self.dispatched.append((body, request.headers))
+            ident = body["benchmark"]
+            key = (ident["caseId"], ident["arm"])
+            if self.refuse.get(key):
+                status, answer = self.refuse[key].pop(0)
+                return httpx.Response(status, json=answer)
+            full = (ident["runId"], *key)
+            disposition = "duplicate" if full in self.seen else "launched"
+            self.seen.add(full)
+            return httpx.Response(
+                200, json={"disposition": disposition, "jobId": f"job_{key[0]}_{key[1]}"}
+            )
+        self.harness.append(request)
+        path = request.url.path
+        if path == "/api/v1/agent-jobs/benchmarks":
+            return httpx.Response(200, json=self.runs_page)
+        if path.startswith("/api/v1/agent-jobs/benchmarks/"):
+            answer = self.reports.pop(0) if len(self.reports) > 1 else self.reports[0]
+            if answer == 404:
+                return httpx.Response(404, json={"error": {"message": "no such run"}})
+            return httpx.Response(200, json=answer)
+        return httpx.Response(404, json={"error": {"message": "not found"}})
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch) -> World:
+    monkeypatch.setenv("NIMBUS_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.delenv("EVALHARNESS_CONFIG_DIR", raising=False)
+    remote.save_login(remote.Login(url=STACK))
+    world = World()
+    monkeypatch.setattr(remote, "transport", httpx.MockTransport(world.handle))
+    monkeypatch.setattr(bench, "aws_credentials", lambda: Credentials("AKIDEXAMPLE", "secret"))
+    monkeypatch.setattr(bench, "DISPATCH_RETRY_SECONDS", (0.0, 0.0))
+    monkeypatch.setattr(bench, "POLL_INITIAL_SECONDS", 0.0)
+    # A clock that moves a minute every time it is read, so waiting is instant
+    # and the timeout is reached in a known number of polls.
+    now = {"t": 0.0}
+
+    def tick() -> float:
+        now["t"] += 60.0
+        return now["t"]
+
+    monkeypatch.setattr(bench, "time", types.SimpleNamespace(monotonic=tick))
+    return world
+
+
+@pytest.fixture
+def suite_file(tmp_path):
+    def write(spec: dict[str, Any] | None = None) -> str:
+        path = tmp_path / "bench.yaml"
+        path.write_text(yaml.safe_dump(SUITE if spec is None else spec), encoding="utf-8")
+        return str(path)
+
+    return write
+
+
+def cli(*argv: str) -> types.SimpleNamespace:
+    out, err = io.StringIO(), io.StringIO()
+    code = main(list(argv), stdout=out, stderr=err)
+    return types.SimpleNamespace(code=code, out=out.getvalue(), err=err.getvalue())
+
+
+# --------------------------------------------------------------------------- #
+# The suite file
+# --------------------------------------------------------------------------- #
+
+
+class TestSuite:
+    def test_init_writes_a_starter_that_validates(self, tmp_path, world):
+        path = tmp_path / "bench.yaml"
+        result = cli("bench", "init", str(path))
+        assert result.code == 0
+        assert "nimbus bench run --suite" in result.err
+        suite = bench.load_suite(path)
+        assert set(suite.arms) == {"candidate", "baseline"}
+        assert suite.cases[0]["hidden_tests"]["paths"] == ["tests/hidden/"]
+        assert cli("bench", "init", str(path)).code == 1  # never over an existing file
+        assert cli("bench", "init", str(path), "--force").code == 0
+
+    def test_a_valid_file_parses(self):
+        suite = bench.parse_suite(SUITE)
+        assert suite.arms == {"flash": "vibe-m5-flash", "baseline": "claude-opus"}
+        assert suite.config_version == 12
+        assert suite.timeout_minutes == 30
+        assert [case["id"] for case in suite.cases] == ["add-retry-backoff", "fix-pagination"]
+
+    def test_defaults(self):
+        spec = {key: value for key, value in SUITE.items() if key != "timeout_minutes"}
+        del spec["config_version"]
+        suite = bench.parse_suite(spec)
+        assert suite.timeout_minutes == bench.DEFAULT_TIMEOUT_MINUTES
+        assert suite.config_version is None
+
+    @pytest.mark.parametrize(
+        ("change", "message"),
+        [
+            ({"extra": 1}, "unknown key 'extra'"),
+            ({"updraft": {"url": UPDRAFT, "region": "us-east-1", "stage": "x"}}, "'stage'"),
+            ({"updraft": {"url": "http://plain", "region": "us-east-1"}}, "updraft.url"),
+            ({"repository": "not-a-repo"}, "repository: expected owner/name"),
+            ({"actor": "-bad"}, "actor"),
+            ({"config_version": 0}, "config_version"),
+            ({"timeout_minutes": -1}, "timeout_minutes"),
+            ({"arms": {}}, "arms: expected"),
+            ({"arms": {"bad arm": {"agent": "x"}}}, "arms.bad arm"),
+            ({"arms": {"a": {"agent": "x", "model": "y"}}}, "unknown key 'model'"),
+            ({"arms": {"a": {"agent": "has space"}}}, "arms.a.agent"),
+            ({"cases": []}, "cases: expected"),
+            ({"cases": [{"id": "-x", "issue": 1}]}, "cases[0].id"),
+            ({"cases": [{"id": "a", "issue": 1}, {"id": "a", "issue": 2}]}, "duplicate case id"),
+            ({"cases": [{"id": "a", "issue": 0}]}, "cases[0].issue"),
+            ({"cases": [{"id": "a", "issue": 1, "prompt": "x"}]}, "unknown key 'prompt'"),
+            (
+                {"cases": [{"id": "a", "issue": 1, "hidden_tests": {"ref": "r", "paths": ["t"]}}]},
+                "missing 'command'",
+            ),
+            (
+                {
+                    "cases": [
+                        {
+                            "id": "a",
+                            "issue": 1,
+                            "hidden_tests": {"ref": "r", "paths": ["../x"], "command": "t"},
+                        }
+                    ]
+                },
+                "must be relative",
+            ),
+        ],
+    )
+    def test_problems_are_named(self, change, message):
+        with pytest.raises(bench.BenchSuiteError) as caught:
+            bench.parse_suite({**SUITE, **change})
+        assert message in str(caught.value)
+
+    def test_every_problem_is_reported_at_once(self):
+        with pytest.raises(bench.BenchSuiteError) as caught:
+            bench.parse_suite({"extra": 1, "cases": [{"id": "a", "issue": 1}] * 2})
+        text = str(caught.value)
+        assert "unknown key 'extra'" in text and "missing 'updraft'" in text
+        assert "duplicate case id" in text
+
+    def test_a_bad_file_is_a_usage_error_and_dispatches_nothing(self, world, suite_file):
+        result = cli("bench", "run", "--suite", suite_file({**SUITE, "arms": {}}))
+        assert result.code == 2
+        assert "--suite" in result.err and "arms" in result.err
+        assert world.dispatched == []
+
+    def test_unreadable_files(self, world, tmp_path):
+        assert "No such file" in cli("bench", "run", "--suite", str(tmp_path / "gone")).err
+        broken = tmp_path / "broken.yaml"
+        broken.write_text("a: [", encoding="utf-8")
+        assert "not valid YAML" in cli("bench", "run", "--suite", str(broken)).err
+        broken.write_text("- a list", encoding="utf-8")
+        assert "mapping at the top level" in cli("bench", "run", "--suite", str(broken)).err
+
+    def test_a_bad_run_id_or_timeout_is_a_usage_error(self, world, suite_file):
+        path = suite_file()
+        assert cli("bench", "run", "--suite", path, "--run-id", "has/slash").code == 2
+        assert cli("bench", "run", "--suite", path, "--timeout-minutes", "0").code == 2
+        assert world.dispatched == []
+
+
+# --------------------------------------------------------------------------- #
+# Dispatch
+# --------------------------------------------------------------------------- #
+
+
+class TestDispatch:
+    def test_every_case_and_arm_is_posted_signed(self, world, suite_file):
+        result = cli("bench", "run", "--suite", suite_file(), "--run-id", "r1", "--no-wait")
+        assert result.code == 0
+        assert result.out == "r1\n"
+        bodies = sorted(
+            (body for body, _ in world.dispatched),
+            key=lambda b: (b["benchmark"]["caseId"], b["benchmark"]["arm"]),
+        )
+        assert len(bodies) == 4
+        assert bodies[0] == {
+            "repository": "owner/benchmark-repo",
+            "issue": 14,
+            "workflow": "implement",
+            "agent": "claude-opus",
+            "actor": "allenheltondev",
+            "configVersion": 12,
+            "benchmark": {"runId": "r1", "caseId": "add-retry-backoff", "arm": "baseline"},
+            "hiddenTests": {
+                "ref": "refs/updraft/hidden/add-retry-backoff",
+                "paths": ["tests/hidden/"],
+                "command": "npm test -- tests/hidden",
+            },
+        }
+        assert "hiddenTests" not in bodies[2]  # fix-pagination has none
+        for _, headers in world.dispatched:
+            authorization = headers["authorization"]
+            assert authorization.startswith("AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/")
+            assert "/us-east-1/execute-api/aws4_request" in authorization
+            assert "x-amz-date" in headers
+            assert headers["content-type"] == "application/json"
+        assert world.harness == []  # --no-wait reads no report
+
+    def test_the_signature_covers_the_body(self):
+        creds = Credentials("AKIDEXAMPLE", "secret")
+        one = bench.signed_headers(UPDRAFT, "us-east-1", b'{"a":1}', creds)
+        two = bench.signed_headers(UPDRAFT, "us-east-1", b'{"a":2}', creds)
+        signature = lambda h: h["Authorization"].rsplit("Signature=", 1)[1]  # noqa: E731
+        assert signature(one) != signature(two)
+
+    def test_no_config_version_leaves_it_out(self):
+        spec = {key: value for key, value in SUITE.items() if key != "config_version"}
+        suite = bench.parse_suite(spec)
+        body = bench.dispatch_body(suite, "r", suite.cases[1], "flash")
+        assert "configVersion" not in body and "hiddenTests" not in body
+
+    def test_a_generated_run_id_is_printed_first_and_valid(self, world, suite_file):
+        result = cli("bench", "run", "--suite", suite_file(), "--no-wait")
+        run_id = result.out.strip()
+        assert bench.ID.match(run_id)
+        assert result.err.startswith(f"| benchmark run {run_id}")
+        assert {body["benchmark"]["runId"] for body, _ in world.dispatched} == {run_id}
+
+    def test_a_refused_cell_is_reported_and_the_rest_go_on(self, world, suite_file):
+        world.refuse[("fix-pagination", "flash")] = [
+            (409, {"status": 409, "disposition": "benchmark_identity_conflict"})
+        ]
+        world.refuse[("fix-pagination", "baseline")] = [(403, {"disposition": "actor_not_allowed"})]
+        world.reports = [
+            report("r1", {k: v for k, v in ALL_DONE.items() if k[0] != "fix-pagination"})
+        ]
+        result = cli("bench", "run", "--suite", suite_file(), "--run-id", "r1")
+        assert len(world.dispatched) == 4
+        assert "FAILED 409 benchmark_identity_conflict" in result.err
+        assert "FAILED 403 actor_not_allowed" in result.err
+        assert "dispatched 2 of 4; 2 failed" in result.err
+        # The two refused cells are not waited for: the report printed, no timeout.
+        assert "timed out" not in result.err
+        assert "not dispatched: fix-pagination x flash" in result.err
+        assert result.code == 1
+
+    def test_every_cell_refused_does_not_wait(self, world, suite_file):
+        for case in ("add-retry-backoff", "fix-pagination"):
+            for arm in ("flash", "baseline"):
+                world.refuse[(case, arm)] = [(404, {"disposition": "benchmark_unavailable"})]
+        result = cli("bench", "run", "--suite", suite_file(), "--run-id", "r1")
+        assert result.code == 1
+        assert world.harness == []
+
+    def test_throttling_and_outages_are_retried(self, world, suite_file):
+        world.refuse[("fix-pagination", "flash")] = [
+            (429, {"disposition": "throttled"}),
+            (502, {"message": "Internal server error"}),
+        ]
+        result = cli("bench", "run", "--suite", suite_file(), "--run-id", "r1", "--no-wait")
+        assert result.code == 0
+        assert len(world.dispatched) == 6
+
+    def test_an_unreachable_updraft_is_a_failed_cell(self, world, suite_file, monkeypatch):
+        def handle(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("refused", request=request)
+
+        monkeypatch.setattr(remote, "transport", httpx.MockTransport(handle))
+        result = cli("bench", "run", "--suite", suite_file(), "--no-wait", "--json")
+        assert result.code == 1
+        cells = json.loads(result.out)["dispatch"]
+        assert {cell["disposition"] for cell in cells} == {"unreachable"}
+
+    def test_resuming_a_run_is_idempotent(self, world, suite_file):
+        path = suite_file()
+        assert cli("bench", "run", "--suite", path, "--run-id", "r1", "--no-wait").code == 0
+        again = cli("bench", "run", "--suite", path, "--run-id", "r1", "--no-wait", "--json")
+        assert again.code == 0
+        cells = json.loads(again.out)["dispatch"]
+        assert {cell["disposition"] for cell in cells} == {"duplicate"}
+        assert "(4 already dispatched)" in again.err
+
+    def test_no_aws_credentials_is_a_clear_error(self, monkeypatch):
+        import botocore.session
+
+        monkeypatch.setattr(botocore.session.Session, "get_credentials", lambda self: None)
+        with pytest.raises(AppError, match="no AWS credentials"):
+            bench.aws_credentials()
+
+    def test_credentials_come_from_the_standard_chain(self, monkeypatch):
+        monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIDENV")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "secret")
+        monkeypatch.delenv("AWS_PROFILE", raising=False)
+        assert bench.aws_credentials().access_key == "AKIDENV"
+
+
+# --------------------------------------------------------------------------- #
+# Waiting and the report
+# --------------------------------------------------------------------------- #
+
+
+class TestWait:
+    def test_polls_until_nothing_is_pending_then_prints_the_report(self, world, suite_file):
+        partial = dict(list(ALL_DONE.items())[:2])
+        world.reports = [404, report("r1", partial), report("r1", ALL_DONE)]
+        result = cli("bench", "run", "--suite", suite_file(), "--run-id", "r1", "--stack", "prod")
+        assert result.code == 0, result.err
+        paths = [r.url.path for r in world.harness]
+        assert paths == ["/api/v1/agent-jobs/benchmarks/r1"] * 3
+        params = world.harness[0].url.params
+        assert params["stack"] == "prod"
+        # Every dispatched arm and case is named, so unfinished cells show as pending.
+        assert params.get_list("arm") == ["baseline", "flash"]
+        assert params.get_list("case") == ["add-retry-backoff", "fix-pagination"]
+        assert "since" not in params  # a hand-picked run id: the server's default window
+        # Arms in the file's order (safe_dump sorted them), done/pending per arm.
+        assert "| waiting (1m): baseline 0/2 done, flash 0/2 done" in result.err
+        assert "baseline 1/2 done, flash 1/2 done" in result.err
+        assert "| benchmark r1" in result.err
+        assert "HIDDEN TESTS" in result.err
+        assert "flash vs baseline on hidden_test_pass_rate" in result.err
+        assert "2/2 100% (34%-100%)" in result.err
+        assert "warning: 2 paired cases" in result.err
+        assert json.loads(result.out)["run_id"] == "r1"
+
+    def test_a_generated_run_id_bounds_the_window(self, world, suite_file):
+        world.reports = [report("r", ALL_DONE)]
+        result = cli("bench", "run", "--suite", suite_file())
+        assert result.code == 0
+        since = datetime.fromisoformat(world.harness[0].url.params["since"])
+        assert timedelta(0) < datetime.now(UTC) - since < timedelta(minutes=15)
+
+    def test_run_since(self):
+        now = datetime(2026, 12, 17, 12, tzinfo=UTC)
+        assert bench.run_since("bench-20261217T110000Z-abc123", now) == (
+            "2026-12-17T10:50:00+00:00"
+        )
+        assert bench.run_since("my-run", now) is None
+        assert bench.run_since("bench-20240101T000000Z-abc123", now) is None  # past 366 days
+        assert bench.run_since("bench-20271217T110000Z-abc123", now) is None  # the future
+
+    def test_the_reports_complete_flag_ends_the_wait(self, world, suite_file):
+        document = report("r1", dict(list(ALL_DONE.items())[:3]))
+        document["complete"] = True
+        world.reports = [document]
+        result = cli("bench", "run", "--suite", suite_file(), "--run-id", "r1")
+        assert result.code == 0
+        assert len(world.harness) == 1
+
+    def test_json_prints_the_report_document(self, world, suite_file):
+        world.reports = [report("r1", ALL_DONE)]
+        result = cli("bench", "run", "--suite", suite_file(), "--run-id", "r1", "--json")
+        assert result.code == 0
+        document = json.loads(result.out)
+        assert document["type"] == "benchmark_report"
+        assert document["pairs"][0]["a"] == "flash"
+
+    def test_a_timeout_exits_non_zero_and_names_what_is_pending(self, world, suite_file):
+        world.reports = [report("r1", dict(list(ALL_DONE.items())[:3]))]
+        result = cli(
+            "bench", "run", "--suite", suite_file(), "--run-id", "r1", "--timeout-minutes", "5"
+        )
+        assert result.code == 1
+        assert "timed out with 1 job(s) still pending" in result.err
+        assert "fix-pagination x baseline job_fix-pagination_baseline" in result.err
+        assert "--run-id r1" in result.err  # how to resume
+        assert "| benchmark r1" in result.err  # what finished is still shown
+
+    def test_a_run_never_reported_times_out_without_a_report(self, world, suite_file):
+        world.reports = [404]
+        result = cli(
+            "bench",
+            "run",
+            "--suite",
+            suite_file(),
+            "--run-id",
+            "r1",
+            "--timeout-minutes",
+            "3",
+            "--json",
+        )
+        assert result.code == 1
+        assert "4 job(s) still pending" in result.err
+        assert json.loads(result.out)["run_id"] == "r1"
+
+
+class TestReportAndRuns:
+    def test_report_on_the_stack(self, world):
+        world.reports = [report("r9", ALL_DONE)]
+        result = cli("bench", "report", "r9")
+        assert result.code == 0
+        assert f"| on {STACK}" in result.err
+        assert "| benchmark r9" in result.err
+        assert json.loads(result.out)["basis"] == "paired"
+        assert cli("bench", "report", "r9", "--json").out.startswith('{"type": "benchmark_report"')
+        cli("bench", "report", "bench-20261217T110000Z-abc123")
+        assert world.harness[-1].url.params["since"] == "2026-12-17T10:50:00+00:00"
+        cli("bench", "report", "r9", "--since", "2026-12-01T00:00:00Z", "--stack", "prod")
+        assert world.harness[-1].url.params["since"] == "2026-12-01T00:00:00Z"
+        assert world.harness[-1].url.params["stack"] == "prod"
+
+    def test_report_for_an_unknown_run(self, world):
+        world.reports = [404]
+        result = cli("bench", "report", "nope")
+        assert result.code == 1
+        assert "no benchmark run 'nope'" in result.err
+
+    def test_runs_lists_recent_runs(self, world):
+        world.runs_page = {
+            "items": [
+                {
+                    "run_id": "r1",
+                    "arms": ["flash", "baseline"],
+                    "case_count": 2,
+                    "first_finished_at": "2026-12-17T10:00:00+00:00",
+                    "last_finished_at": "2026-12-17T11:00:00.123+00:00",
+                }
+            ]
+        }
+        result = cli("bench", "runs", "--since", "2026-12-01T00:00:00Z")
+        assert result.code == 0
+        assert result.out.splitlines()[0].split() == ["RUN", "ARMS", "CASES", "FIRST", "LAST"]
+        assert result.out.splitlines()[1].split()[:3] == ["r1", "flash,baseline", "2"]
+        assert "2026-12-17T11:00:00+00:00" in result.out
+        assert world.harness[0].url.params["since"] == "2026-12-01T00:00:00Z"
+        assert json.loads(cli("bench", "runs", "--json").out)["items"][0]["run_id"] == "r1"
+
+    def test_no_runs(self, world):
+        result = cli("bench", "runs")
+        assert result.code == 0 and result.out == ""
+        assert "no benchmark runs" in result.err
+
+    def test_local_reads_this_machines_api_in_process(self, world, monkeypatch):
+        app = FastAPI()
+
+        @app.get("/api/v1/agent-jobs/benchmarks/{run_id}")
+        def one(run_id: str) -> dict[str, Any]:
+            return report(run_id, ALL_DONE)
+
+        monkeypatch.setattr(bench, "_local_app", lambda: app)
+        result = cli("bench", "report", "r5", "--local")
+        assert result.code == 0
+        assert "| on " not in result.err
+        assert json.loads(result.out)["run_id"] == "r5"
+        assert world.harness == []
+
+
+class TestRender:
+    def test_rates_in_every_shape(self):
+        assert bench_rate(0.5) == "50%"
+        assert bench_rate(None) == "-"
+        assert bench_rate({"rate": 0.5, "low": 0.1, "high": 0.9}) == "50% (10%-90%)"
+        assert bench_rate({"value": 0.5, "interval": [0.1, 0.9]}) == "50% (10%-90%)"
+        assert bench_rate({"estimate": 0.25}) == "25%"
+        assert bench_rate({"successes": 1}) == "-"
+        rate = {"rate": 0.75, "interval": [0.3, 0.95], "successes": 3, "trials": 4}
+        assert bench_rate(rate) == "3/4 75% (30%-95%)"
+
+    def test_no_hidden_tests_no_column(self):
+        document = report("r1", ALL_DONE)
+        for entry in document["summary"].values():
+            entry["hidden_test_pass_rate"] = None
+            entry["mean_rounds"] = None
+            entry["cost_per_success"] = None
+            entry["median_duration_ms"] = None
+        document["warnings"] = [{"message": "structured warning"}]
+        document["pairs"][0]["distinguishable"] = True
+        del document["pairs"][0]["metric"]
+        lines = render.benchmark_report_lines(document)
+        assert "HIDDEN TESTS" not in lines[1]
+        assert any("(distinguishable)" in line for line in lines)
+        assert lines[-1] == "| warning: structured warning"
+        assert any("flash vs baseline: flash only" in line for line in lines)
+        document["warnings"], document["truncated"] = [], True
+        assert "more jobs than one report reads" in render.benchmark_report_lines(document)[-1]
+
+
+def bench_rate(value: Any) -> str:
+    return render._bench_rate(value)

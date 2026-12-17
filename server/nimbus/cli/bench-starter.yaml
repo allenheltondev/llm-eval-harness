@@ -1,0 +1,48 @@
+# A paired benchmark: every case runs once on every arm, so the arms are compared
+# on exactly the same work. `nimbus bench init` writes this file; run it with
+#
+#   nimbus bench run --suite bench.yaml             # dispatch, wait, print the report
+#   nimbus bench run --suite bench.yaml --no-wait   # dispatch, print the run id, return
+#   nimbus bench report <run-id>                    # the report, any time later
+#
+# Reference: https://github.com/allenheltondev/llm-eval-harness/blob/main/docs/cli.md#nimbus-bench
+
+# Where Updraft takes benchmark jobs. The request is signed with SigV4 (service
+# execute-api) from your standard AWS credentials, which must belong to the
+# account Updraft trusts for benchmarks (its BENCHMARK_ACCOUNT_ID).
+updraft:
+  url: https://<updraft-api>/api/benchmark/jobs
+  region: us-east-1
+
+# The benchmark repository, and the published workflow in it that the jobs run.
+repository: owner/benchmark-repo
+workflow: implement
+
+# The GitHub login the jobs run as: Updraft's config must allow it.
+actor: your-github-login
+
+# Optional. Pin the tenant config version, so every arm runs the same config.
+# config_version: 12
+
+# The variants to compare: a name (letters, digits, `_`, `.`, `-`) for each, and
+# the Updraft agent it runs.
+arms:
+  candidate: { agent: vibe-m5-flash }
+  baseline: { agent: claude-opus }
+
+# The work: one GitHub issue per case, each carrying the benchmark label.
+cases:
+  - id: add-retry-backoff
+    issue: 14
+    # Optional. Tests the agent never sees, run against its final head: the
+    # strongest quality signal. `ref` holds the files, `paths` are overlaid from
+    # it, then `command` runs.
+    hidden_tests:
+      ref: refs/updraft/hidden/add-retry-backoff
+      paths: [tests/hidden/]
+      command: npm test -- tests/hidden
+  - id: fix-pagination
+    issue: 15
+
+# Optional. How long `bench run` waits for every job to finish. Default 180.
+timeout_minutes: 180

@@ -418,6 +418,82 @@ def comparison_lines(comparison: dict[str, Any]) -> list[str]:
     return [_line(line) if line else _line("") for line in lines]
 
 
+def _bench_rate(value: Any) -> str:
+    """A rate from the benchmark report: a bare fraction, or a Wilson-interval object."""
+    if isinstance(value, int | float) and not isinstance(value, bool):
+        return f"{value:.0%}"
+    if not isinstance(value, dict):
+        return "-"
+    rate = next((value[key] for key in ("rate", "value", "estimate") if key in value), None)
+    if not isinstance(rate, int | float):
+        return "-"
+    text = f"{rate:.0%}"
+    low = value.get("low", value.get("lower"))
+    high = value.get("high", value.get("upper"))
+    interval = value.get("interval")
+    if low is None and isinstance(interval, list) and len(interval) == 2:
+        low, high = interval
+    if isinstance(low, int | float) and isinstance(high, int | float):
+        text += f" ({low:.0%}-{high:.0%})"
+    successes, trials = value.get("successes"), value.get("trials")
+    if isinstance(successes, int) and isinstance(trials, int):
+        text = f"{successes}/{trials} {text}"
+    return text
+
+
+def benchmark_report_lines(report: dict[str, Any]) -> list[str]:
+    """A paired benchmark report (``GET /agent-jobs/benchmarks/{run_id}``) for a human.
+
+    One row per arm -- the headline quality rate next to the success rate -- then
+    each pair of arms on the cases both decided, then the report's warnings.
+    """
+    summary = report.get("summary") or {}
+    arms = list(report.get("arms") or summary)
+    hidden = any((summary.get(arm) or {}).get("hidden_test_pass_rate") is not None for arm in arms)
+    headers = ["ARM", "DONE", "SUCCESS"]
+    headers += ["HIDDEN TESTS"] if hidden else []
+    headers += ["ACCEPTANCE", "ROUNDS", "COST/SUCCESS", "MEDIAN TIME"]
+    rows: list[list[str]] = []
+    for arm in arms:
+        entry = summary.get(arm) or {}
+        completed, pending = entry.get("completed") or 0, entry.get("pending") or 0
+        rounds = entry.get("mean_rounds")
+        duration = entry.get("median_duration_ms")
+        cells = [
+            arm,
+            f"{completed}/{completed + pending}",
+            _bench_rate(entry.get("success_rate")),
+        ]
+        cells += [_bench_rate(entry.get("hidden_test_pass_rate"))] if hidden else []
+        cells += [
+            _bench_rate(entry.get("acceptance_met_rate")),
+            "-" if not isinstance(rounds, int | float) else f"{rounds:.1f}",
+            "-" if entry.get("cost_per_success") is None else usd(entry["cost_per_success"]),
+            "-" if not isinstance(duration, int | float) else _duration(int(duration)),
+        ]
+        rows.append(cells)
+    lines = [f"benchmark {report.get('run_id', '')}".rstrip()]
+    lines += table(rows, headers).splitlines()
+    for pair in report.get("pairs") or []:
+        a, b = pair.get("a"), pair.get("b")
+        p = pair.get("mcnemar_p")
+        verdict = "distinguishable" if pair.get("distinguishable") else "not distinguishable"
+        metric = f" on {pair['metric']}" if pair.get("metric") else ""
+        lines.append(
+            f"{a} vs {b}{metric}: {a} only {pair.get('a_only', 0)}, "
+            f"{b} only {pair.get('b_only', 0)}, "
+            f"both {pair.get('both', 0)}, neither {pair.get('neither', 0)}"
+            + (f"; McNemar p={p:.2f}" if isinstance(p, int | float) else "")
+            + f" ({verdict})"
+        )
+    for warning in report.get("warnings") or []:
+        message = warning.get("message") if isinstance(warning, dict) else warning
+        lines.append(f"warning: {message}")
+    if report.get("truncated") and not report.get("warnings"):
+        lines.append("warning: the window held more jobs than one report reads")
+    return [_line(line) for line in lines]
+
+
 def table(rows: list[list[str]], headers: list[str]) -> str:
     """A plain column-aligned table, no borders -- greppable and cut-friendly.
 
