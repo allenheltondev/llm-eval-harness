@@ -245,6 +245,19 @@ describe('groupModelsBySource', () => {
     expect(ollamaGroup?.label).toBe('Ollama (local)')
   })
 
+  it('reads a source missing from an older server\'s providers block as unconfigured', () => {
+    const olderProviders: Partial<ModelProviders> = { ...modelProviders }
+    delete olderProviders.mistral
+    const { groups, unavailable } = groupModelsBySource(
+      models,
+      olderProviders as ModelProviders
+    )
+
+    expect(groups.some(g => g.source === 'mistral')).toBe(false)
+    expect(unavailable).toContainEqual({ source: 'mistral', label: 'Mistral' })
+    expect(groups.find(g => g.source === 'bedrock')?.disabled).toBe(false)
+  })
+
   it('footnotes an unconfigured source that has no catalog rows at all', () => {
     const { groups, unavailable } = groupModelsBySource(models, {
       bedrock: { configured: true },

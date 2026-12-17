@@ -185,11 +185,15 @@ def _build_openai(request: RunRequest, settings: Settings) -> Model:
 
 
 def _build_mistral(request: RunRequest, settings: Settings) -> Model:
-    """A ``MistralModel`` on Mistral's own API. Always streams."""
-    from strands.models.mistral import MistralModel
+    """A ``MistralModel`` on Mistral's own API. Always streams.
+
+    Nimbus's subclass (:mod:`nimbus.engine.mistral_model`), which also streams a
+    reasoning model's thinking chunks and reports cached input tokens.
+    """
+    from nimbus.engine.mistral_model import NimbusMistralModel
 
     api_key = require_credential("mistral", settings.mistral_api_key)
-    return MistralModel(
+    return NimbusMistralModel(
         api_key=api_key,
         model_id=request.model_id,
         stream=True,
