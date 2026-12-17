@@ -100,6 +100,8 @@ answers `400 agent_jobs_unavailable`.
 | `GET /agent-jobs?limit=&cursor=` | Stored jobs, newest first. |
 | `GET /agent-jobs/{stack}%23{jobId}` | One job. |
 | `GET /agent-jobs/compare` | A comparison of jobs grouped by model (below). |
+| `GET /agent-jobs/benchmarks` | Benchmark runs seen in a window (see [Paired benchmarks](#paired-benchmarks)). |
+| `GET /agent-jobs/benchmarks/{runId}` | One benchmark run, compared case by case. |
 
 `compare` takes these query parameters:
 
@@ -187,3 +189,63 @@ To answer "which model should we use" quickly, run a paired benchmark: the same 
 model. That needs software-factory-cli #112. Jobs it dispatches carry a `benchmark` field, and
 this comparison leaves them out by default, so benchmark results never mix into the real-work
 numbers.
+
+## Paired benchmarks
+
+A benchmark (software-factory-cli #112) dispatches the same cases once per arm. Each job carries
+`benchmark.runId`, `caseId` and `arm`. Every arm got the same work, so the report compares arms
+case by case and reports `basis: "paired"`.
+
+**`GET /agent-jobs/benchmarks`** lists the runs with jobs finished in the window: `run_id`,
+`arms`, `case_count`, `jobs`, `first_finished_at` and `last_finished_at`, most recent first.
+
+**`GET /agent-jobs/benchmarks/{runId}`** reports one run. It takes these query parameters:
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `since`, `until` | the last 30 days | The window, by finish time, as for `compare`. |
+| `stack` | – | Keep only jobs from this Updraft stack. |
+| `arm`, `case` | – | What the run dispatched, repeated once per value (`?arm=a&arm=b&case=c1`). A listed case/arm with no job yet is reported `pending`. Without them only arms and cases some job reported are known. |
+
+`arm` and `case` must be ids Updraft's dispatch accepts (`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`), or
+the request is refused with `400 invalid_benchmark_id`. One report covers at most 16 arms and 500
+cases, counting those asked for and those seen on stored jobs; more is `400 benchmark_too_large`.
+
+A run with no job in the window answers `404`, unless `arm` and `case` describe it. Then every
+result is `pending`, so a runner can poll from the moment it dispatches. Poll until `complete` is
+`true`, which means no case/arm is `pending`.
+
+The response has these parts:
+
+- **`cases`:** one result per case and arm, with `outcome` (`success`, `failure`, `excluded` or
+  `pending`), `excluded_reason`, the job's `job_id` and `id`, `hidden_tests`, `acceptance`,
+  `rounds`, `merged`, `cost_usd` (the whole job) and `duration_ms`.
+  - Outcomes follow `compare`'s rules exactly. A `not_attributable` or `unresolved_outcome` job is
+    `excluded` under that reason and is never counted either way.
+  - A job that was retried (`retried_as`) is replaced by its retry. Until the retry finishes, the
+    case/arm is `pending`.
+- **`summary`, per arm:** `success_rate`, `hidden_test_pass_rate` and `acceptance_met_rate`. Each
+  is `{rate, interval, successes, trials}` with a 95% Wilson interval, or `null` with no data. The
+  summary also has `mean_rounds`, `cost_per_success`, `cost_coverage`, `median_duration_ms`, and
+  the counts `decided`, `excluded`, `completed` and `pending`. An arm with fewer than 20 decided
+  cases is flagged `small_sample`.
+  - `cost_per_success` is `null` unless every decided job reported its cost, so an arm whose
+    unpriced jobs are its failures can't look cheap. `cost_coverage` is `{costed, decided}`.
+  - Where hidden tests ran, `headline` is `hidden_test_pass_rate`. Otherwise it is `success_rate`.
+  - Hidden tests count only on decided cases. `passed` is a pass, while `failed` and `not-run` are
+    fails, because `not-run` means the agent never produced a head to test. `error` is the
+    harness's failure, so it is left out.
+  - Acceptance is met when every mandatory criterion is (`met == total`). `unverified` counts as
+    not met.
+- **`pairs`:** every pair of arms, on `metric: "success"` and, where both arms ran hidden tests,
+  on `metric: "hidden_tests"`. Only cases both arms decided count. `a_only`, `b_only`, `both` and
+  `neither` count those cases. `mcnemar_p` is an exact McNemar test on the discordant cases, and
+  `distinguishable` means `p < 0.05`. `small_sample` flags fewer than 20 paired cases.
+  - A `success` pair also has `cost_per_success: {a, b, cases}`: each arm's cost per success over
+    the cases both arms decided and both reported a cost for (`null` when there are none). This is
+    the cost to compare arms on.
+- **`pending`** (a count), **`complete`**, **`warnings`**, `window` and `truncated`.
+
+The event's `quality` object (software-factory-cli #223 and #224) is stored with the job as sent,
+in snake_case. It holds `acceptance`, `findings`, `tests`, `checks` and `hidden_tests`, all
+optional and all counts.

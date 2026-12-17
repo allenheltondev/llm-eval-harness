@@ -16,9 +16,9 @@ definition not additive, so reading it as v1 could store wrong numbers.
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 #: The EventBridge envelope's ``source`` and ``detail-type`` this stack consumes.
 EVENT_SOURCE = "updraft.cloud"
@@ -126,6 +126,68 @@ class Benchmark(_Lenient):
     arm: str | None = _NAME
 
 
+_COUNT = Field(default=None, ge=0)
+#: The most severities one ``quality.findings`` may name.
+MAX_FINDING_SEVERITIES = 16
+_Severity = Annotated[str, StringConstraints(max_length=64)]
+_Count = Annotated[int, Field(ge=0)]
+
+
+class Acceptance(_Lenient):
+    """The final review's acceptance criteria, as counts (software-factory-cli #223)."""
+
+    total: int | None = _COUNT
+    met: int | None = _COUNT
+    unmet: int | None = _COUNT
+    unverified: int | None = _COUNT
+    needs_clarification: int | None = Field(default=None, ge=0, alias="needsClarification")
+    optional_total: int | None = Field(default=None, ge=0, alias="optionalTotal")
+    optional_met: int | None = Field(default=None, ge=0, alias="optionalMet")
+
+
+class SuiteCounts(_Lenient):
+    """The last verify run's tests."""
+
+    passed: int | None = _COUNT
+    failed: int | None = _COUNT
+    skipped: int | None = _COUNT
+    total: int | None = _COUNT
+
+
+class Checks(_Lenient):
+    """The last verify run's static checks (tsc, eslint, mypy, ruff)."""
+
+    errors: int | None = _COUNT
+    warnings: int | None = _COUNT
+
+
+class HiddenTests(_Lenient):
+    """A benchmark case's hidden tests, run against the job's final head (#224).
+
+    ``status`` is kept as a string so a status Updraft adds later does not fail
+    ingestion; the report only counts the ones it knows.
+    """
+
+    status: str | None = Field(default=None, max_length=32)
+    passed: int | None = _COUNT
+    failed: int | None = _COUNT
+    total: int | None = _COUNT
+    duration_ms: int | None = Field(default=None, ge=0, alias="durationMs")
+
+
+class Quality(_Lenient):
+    """Updraft's quality signals for the job: counts only, never text (#223)."""
+
+    acceptance: Acceptance | None = None
+    #: Open findings on the final review, by severity as Updraft names them.
+    findings: dict[_Severity, _Count] | None = Field(
+        default=None, max_length=MAX_FINDING_SEVERITIES
+    )
+    tests: SuiteCounts | None = None
+    checks: Checks | None = None
+    hidden_tests: HiddenTests | None = Field(default=None, alias="hiddenTests")
+
+
 class JobFinished(_Lenient):
     """The ``detail`` of one ``Job Finished`` event."""
 
@@ -156,6 +218,7 @@ class JobFinished(_Lenient):
     telemetry: Telemetry | None = None
     retried_as: str | None = Field(default=None, max_length=128, alias="retriedAs")
     benchmark: Benchmark | None = None
+    quality: Quality | None = None
     #: Nimbus's own field, set only on synthetic events: the one Nimbus stack
     #: that should store it.
     smoke_target: str | None = Field(default=None, max_length=128, alias="smokeTarget")

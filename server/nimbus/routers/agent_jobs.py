@@ -12,6 +12,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Query
 
+from nimbus.agentjobs.benchmark import benchmark_report, list_runs
 from nimbus.agentjobs.compare import DEFAULT_KIND, GroupBy, compare_jobs
 from nimbus.agentjobs.store import AgentJobStore
 from nimbus.config import Settings, get_settings
@@ -58,6 +59,20 @@ def _aware(value: datetime) -> datetime:
     return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
 
 
+def _window(since: datetime | None, until: datetime | None) -> tuple[datetime, datetime]:
+    """The ``[since, until]`` a route reads: default the last 30 days, validated."""
+    end = _aware(until) if until else datetime.now(UTC)
+    start = _aware(since) if since else end - timedelta(days=DEFAULT_WINDOW_DAYS)
+    if start > end:
+        raise BadRequestError(
+            "`since` is after `until`",
+            detail={"since": start.isoformat(), "until": end.isoformat()},
+        )
+    if end - start > timedelta(days=MAX_WINDOW_DAYS):
+        raise BadRequestError(f"The window is at most {MAX_WINDOW_DAYS} days")
+    return start, end
+
+
 @router.get("/agent-jobs")
 def list_agent_jobs(
     cursor: str | None = None,
@@ -87,16 +102,7 @@ def compare_agent_jobs(
 ) -> dict[str, Any]:
     """Compare the models of jobs finished in a window (default: the last 30 days)."""
     store = _require(store)
-    end = _aware(until) if until else datetime.now(UTC)
-    start = _aware(since) if since else end - timedelta(days=DEFAULT_WINDOW_DAYS)
-    if start > end:
-        raise BadRequestError(
-            "`since` is after `until`",
-            detail={"since": start.isoformat(), "until": end.isoformat()},
-        )
-    if end - start > timedelta(days=MAX_WINDOW_DAYS):
-        raise BadRequestError(f"The window is at most {MAX_WINDOW_DAYS} days")
-
+    start, end = _window(since, until)
     jobs, truncated = store.between(start, end)
     comparison = compare_jobs(
         jobs,
@@ -116,6 +122,60 @@ def compare_agent_jobs(
             "Narrow it with since/until."
         )
     return comparison
+
+
+@router.get("/agent-jobs/benchmarks")
+def list_benchmark_runs(
+    since: datetime | None = None,
+    until: datetime | None = None,
+    stack: str | None = None,
+    store: AgentJobStore | None = Depends(get_agent_job_store),
+) -> dict[str, Any]:
+    """Benchmark runs with jobs finished in a window (default: the last 30 days)."""
+    store = _require(store)
+    start, end = _window(since, until)
+    jobs, truncated = store.between(start, end)
+    return {
+        "items": list_runs(jobs, stack=stack),
+        "window": {"since": start.isoformat(), "until": end.isoformat()},
+        "truncated": truncated,
+    }
+
+
+@router.get("/agent-jobs/benchmarks/{run_id}")
+def get_benchmark_report(
+    run_id: str,
+    since: datetime | None = None,
+    until: datetime | None = None,
+    stack: str | None = None,
+    arm: list[str] = Query(
+        default=[],
+        description="An arm the run dispatched (repeat the parameter for each); "
+        "reported pending until its job finishes.",
+    ),
+    case: list[str] = Query(
+        default=[],
+        description="A case the run dispatched (repeat the parameter for each); "
+        "reported pending until its job finishes.",
+    ),
+    store: AgentJobStore | None = Depends(get_agent_job_store),
+) -> dict[str, Any]:
+    """A benchmark run's arms, compared case by case (jobs finished in the window)."""
+    store = _require(store)
+    start, end = _window(since, until)
+    jobs, truncated = store.between(start, end)
+    report = benchmark_report(jobs, run_id, stack=stack, arms=arm, cases=case)
+    # A run nothing has reported and nobody described is not one this server knows.
+    if not report["cases"]:
+        raise NotFoundError("Benchmark run not found in the window", detail={"run_id": run_id})
+    report["window"] = {"since": start.isoformat(), "until": end.isoformat()}
+    report["truncated"] = truncated
+    if truncated:
+        report["warnings"].append(
+            "The window held more jobs than one read takes; the newest were left out, "
+            "so some cases may show as pending. Narrow it with since/until."
+        )
+    return report
 
 
 @router.get("/agent-jobs/{job_ref:path}")
