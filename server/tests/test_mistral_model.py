@@ -45,8 +45,10 @@ def event(content: Any = None, *, tool_calls=None, finish_reason=None, usage=Non
     return SimpleNamespace(data=SimpleNamespace(choices=[choice], usage=usage))
 
 
-def thinking(text: str) -> ThinkChunk:
-    return ThinkChunk(thinking=[TextChunk(text=text)])
+def thinking(text: str, signature: str | None = None) -> ThinkChunk:
+    if signature is None:
+        return ThinkChunk(thinking=[TextChunk(text=text)])
+    return ThinkChunk(thinking=[TextChunk(text=text)], signature=signature)
 
 
 def usage(prompt: int, completion: int, cached: int) -> UsageInfo:
@@ -70,7 +72,8 @@ def tool_call(call_id: str, name: str, arguments: dict) -> SimpleNamespace:
 TURNS = [
     [
         event([thinking("Signals look anomalous, ")]),
-        event([thinking("so freeze it.")]),
+        event([thinking("so freeze it.", signature="sig-1")]),
+        event([thinking("", signature="sig-1")]),
         event(tool_calls=[tool_call("call1", "freeze_account", FREEZE_INPUT)]),
         event(finish_reason="tool_calls", usage=usage(1_000, 40, 800)),
     ],
@@ -147,7 +150,7 @@ async def test_a_reasoning_run_with_a_tool_call_completes(scripted, initialized_
     assert complete.final_text == "Account A1234 is frozen."
 
 
-async def test_the_continuation_sends_the_tool_call_and_result_but_not_the_reasoning(
+async def test_the_continuation_replays_the_reasoning_with_the_tool_call_and_result(
     scripted, initialized_db
 ):
     request = RunRequest(
@@ -160,9 +163,52 @@ async def test_the_continuation_sends_the_tool_call_and_result_but_not_the_reaso
     history = scripted.requests[1]["messages"]
     assistant = next(m for m in history if m["role"] == "assistant")
     assert assistant["tool_calls"][0]["function"]["name"] == "freeze_account"
-    assert assistant["content"] == ""
+    # Mistral asks for the whole assistant message back, thinking included; the
+    # signature is sent once though the stream repeated it.
+    assert assistant["content"] == [
+        {
+            "type": "thinking",
+            "thinking": [{"type": "text", "text": "Signals look anomalous, so freeze it."}],
+            "signature": "sig-1",
+        }
+    ]
     assert any(m["role"] == "tool" and m["tool_call_id"] == "call1" for m in history)
-    assert "anomalous" not in json.dumps(history)
+
+
+def test_only_turns_that_reasoned_are_sent_as_chunks_in_their_original_order():
+    model = NimbusMistralModel(api_key="k", model_id=MODEL_ID)
+    reasoning = {"reasoningContent": {"reasoningText": {"text": "think"}}}
+    tool_use = {"toolUse": {"toolUseId": "t1", "name": "lookup", "input": {"q": 1}}}
+    tool_result = {
+        "toolResult": {"toolUseId": "t1", "status": "success", "content": [{"text": "r"}]}
+    }
+    messages = [
+        {"role": "user", "content": [{"text": "hi"}]},
+        {"role": "assistant", "content": [reasoning, tool_use]},
+        {"role": "user", "content": [tool_result]},
+        {"role": "assistant", "content": [reasoning, {"text": "answer"}]},
+        {"role": "user", "content": [{"text": "again"}]},
+        {"role": "assistant", "content": [{"text": "plain"}]},
+    ]
+
+    formatted = model._format_request_messages(messages, system_prompt="sys")
+
+    assert [m["role"] for m in formatted] == [
+        "system",
+        "user",
+        "assistant",
+        "tool",
+        "assistant",
+        "user",
+        "assistant",
+    ]
+    thought = {"type": "thinking", "thinking": [{"type": "text", "text": "think"}]}
+    assert formatted[2]["content"] == [thought]
+    assert formatted[2]["tool_calls"][0]["id"] == "t1"
+    assert formatted[4]["content"] == [thought, {"type": "text", "text": "answer"}]
+    # Turns without reasoning are exactly what upstream sends.
+    assert formatted[1]["content"] == "hi"
+    assert formatted[6]["content"] == "plain"
 
 
 async def test_cached_prompt_tokens_reach_the_run_metrics_and_its_cost(scripted, initialized_db):

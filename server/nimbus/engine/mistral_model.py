@@ -15,9 +15,12 @@ tokens, so a mostly cached prompt would be priced at the full input rate.
 * usage reports ``cacheReadInputTokens`` from whichever of Mistral's cached-token
   fields the response carries.
 
-Request formatting is inherited unchanged. It already drops ``reasoningContent``
-blocks from the history it sends back, so a tool-call continuation after a
-reasoning turn is a plain assistant message.
+and replaces how history is sent back: upstream drops ``reasoningContent``
+blocks, but Mistral asks for the whole assistant message to be replayed, thinking
+chunks included (https://docs.mistral.ai/inference/conversations/reasoning), so
+an assistant turn that reasoned is sent as its ordered ``thinking``/``text``
+chunks, with the chunk's signature when the response carried one. Turns without
+reasoning are sent exactly as upstream sends them.
 """
 
 from __future__ import annotations
@@ -27,9 +30,9 @@ from collections.abc import AsyncGenerator
 from typing import Any, override
 
 from mistralai.client import Mistral
-from strands.models._validation import warn_on_tool_choice_not_supported
+from strands.models._validation import _has_location_source, warn_on_tool_choice_not_supported
 from strands.models.mistral import MistralModel
-from strands.types.content import Messages
+from strands.types.content import ContentBlock, Messages
 from strands.types.exceptions import ContextWindowOverflowException, ModelThrottledException
 from strands.types.streaming import StreamEvent
 from strands.types.tools import ToolChoice, ToolSpec
@@ -60,28 +63,77 @@ def cached_input_tokens(usage: Any) -> int:
     return cached if isinstance(cached, int) and cached > 0 else 0
 
 
-def _parts(content: Any) -> list[tuple[str, str]]:
-    """A delta's content as ``(kind, text)`` pairs, ``kind`` being ``text`` or ``reasoning``."""
+def _parts(content: Any) -> list[tuple[str, str, str | None]]:
+    """A delta's content as ``(kind, text, signature)``, ``kind`` being ``text`` or ``reasoning``.
+
+    ``signature`` is a ``thinking`` chunk's own, when it carries one (``None`` otherwise).
+    """
     if isinstance(content, str):
-        return [("text", content)] if content else []
-    parts: list[tuple[str, str]] = []
+        return [("text", content, None)] if content else []
+    parts: list[tuple[str, str, str | None]] = []
     for chunk in content or []:
         kind = _field(chunk, "type")
         if kind == "text":
             text = _field(chunk, "text")
             if text:
-                parts.append(("text", text))
+                parts.append(("text", text, None))
         elif kind == "thinking":
-            for inner in _field(chunk, "thinking") or []:
-                text = _field(inner, "text")
-                if text:
-                    parts.append(("reasoning", text))
+            signature = _field(chunk, "signature")
+            signature = signature if isinstance(signature, str) and signature else None
+            texts = [_field(inner, "text") for inner in _field(chunk, "thinking") or []]
+            text = "".join(t for t in texts if t)
+            if text or signature:
+                parts.append(("reasoning", text, signature))
         # Reference chunks and anything newer carry no readable text.
     return parts
 
 
+def _thinking_chunk(content: ContentBlock) -> dict[str, Any] | None:
+    """A ``reasoningContent`` block as the ``thinking`` chunk it was streamed as."""
+    reasoning = content["reasoningContent"].get("reasoningText") or {}
+    text = reasoning.get("text") or ""
+    if not text:
+        return None
+    chunk: dict[str, Any] = {"type": "thinking", "thinking": [{"type": "text", "text": text}]}
+    if reasoning.get("signature"):
+        chunk["signature"] = reasoning["signature"]
+    return chunk
+
+
 class NimbusMistralModel(MistralModel):
-    """``MistralModel`` that streams reasoning chunks and reports cached tokens."""
+    """``MistralModel`` that streams and replays reasoning chunks and reports cached tokens."""
+
+    @override
+    def _format_request_messages(
+        self, messages: Messages, system_prompt: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Upstream's formatting, except that a turn that reasoned keeps its thinking chunks."""
+        formatted = super()._format_request_messages(messages, system_prompt)
+        # Upstream emits one assistant/user message per input message that has text or tool
+        # calls (in order), after the system prompt, with tool messages after their turn. So
+        # its formatted messages can be matched back to the input in order, by role.
+        cursor = 1 if system_prompt else 0
+        for message in messages:
+            contents = [c for c in message["content"] if not _has_location_source(c)]
+            has_turn = any("text" in c or "toolUse" in c for c in contents)
+            if not has_turn:
+                cursor += sum(1 for c in contents if "toolResult" in c)
+                continue
+            target = formatted[cursor]
+            cursor += 1 + sum(1 for c in contents if "toolResult" in c)
+            if message["role"] != "assistant" or not any("reasoningContent" in c for c in contents):
+                continue
+            chunks: list[dict[str, Any]] = []
+            for content in contents:
+                if "reasoningContent" in content:
+                    thinking = _thinking_chunk(content)
+                    if thinking:
+                        chunks.append(thinking)
+                elif "text" in content and content["text"]:
+                    chunks.append({"type": "text", "text": content["text"]})
+            if any(chunk["type"] == "thinking" for chunk in chunks):
+                target["content"] = chunks
+        return formatted
 
     @override
     def format_chunk(self, event: dict[str, Any]) -> StreamEvent:
@@ -113,6 +165,7 @@ class NimbusMistralModel(MistralModel):
 
                 #: The kind of the content block currently open, if any.
                 open_block: str | None = None
+                last_signature: str | None = None
                 tool_calls: dict[str, list[Any]] = {}
 
                 async for event in stream_response:
@@ -123,16 +176,29 @@ class NimbusMistralModel(MistralModel):
                     choice = choices[0]
                     delta = _field(choice, "delta")
 
-                    for kind, text in _parts(_field(delta, "content")):
+                    for kind, text, signature in _parts(_field(delta, "content")):
                         if open_block != kind:
                             if open_block is not None:
                                 yield {"contentBlockStop": {}}
                             yield {"contentBlockStart": {"start": {}}}
                             open_block = kind
+                            last_signature = None
                         if kind == "reasoning":
-                            yield {
-                                "contentBlockDelta": {"delta": {"reasoningContent": {"text": text}}}
-                            }
+                            if text:
+                                yield {
+                                    "contentBlockDelta": {
+                                        "delta": {"reasoningContent": {"text": text}}
+                                    }
+                                }
+                            # Strands appends signature deltas; a chunk repeating the one
+                            # already sent must not double it.
+                            if signature and signature != last_signature:
+                                yield {
+                                    "contentBlockDelta": {
+                                        "delta": {"reasoningContent": {"signature": signature}}
+                                    }
+                                }
+                                last_signature = signature
                         else:
                             yield self.format_chunk(
                                 {"chunk_type": "content_delta", "data_type": "text", "data": text}
