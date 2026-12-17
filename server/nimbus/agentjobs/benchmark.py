@@ -33,6 +33,14 @@ case where either arm's decided trials split evenly is a tie, left out and
 counted), and the mean per-case difference in pass rate, with a bootstrap 95%
 interval that resamples cases -- trials of one case are not independent, cases
 are.
+
+**What an arm is.** Each arm's summary names what ran it -- agent, adapter,
+model, effort, as :func:`nimbus.agentjobs.compare` describes an arm, from the
+step each job is credited to -- and its model family. Usage (tool errors,
+tokens, the input-size buckets) is that credited step's own; cost per job and
+duration are the whole job's. ``families`` is the same summary over every arm
+of one model family. Arms on different adapters differ in model *and* harness,
+and the report says so.
 """
 
 from __future__ import annotations
@@ -45,9 +53,19 @@ import statistics
 from collections.abc import Iterable, Mapping
 from typing import Any, Literal
 
-from nimbus.agentjobs.compare import MIN_SAMPLE, outcome_class, wilson
+from nimbus.agentjobs.compare import (
+    MIN_SAMPLE,
+    UNKNOWN,
+    _describe,
+    _mean,
+    _reported,
+    outcome_class,
+    wilson,
+)
 from nimbus.agentjobs.schemas import is_synthetic
+from nimbus.agentjobs.store import primary_step
 from nimbus.errors import BadRequestError
+from nimbus.evals.compare import model_family
 
 Outcome = Literal["success", "failure", "excluded", "pending"]
 
@@ -74,6 +92,13 @@ MAX_CELLS = MAX_ARMS * MAX_CASES
 BOOTSTRAP_RESAMPLES = 1000
 BOOTSTRAP_SEED = 81
 DECIDED = ("success", "failure")
+#: The input-size buckets, by the credited step's input tokens: each label with
+#: its inclusive upper bound (``None``: no bound).
+INPUT_BUCKETS: tuple[tuple[str, int | None], ...] = (
+    ("<50k", 49_999),
+    ("50-200k", 200_000),
+    (">200k", None),
+)
 
 #: One trial of a case/arm: its result and the job behind it (``None`` pending).
 Trial = tuple[dict[str, Any], Mapping[str, Any] | None]
@@ -280,6 +305,118 @@ def _rate(successes: int, trials: int) -> dict[str, Any] | None:
     }
 
 
+def _percentile(values: list[float], fraction: float) -> float | None:
+    """The ``fraction`` quantile, interpolated between the two nearest values."""
+    if not values:
+        return None
+    ordered = sorted(values)
+    position = fraction * (len(ordered) - 1)
+    low = math.floor(position)
+    high = min(low + 1, len(ordered) - 1)
+    return ordered[low] + (ordered[high] - ordered[low]) * (position - low)
+
+
+def _family(jobs: list[Mapping[str, Any]]) -> str | None:
+    """The one model family every job's credited step ran as, else ``None``."""
+    models = [(primary_step(job) or {}).get("model") for job in jobs]
+    families = {model_family(str(model)) for model in models if model}
+    return families.pop() if len(families) == 1 and all(models) else None
+
+
+def _input_size(decided: list[Trial]) -> dict[str, Any]:
+    """Success and hidden-test rates by how much input the credited step read."""
+    buckets: dict[str, list[Trial]] = {label: [] for label, _ in INPUT_BUCKETS}
+    unreported = 0
+    for result, job in decided:
+        tokens = ((primary_step(job or {}) or {}).get("usage") or {}).get("input_tokens")
+        if tokens is None:
+            unreported += 1
+            continue
+        label = next(label for label, top in INPUT_BUCKETS if top is None or tokens <= top)
+        buckets[label].append((result, job))
+    return {
+        "buckets": [
+            {
+                "bucket": label,
+                "jobs": len(members),
+                "success_rate": _rate(
+                    sum(1 for r, _ in members if r["outcome"] == "success"), len(members)
+                ),
+                "hidden_test_pass_rate": _rate(
+                    sum(hidden := [p for _, j in members if (p := _hidden_pass(j)) is not None]),
+                    len(hidden),
+                ),
+            }
+            for label, members in buckets.items()
+        ],
+        "unreported": unreported,
+    }
+
+
+def _profile(decided: list[Trial]) -> dict[str, Any]:
+    """What ran an arm's decided jobs, and what it used doing so.
+
+    Identity and usage come from the step each job is credited to
+    (:func:`nimbus.agentjobs.store.primary_step`): the arm's own model, not a
+    reviewer's. An identity attribute is ``None`` unless every job agrees on it
+    (``mixed`` and ``unreported`` say why, as in ``compare``).
+    """
+    jobs = [job for _, job in decided if job is not None]
+    identity = _describe("", jobs)
+    del identity["arm"]
+    usage = [(job, (primary_step(job) or {}).get("usage") or {}) for job in jobs]
+    # Only jobs that reported both: errors over calls from different jobs is no rate.
+    tools = [
+        (u["tool_errors"], u["tool_calls"])
+        for _, u in usage
+        if u.get("tool_errors") is not None and u.get("tool_calls") is not None
+    ]
+    errors, calls = sum(e for e, _ in tools), sum(c for _, c in tools)
+    durations = [float(r["duration_ms"]) for r, _ in decided if r["duration_ms"] is not None]
+    return {
+        **identity,
+        "model_family": _family(jobs),
+        "tool_error_rate": {
+            "rate": errors / calls if calls else None,
+            "tool_errors": errors,
+            "tool_calls": calls,
+            "jobs": len(tools),
+        },
+        "mean_input_tokens": _mean(_reported(usage, "input_tokens")),
+        "mean_output_tokens": _mean(_reported(usage, "output_tokens")),
+        "mean_cached_input_tokens": _mean(_reported(usage, "cached_input_tokens")),
+        # The whole job, every step summed; then the credited step alone.
+        "mean_cost_usd": _mean(
+            [float(r["cost_usd"]) for r, _ in decided if r["cost_usd"] is not None]
+        ),
+        "mean_step_cost_usd": _mean(_reported(usage, "cost_usd")),
+        "duration_ms_p50": _percentile(durations, 0.5),
+        "duration_ms_p90": _percentile(durations, 0.9),
+        "input_size": _input_size(decided),
+    }
+
+
+def _families(
+    arm_names: list[str], summary: Mapping[str, Mapping[str, Any]], table: list[dict[str, Cell]]
+) -> dict[str, Any]:
+    """The arm summary again, over every arm of one model family.
+
+    An arm whose jobs did not all report one family (or that has none decided
+    yet) is grouped as ``unknown``. A case counts once per family however many
+    of its arms ran it.
+    """
+    members: dict[str, list[str]] = {}
+    for arm in arm_names:
+        members.setdefault(summary[arm]["model_family"] or UNKNOWN, []).append(arm)
+    return {
+        family: {
+            "arms": arms,
+            **_summarize([[trial for arm in arms for trial in row[arm]] for row in table]),
+        }
+        for family, arms in members.items()
+    }
+
+
 def _summarize(cells: list[Cell]) -> dict[str, Any]:
     """One arm across its cases: every trial of every case counts once."""
     results = [trial for cell in cells for trial in cell]
@@ -315,6 +452,7 @@ def _summarize(cells: list[Cell]) -> dict[str, Any]:
         "pending": pending,
         # Cases, not trials: repeating three cases ten times is still three cases.
         "small_sample": cases_decided < MIN_SAMPLE,
+        **_profile(decided),
     }
 
 
@@ -506,6 +644,7 @@ def benchmark_report(
             for case_id, row in zip(case_ids, table, strict=True)
         ],
         "summary": summary,
+        "families": _families(arm_names, summary, table),
         "pairs": pairs,
         "pending": pending,
         "complete": bool(table) and pending == 0,
@@ -547,6 +686,18 @@ def _warnings(
         warnings.append(
             f"Fewer than {MIN_SAMPLE} decided cases: {', '.join(small)}. "
             "Treat those rates as anecdotes, not measurements."
+        )
+    adapters = {
+        arm: found
+        for arm, s in summary.items()
+        if (found := [s["adapter"]] if s["adapter"] else s["mixed"].get("adapter"))
+    }
+    if len({adapter for found in adapters.values() for adapter in found}) > 1:
+        warnings.append(
+            "Arms ran on different adapters ("
+            + "; ".join(f"{arm}: {', '.join(found)}" for arm, found in adapters.items())
+            + "): a difference between them is the model and its harness together, "
+            "not the model alone."
         )
     if duplicates:
         warnings.append(

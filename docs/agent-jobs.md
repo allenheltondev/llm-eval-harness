@@ -259,6 +259,29 @@ The response has these parts:
     harness's failure, so it is left out.
   - Acceptance is met when every mandatory criterion is (`met == total`). `unverified` counts as
     not met.
+  - **What ran the arm:** `agent`, `adapter`, `model` and `effort`, from the step each decided
+    job is credited to (the one that wrote the code, as in `compare`), and `model_family`
+    (`claude`, `mistral`, `gpt`, …, from the model id). Each is `null` unless every decided job
+    agrees; `mixed` lists the values seen and `unreported` counts the jobs that named none.
+    `model_family` can be set while `model` is `null`: two models of one family.
+  - **Tool use:** `tool_error_rate` is `{rate, tool_errors, tool_calls, jobs}`: the credited
+    step's tool errors over its tool calls, summed over the decided jobs that reported both
+    (`jobs`). `rate` is `null` with no calls.
+  - **Tokens:** `mean_input_tokens`, `mean_output_tokens` and `mean_cached_input_tokens`, of the
+    credited step, over the jobs that reported each. Updraft's event doesn't send cached tokens
+    yet, so the last is `null` until it does (read as `cachedInputTokens` or `cacheReadTokens`).
+  - **Cost and time:** `mean_cost_usd` is the mean cost per decided job (the whole job, every
+    step); `mean_step_cost_usd` is the credited step alone, so it leaves out a reviewer or
+    judge. `duration_ms_p50` and `duration_ms_p90` are the whole job's duration, interpolated.
+  - **Input size:** `input_size` is `{buckets, unreported}`. `buckets` has one entry for each of
+    `<50k`, `50-200k` and `>200k`, by the credited step's input tokens (50,000 and 200,000 both
+    fall in the middle bucket): `{bucket, jobs, success_rate, hidden_test_pass_rate}`.
+    `unreported` counts decided jobs that sent no input tokens. Input tokens are the step's
+    total across its turns, so this is a proxy for how much context the work needed, not the
+    size of one prompt.
+- **`families`, per model family:** the same summary, over every arm whose `model_family` it is,
+  plus `arms` (which those are). An arm with no single family, or nothing decided yet, is under
+  `unknown`. A case counts once toward `small_sample` however many of the family's arms ran it.
 - **`pairs`:** every pair of arms, on `metric: "success"` and, where both arms ran hidden tests,
   on `metric: "hidden_tests"`. Only cases both arms decided count. `a_only`, `b_only`, `both` and
   `neither` count those cases. `mcnemar_p` is an exact McNemar test on the discordant cases, and
@@ -274,6 +297,8 @@ The response has these parts:
     the cases both arms decided and both reported a cost for (`null` when there are none). This is
     the cost to compare arms on.
 - **`pending`** (a count), **`complete`**, **`warnings`**, `window` and `truncated`.
+  - When arms ran on different adapters, a warning names them: those arms differ in model *and*
+    harness, so a gap between them isn't the model's alone.
 
 The event's `quality` object (software-factory-cli #223 and #224) is stored with the job as sent,
 in snake_case. It holds `acceptance`, `findings`, `tests`, `checks` and `hidden_tests`, all

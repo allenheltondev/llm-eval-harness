@@ -798,6 +798,145 @@ class TestTrials:
 
 
 # --------------------------------------------------------------------------- #
+# Tags and the report's added tables (#81)
+# --------------------------------------------------------------------------- #
+
+TAGGED = {
+    **SUITE,
+    "cases": [
+        {**SUITE["cases"][0], "tags": ["domain-payments", "long-context"]},
+        {**SUITE["cases"][1], "tags": ["domain-payments"]},
+    ],
+}
+
+
+class TestTags:
+    @pytest.mark.parametrize(
+        "bad", ["payments", ["has space"], ["a", "a"], [1], [f"t{i}" for i in range(17)], [{}]]
+    )
+    def test_tags_are_a_short_list_of_distinct_ids(self, bad):
+        spec = {**SUITE, "cases": [{**SUITE["cases"][1], "tags": bad}]}
+        with pytest.raises(bench.BenchSuiteError, match=r"cases\[0\].tags: expected a list"):
+            bench.parse_suite(spec)
+        assert bench.parse_suite(TAGGED).cases[0]["tags"] == ["domain-payments", "long-context"]
+        assert "tags" not in bench.parse_suite(SUITE).cases[0]
+
+    def test_tags_are_recorded_but_never_sent_and_do_not_lock_a_resume(self, world, suite_file):
+        path = suite_file(TAGGED)
+        assert cli("bench", "run", "--suite", path, "--run-id", "r1", "--no-wait").code == 0
+        assert all("tags" not in json.dumps(body) for body, _ in world.dispatched)
+        assert bench.load_manifest("r1")["case_tags"] == {
+            "add-retry-backoff": ["domain-payments", "long-context"],
+            "fix-pagination": ["domain-payments"],
+        }
+        # Tags do not grade a case: a resume may change them, and the latest file wins.
+        assert cli("bench", "run", "--suite", suite_file(), "--run-id", "r1", "--no-wait").code == 0
+        assert bench.load_manifest("r1")["case_tags"] == {
+            "add-retry-backoff": [],
+            "fix-pagination": [],
+        }
+
+    def test_the_report_gets_a_per_tag_table_from_its_case_results(self, world, suite_file):
+        document = report("r1", ALL_DONE)
+        document["cases"][0]["results"]["flash"]["hidden_tests"] = {"status": "passed"}
+        document["cases"][0]["results"]["baseline"]["hidden_tests"] = {"status": "error"}
+        world.reports = [document]
+        result = cli("bench", "run", "--suite", suite_file(TAGGED), "--run-id", "r1")
+        assert result.code == 0
+        tags = json.loads(result.out)["tags"]
+        assert list(tags) == ["domain-payments", "long-context"]
+        payments = tags["domain-payments"]
+        assert payments["cases"] == 2
+        flash = payments["arms"]["flash"]
+        assert (flash["success_rate"]["successes"], flash["success_rate"]["trials"]) == (1, 2)
+        assert flash["success_rate"]["interval"][0] < 0.5 < flash["success_rate"]["interval"][1]
+        assert flash["hidden_test_pass_rate"]["trials"] == 1
+        # `error` is the harness's failure: not counted, as in the report.
+        assert payments["arms"]["baseline"]["hidden_test_pass_rate"] is None
+        assert tags["long-context"]["arms"]["baseline"]["success_rate"]["rate"] == 1.0
+        lines = result.err.splitlines()
+        header = next(i for i, line in enumerate(lines) if line.startswith("| TAG"))
+        assert lines[header].split() == ["|", "TAG", "ARM", "CASES", "SUCCESS", "HIDDEN", "TESTS"]
+        assert lines[header + 1].split()[:5] == ["|", "domain-payments", "flash", "2", "1/2"]
+        # `bench report` reads the same tags from the manifest.
+        later = cli("bench", "report", "r1", "--json")
+        assert json.loads(later.out)["tags"]["domain-payments"]["cases"] == 2
+
+    def test_tags_count_every_trial_and_no_tags_adds_nothing(self):
+        document = trial_report("r1", {("add-retry-backoff", "flash", 1)}, 2)
+        cell = document["cases"][0]["results"]["flash"]
+        cell["trials"][1]["outcome"] = "failure"
+        tags = bench.tag_summary(document, {"add-retry-backoff": ["x"], "unknown-case": ["y"]})
+        assert list(tags) == ["x"]
+        rate = tags["x"]["arms"]["flash"]["success_rate"]
+        assert (rate["successes"], rate["trials"]) == (1, 2)
+        assert tags["x"]["arms"]["baseline"]["success_rate"] is None
+        assert bench.tag_summary(document, None) == {}
+        assert bench.tag_summary(document, {"add-retry-backoff": []}) == {}
+
+    def test_a_run_without_tags_reports_as_before(self, world, suite_file):
+        world.reports = [report("r1", ALL_DONE)]
+        result = cli("bench", "run", "--suite", suite_file(), "--run-id", "r1")
+        assert "tags" not in json.loads(result.out) and "| TAG" not in result.err
+
+    def test_what_ran_each_arm_families_and_input_size_are_rendered(self):
+        document = report("r1", ALL_DONE)
+        usage = {
+            "tool_error_rate": {"rate": 0.025, "tool_errors": 3, "tool_calls": 120, "jobs": 2},
+            "mean_input_tokens": 61234.5,
+            "mean_output_tokens": 2100,
+            "mean_cached_input_tokens": None,
+            "mean_cost_usd": 0.31,
+            "duration_ms_p50": 61000,
+            "duration_ms_p90": 125000,
+        }
+        rate = document["summary"]["flash"]["success_rate"]
+        document["summary"]["flash"] |= {
+            "model": "mistral-medium-2508",
+            "model_family": "mistral",
+            "adapter": "vibe",
+            "effort": None,
+            **usage,
+            "input_size": {
+                "buckets": [
+                    {"bucket": "<50k", "jobs": 0, "success_rate": None},
+                    {
+                        "bucket": "50-200k",
+                        "jobs": 2,
+                        "success_rate": rate,
+                        "hidden_test_pass_rate": None,
+                    },
+                ],
+                "unreported": 0,
+            },
+        }
+        document["families"] = {
+            "mistral": {"arms": ["flash"], "success_rate": rate, **usage},
+        }
+        lines = render.benchmark_report_lines(document)
+        header = next(line for line in lines if line.startswith("| ARM") and "MODEL" in line)
+        assert header.split()[1:8] == [
+            "ARM",
+            "MODEL",
+            "FAMILY",
+            "ADAPTER",
+            "EFFORT",
+            "TOOL",
+            "ERRORS",
+        ]
+        row = next(line for line in lines if "mistral-medium-2508" in line)
+        assert "vibe" in row and "3/120 2.5%" in row and "61,234/2,100/-" in row
+        assert "~$0.3100" in row and row.rstrip().endswith("61.0s  125.0s")
+        # The arm an older server did not describe gets no row here.
+        assert sum("claude" in line for line in lines) == 0
+        family = next(line for line in lines if line.startswith("| mistral "))
+        assert "flash" in family and "1/2 50%" in family
+        size = next(line for line in lines if "50-200k" in line)
+        assert size.split()[:4] == ["|", "flash", "50-200k", "2"]
+        assert not any("<50k" in line for line in lines)
+
+
+# --------------------------------------------------------------------------- #
 # Waiting and the report
 # --------------------------------------------------------------------------- #
 
