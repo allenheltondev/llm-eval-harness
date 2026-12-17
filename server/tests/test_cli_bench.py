@@ -459,7 +459,8 @@ class TestDispatch:
         hidden = SUITE["cases"][0]["hidden_tests"]
         for change, message in (
             ({"sha": SHA_B}, "hidden_tests.sha: run r1 dispatched " + SHA_A),
-            ({"ref": "refs/updraft/hidden/other"}, "hidden_tests.ref: run r1 dispatched"),
+            # A changed ref changes how the case is graded: refused by the case's spec.
+            ({"ref": "refs/updraft/hidden/other"}, "must grade it the same way"),
         ):
             case = {**SUITE["cases"][0], "hidden_tests": {**hidden, **change}}
             spec = {**SUITE, "cases": [case, SUITE["cases"][1]]}
@@ -794,6 +795,58 @@ class TestReportAndRuns:
         assert len(world.dispatched) == sent
         recorded = json.loads(bench.manifest_path("r1").read_text(encoding="utf-8"))
         assert "extra" not in recorded["arms"]
+
+    @pytest.mark.parametrize(
+        "change",
+        [
+            pytest.param(lambda c: c[0]["hidden_tests"].update(command="npm test"), id="command"),
+            pytest.param(lambda c: c[0]["hidden_tests"].update(paths=["other/"]), id="paths"),
+            pytest.param(lambda c: c[0].pop("hidden_tests"), id="grader-dropped"),
+            pytest.param(
+                lambda c: c[1].update(
+                    hidden_tests={"ref": "refs/updraft/hidden/x", "paths": ["t/"], "command": "t"}
+                ),
+                id="grader-added",
+            ),
+            pytest.param(lambda c: c[1].update(issue=99), id="issue"),
+        ],
+    )
+    def test_a_resume_must_grade_every_case_the_same_way(self, world, suite_file, change):
+        """A new arm on a resumed run is paired with the old ones: same tests, same issue."""
+        assert cli("bench", "run", "--suite", suite_file(), "--run-id", "r1", "--no-wait").code == 0
+        sent = len(world.dispatched)
+        changed = json.loads(json.dumps(SUITE))
+        changed["arms"]["nano"] = {"agent": "vibe-m5-nano"}
+        change(changed["cases"])
+        result = cli("bench", "run", "--suite", suite_file(changed), "--run-id", "r1", "--no-wait")
+        assert result.code == 2
+        assert "must grade it the same way" in result.err
+        assert len(world.dispatched) == sent
+        recorded = json.loads(bench.manifest_path("r1").read_text(encoding="utf-8"))
+        assert "nano" not in recorded["arms"]
+
+    def test_a_resume_cannot_change_the_repository_or_workflow(self, world, suite_file):
+        assert cli("bench", "run", "--suite", suite_file(), "--run-id", "r1", "--no-wait").code == 0
+        sent = len(world.dispatched)
+        for key, value in (("repository", "owner/other"), ("workflow", "other")):
+            result = cli(
+                "bench",
+                "run",
+                "--suite",
+                suite_file({**SUITE, key: value}),
+                "--run-id",
+                "r1",
+                "--no-wait",
+            )
+            assert result.code == 2
+            assert f"{key}: run r1 dispatched" in result.err
+        assert len(world.dispatched) == sent
+
+    def test_a_resume_with_the_same_grading_and_a_new_arm_is_allowed(self, world, suite_file):
+        assert cli("bench", "run", "--suite", suite_file(), "--run-id", "r1", "--no-wait").code == 0
+        more = {**SUITE, "arms": {**SUITE["arms"], "nano": {"agent": "vibe-m5-nano"}}}
+        result = cli("bench", "run", "--suite", suite_file(more), "--run-id", "r1", "--no-wait")
+        assert result.code == 0
 
     def test_an_unreadable_manifest_is_no_manifest(self, world):
         bench.manifest_path("r1").parent.mkdir(parents=True)

@@ -28,7 +28,7 @@ import secrets
 import subprocess
 import tempfile
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from importlib import resources
@@ -579,6 +579,49 @@ def ls_remote(repository: str, ref: str) -> str | None:
     return None
 
 
+def case_spec(case: Mapping[str, Any]) -> dict[str, Any]:
+    """What grades a case, as a resumed run must repeat it: its issue and its hidden
+    tests' ref, paths and command (or their absence). The SHA is pinned separately
+    (:func:`pin_hidden_tests`), as a suite may leave it to be resolved."""
+    hidden = case.get("hidden_tests")
+    return {
+        "issue": case.get("issue"),
+        "hidden_tests": None
+        if hidden is None
+        else {"ref": hidden["ref"], "paths": list(hidden["paths"]), "command": hidden["command"]},
+    }
+
+
+def check_run_identity(suite: Suite, run_id: str) -> None:
+    """Refuse a resumed run that grades differently from what the run already dispatched.
+
+    A new arm on a resumed run is paired with the arms already dispatched, so it must
+    get the same repository, workflow and, case by case, the same issue and hidden
+    tests (or the same absence of them). Any change is refused before anything is
+    dispatched; a manifest from before these were recorded checks what it has.
+    """
+    earlier = load_manifest(run_id) or {}
+    problems: list[str] = []
+    for key in ("repository", "workflow"):
+        recorded = earlier.get(key)
+        if recorded is not None and recorded != getattr(suite, key):
+            problems.append(
+                f"{key}: run {run_id} dispatched {recorded!r}; a resumed run cannot change it"
+            )
+    specs = earlier.get("case_specs")
+    if isinstance(specs, dict):
+        for case in suite.cases:
+            recorded = specs.get(case["id"])
+            if recorded is not None and recorded != case_spec(case):
+                problems.append(
+                    f"cases[{case['id']}]: run {run_id} dispatched it with "
+                    f"{json.dumps(recorded, sort_keys=True)}; a resumed run must grade it the "
+                    "same way (issue, hidden_tests ref/paths/command, or none)"
+                )
+    if problems:
+        raise BenchSuiteError("; ".join(problems))
+
+
 def check_run_grid(suite: Suite, run_id: str) -> None:
     """Refuse a resumed run whose arms or cases, with those already recorded, would
     exceed what one report covers (:data:`MAX_ARMS`, :data:`MAX_CASES`)."""
@@ -663,6 +706,12 @@ def record_manifest(suite: Suite, run_id: str, stack: str | None, now: datetime)
         ),
         "stack": stack if stack is not None else earlier.get("stack"),
         "since": since,
+        "repository": suite.repository,
+        "workflow": suite.workflow,
+        "case_specs": {
+            **(earlier.get("case_specs") or {}),
+            **{case["id"]: case_spec(case) for case in suite.cases},
+        },
         "hidden_tests": {
             **(earlier.get("hidden_tests") or {}),
             **{
@@ -811,6 +860,7 @@ async def _run(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         err, f"| benchmark run {run_id}: {len(suite.cases)} case(s) x {len(suite.arms)} arm(s)\n"
     )
     try:
+        check_run_identity(suite, run_id)
         check_run_grid(suite, run_id)
         await pin_hidden_tests(suite, run_id)
     except BenchSuiteError as exc:
