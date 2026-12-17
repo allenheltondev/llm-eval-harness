@@ -78,6 +78,11 @@ _VISIBLE_REF = re.compile(r"refs/(heads|tags|pull)/")
 _HIDDEN_SEGMENT = re.compile(r"[A-Za-z0-9_@+=,.-]+")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 MAX_HIDDEN_PATHS = 50
+#: The most arms and cases one paired report covers (``GET /agent-jobs/benchmarks/{run_id}``
+#: answers ``400 benchmark_too_large`` past them), so a suite past them is refused
+#: before any paid job is dispatched rather than producing a run nobody can report.
+MAX_ARMS = 16
+MAX_CASES = 500
 MAX_HIDDEN_PATH_LENGTH = 256
 MAX_HIDDEN_COMMAND_LENGTH = 1000
 
@@ -306,6 +311,11 @@ def parse_suite(spec: Any) -> Suite:
                         case["hidden_tests"], f"{where}.hidden_tests", problems
                     )
                 cases.append(entry)
+
+    if len(arms) > MAX_ARMS:
+        problems.append(f"arms: at most {MAX_ARMS} (one report covers no more), got {len(arms)}")
+    if len(cases) > MAX_CASES:
+        problems.append(f"cases: at most {MAX_CASES} (one report covers no more), got {len(cases)}")
 
     if problems:
         raise BenchSuiteError("; ".join(problems))
@@ -569,6 +579,27 @@ def ls_remote(repository: str, ref: str) -> str | None:
     return None
 
 
+def check_run_grid(suite: Suite, run_id: str) -> None:
+    """Refuse a resumed run whose arms or cases, with those already recorded, would
+    exceed what one report covers (:data:`MAX_ARMS`, :data:`MAX_CASES`)."""
+    earlier = load_manifest(run_id) or {}
+    arms = {*(earlier.get("arms") or []), *suite.arms}
+    cases = {*(earlier.get("cases") or []), *(c["id"] for c in suite.cases)}
+    problems = []
+    if len(arms) > MAX_ARMS:
+        problems.append(
+            f"run {run_id} would have {len(arms)} arms with those already dispatched; "
+            f"one report covers at most {MAX_ARMS}"
+        )
+    if len(cases) > MAX_CASES:
+        problems.append(
+            f"run {run_id} would have {len(cases)} cases with those already dispatched; "
+            f"one report covers at most {MAX_CASES}"
+        )
+    if problems:
+        raise BenchSuiteError("; ".join(problems))
+
+
 async def pin_hidden_tests(suite: Suite, run_id: str) -> None:
     """Give every case's hidden tests the commit its arms all run against.
 
@@ -780,6 +811,7 @@ async def _run(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         err, f"| benchmark run {run_id}: {len(suite.cases)} case(s) x {len(suite.arms)} arm(s)\n"
     )
     try:
+        check_run_grid(suite, run_id)
         await pin_hidden_tests(suite, run_id)
     except BenchSuiteError as exc:
         _write(err, f"nimbus: --suite {args.suite}: {exc}\n")

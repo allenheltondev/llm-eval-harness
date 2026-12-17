@@ -371,6 +371,20 @@ class TestSuite:
         assert world.dispatched == []
         assert not bench.manifest_path("r1").exists()
 
+    def test_a_suite_past_what_one_report_covers_dispatches_nothing(self, world, suite_file):
+        arms = {f"a{i}": {"agent": "vibe-m5-flash"} for i in range(bench.MAX_ARMS + 1)}
+        result = cli("bench", "run", "--suite", suite_file({**SUITE, "arms": arms}))
+        assert result.code == 2
+        assert f"arms: at most {bench.MAX_ARMS}" in result.err
+        cases = [{"id": f"c{i}", "issue": i + 1} for i in range(bench.MAX_CASES + 1)]
+        result = cli("bench", "run", "--suite", suite_file({**SUITE, "cases": cases}))
+        assert result.code == 2
+        assert f"cases: at most {bench.MAX_CASES}" in result.err
+        assert world.dispatched == []
+        # Exactly at the limits is fine.
+        at_cap = {f"a{i}": {"agent": "vibe-m5-flash"} for i in range(bench.MAX_ARMS)}
+        assert len(bench.parse_suite({**SUITE, "arms": at_cap}).arms) == bench.MAX_ARMS
+
     def test_every_problem_is_reported_at_once(self):
         with pytest.raises(bench.BenchSuiteError) as caught:
             bench.parse_suite({"extra": 1, "cases": [{"id": "a", "issue": 1}] * 2})
@@ -767,6 +781,19 @@ class TestReportAndRuns:
         world.reports = [report("r1", ALL_DONE)]
         cli("bench", "run", "--suite", path, "--run-id", "r1")
         assert world.harness[-1].url.params.get_list("arm") == ["baseline", "flash", "nano"]
+
+    def test_a_resume_that_would_pass_the_report_limit_dispatches_nothing(self, world, suite_file):
+        first = {f"a{i}": {"agent": "vibe-m5-flash"} for i in range(bench.MAX_ARMS)}
+        path = suite_file({**SUITE, "arms": first})
+        assert cli("bench", "run", "--suite", path, "--run-id", "r1", "--no-wait").code == 0
+        sent = len(world.dispatched)
+        more = {**SUITE, "arms": {"extra": {"agent": "vibe-m5-nano"}}}
+        result = cli("bench", "run", "--suite", suite_file(more), "--run-id", "r1", "--no-wait")
+        assert result.code == 2
+        assert f"would have {bench.MAX_ARMS + 1} arms" in result.err
+        assert len(world.dispatched) == sent
+        recorded = json.loads(bench.manifest_path("r1").read_text(encoding="utf-8"))
+        assert "extra" not in recorded["arms"]
 
     def test_an_unreadable_manifest_is_no_manifest(self, world):
         bench.manifest_path("r1").parent.mkdir(parents=True)
