@@ -937,6 +937,106 @@ class TestTags:
 
 
 # --------------------------------------------------------------------------- #
+# The judge (#81)
+# --------------------------------------------------------------------------- #
+
+JUDGED = {**SUITE, "judge": {"agent": "gpt-judge"}}
+
+
+def judged_report(run_id: str, judged: int) -> dict[str, Any]:
+    document = report(run_id, ALL_DONE)
+    for entry in document["summary"].values():
+        entry["model_family"] = "mistral"
+        entry["judge"] = {"models": ["gpt-5"] if judged else [], "judged": judged, "decided": 2}
+    return document
+
+
+class TestJudge:
+    @pytest.mark.parametrize(
+        ("bad", "message"),
+        [
+            ("gpt-judge", "judge: expected { agent: ... }"),
+            ({}, "judge.agent: expected an Updraft agent id"),
+            ({"agent": "has space"}, "judge.agent: expected an Updraft agent id"),
+            ({"agent": "gpt-judge", "model": "x"}, "judge: unknown key 'model'"),
+            ({"agent": "claude-opus"}, "'claude-opus' is the agent of arm 'baseline'"),
+        ],
+    )
+    def test_the_judge_is_one_agent_that_is_no_arms_own(self, bad, message):
+        with pytest.raises(bench.BenchSuiteError) as refused:
+            bench.parse_suite({**SUITE, "judge": bad})
+        assert message in str(refused.value)
+        assert bench.parse_suite(JUDGED).judge == "gpt-judge"
+        assert bench.parse_suite(SUITE).judge is None
+        assert bench.parse_suite({**SUITE, "judge": None}).judge is None
+
+    def test_the_judge_is_sent_on_every_dispatch_and_recorded(self, world, suite_file):
+        path = suite_file({**JUDGED, "trials": 2})
+        assert cli("bench", "run", "--suite", path, "--run-id", "r1", "--no-wait").code == 0
+        assert len(world.dispatched) == 8
+        assert all(body["judge"] == {"agent": "gpt-judge"} for body, _ in world.dispatched)
+        assert bench.load_manifest("r1")["judge"] == {"agent": "gpt-judge"}
+
+    def test_no_judge_sends_the_body_it_always_did(self, world, suite_file):
+        assert cli("bench", "run", "--suite", suite_file(), "--run-id", "r1", "--no-wait").code == 0
+        assert all("judge" not in body for body, _ in world.dispatched)
+        assert bench.load_manifest("r1")["judge"] is None
+
+    def test_a_resume_cannot_change_add_or_drop_the_judge(self, world, suite_file):
+        assert (
+            cli("bench", "run", "--suite", suite_file(JUDGED), "--run-id", "r1", "--no-wait").code
+            == 0
+        )
+        assert cli("bench", "run", "--suite", suite_file(), "--run-id", "r2", "--no-wait").code == 0
+        # A run recorded before judges existed had none.
+        manifest = bench.load_manifest("r2")
+        del manifest["judge"]
+        bench.manifest_path("r2").write_text(json.dumps(manifest))
+        world.dispatched.clear()
+        other = {**SUITE, "judge": {"agent": "other-judge"}}
+        for run_id, spec, message in (
+            ("r1", other, "judge: run r1 dispatched judge agent 'gpt-judge'"),
+            ("r1", SUITE, "judge: run r1 dispatched judge agent 'gpt-judge'"),
+            ("r2", JUDGED, "judge: run r2 dispatched no judge"),
+        ):
+            result = cli("bench", "run", "--suite", suite_file(spec), "--run-id", run_id)
+            assert result.code == 2
+            assert message in result.err and "a resumed run cannot change it" in result.err
+        assert world.dispatched == []
+        same = cli("bench", "run", "--suite", suite_file(JUDGED), "--run-id", "r1", "--no-wait")
+        assert same.code == 0 and "(4 already dispatched)" in same.err
+
+    def test_a_named_judge_that_reviewed_nothing_is_warned_about(self, world, suite_file):
+        world.reports = [judged_report("r1", 0)]
+        result = cli("bench", "run", "--suite", suite_file(JUDGED), "--run-id", "r1")
+        assert result.code == 0
+        warning = "this run named a judge (gpt-judge) but no decided job carries a judge review"
+        assert warning in result.err
+        assert any(warning in w for w in json.loads(result.out)["warnings"])
+        later = cli("bench", "report", "r1", "--json")
+        assert any(warning in w for w in json.loads(later.out)["warnings"])
+
+    def test_no_such_warning_when_judged_without_a_judge_or_from_an_older_stack(self):
+        judge = {"agent": "gpt-judge"}
+        assert bench.unjudged_warning(judged_report("r1", 2), judge) is None
+        assert bench.unjudged_warning(judged_report("r1", 0), None) is None
+        assert bench.unjudged_warning(report("r1", ALL_DONE), judge) is None  # no `judge` at all
+        nothing_decided = judged_report("r1", 0)
+        for entry in nothing_decided["summary"].values():
+            entry["judge"]["decided"] = 0
+        assert bench.unjudged_warning(nothing_decided, judge) is None
+
+    def test_the_judge_is_rendered_beside_what_ran_each_arm(self):
+        lines = render.benchmark_report_lines(judged_report("r1", 2))
+        header = next(line for line in lines if "JUDGED BY" in line)
+        assert header.split()[:7] == ["|", "ARM", "MODEL", "FAMILY", "ADAPTER", "EFFORT", "JUDGED"]
+        assert any("gpt-5 2/2" in line for line in lines)
+        assert not any(
+            "JUDGED BY" in line for line in render.benchmark_report_lines(judged_report("r1", 0))
+        )
+
+
+# --------------------------------------------------------------------------- #
 # Waiting and the report
 # --------------------------------------------------------------------------- #
 

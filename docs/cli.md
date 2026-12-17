@@ -359,6 +359,7 @@ cases:
     issue: 15
 timeout_minutes: 180           # optional; how long `run` waits (default 180)
 trials: 3                      # optional; run every case x arm this many times (1-10, default 1)
+judge: { agent: gpt-judge }    # optional; one agent that reviews every arm's final head
 ```
 
 The whole file is checked before anything is dispatched: unknown keys, missing fields, duplicate
@@ -377,6 +378,18 @@ cases × arms × trials past that is refused with the rest, before anything is d
 report then counts trials in each arm's rates and compares arms by each case's majority outcome
 and by the mean per-case difference in pass rate (see [Trials](agent-jobs.md#trials)). The
 number of trials is recorded with the run, and a resume that changes it is refused, exit 2.
+
+`judge: { agent }` names one Updraft agent that reviews every arm's final head once, graded as
+written: no revision follows. It is sent with every dispatch (`judge: {agent}`), and it is
+what gives a benchmark job acceptance criteria at all. The agent must be enabled in Updraft's
+config with an explicit model, and must not be any arm's agent (refused here, as Updraft would
+refuse that arm). Pick a judge from a model family no arm is in: the report warns when it
+isn't, when arms were judged by different models, and when some decided jobs carry no judge
+review; with a judge, the arm table says who judged each arm and how many of its jobs
+(see [The judge](agent-jobs.md#the-judge)). The judge is recorded with the run, and a resume
+that changes, adds or drops it is refused, exit 2. If the run named a judge and no decided job
+carries a review, `run` and `report` add a warning of their own: Updraft's dispatch may not
+support `judge` yet.
 
 A case's `tags` (up to 16, each in the id pattern) group cases in the report: domain, size,
 whatever you want a rate for. They are recorded with the run on this machine and never sent to
@@ -424,7 +437,7 @@ Under the arm table the report prints, where the stack's report has them:
   report's own `{rate, interval, successes, trials}` shape. A run read without its record has
   no tags.
 
-Before dispatching, `run` records the run's arms, cases, tags, trials, stack, start time and hidden-test SHAs in
+Before dispatching, `run` records the run's arms, cases, tags, trials, judge, stack, start time and hidden-test SHAs in
 `$XDG_DATA_HOME/nimbus/benchmarks/<run-id>.json` (default `~/.local/share/nimbus/...`), beside
 the history. `bench report` and a resumed `run` read it, so the report holds every arm and case
 dispatched, pending until it finishes, and its window starts at the first dispatch. A run with no

@@ -482,6 +482,13 @@ def _bench_tool_errors(entry: dict[str, Any]) -> str:
     return f"{tools.get('tool_errors', 0)}/{tools.get('tool_calls', 0)} {tools['rate']:.1%}"
 
 
+def _bench_judge(entry: dict[str, Any]) -> str:
+    """The model that judged an arm, and how many of its decided jobs it judged."""
+    judge = entry.get("judge") or {}
+    models = ",".join(judge.get("models") or []) or "-"
+    return f"{models} {judge.get('judged', 0)}/{judge.get('decided', 0)}"
+
+
 def _bench_tokens(entry: dict[str, Any]) -> str:
     """Mean input/output/cached tokens of the credited step, ``-`` where unreported."""
     means = [
@@ -514,16 +521,19 @@ def _bench_profile_lines(report: dict[str, Any], arms: list[str], hidden: bool) 
     summary = report.get("summary") or {}
     lines: list[str] = []
     described = [arm for arm in arms if "model_family" in (summary.get(arm) or {})]
+    judged = any((summary[arm].get("judge") or {}).get("judged") for arm in described)
     if described:
         rows = [
             [
                 arm,
                 *(str(summary[arm].get(key) or "-") for key in _IDENTITY),
+                *([_bench_judge(summary[arm])] if judged else []),
                 *_bench_usage(summary[arm]),
             ]
             for arm in described
         ]
-        headers = ["ARM", "MODEL", "FAMILY", "ADAPTER", "EFFORT", *_USAGE_HEADERS]
+        headers = ["ARM", "MODEL", "FAMILY", "ADAPTER", "EFFORT"]
+        headers += [*(["JUDGED BY"] if judged else []), *_USAGE_HEADERS]
         lines += table(rows, headers).splitlines()
     families = report.get("families")
     if isinstance(families, dict) and families:

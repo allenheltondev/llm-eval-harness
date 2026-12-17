@@ -736,6 +736,142 @@ def test_families_roll_arms_up_and_count_a_case_once():
     assert families["claude"]["success_rate"] == report["summary"]["opus"]["success_rate"]
 
 
+# --------------------------------------------------------------------------- #
+# The judge (#81)
+# --------------------------------------------------------------------------- #
+
+MET = {"acceptance": {"total": 3, "met": 3}}
+UNMET = {"acceptance": {"total": 3, "met": 2}}
+
+
+def judged(
+    case: str,
+    arm: str,
+    model: str,
+    judge: str | None,
+    *,
+    quality: dict[str, Any] | None = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """A job by ``model``, reviewed once by ``judge`` (software-factory-cli #228)."""
+    steps = [{"kind": "implement", "agent": arm, "adapter": "vibe", "model": model}]
+    if judge is not None:
+        steps.append(
+            {
+                "kind": "review",
+                "agent": "the-judge",
+                "adapter": "codex",
+                "model": judge,
+                "effort": "high",
+            }
+        )
+    return job(case, arm, steps=steps, quality=quality or {}, **kwargs)
+
+
+def test_each_arm_reports_who_judged_it():
+    jobs = [
+        judged("c1", "flash", "mistral-medium", "gpt-5", quality=MET),
+        judged("c2", "flash", "mistral-medium", "gpt-5", quality=UNMET),
+        judged("c1", "small", "mistral-small", "gpt-5", quality=MET),
+    ]
+    report = bench.benchmark_report(jobs, "run-1", arms=["flash", "small"], cases=["c1", "c2"])
+    assert report["summary"]["flash"]["judge"] == {
+        "agent": "the-judge",
+        "adapter": "codex",
+        "model": "gpt-5",
+        "effort": "high",
+        "models": ["gpt-5"],
+        "model_family": "gpt",
+        "judged": 2,
+        "decided": 2,
+    }
+    assert report["summary"]["small"]["judge"]["judged"] == 1
+    assert report["cases"][0]["results"]["flash"]["judge_model"] == "gpt-5"
+    assert report["cases"][1]["results"]["small"]["judge_model"] is None  # pending
+    assert report["families"]["mistral"]["judge"]["judged"] == 3
+    assert not any("judge" in w.lower() for w in report["warnings"])
+
+
+def test_acceptance_counts_only_judged_jobs_and_says_how_many_were_not():
+    jobs = [
+        judged("c1", "flash", "mistral-medium", "gpt-5", quality=MET),
+        judged("c2", "flash", "mistral-medium", "gpt-5", quality=UNMET),
+        # Acceptance with no review behind it is nobody's verdict.
+        judged("c3", "flash", "mistral-medium", None, quality=MET),
+        judged("c4", "flash", "mistral-medium", None),
+    ]
+    report = bench.benchmark_report(jobs, "run-1")
+    flash = report["summary"]["flash"]
+    rate = flash["acceptance_met_rate"]
+    assert (rate["successes"], rate["trials"]) == (1, 2)
+    assert (flash["judge"]["judged"], flash["judge"]["decided"]) == (2, 4)
+    assert report["cases"][2]["results"]["flash"]["judge_model"] is None
+    assert any(
+        "2 decided job(s) have no judge review (flash: 2)" in w and "only over" in w
+        for w in report["warnings"]
+    )
+
+
+def test_a_run_with_no_judge_reports_no_acceptance_and_no_judge_warnings():
+    jobs = [judged("c1", "flash", "mistral-medium", None, quality=MET)]
+    report = bench.benchmark_report(jobs, "run-1")
+    flash = report["summary"]["flash"]
+    assert flash["acceptance_met_rate"] is None
+    assert flash["judge"] == {
+        "agent": None,
+        "adapter": None,
+        "model": None,
+        "effort": None,
+        "models": [],
+        "model_family": None,
+        "judged": 0,
+        "decided": 1,
+    }
+    assert not any("judge" in w.lower() for w in report["warnings"])
+
+
+def test_a_judge_of_an_arms_own_family_is_warned_about():
+    jobs = [
+        judged("c1", "opus", "us.anthropic.claude-opus-4", "claude-sonnet-4"),
+        judged("c1", "flash", "mistral-medium", "claude-sonnet-4"),
+        # Two models of one family: no single model, the family still counts.
+        judged("c1", "mixed", "claude-haiku-4", "claude-sonnet-4"),
+        judged("c2", "mixed", "claude-opus-4", "claude-sonnet-4"),
+    ]
+    report = bench.benchmark_report(jobs, "run-1", arms=["opus", "flash", "mixed"])
+    warning = next(w for w in report["warnings"] if "model family" in w)
+    assert "(claude) is also that of opus, mixed:" in warning
+    assert "flash" not in warning
+    assert not any("different models" in w for w in report["warnings"])
+
+
+def test_arms_judged_by_different_models_are_warned_about():
+    jobs = [
+        judged("c1", "a", "mistral-medium", "gpt-5"),
+        judged("c1", "b", "mistral-small", "gpt-5"),
+        judged("c2", "b", "mistral-small", "gemini-pro"),
+    ]
+    report = bench.benchmark_report(jobs, "run-1")
+    assert any(
+        "judged by different models (a: gpt-5; b: gemini-pro, gpt-5)" in w
+        for w in report["warnings"]
+    )
+    b = report["summary"]["b"]["judge"]
+    assert b["model"] is None and b["model_family"] is None
+    assert b["models"] == ["gemini-pro", "gpt-5"]
+
+
+def test_the_judge_is_the_last_review_and_never_the_credited_step():
+    steps = [
+        {"kind": "implement", "agent": "a", "adapter": "vibe", "model": "mistral-medium"},
+        {"kind": "review", "model": "early"},
+        {"kind": "review", "model": "gpt-5"},
+    ]
+    report = bench.benchmark_report([job("c1", "a", steps=steps)], "run-1")
+    assert report["summary"]["a"]["judge"]["models"] == ["gpt-5"]
+    assert report["summary"]["a"]["model"] == "mistral-medium"
+
+
 def test_runs_list_their_trials():
     runs = bench.list_runs(trials_of("c1", "flash", [True, False, True]))
     assert runs[0]["trials"] == 3 and runs[0]["jobs"] == 3

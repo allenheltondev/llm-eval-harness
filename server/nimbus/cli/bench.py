@@ -64,10 +64,12 @@ _TOP_KEYS = {
     "cases",
     "timeout_minutes",
     "trials",
+    "judge",
 }
 _REQUIRED = ("updraft", "repository", "workflow", "actor", "arms", "cases")
 _UPDRAFT_KEYS = {"url", "region"}
 _ARM_KEYS = {"agent"}
+_JUDGE_KEYS = {"agent"}
 _CASE_KEYS = {"id", "issue", "hidden_tests", "tags"}
 _HIDDEN_KEYS = {"ref", "paths", "command"}
 #: ``sha`` is optional in the file (resolved from ``ref`` when absent), required by Updraft.
@@ -126,6 +128,8 @@ class Suite:
     timeout_minutes: float = DEFAULT_TIMEOUT_MINUTES
     #: How many times every case x arm is dispatched.
     trials: int = 1
+    #: The Updraft agent that reviews every arm's final head, or ``None``: no judge.
+    judge: str | None = None
 
 
 @dataclass
@@ -299,6 +303,25 @@ def parse_suite(spec: Any) -> Suite:
                 else:
                     arms[str(name)] = agent
 
+    judge = None
+    if spec.get("judge") is not None:
+        raw_judge = spec["judge"]
+        if not isinstance(raw_judge, dict):
+            problems.append("judge: expected { agent: ... }")
+        else:
+            _unknown(raw_judge, _JUDGE_KEYS, "judge: ", problems)
+            judge = raw_judge.get("agent")
+            if not (isinstance(judge, str) and _AGENT.match(judge)):
+                problems.append("judge.agent: expected an Updraft agent id")
+                judge = None
+            # Updraft refuses a job judged by its own agent; so no arm is dispatched
+            # from a file one arm of would be refused.
+            for name in [name for name, agent in arms.items() if agent == judge]:
+                problems.append(
+                    f"judge.agent: {judge!r} is the agent of arm {name!r}; "
+                    "a judge must not grade its own work"
+                )
+
     cases: list[dict[str, Any]] = []
     raw_cases = spec.get("cases")
     if "cases" in spec:
@@ -366,6 +389,7 @@ def parse_suite(spec: Any) -> Suite:
         config_version=config_version,
         timeout_minutes=float(timeout),
         trials=trials,
+        judge=judge,
     )
 
 
@@ -414,6 +438,9 @@ def dispatch_body(
         body["benchmark"]["trial"] = trial
     if case.get("hidden_tests") is not None:
         body["hiddenTests"] = case["hidden_tests"]
+    # One independent review of the arm's final head (software-factory-cli #228).
+    if suite.judge is not None:
+        body["judge"] = {"agent": suite.judge}
     return body
 
 
@@ -654,7 +681,8 @@ def check_run_identity(suite: Suite, run_id: str) -> None:
     issue and hidden tests (or the same absence of them); an arm already dispatched
     keeps its agent, or two agents' jobs would be reported as one arm. The number of
     trials is fixed too: it decides whether a job names its trial, so changing it would
-    dispatch the same work again under new job ids. Any change is
+    dispatch the same work again under new job ids. So is the judge: arms graded by
+    different judges, or only some of them graded, are not comparable. Any change is
     refused before anything is dispatched; a manifest from before these were recorded
     checks what it has.
     """
@@ -678,6 +706,14 @@ def check_run_identity(suite: Suite, run_id: str) -> None:
         problems.append(
             f"trials: run {run_id} dispatched {earlier.get('trials', 1)} trial(s) of each "
             "case and arm; a resumed run cannot change it"
+        )
+    # A run is graded by one judge or by none: a run recorded before judges had none.
+    recorded_judge = (earlier.get("judge") or {}).get("agent")
+    if earlier and recorded_judge != suite.judge:
+        problems.append(
+            f"judge: run {run_id} dispatched "
+            + (f"judge agent {recorded_judge!r}" if recorded_judge else "no judge")
+            + "; a resumed run cannot change it"
         )
     agents = earlier.get("arm_agents")
     if isinstance(agents, dict):
@@ -798,6 +834,7 @@ def record_manifest(suite: Suite, run_id: str, stack: str | None, now: datetime)
         "workflow": suite.workflow,
         "config_version": suite.config_version,
         "trials": suite.trials,
+        "judge": None if suite.judge is None else {"agent": suite.judge},
         "arm_agents": {**(earlier.get("arm_agents") or {}), **suite.arms},
         "case_specs": {
             **(earlier.get("case_specs") or {}),
@@ -984,12 +1021,34 @@ def tag_summary(report: Mapping[str, Any], case_tags: Any) -> dict[str, Any]:
     }
 
 
+def unjudged_warning(report: Mapping[str, Any], judge: Any) -> str | None:
+    """A run that named a judge, with decided jobs and not one judge review among them.
+
+    The stack's report cannot tell that from a run with no judge; the run's record can.
+    """
+    agent = judge.get("agent") if isinstance(judge, dict) else None
+    reviews = [
+        entry["judge"]
+        for entry in (report.get("summary") or {}).values()
+        if isinstance(entry, dict) and isinstance(entry.get("judge"), dict)
+    ]
+    if not agent or not reviews or any(review.get("judged") for review in reviews):
+        return None
+    if not any(review.get("decided") for review in reviews):
+        return None
+    return (
+        f"this run named a judge ({agent}) but no decided job carries a judge review, so "
+        "acceptance was not graded: check that Updraft's benchmark dispatch supports `judge`"
+    )
+
+
 def _present(
     args: argparse.Namespace,
     report: dict[str, Any],
     out: TextIO,
     err: TextIO,
     case_tags: Any = None,
+    judge: Any = None,
 ) -> None:
     """The report: JSON on stdout, the human table on stderr (as `compare` does).
 
@@ -999,6 +1058,9 @@ def _present(
     tags = tag_summary(report, case_tags)
     if tags:
         report["tags"] = tags
+    unjudged = unjudged_warning(report, judge)
+    if unjudged:
+        report["warnings"] = [*(report.get("warnings") or []), unjudged]
     if args.json:
         _write(out, json.dumps({"type": "benchmark_report", **report}, default=str) + "\n")
         return
@@ -1090,7 +1152,7 @@ async def _run(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
             trials=manifest["trials"],
         )
     if report is not None:
-        _present(args, report, out, err, manifest["case_tags"])
+        _present(args, report, out, err, manifest["case_tags"], manifest["judge"])
     elif args.json:
         _write(out, json.dumps({"run_id": run_id, "dispatch": dispatch_summary}) + "\n")
     for cell in failed:
@@ -1133,7 +1195,7 @@ async def _report(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     if manifest is None:
         report["complete"] = False
         _write(err, f"| warning: {OBSERVATION_ONLY_WARNING}\n")
-    _present(args, report, out, err, recorded.get("case_tags"))
+    _present(args, report, out, err, recorded.get("case_tags"), recorded.get("judge"))
     return EXIT_OK
 
 

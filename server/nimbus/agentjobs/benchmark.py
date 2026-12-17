@@ -23,7 +23,16 @@ retry has not finished -- is ``pending``.
   ``failed`` or ``not-run`` (the agent never produced a head to test) a fail;
   ``error`` is the harness's failure, not the agent's, and is not counted.
 * Acceptance is met on a decided case when every mandatory criterion is
-  (``met == total``, ``total > 0``); ``unverified`` is not met.
+  (``met == total``, ``total > 0``); ``unverified`` is not met. It is counted
+  only on jobs a judge reviewed (below).
+
+**The judge.** A benchmark job is not reviewed unless its run names a judge
+(software-factory-cli #228): one agent, never the arm's own, that reviews the
+arm's final head once. That review is the job's ``review`` step -- a benchmark
+job has no other -- and it is where ``quality.acceptance`` comes from. Each arm
+reports who judged it. Acceptance graded by the arm's own model family, by
+different judges for different arms, or for only some of the jobs is not one
+independent verdict, and the report warns of each.
 
 **Trials.** A run may repeat every case/arm (software-factory-cli #227:
 ``benchmark.trial``, 1-based; a job without one is trial 1). Each trial is its
@@ -203,6 +212,42 @@ def _acceptance_met(job: Mapping[str, Any]) -> bool | None:
     return met >= total
 
 
+def _judge_step(job: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
+    """The judge's review of a job: its last ``review`` step, or ``None`` unjudged."""
+    steps = (job or {}).get("steps") or []
+    reviews = [s for s in steps if isinstance(s, Mapping) and s.get("kind") == "review"]
+    return reviews[-1] if reviews else None
+
+
+def _families_of(models: Iterable[Any]) -> set[str]:
+    return {model_family(str(model)) for model in models if model}
+
+
+def _judge(decided: list[Trial]) -> dict[str, Any]:
+    """Who judged an arm's decided jobs.
+
+    ``agent``, ``adapter``, ``model`` and ``effort`` are the judge's, each
+    ``None`` unless every judged job agrees; ``models`` lists every model that
+    judged. ``judged`` of ``decided`` jobs carried a review.
+    """
+    reviews = [step for _, job in decided if (step := _judge_step(job)) is not None]
+    described: dict[str, Any] = {}
+    for attribute in ("agent", "adapter", "model", "effort"):
+        values = {step.get(attribute) for step in reviews}
+        described[attribute] = values.pop() if len(values) == 1 else None
+    models = sorted({str(step["model"]) for step in reviews if step.get("model")})
+    families = _families_of(models)
+    return {
+        **described,
+        "models": models,
+        "model_family": families.pop()
+        if len(families) == 1 and all(step.get("model") for step in reviews)
+        else None,
+        "judged": len(reviews),
+        "decided": len(decided),
+    }
+
+
 def _duration_ms(job: Mapping[str, Any]) -> int | None:
     duration = (job.get("telemetry") or {}).get("duration_ms")
     if duration is not None:
@@ -219,6 +264,7 @@ def _pending() -> dict[str, Any]:
         "excluded_reason": None,
         "hidden_tests": None,
         "acceptance": None,
+        "judge_model": None,
         "rounds": None,
         "merged": None,
         "cost_usd": None,
@@ -244,6 +290,8 @@ def case_result(job: Mapping[str, Any] | None) -> dict[str, Any]:
         else ("not_attributable" if verdict == "not_attributable" else "unresolved_outcome"),
         "hidden_tests": quality.get("hidden_tests"),
         "acceptance": quality.get("acceptance"),
+        # The model whose review ``acceptance`` is, when a judge reviewed the job.
+        "judge_model": (_judge_step(job) or {}).get("model"),
         "rounds": loop.get("rounds"),
         "merged": loop.get("merged"),
         "cost_usd": (job.get("telemetry") or {}).get("cost_usd"),
@@ -424,7 +472,12 @@ def _summarize(cells: list[Cell]) -> dict[str, Any]:
     cases_decided = sum(1 for cell in cells if any(r["outcome"] in DECIDED for r, _ in cell))
     succeeded = sum(1 for r, _ in decided if r["outcome"] == "success")
     hidden = [p for _, job in decided if (p := _hidden_pass(job)) is not None]
-    accepted = [m for _, job in decided if (m := _acceptance_met(job)) is not None]
+    # Acceptance is a judge's verdict: without a review there was nobody to give it.
+    accepted = [
+        m
+        for _, job in decided
+        if _judge_step(job) is not None and (m := _acceptance_met(job)) is not None
+    ]
     rounds = [float(r["rounds"]) for r, _ in decided if r["rounds"] is not None]
     durations = [r["duration_ms"] for r, _ in decided if r["duration_ms"] is not None]
     # Cost per success only when every decided job reported its cost: an arm
@@ -453,6 +506,7 @@ def _summarize(cells: list[Cell]) -> dict[str, Any]:
         # Cases, not trials: repeating three cases ten times is still three cases.
         "small_sample": cases_decided < MIN_SAMPLE,
         **_profile(decided),
+        "judge": _judge(decided),
     }
 
 
@@ -699,6 +753,7 @@ def _warnings(
             + "): a difference between them is the model and its harness together, "
             "not the model alone."
         )
+    warnings.extend(_judge_warnings(summary))
     if duplicates:
         warnings.append(
             f"{duplicates} case/arm(s) had more than one current job; the latest finished counts."
@@ -709,6 +764,53 @@ def _warnings(
     if decided_pairs and not any(p["distinguishable"] for p in decided_pairs):
         warnings.append(
             "No two arms' outcomes are distinguishable at 95% on the cases both decided."
+        )
+    return warnings
+
+
+def _judge_warnings(summary: Mapping[str, Mapping[str, Any]]) -> list[str]:
+    """What keeps the run's acceptance from being one independent judge's verdict."""
+    judges = {arm: s["judge"] for arm, s in summary.items()}
+    if not any(judge["judged"] for judge in judges.values()):
+        return []
+    warnings: list[str] = []
+    unjudged = {
+        arm: judge["decided"] - judge["judged"]
+        for arm, judge in judges.items()
+        if judge["decided"] > judge["judged"]
+    }
+    if unjudged:
+        warnings.append(
+            f"{sum(unjudged.values())} decided job(s) have no judge review ("
+            + ", ".join(f"{arm}: {count}" for arm, count in unjudged.items())
+            + "); acceptance is reported only over the jobs that were judged."
+        )
+    if len({model for judge in judges.values() for model in judge["models"]}) > 1:
+        warnings.append(
+            "Arms were judged by different models ("
+            + "; ".join(
+                f"{arm}: {', '.join(judge['models'])}"
+                for arm, judge in judges.items()
+                if judge["models"]
+            )
+            + "): their acceptance rates are not one judge's verdict."
+        )
+    judge_families = _families_of(model for judge in judges.values() for model in judge["models"])
+    related = [
+        arm
+        for arm, s in summary.items()
+        if judge_families
+        & (
+            {s["model_family"]}
+            if s["model_family"]
+            else _families_of(s["mixed"].get("model") or [])
+        )
+    ]
+    if related:
+        warnings.append(
+            f"The judge's model family ({', '.join(sorted(judge_families))}) is also that of "
+            f"{', '.join(related)}: a judge may favour its own family's work. "
+            "Judge with a model from a family no arm is in."
         )
     return warnings
 

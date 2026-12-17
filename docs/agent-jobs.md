@@ -218,6 +218,25 @@ A run with no job in the window answers `404`, unless `arm` and `case` describe 
 result is `pending`, so a runner can poll from the moment it dispatches. Poll until `complete` is
 `true`, which means no case/arm (and no trial of one) is `pending`.
 
+### The judge
+
+Benchmark dispatch turns review off, so without hidden tests a benchmark "success" only means
+the agent's own verify commands passed. A run may name one judge (software-factory-cli #228):
+an agent, never the arm's own, that reviews each arm's final head exactly once, with no revision
+after it. That review is the job's `review` step, with the judge's agent, adapter, model and
+effort, and `quality.acceptance` and `quality.findings` come from it. The report treats a
+benchmark job's last `review` step as its judge.
+
+- Each result has `judge_model`, and each arm's summary has `judge` (below).
+- `acceptance_met_rate` counts only judged jobs: acceptance with no review behind it is nobody's
+  verdict.
+- The report warns when the judge's verdict isn't one independent one:
+  - the judge's model family is also an arm's (a judge may favour its own family's work);
+  - arms were judged by different models;
+  - some decided jobs have no judge review (how many, per arm).
+
+  A run in which no job was judged gets none of these: it simply has no acceptance rate.
+
 ### Trials
 
 One job per case and arm can't tell a better model from a lucky run, so a run may repeat each
@@ -234,7 +253,8 @@ The response has these parts:
 - **`trials`:** how many trials each case/arm has in this report.
 - **`cases`:** one result per case and arm, with `outcome` (`success`, `failure`, `excluded` or
   `pending`), `excluded_reason`, the job's `job_id` and `id`, `hidden_tests`, `acceptance`,
-  `rounds`, `merged`, `cost_usd` (the whole job) and `duration_ms`.
+  `rounds`, `merged`, `cost_usd` (the whole job), `duration_ms` and `judge_model` (the model
+  whose review `acceptance` is; `null` unjudged).
   - Each result also has `trials` (one such result per trial, each with its `trial` number),
     `passes` (trials that succeeded), `decided` (trials that succeeded or failed) and `pass_rate`
     (`passes / decided`, `null` with none decided).
@@ -258,7 +278,8 @@ The response has these parts:
     fails, because `not-run` means the agent never produced a head to test. `error` is the
     harness's failure, so it is left out.
   - Acceptance is met when every mandatory criterion is (`met == total`). `unverified` counts as
-    not met.
+    not met. `acceptance_met_rate` counts only decided jobs a judge reviewed (see
+    [The judge](#the-judge)).
   - **What ran the arm:** `agent`, `adapter`, `model` and `effort`, from the step each decided
     job is credited to (the one that wrote the code, as in `compare`), and `model_family`
     (`claude`, `mistral`, `gpt`, …, from the model id). Each is `null` unless every decided job
@@ -279,6 +300,10 @@ The response has these parts:
     `unreported` counts decided jobs that sent no input tokens. Input tokens are the step's
     total across its turns, so this is a proxy for how much context the work needed, not the
     size of one prompt.
+  - **`judge`:** `{agent, adapter, model, effort, models, model_family, judged, decided}`: who
+    reviewed the arm's decided jobs. `judged` of `decided` jobs carry a review. The four identity
+    fields and `model_family` are `null` unless every review agrees; `models` lists every model
+    that judged.
 - **`families`, per model family:** the same summary, over every arm whose `model_family` it is,
   plus `arms` (which those are). An arm with no single family, or nothing decided yet, is under
   `unknown`. A case counts once toward `small_sample` however many of the family's arms ran it.
