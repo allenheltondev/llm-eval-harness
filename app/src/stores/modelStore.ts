@@ -10,7 +10,7 @@
 
 import { create } from 'zustand'
 import { api } from '../api'
-import type { ModelInfo, ModelProviders, ModelSource } from '../api'
+import type { ModelInfo, ModelProviders, ModelSource, ProviderStatus } from '../api'
 import { isAborted, toStoreError, type StoreError } from './errors'
 
 export interface ModelStateData {
@@ -92,27 +92,34 @@ export function findModel(models: ModelInfo[], modelId: string): ModelInfo | nul
 /* Model source grouping — shared by ModelPanel and DeterminismLauncher       */
 /* -------------------------------------------------------------------------- */
 
-const SOURCE_ORDER: ModelSource[] = ['bedrock', 'anthropic', 'openai', 'ollama']
+const SOURCE_ORDER: ModelSource[] = ['bedrock', 'anthropic', 'openai', 'mistral', 'ollama']
 
 const SOURCE_LABELS: Record<ModelSource, string> = {
   bedrock: 'Bedrock',
   anthropic: 'Anthropic',
   openai: 'OpenAI',
+  mistral: 'Mistral',
   ollama: 'Ollama (local)'
+}
+
+/**
+ * A source's status, or undefined when the server predates that source (a UI
+ * newer than its server reports no `providers.mistral`): read as unconfigured.
+ */
+function statusOf(source: ModelSource, providers: ModelProviders): ProviderStatus | undefined {
+  return (providers as Partial<ModelProviders>)[source]
 }
 
 /** Whether a source's models are currently selectable. */
 function sourceUsable(source: ModelSource, providers: ModelProviders): boolean {
-  const status = providers[source]
-  if (!status.configured) return false
+  if (!statusOf(source, providers)?.configured) return false
   if (source === 'ollama' && providers.ollama.reachable === false) return false
   return true
 }
 
 /** Suffix appended to a source's group label when it isn't usable. */
 function sourceSuffix(source: ModelSource, providers: ModelProviders): string {
-  const status = providers[source]
-  if (!status.configured) return ' (not configured)'
+  if (!statusOf(source, providers)?.configured) return ' (not configured)'
   if (source === 'ollama' && providers.ollama.reachable === false) return ' (unreachable)'
   return ''
 }
@@ -138,7 +145,7 @@ export interface GroupedModels {
 
 /**
  * Group a flat model catalog into per-source buckets (Bedrock / Anthropic /
- * OpenAI / Ollama (local)), in that fixed order, folding in `providers` to
+ * OpenAI / Mistral / Ollama (local)), in that fixed order, folding in `providers` to
  * mark unconfigured/unreachable sources. With `providers` still `null` (the
  * catalog has not loaded) there is nothing to group and nothing to report.
  *

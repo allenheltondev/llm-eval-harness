@@ -9,7 +9,7 @@ One vocabulary, used in three places:
     Every catalog entry carries ``source``, which is exactly this value; the UI
     sends it straight back as ``provider`` on the next run.
 ``GET /models`` and ``GET /health``
-    Both report a ``providers`` block saying which of the four are configured.
+    Both report a ``providers`` block saying which of the five are configured.
 
 "Configured" is deliberately a *local* check -- a resolvable credential, not a
 reachable endpoint -- so it is cheap enough for every health poll. Ollama is the
@@ -26,10 +26,10 @@ from nimbus.config import Settings
 
 logger = logging.getLogger(__name__)
 
-Provider = Literal["bedrock", "anthropic", "openai", "ollama"]
+Provider = Literal["bedrock", "anthropic", "openai", "mistral", "ollama"]
 
 #: Every provider, in the order they are listed by ``GET /models``.
-PROVIDERS: tuple[Provider, ...] = ("bedrock", "anthropic", "openai", "ollama")
+PROVIDERS: tuple[Provider, ...] = ("bedrock", "anthropic", "openai", "mistral", "ollama")
 
 DEFAULT_PROVIDER: Provider = "bedrock"
 
@@ -40,6 +40,7 @@ DISPLAY_NAMES: dict[Provider, str] = {
     "bedrock": "Bedrock",
     "anthropic": "Anthropic",
     "openai": "OpenAI",
+    "mistral": "Mistral",
     "ollama": "Ollama",
 }
 
@@ -48,6 +49,7 @@ CREDENTIAL_ENV_VARS: dict[Provider, str] = {
     "bedrock": "AWS_PROFILE",
     "anthropic": "NIMBUS_ANTHROPIC_API_KEY (or ANTHROPIC_API_KEY)",
     "openai": "NIMBUS_OPENAI_API_KEY (or OPENAI_API_KEY)",
+    "mistral": "NIMBUS_MISTRAL_API_KEY (or MISTRAL_API_KEY)",
     "ollama": "NIMBUS_OLLAMA_BASE_URL (or OLLAMA_HOST)",
 }
 
@@ -76,6 +78,8 @@ def credential_for(provider: Provider, settings: Settings) -> str | None:
             return settings.anthropic_api_key
         case "openai":
             return settings.openai_api_key
+        case "mistral":
+            return settings.mistral_api_key
         case "ollama":
             return settings.ollama_base_url
         case _:

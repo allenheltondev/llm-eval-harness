@@ -18,6 +18,7 @@ from nimbus.config import Settings
 from nimbus.errors import register_exception_handlers
 from nimbus.models_catalog import (
     ANTHROPIC_MODELS_URL,
+    MISTRAL_MODELS_URL,
     OPENAI_MODELS_URL,
     ProviderCatalog,
     is_openai_chat_model,
@@ -46,6 +47,20 @@ OPENAI_PAYLOAD = {
         {"id": "gpt-4o-audio-preview", "object": "model"},
         {"id": "gpt-3.5-turbo-instruct", "object": "model"},
         {"id": "dall-e-3", "object": "model"},
+    ],
+}
+
+MISTRAL_PAYLOAD = {
+    "object": "list",
+    "data": [
+        {
+            "id": "mistral-5-flash",
+            "name": "mistral-5-flash",
+            "capabilities": {"completion_chat": True, "function_calling": True},
+        },
+        {"id": "mistral-5-0-nano", "capabilities": {"completion_chat": True}},
+        {"id": "mistral-embed", "capabilities": {"completion_chat": False}},
+        {"id": "mistral-ocr-latest", "capabilities": {"ocr": True}},
     ],
 }
 
@@ -103,6 +118,7 @@ def all_configured() -> Settings:
     return settings(
         anthropic_api_key="sk-ant-test",
         openai_api_key="sk-openai-test",
+        mistral_api_key="mistral-test",
         ollama_base_url=OLLAMA_BASE_URL,
     )
 
@@ -110,6 +126,7 @@ def all_configured() -> Settings:
 def mock_all_ok() -> None:
     respx.get(ANTHROPIC_MODELS_URL).mock(return_value=httpx.Response(200, json=ANTHROPIC_PAYLOAD))
     respx.get(OPENAI_MODELS_URL).mock(return_value=httpx.Response(200, json=OPENAI_PAYLOAD))
+    respx.get(MISTRAL_MODELS_URL).mock(return_value=httpx.Response(200, json=MISTRAL_PAYLOAD))
     respx.get(OLLAMA_TAGS_URL).mock(return_value=httpx.Response(200, json=OLLAMA_PAYLOAD))
 
 
@@ -213,6 +230,30 @@ def test_openai_chat_family_filter(model_id, expected):
 
 
 @respx.mock
+async def test_mistral_listing_uses_a_bearer_token_and_keeps_only_chat_models(
+    catalog, bedrock_catalog, stub_bedrock
+):
+    route = respx.get(MISTRAL_MODELS_URL).mock(
+        return_value=httpx.Response(200, json=MISTRAL_PAYLOAD)
+    )
+
+    result = await catalog.collect(settings(mistral_api_key="mistral-test"), bedrock_catalog)
+
+    assert route.calls.last.request.headers["authorization"] == "Bearer mistral-test"
+    entries = by_source(result.models, "mistral")
+    assert [entry["model_id"] for entry in entries] == ["mistral-5-flash", "mistral-5-0-nano"]
+    assert entries[0] == {
+        "model_id": "mistral-5-flash",
+        "name": "mistral-5-flash",
+        "provider": "Mistral",
+        "supports_streaming": True,
+        "kind": "model",
+        "source": "mistral",
+    }
+    assert entries[1]["name"] == "mistral-5-0-nano"
+
+
+@respx.mock
 async def test_ollama_listing_uses_the_configured_base_url(
     catalog, bedrock_catalog, stub_bedrock
 ):
@@ -257,7 +298,7 @@ async def test_ollama_base_url_is_stripped_of_a_trailing_slash():
 
 
 @respx.mock
-async def test_all_four_providers_are_merged_bedrock_first(
+async def test_all_five_providers_are_merged_bedrock_first(
     catalog, bedrock_catalog, stub_bedrock
 ):
     mock_all_ok()
@@ -265,12 +306,13 @@ async def test_all_four_providers_are_merged_bedrock_first(
     result = await catalog.collect(all_configured(), bedrock_catalog)
 
     assert [entry["source"] for entry in result.models] == (
-        ["bedrock"] + ["anthropic"] * 2 + ["openai"] * 3 + ["ollama"] * 2
+        ["bedrock"] + ["anthropic"] * 2 + ["openai"] * 3 + ["mistral"] * 2 + ["ollama"] * 2
     )
     assert result.providers == {
         "bedrock": {"configured": result.providers["bedrock"]["configured"]},
         "anthropic": {"configured": True},
         "openai": {"configured": True},
+        "mistral": {"configured": True},
         "ollama": {"configured": True, "reachable": True},
     }
 
@@ -299,6 +341,7 @@ async def test_unconfigured_providers_are_neither_called_nor_listed(
         "bedrock": {"configured": result.providers["bedrock"]["configured"]},
         "anthropic": {"configured": False},
         "openai": {"configured": False},
+        "mistral": {"configured": False},
         "ollama": {"configured": False, "reachable": None},
     }
 
@@ -326,6 +369,7 @@ async def test_an_unreachable_ollama_is_empty_and_unreachable_not_an_error(
 ):
     respx.get(ANTHROPIC_MODELS_URL).mock(return_value=httpx.Response(200, json=ANTHROPIC_PAYLOAD))
     respx.get(OPENAI_MODELS_URL).mock(return_value=httpx.Response(200, json=OPENAI_PAYLOAD))
+    respx.get(MISTRAL_MODELS_URL).mock(return_value=httpx.Response(200, json=MISTRAL_PAYLOAD))
     respx.get(OLLAMA_TAGS_URL).mock(side_effect=httpx.ConnectError("connection refused"))
 
     result = await catalog.collect(all_configured(), bedrock_catalog)
@@ -345,6 +389,7 @@ async def test_an_anthropic_401_degrades_to_configured_but_empty(
         return_value=httpx.Response(401, json={"error": {"message": "invalid x-api-key"}})
     )
     respx.get(OPENAI_MODELS_URL).mock(return_value=httpx.Response(200, json=OPENAI_PAYLOAD))
+    respx.get(MISTRAL_MODELS_URL).mock(return_value=httpx.Response(200, json=MISTRAL_PAYLOAD))
     respx.get(OLLAMA_TAGS_URL).mock(return_value=httpx.Response(200, json=OLLAMA_PAYLOAD))
 
     result = await catalog.collect(all_configured(), bedrock_catalog)
@@ -482,7 +527,7 @@ async def test_models_endpoint_returns_models_providers_and_cached(
     assert response.status_code == 200
     body = response.json()
     assert set(body) == {"models", "providers", "cached"}
-    assert set(body["providers"]) == {"bedrock", "anthropic", "openai", "ollama"}
+    assert set(body["providers"]) == {"bedrock", "anthropic", "openai", "mistral", "ollama"}
     assert body["providers"]["anthropic"] == {"configured": True}
     assert body["providers"]["openai"] == {"configured": False}
     assert {entry["source"] for entry in body["models"]} == {"bedrock", "anthropic"}
@@ -535,5 +580,6 @@ async def test_health_reports_providers_with_none_configured(models_client):
         "bedrock": {"configured": response.json()["aws"]["credentials"] == "ok"},
         "anthropic": {"configured": False},
         "openai": {"configured": False},
+        "mistral": {"configured": False},
         "ollama": {"configured": False, "reachable": None},
     }

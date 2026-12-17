@@ -1,6 +1,6 @@
 """Tests for nimbus.providers: the per-provider credential/configured dispatch.
 
-``credential_for``/``is_configured`` are a plain ``match`` over the four
+``credential_for``/``is_configured`` are a plain ``match`` over the five
 providers -- real dispatch logic, not a boto wrapper -- and were previously
 only exercised indirectly (and incompletely) through the models catalog.
 """
@@ -19,6 +19,11 @@ def test_credential_for_openai_reads_the_openai_api_key():
     assert credential_for("openai", settings) == "sk-openai-1"
 
 
+def test_credential_for_mistral_reads_the_mistral_api_key():
+    settings = Settings(mistral_api_key="mistral-1")
+    assert credential_for("mistral", settings) == "mistral-1"
+
+
 def test_credential_for_ollama_reads_the_ollama_base_url():
     settings = Settings(ollama_base_url="http://localhost:11434")
     assert credential_for("ollama", settings) == "http://localhost:11434"
@@ -33,12 +38,14 @@ def test_credential_for_an_unconfigured_provider_is_none():
     settings = Settings()
     assert credential_for("anthropic", settings) is None
     assert credential_for("openai", settings) is None
+    assert credential_for("mistral", settings) is None
     assert credential_for("ollama", settings) is None
 
 
 def test_is_configured_true_for_each_non_bedrock_provider_with_its_credential():
     assert is_configured("anthropic", Settings(anthropic_api_key="k")) is True
     assert is_configured("openai", Settings(openai_api_key="k")) is True
+    assert is_configured("mistral", Settings(mistral_api_key="k")) is True
     assert is_configured("ollama", Settings(ollama_base_url="http://host:11434")) is True
 
 
@@ -46,6 +53,7 @@ def test_is_configured_false_for_each_non_bedrock_provider_without_its_credentia
     settings = Settings()
     assert is_configured("anthropic", settings) is False
     assert is_configured("openai", settings) is False
+    assert is_configured("mistral", settings) is False
     assert is_configured("ollama", settings) is False
 
 

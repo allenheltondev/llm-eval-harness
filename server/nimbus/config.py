@@ -54,11 +54,11 @@ class Settings(BaseSettings):
     All fields are overridable via environment variables prefixed with
     ``NIMBUS_`` (e.g. ``NIMBUS_AWS_REGION=us-west-2``).
 
-    The three non-Bedrock model providers are the exception to "prefix
+    The four non-Bedrock model providers are the exception to "prefix
     everything": their credentials also have well-known standard env names
-    (``ANTHROPIC_API_KEY``, ``OPENAI_API_KEY``, ``OLLAMA_HOST``) that developers
-    already have exported, so each one accepts the prefixed name *or* the
-    standard one, prefixed winning.
+    (``ANTHROPIC_API_KEY``, ``OPENAI_API_KEY``, ``MISTRAL_API_KEY``,
+    ``OLLAMA_HOST``) that developers already have exported, so each one
+    accepts the prefixed name *or* the standard one, prefixed winning.
     """
 
     model_config = SettingsConfigDict(
@@ -96,6 +96,13 @@ class Settings(BaseSettings):
         default=None,
         validation_alias=AliasChoices(
             "NIMBUS_OPENAI_API_KEY", "EVALHARNESS_OPENAI_API_KEY", "OPENAI_API_KEY"
+        ),
+    )
+    #: Mistral API key. Presence is what makes the provider "configured".
+    mistral_api_key: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "NIMBUS_MISTRAL_API_KEY", "EVALHARNESS_MISTRAL_API_KEY", "MISTRAL_API_KEY"
         ),
     )
     #: Alternative endpoint for the Anthropic API, e.g. an LLM gateway that
@@ -227,6 +234,7 @@ class Settings(BaseSettings):
     @field_validator(
         "anthropic_api_key",
         "openai_api_key",
+        "mistral_api_key",
         "auth_user_pool_id",
         "auth_client_id",
         "auth_required_group",

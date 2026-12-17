@@ -61,6 +61,7 @@ const ALL_CONFIGURED: ModelProviders = {
   bedrock: { configured: true },
   anthropic: { configured: true },
   openai: { configured: true },
+  mistral: { configured: false },
   ollama: { configured: true, reachable: true }
 }
 
@@ -210,6 +211,7 @@ describe('ModelPanel', () => {
         bedrock: { configured: true },
         anthropic: { configured: false },
         openai: { configured: true },
+        mistral: { configured: false },
         ollama: { configured: true, reachable: true }
       }
     })
@@ -233,6 +235,7 @@ describe('ModelPanel', () => {
         bedrock: { configured: true },
         anthropic: { configured: true },
         openai: { configured: true },
+        mistral: { configured: false },
         ollama: { configured: true, reachable: false }
       }
     })
@@ -258,6 +261,7 @@ describe('ModelPanel', () => {
         bedrock: { configured: true },
         anthropic: { configured: true },
         openai: { configured: false },
+        mistral: { configured: true },
         ollama: { configured: false, reachable: null }
       }
     })

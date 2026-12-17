@@ -103,6 +103,7 @@ describe('api.health / api.models', () => {
           bedrock: { configured: true },
           anthropic: { configured: false },
           openai: { configured: false },
+          mistral: { configured: false },
           ollama: { configured: true, reachable: false }
         },
         cached: false

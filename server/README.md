@@ -30,6 +30,7 @@ instance/task role, etc.).
 | `NIMBUS_FAKE_MODEL`        | `false`                            | Use a fake model instead of live LLM |
 | `NIMBUS_ANTHROPIC_API_KEY` | `None`                             | Anthropic API key (falls back to `ANTHROPIC_API_KEY`) |
 | `NIMBUS_OPENAI_API_KEY`    | `None`                             | OpenAI API key (falls back to `OPENAI_API_KEY`) |
+| `NIMBUS_MISTRAL_API_KEY`   | `None`                             | Mistral API key (falls back to `MISTRAL_API_KEY`) |
 | `NIMBUS_ANTHROPIC_BASE_URL` | `None`                            | Alternative Anthropic API endpoint, e.g. an LLM gateway (falls back to `ANTHROPIC_BASE_URL`) |
 | `NIMBUS_OPENAI_BASE_URL`   | `None`                             | Alternative OpenAI API endpoint including its version path, e.g. `https://gateway.example/v1` (falls back to `OPENAI_BASE_URL`) |
 | `NIMBUS_OLLAMA_BASE_URL`   | `None`                             | Ollama server base URL, e.g. `http://localhost:11434` (falls back to `OLLAMA_HOST`) |

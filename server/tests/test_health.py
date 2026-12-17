@@ -93,5 +93,6 @@ async def test_health_survives_an_unexpected_provider_check_failure(client, monk
         "bedrock": {"configured": body["aws"]["credentials"] == "ok"},
         "anthropic": {"configured": False},
         "openai": {"configured": False},
+        "mistral": {"configured": False},
         "ollama": {"configured": False, "reachable": None},
     }

@@ -10,6 +10,7 @@ import pytest
 from pydantic import ValidationError
 from strands.models.anthropic import AnthropicModel
 from strands.models.bedrock import BedrockModel
+from strands.models.mistral import MistralModel
 from strands.models.ollama import OllamaModel
 from strands.models.openai import OpenAIModel
 
@@ -94,6 +95,18 @@ def test_openai_puts_every_knob_in_params():
     assert config["params"] == INFERENCE
 
 
+def test_mistral_maps_every_knob_to_a_top_level_key():
+    request = make_request(provider="mistral", model_id="mistral-5-0-flash")
+    model = build_model(request, settings(mistral_api_key="mistral-test"))
+    assert isinstance(model, MistralModel)
+    assert model.client_args == {"api_key": "mistral-test"}
+
+    config = model.get_config()
+    assert config["model_id"] == "mistral-5-0-flash"
+    assert config["stream"] is True
+    assert (config["temperature"], config["top_p"], config["max_tokens"]) == (0.25, 0.9, 512)
+
+
 def test_ollama_maps_every_knob_to_a_top_level_key():
     request = make_request(provider="ollama", model_id="llama3.1:8b")
     model = build_model(request, settings(ollama_base_url="http://localhost:11434"))
@@ -118,7 +131,7 @@ def test_unset_inference_values_are_not_forwarded():
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.parametrize("provider", ["anthropic", "openai", "ollama"])
+@pytest.mark.parametrize("provider", ["anthropic", "openai", "mistral", "ollama"])
 def test_unconfigured_provider_is_a_bad_request(provider):
     with pytest.raises(BadRequestError) as exc_info:
         build_model(make_request(provider=provider), settings())
@@ -168,7 +181,7 @@ def test_provider_not_configured_keeps_its_code_in_the_run_stream():
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.parametrize("provider", ["bedrock", "anthropic", "openai", "ollama"])
+@pytest.mark.parametrize("provider", ["bedrock", "anthropic", "openai", "mistral", "ollama"])
 def test_fake_model_short_circuits_every_provider(provider):
     """NIMBUS_FAKE_MODEL wins even for a provider with no credentials."""
     model = build_model(make_request(provider=provider), settings(fake_model=True))

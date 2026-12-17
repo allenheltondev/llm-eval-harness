@@ -143,6 +143,25 @@ def test_openai_counts_cached_tokens_inside_input_tokens():
     assert cost == pytest.approx(0.125)
 
 
+@pytest.mark.parametrize("model_id", ["mistral-5-flash", "mistral-5-0-flash"])
+def test_mistral_5_flash_is_priced_on_its_alias_and_pinned_id(model_id):
+    assert pricing.lookup("mistral", model_id) == Price(0.21, 0.6, 0.025)
+
+
+@pytest.mark.parametrize("model_id", ["mistral-5-nano", "mistral-5-0-nano"])
+def test_mistral_5_nano_is_priced_on_its_alias_and_pinned_id(model_id):
+    assert pricing.lookup("mistral", model_id) == Price(0.105, 0.3, 0.0125)
+
+
+def test_mistral_counts_cached_tokens_inside_input_tokens():
+    cost = pricing.cost_usd("mistral", "mistral-5-flash", usage(MILLION, 0, cache_read=MILLION))
+    assert cost == pytest.approx(0.025)
+
+
+def test_an_unlisted_mistral_model_is_unpriced():
+    assert pricing.cost_usd("mistral", "mistral-medium-latest", usage(MILLION, MILLION)) is None
+
+
 def test_bedrock_and_anthropic_count_cached_tokens_separately():
     cost = pricing.cost_usd(
         "anthropic",
