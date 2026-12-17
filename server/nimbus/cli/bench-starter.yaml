@@ -1,5 +1,5 @@
-# A paired benchmark: every case runs once on every arm, so the arms are compared
-# on exactly the same work. `nimbus bench init` writes this file; run it with
+# A paired benchmark: every case runs on every arm (`trials` times each), so the
+# arms are compared on exactly the same work. `nimbus bench init` writes this file; run it with
 #
 #   nimbus bench run --suite bench.yaml             # dispatch, wait, print the report
 #   nimbus bench run --suite bench.yaml --no-wait   # dispatch, print the run id, return
@@ -47,3 +47,8 @@ cases:
 
 # Optional. How long `bench run` waits for every job to finish. Default 180.
 timeout_minutes: 180
+
+# Optional. Run every case x arm this many times (1-10, default 1), so one lucky
+# or unlucky run does not decide a case. Each trial is a paid job. Fixed for the
+# run: a `--run-id` resume cannot change it.
+trials: 1

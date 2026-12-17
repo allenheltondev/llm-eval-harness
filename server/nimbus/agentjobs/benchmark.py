@@ -24,12 +24,22 @@ retry has not finished -- is ``pending``.
   ``error`` is the harness's failure, not the agent's, and is not counted.
 * Acceptance is met on a decided case when every mandatory criterion is
   (``met == total``, ``total > 0``); ``unverified`` is not met.
+
+**Trials.** A run may repeat every case/arm (software-factory-cli #227:
+``benchmark.trial``, 1-based; a job without one is trial 1). Each trial is its
+own job and is judged like any other. An arm's rates count *trials*. Two arms
+are still compared *case by case*: McNemar on each case's majority outcome (a
+case where either arm's decided trials split evenly is a tie, left out and
+counted), and the mean per-case difference in pass rate, with a bootstrap 95%
+interval that resamples cases -- trials of one case are not independent, cases
+are.
 """
 
 from __future__ import annotations
 
 import itertools
 import math
+import random
 import re
 import statistics
 from collections.abc import Iterable, Mapping
@@ -54,6 +64,21 @@ BENCHMARK_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 #: so a request cannot make the case x arm grid, and the pairs over it, unbounded.
 MAX_ARMS = 16
 MAX_CASES = 500
+#: The most trials of one case/arm (Updraft's own bound on ``benchmark.trial``),
+#: and the most case x arm x trial cells one report covers: what one trial of the
+#: largest grid already is, so repeats cannot multiply it.
+MAX_TRIALS = 20
+MAX_CELLS = MAX_ARMS * MAX_CASES
+#: The bootstrap behind a pair's pass-rate difference interval. The seed is fixed
+#: so the same jobs always report the same interval.
+BOOTSTRAP_RESAMPLES = 1000
+BOOTSTRAP_SEED = 81
+DECIDED = ("success", "failure")
+
+#: One trial of a case/arm: its result and the job behind it (``None`` pending).
+Trial = tuple[dict[str, Any], Mapping[str, Any] | None]
+#: A case/arm: its trials, in order.
+Cell = list[Trial]
 
 
 class BenchmarkTooLargeError(BadRequestError):
@@ -73,16 +98,27 @@ def _check_ids(kind: str, ids: Iterable[str] | None) -> None:
         )
 
 
-def _check_size(arm_names: list[str], case_ids: list[str]) -> None:
-    if len(arm_names) > MAX_ARMS or len(case_ids) > MAX_CASES:
+def _check_size(arm_names: list[str], case_ids: list[str], trials: int = 1) -> None:
+    cells = len(arm_names) * len(case_ids) * trials
+    if (
+        len(arm_names) > MAX_ARMS
+        or len(case_ids) > MAX_CASES
+        or trials > MAX_TRIALS
+        or cells > MAX_CELLS
+    ):
         raise BenchmarkTooLargeError(
-            f"A report covers at most {MAX_ARMS} arms and {MAX_CASES} cases; "
-            f"this one has {len(arm_names)} and {len(case_ids)}",
+            f"A report covers at most {MAX_ARMS} arms, {MAX_CASES} cases, {MAX_TRIALS} trials "
+            f"and {MAX_CELLS} case x arm x trial cells; this one has {len(arm_names)}, "
+            f"{len(case_ids)}, {trials} and {cells}",
             detail={
                 "arms": len(arm_names),
                 "cases": len(case_ids),
+                "trials": trials,
+                "cells": cells,
                 "max_arms": MAX_ARMS,
                 "max_cases": MAX_CASES,
+                "max_trials": MAX_TRIALS,
+                "max_cells": MAX_CELLS,
             },
         )
 
@@ -99,6 +135,23 @@ def mcnemar_exact(a_only: int, b_only: int) -> float:
         return 1.0
     tail = sum(math.comb(n, i) for i in range(min(a_only, b_only) + 1)) / 2**n
     return min(1.0, 2 * tail)
+
+
+def bootstrap_mean_interval(
+    values: list[float], *, resamples: int = BOOTSTRAP_RESAMPLES, seed: int = BOOTSTRAP_SEED
+) -> tuple[float, float] | None:
+    """A percentile-bootstrap 95% interval for the mean of ``values``.
+
+    Deterministic: the generator is seeded, so the same values give the same
+    interval. ``None`` with fewer than two values -- one case resampled is
+    always itself, which would read as certainty.
+    """
+    n = len(values)
+    if n < 2:
+        return None
+    rng = random.Random(seed)
+    means = sorted(statistics.fmean(rng.choices(values, k=n)) for _ in range(resamples))
+    return means[math.floor(0.025 * resamples)], means[math.ceil(0.975 * resamples) - 1]
 
 
 def _benchmark(job: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -153,7 +206,7 @@ def case_result(job: Mapping[str, Any] | None) -> dict[str, Any]:
     if job is None:
         return _pending()
     verdict = outcome_class(job)
-    decided = verdict in ("success", "failure")
+    decided = verdict in DECIDED
     quality = job.get("quality") or {}
     loop = job.get("loop") or {}
     return {
@@ -170,6 +223,41 @@ def case_result(job: Mapping[str, Any] | None) -> dict[str, Any]:
         "merged": loop.get("merged"),
         "cost_usd": (job.get("telemetry") or {}).get("cost_usd"),
         "duration_ms": _duration_ms(job),
+    }
+
+
+def cell_result(trials: Cell) -> dict[str, Any]:
+    """One case/arm across its trials.
+
+    The single-result fields stay: with one trial they are that trial's, exactly
+    as before. With several they describe the cell -- ``pending`` until every
+    trial has a result, then the majority outcome of the decided trials
+    (``excluded`` when none was decided, or, as ``tied_trials``, when they split
+    evenly) -- and the per-job fields are ``None``: each job is in ``trials``.
+    """
+    results = [{**result, "trial": number} for number, (result, _) in enumerate(trials, 1)]
+    decided = [r for r in results if r["outcome"] in DECIDED]
+    passes = sum(1 for r in decided if r["outcome"] == "success")
+    if len(trials) == 1:
+        head = dict(trials[0][0])
+    else:
+        head = _pending()
+        if any(r["outcome"] == "pending" for r in results):
+            pass
+        elif not decided:
+            reasons = {r["excluded_reason"] for r in results}
+            head["outcome"] = "excluded"
+            head["excluded_reason"] = reasons.pop() if len(reasons) == 1 else "unresolved_outcome"
+        elif passes * 2 == len(decided):
+            head["outcome"], head["excluded_reason"] = "excluded", "tied_trials"
+        else:
+            head["outcome"] = "success" if passes * 2 > len(decided) else "failure"
+    return {
+        **head,
+        "trials": results,
+        "passes": passes,
+        "decided": len(decided),
+        "pass_rate": passes / len(decided) if decided else None,
     }
 
 
@@ -192,9 +280,11 @@ def _rate(successes: int, trials: int) -> dict[str, Any] | None:
     }
 
 
-def _summarize(results: list[tuple[dict[str, Any], Mapping[str, Any] | None]]) -> dict[str, Any]:
-    """One arm across its cases. ``results`` pairs each result with its job."""
+def _summarize(cells: list[Cell]) -> dict[str, Any]:
+    """One arm across its cases: every trial of every case counts once."""
+    results = [trial for cell in cells for trial in cell]
     decided = [(r, job) for r, job in results if job is not None and r["outcome"] != "excluded"]
+    cases_decided = sum(1 for cell in cells if any(r["outcome"] in DECIDED for r, _ in cell))
     succeeded = sum(1 for r, _ in decided if r["outcome"] == "success")
     hidden = [p for _, job in decided if (p := _hidden_pass(job)) is not None]
     accepted = [m for _, job in decided if (m := _acceptance_met(job)) is not None]
@@ -223,7 +313,8 @@ def _summarize(results: list[tuple[dict[str, Any], Mapping[str, Any] | None]]) -
         "excluded": sum(1 for r, _ in results if r["outcome"] == "excluded"),
         "completed": len(results) - pending,
         "pending": pending,
-        "small_sample": len(decided) < MIN_SAMPLE,
+        # Cases, not trials: repeating three cases ten times is still three cases.
+        "small_sample": cases_decided < MIN_SAMPLE,
     }
 
 
@@ -233,24 +324,27 @@ def _cost_per_success(results: Iterable[Mapping[str, Any]]) -> float | None:
     return sum(r["cost_usd"] for r in results) / successes if successes else None
 
 
-def _paired_cost(
-    a: str, b: str, cases: list[dict[str, tuple[dict[str, Any], Mapping[str, Any] | None]]]
-) -> dict[str, Any] | None:
-    """Each arm's cost per success over the cases both decided and both costed."""
+def _decided_trials(cell: Cell) -> list[dict[str, Any]]:
+    return [r for r, _ in cell if r["outcome"] in DECIDED]
+
+
+def _paired_cost(a: str, b: str, cases: list[dict[str, Cell]]) -> dict[str, Any] | None:
+    """Each arm's cost per success over the cases both decided and both costed
+    (every decided trial of the case, on both arms)."""
     common = [
-        (case[a][0], case[b][0])
+        (_decided_trials(case[a]), _decided_trials(case[b]))
         for case in cases
         if all(
-            case[arm][0]["outcome"] in ("success", "failure")
-            and case[arm][0]["cost_usd"] is not None
+            (decided := _decided_trials(case[arm]))
+            and all(r["cost_usd"] is not None for r in decided)
             for arm in (a, b)
         )
     ]
     if not common:
         return None
     return {
-        "a": _cost_per_success(ra for ra, _ in common),
-        "b": _cost_per_success(rb for _, rb in common),
+        "a": _cost_per_success(r for ra, _ in common for r in ra),
+        "b": _cost_per_success(r for _, rb in common for r in rb),
         "cases": len(common),
     }
 
@@ -264,32 +358,62 @@ def _passed(result: Mapping[str, Any], job: Mapping[str, Any] | None, metric: st
     return result["outcome"] == "success"
 
 
+def _votes(cell: Cell, metric: str) -> list[bool]:
+    """How each decided trial of a case/arm went on ``metric``."""
+    return [p for result, job in cell if (p := _passed(result, job, metric)) is not None]
+
+
+def _majority(votes: list[bool]) -> bool | None:
+    """Whether most trials passed; ``None`` when they split evenly."""
+    passes = sum(votes)
+    return None if passes * 2 == len(votes) else passes * 2 > len(votes)
+
+
 def _pair(
     a: str,
     b: str,
     metric: str,
-    cases: list[dict[str, tuple[dict[str, Any], Mapping[str, Any] | None]]],
+    cases: list[dict[str, Cell]],
 ) -> dict[str, Any] | None:
     counts = {"a_only": 0, "b_only": 0, "both": 0, "neither": 0}
+    ties = 0
+    differences: list[float] = []
     for case in cases:
-        pa, pb = _passed(*case[a], metric), _passed(*case[b], metric)
+        va, vb = _votes(case[a], metric), _votes(case[b], metric)
+        if not va or not vb:
+            continue
+        differences.append(sum(va) / len(va) - sum(vb) / len(vb))
+        pa, pb = _majority(va), _majority(vb)
         if pa is None or pb is None:
+            ties += 1
             continue
         key = "both" if pa and pb else "a_only" if pa else "b_only" if pb else "neither"
         counts[key] += 1
     paired = sum(counts.values())
-    if metric != "success" and paired == 0:
+    if metric != "success" and not differences:
         return None
     p = mcnemar_exact(counts["a_only"], counts["b_only"]) if paired else None
+    interval = bootstrap_mean_interval(differences)
     return {
         "a": a,
         "b": b,
         "metric": metric,
         **counts,
         "cases": paired,
+        # Cases both arms decided where either's trials split evenly: no majority
+        # to pair, so McNemar leaves them out. The difference below keeps them.
+        "ties": ties,
         "mcnemar_p": p,
         "distinguishable": p is not None and p < ALPHA,
         "small_sample": paired < MIN_SAMPLE,
+        # rate(a) - rate(b) per case, averaged over the cases both decided.
+        "pass_rate_difference": {
+            "mean": statistics.fmean(differences),
+            "interval": list(interval) if interval else None,
+            "cases": len(differences),
+        }
+        if differences
+        else None,
         **({"cost_per_success": _paired_cost(a, b, cases)} if metric == "success" else {}),
     }
 
@@ -301,6 +425,7 @@ def benchmark_report(
     stack: str | None = None,
     arms: Iterable[str] | None = None,
     cases: Iterable[str] | None = None,
+    trials: int | None = None,
 ) -> dict[str, Any]:
     """Pair a benchmark run's jobs by case and compare its arms.
 
@@ -312,6 +437,9 @@ def benchmark_report(
         arms, cases: What the run dispatched, when the caller knows. Each one
             with no job yet is reported ``pending``; without them, only arms
             and cases some job has reported are known.
+        trials: How many times the run dispatched each case/arm. Every cell
+            has that many trials -- or as many as some job has reported, if
+            more -- each ``pending`` until its job finishes. Default: 1.
 
     Every arm is paired with every later arm, on the job's outcome and, where
     both ran them, on hidden tests.
@@ -319,12 +447,13 @@ def benchmark_report(
     Raises:
         InvalidBenchmarkIdError: An ``arms``/``cases`` entry is not an id
             Updraft's dispatch would accept.
-        BenchmarkTooLargeError: More than :data:`MAX_ARMS` arms or
-            :data:`MAX_CASES` cases, counting those asked for and those seen.
+        BenchmarkTooLargeError: More than :data:`MAX_ARMS` arms,
+            :data:`MAX_CASES` cases, :data:`MAX_TRIALS` trials or
+            :data:`MAX_CELLS` cells in all, counting those asked for and seen.
     """
     _check_ids("arm", arms)
     _check_ids("case", cases)
-    grouped: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
+    grouped: dict[tuple[str, str, int], list[Mapping[str, Any]]] = {}
     unlabelled = 0
     for job in jobs:
         if not _in_scope(job, stack) or _benchmark(job).get("run_id") != run_id:
@@ -333,23 +462,30 @@ def benchmark_report(
         if not case_id or not arm:
             unlabelled += 1
             continue
-        grouped.setdefault((case_id, arm), []).append(job)
+        # A job dispatched without a trial (a run of one) is trial 1.
+        grouped.setdefault((case_id, arm, _benchmark(job).get("trial") or 1), []).append(job)
 
-    arm_names = _ordered(arms, (arm for _, arm in grouped))
-    case_ids = _ordered(cases, (case_id for case_id, _ in grouped))
-    _check_size(arm_names, case_ids)
+    arm_names = _ordered(arms, (arm for _, arm, _ in grouped))
+    case_ids = _ordered(cases, (case_id for case_id, _, _ in grouped))
+    trial_count = max([trials or 1, *(trial for _, _, trial in grouped)])
+    _check_size(arm_names, case_ids, trial_count)
     duplicates = 0
-    table: list[dict[str, tuple[dict[str, Any], Mapping[str, Any] | None]]] = []
+    table: list[dict[str, Cell]] = []
     for case_id in case_ids:
-        row: dict[str, tuple[dict[str, Any], Mapping[str, Any] | None]] = {}
+        row: dict[str, Cell] = {}
         for arm in arm_names:
-            # A job that was retried is superseded by its retry; until the retry
-            # finishes, the case/arm is pending. Of several current jobs (a
-            # re-dispatch), the latest finished counts.
-            current = [j for j in grouped.get((case_id, arm), []) if not j.get("retried_as")]
-            duplicates += max(0, len(current) - 1)
-            job = current[-1] if current else None
-            row[arm] = (case_result(job), job)
+            cell: Cell = []
+            for trial in range(1, trial_count + 1):
+                # A job that was retried is superseded by its retry; until the retry
+                # finishes, the trial is pending. Of several current jobs (a
+                # re-dispatch), the latest finished counts.
+                current = [
+                    j for j in grouped.get((case_id, arm, trial), []) if not j.get("retried_as")
+                ]
+                duplicates += max(0, len(current) - 1)
+                job = current[-1] if current else None
+                cell.append((case_result(job), job))
+            row[arm] = cell
         table.append(row)
 
     summary = {arm: _summarize([row[arm] for row in table]) for arm in arm_names}
@@ -364,15 +500,18 @@ def benchmark_report(
         "run_id": run_id,
         "basis": "paired",
         "arms": arm_names,
+        "trials": trial_count,
         "cases": [
-            {"case_id": case_id, "results": {arm: row[arm][0] for arm in arm_names}}
+            {"case_id": case_id, "results": {arm: cell_result(row[arm]) for arm in arm_names}}
             for case_id, row in zip(case_ids, table, strict=True)
         ],
         "summary": summary,
         "pairs": pairs,
         "pending": pending,
         "complete": bool(table) and pending == 0,
-        "warnings": _warnings(summary, pairs, pending, duplicates, unlabelled, bool(table)),
+        "warnings": _warnings(
+            summary, pairs, pending, duplicates, unlabelled, bool(table), trial_count
+        ),
     }
 
 
@@ -383,6 +522,7 @@ def _warnings(
     duplicates: int,
     unlabelled: int,
     any_cases: bool,
+    trial_count: int = 1,
 ) -> list[str]:
     warnings: list[str] = []
     if not any_cases:
@@ -395,6 +535,12 @@ def _warnings(
         warnings.append(
             f"{excluded} result(s) had an outcome that was not the agent's or was not known, "
             "and are left out of every rate and pair."
+        )
+    if trial_count > 1:
+        warnings.append(
+            f"Each case ran up to {trial_count} times and every rate counts trials. Trials of "
+            "one case are not independent, so an arm's interval is narrower than its cases "
+            "support; compare arms on the pairs, which count cases."
         )
     small = [arm for arm, s in summary.items() if s["small_sample"]]
     if small:
@@ -427,8 +573,9 @@ def list_runs(
         bench = _benchmark(job)
         run = runs.setdefault(
             bench["run_id"],
-            {"arms": set(), "cases": set(), "jobs": 0, "finished": []},
+            {"arms": set(), "cases": set(), "trials": 1, "jobs": 0, "finished": []},
         )
+        run["trials"] = max(run["trials"], bench.get("trial") or 1)
         if bench.get("arm"):
             run["arms"].add(bench["arm"])
         if bench.get("case_id"):
@@ -441,6 +588,7 @@ def list_runs(
             "run_id": run_id,
             "arms": sorted(run["arms"]),
             "case_count": len(run["cases"]),
+            "trials": run["trials"],
             "jobs": run["jobs"],
             "first_finished_at": min(run["finished"], default=None),
             "last_finished_at": max(run["finished"], default=None),

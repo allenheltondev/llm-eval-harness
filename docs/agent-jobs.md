@@ -197,7 +197,8 @@ A benchmark (software-factory-cli #112) dispatches the same cases once per arm. 
 case by case and reports `basis: "paired"`.
 
 **`GET /agent-jobs/benchmarks`** lists the runs with jobs finished in the window: `run_id`,
-`arms`, `case_count`, `jobs`, `first_finished_at` and `last_finished_at`, most recent first.
+`arms`, `case_count`, `trials` (the highest trial some job reported; 1 without trials), `jobs`,
+`first_finished_at` and `last_finished_at`, most recent first.
 
 **`GET /agent-jobs/benchmarks/{runId}`** reports one run. It takes these query parameters:
 
@@ -206,20 +207,41 @@ case by case and reports `basis: "paired"`.
 | `since`, `until` | the last 30 days | The window, by finish time, as for `compare`. |
 | `stack` | – | Keep only jobs from this Updraft stack. |
 | `arm`, `case` | – | What the run dispatched, repeated once per value (`?arm=a&arm=b&case=c1`). A listed case/arm with no job yet is reported `pending`. Without them only arms and cases some job reported are known. |
+| `trials` | `1` | How many times the run dispatched each case and arm (1–20). Each trial with no job yet is `pending`. If some job reports a higher trial, that many are shown. |
 
 `arm` and `case` must be ids Updraft's dispatch accepts (`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`), or
-the request is refused with `400 invalid_benchmark_id`. One report covers at most 16 arms and 500
-cases, counting those asked for and those seen on stored jobs; more is `400 benchmark_too_large`.
+the request is refused with `400 invalid_benchmark_id`. One report covers at most 16 arms, 500
+cases, 20 trials and 8,000 case × arm × trial cells in all, counting those asked for and those
+seen on stored jobs; more is `400 benchmark_too_large`, refused before anything is built.
 
 A run with no job in the window answers `404`, unless `arm` and `case` describe it. Then every
 result is `pending`, so a runner can poll from the moment it dispatches. Poll until `complete` is
-`true`, which means no case/arm is `pending`.
+`true`, which means no case/arm (and no trial of one) is `pending`.
+
+### Trials
+
+One job per case and arm can't tell a better model from a lucky run, so a run may repeat each
+(software-factory-cli #227). A repeated job carries `benchmark.trial`, 1-based; a job without one
+is trial 1. Each trial is its own job and is judged like any other.
+
+- An arm's rates in `summary` count **trials**: three trials of ten cases is 30 in the
+  denominator. Trials of one case aren't independent, so those intervals are narrower than the
+  cases support, and the report warns about it. `small_sample` counts cases, not trials.
+- `pairs` still compare **cases**, which are independent (see below).
 
 The response has these parts:
 
+- **`trials`:** how many trials each case/arm has in this report.
 - **`cases`:** one result per case and arm, with `outcome` (`success`, `failure`, `excluded` or
   `pending`), `excluded_reason`, the job's `job_id` and `id`, `hidden_tests`, `acceptance`,
   `rounds`, `merged`, `cost_usd` (the whole job) and `duration_ms`.
+  - Each result also has `trials` (one such result per trial, each with its `trial` number),
+    `passes` (trials that succeeded), `decided` (trials that succeeded or failed) and `pass_rate`
+    (`passes / decided`, `null` with none decided).
+  - With one trial, the result's own fields are that trial's, as they always were. With several,
+    `outcome` is `pending` until every trial has a result, then the majority of the decided
+    trials: `excluded` when none was decided, or with `excluded_reason: "tied_trials"` when they
+    split evenly. The per-job fields (`job_id`, `cost_usd`, …) are `null`: read them in `trials`.
   - Outcomes follow `compare`'s rules exactly. A `not_attributable` or `unresolved_outcome` job is
     `excluded` under that reason and is never counted either way.
   - A job that was retried (`retried_as`) is replaced by its retry. Until the retry finishes, the
@@ -227,8 +249,8 @@ The response has these parts:
 - **`summary`, per arm:** `success_rate`, `hidden_test_pass_rate` and `acceptance_met_rate`. Each
   is `{rate, interval, successes, trials}` with a 95% Wilson interval, or `null` with no data. The
   summary also has `mean_rounds`, `cost_per_success`, `cost_coverage`, `median_duration_ms`, and
-  the counts `decided`, `excluded`, `completed` and `pending`. An arm with fewer than 20 decided
-  cases is flagged `small_sample`.
+  the counts `decided`, `excluded`, `completed` and `pending` (of trials). An arm with fewer than
+  20 cases that have a decided trial is flagged `small_sample`.
   - `cost_per_success` is `null` unless every decided job reported its cost, so an arm whose
     unpriced jobs are its failures can't look cheap. `cost_coverage` is `{costed, decided}`.
   - Where hidden tests ran, `headline` is `hidden_test_pass_rate`. Otherwise it is `success_rate`.
@@ -241,6 +263,13 @@ The response has these parts:
   on `metric: "hidden_tests"`. Only cases both arms decided count. `a_only`, `b_only`, `both` and
   `neither` count those cases. `mcnemar_p` is an exact McNemar test on the discordant cases, and
   `distinguishable` means `p < 0.05`. `small_sample` flags fewer than 20 paired cases.
+  - With several trials a case passes for an arm when most of its decided trials did. A case
+    where either arm's trials split evenly has no majority: it is left out of the counts and
+    McNemar, and counted in `ties`.
+  - `pass_rate_difference` is `{mean, interval, cases}`: each case's pass rate on `a` minus its
+    pass rate on `b`, averaged over the cases both decided (ties included). `interval` is a 95%
+    percentile bootstrap that resamples cases (1,000 resamples, fixed seed, so the same jobs
+    always give the same interval); it is `null` with fewer than two cases.
   - A `success` pair also has `cost_per_success: {a, b, cases}`: each arm's cost per success over
     the cases both arms decided and both reported a cost for (`null` when there are none). This is
     the cost to compare arms on.

@@ -323,8 +323,8 @@ a signed-in stack: add `--local`.
 
 ## `nimbus bench`
 
-A paired benchmark runs every case of a file once on every arm (an Updraft agent), so the arms
-are compared on exactly the same work. `nimbus bench` does it end to end: dispatch each case x arm
+A paired benchmark runs every case of a file on every arm (an Updraft agent) — once, or
+`trials` times — so the arms are compared on exactly the same work. `nimbus bench` does it end to end: dispatch each case x arm
 to Updraft, wait for the jobs, print the paired report
 ([`GET /agent-jobs/benchmarks/{run_id}`](agent-jobs.md)).
 
@@ -357,6 +357,7 @@ cases:
   - id: fix-pagination
     issue: 15
 timeout_minutes: 180           # optional; how long `run` waits (default 180)
+trials: 3                      # optional; run every case x arm this many times (1-10, default 1)
 ```
 
 The whole file is checked before anything is dispatched: unknown keys, missing fields, duplicate
@@ -367,6 +368,14 @@ no case is dispatched from a file Updraft would refuse part of: `ref` is a full 
 `refs/heads`, `refs/tags` and `refs/pull`; `paths` holds 1–50 relative paths (no `.`, `..`,
 `.git`, leading `-` or wildcards, 256 characters each); `command` is one line of at most 1000
 characters; `sha`, if given, is a full 40-character lowercase commit SHA.
+
+`trials: N` dispatches every case x arm N times, each as its own job (`benchmark.trial` 1…N in
+the request; with `trials: 1` no trial is sent, so the request and the job ids are what they
+always were). One run holds at most 16 arms, 500 cases and 8,000 jobs in all, so
+cases × arms × trials past that is refused with the rest, before anything is dispatched. The
+report then counts trials in each arm's rates and compares arms by each case's majority outcome
+and by the mean per-case difference in pass rate (see [Trials](agent-jobs.md#trials)). The
+number of trials is recorded with the run, and a resume that changes it is refused, exit 2.
 
 Updraft runs a case's hidden tests at one commit, and that commit is part of each arm's identity,
 so every arm of a case must get the same one. Without `sha`, `run` resolves each `ref` once with
@@ -388,14 +397,15 @@ Waiting polls the report on the signed-in stack (or with `--local`, this machine
 process), naming every dispatched arm and case so unfinished ones show as pending, with a
 progress line of done/pending per arm. When nothing dispatched is pending the report prints:
 the table on stderr — success rate, hidden-test pass rate where hidden tests ran, acceptance,
-rounds, cost per success, median time — and each pair of arms with McNemar's test, then the
+rounds, cost per success, median time — and each pair of arms with McNemar's test (and, with
+trials, the ties and the mean pass-rate difference with its interval), then the
 report's warnings; stdout is the report as JSON (`--json`: one `"type": "benchmark_report"`
 document). On timeout it exits 1, lists what is still pending, and prints the command that
 resumes. `--stack` filters on Updraft's stack. Per-arm cost per success is shown only when every decided
 job was costed (otherwise how many were, e.g. `- (1/10 costed)`); each pair also shows both arms'
 cost per success over the cases both costed.
 
-Before dispatching, `run` records the run's arms, cases, stack, start time and hidden-test SHAs in
+Before dispatching, `run` records the run's arms, cases, trials, stack, start time and hidden-test SHAs in
 `$XDG_DATA_HOME/nimbus/benchmarks/<run-id>.json` (default `~/.local/share/nimbus/...`), beside
 the history. `bench report` and a resumed `run` read it, so the report holds every arm and case
 dispatched, pending until it finishes, and its window starts at the first dispatch. A run with no
