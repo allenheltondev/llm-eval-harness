@@ -30,12 +30,14 @@ from __future__ import annotations
 
 import itertools
 import math
+import re
 import statistics
 from collections.abc import Iterable, Mapping
 from typing import Any, Literal
 
 from nimbus.agentjobs.compare import MIN_SAMPLE, outcome_class, wilson
 from nimbus.agentjobs.schemas import is_synthetic
+from nimbus.errors import BadRequestError
 
 Outcome = Literal["success", "failure", "excluded", "pending"]
 
@@ -46,6 +48,43 @@ ALPHA = 0.05
 HIDDEN_TEST_PASSES = {"passed": True, "failed": False, "not-run": False}
 #: The metrics arms are paired on: the job's outcome, and its hidden tests.
 PAIR_METRICS = ("success", "hidden_tests")
+#: A case or arm id, as Updraft's benchmark dispatch accepts it.
+BENCHMARK_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+#: The most arms and cases one report covers -- asked for and seen together --
+#: so a request cannot make the case x arm grid, and the pairs over it, unbounded.
+MAX_ARMS = 16
+MAX_CASES = 500
+
+
+class BenchmarkTooLargeError(BadRequestError):
+    code = "benchmark_too_large"
+
+
+class InvalidBenchmarkIdError(BadRequestError):
+    code = "invalid_benchmark_id"
+
+
+def _check_ids(kind: str, ids: Iterable[str] | None) -> None:
+    bad = [value for value in ids or [] if not BENCHMARK_ID.match(value)]
+    if bad:
+        raise InvalidBenchmarkIdError(
+            f"Not a benchmark {kind} id: {bad[0][:80]!r}",
+            detail={"kind": kind, "pattern": BENCHMARK_ID.pattern},
+        )
+
+
+def _check_size(arm_names: list[str], case_ids: list[str]) -> None:
+    if len(arm_names) > MAX_ARMS or len(case_ids) > MAX_CASES:
+        raise BenchmarkTooLargeError(
+            f"A report covers at most {MAX_ARMS} arms and {MAX_CASES} cases; "
+            f"this one has {len(arm_names)} and {len(case_ids)}",
+            detail={
+                "arms": len(arm_names),
+                "cases": len(case_ids),
+                "max_arms": MAX_ARMS,
+                "max_cases": MAX_CASES,
+            },
+        )
 
 
 def mcnemar_exact(a_only: int, b_only: int) -> float:
@@ -161,10 +200,12 @@ def _summarize(results: list[tuple[dict[str, Any], Mapping[str, Any] | None]]) -
     accepted = [m for _, job in decided if (m := _acceptance_met(job)) is not None]
     rounds = [float(r["rounds"]) for r, _ in decided if r["rounds"] is not None]
     durations = [r["duration_ms"] for r, _ in decided if r["duration_ms"] is not None]
-    # Cost per success over the cases that reported a cost on both sides, as
-    # compare does: a partly-reported arm is not made to look cheap.
+    # Cost per success only when every decided job reported its cost: an arm
+    # whose unpriced jobs are its failures would otherwise look cheap. Coverage
+    # says how far off a null one is; pairs compare cost on a common case set.
     costed = [r for r, _ in decided if r["cost_usd"] is not None]
     costed_successes = sum(1 for r in costed if r["outcome"] == "success")
+    fully_costed = len(costed) == len(decided)
     pending = sum(1 for r, _ in results if r["outcome"] == "pending")
     return {
         "success_rate": _rate(succeeded, len(decided)),
@@ -173,15 +214,44 @@ def _summarize(results: list[tuple[dict[str, Any], Mapping[str, Any] | None]]) -
         # Hidden tests, where they ran, are what the arm's quality is judged on.
         "headline": "hidden_test_pass_rate" if hidden else "success_rate",
         "mean_rounds": statistics.fmean(rounds) if rounds else None,
-        "cost_per_success": sum(r["cost_usd"] for r in costed) / costed_successes
-        if costed_successes
+        "cost_per_success": _cost_per_success(costed)
+        if fully_costed and costed_successes
         else None,
+        "cost_coverage": {"costed": len(costed), "decided": len(decided)},
         "median_duration_ms": statistics.median(durations) if durations else None,
         "decided": len(decided),
         "excluded": sum(1 for r, _ in results if r["outcome"] == "excluded"),
         "completed": len(results) - pending,
         "pending": pending,
         "small_sample": len(decided) < MIN_SAMPLE,
+    }
+
+
+def _cost_per_success(results: Iterable[Mapping[str, Any]]) -> float | None:
+    results = list(results)
+    successes = sum(1 for r in results if r["outcome"] == "success")
+    return sum(r["cost_usd"] for r in results) / successes if successes else None
+
+
+def _paired_cost(
+    a: str, b: str, cases: list[dict[str, tuple[dict[str, Any], Mapping[str, Any] | None]]]
+) -> dict[str, Any] | None:
+    """Each arm's cost per success over the cases both decided and both costed."""
+    common = [
+        (case[a][0], case[b][0])
+        for case in cases
+        if all(
+            case[arm][0]["outcome"] in ("success", "failure")
+            and case[arm][0]["cost_usd"] is not None
+            for arm in (a, b)
+        )
+    ]
+    if not common:
+        return None
+    return {
+        "a": _cost_per_success(ra for ra, _ in common),
+        "b": _cost_per_success(rb for _, rb in common),
+        "cases": len(common),
     }
 
 
@@ -220,6 +290,7 @@ def _pair(
         "mcnemar_p": p,
         "distinguishable": p is not None and p < ALPHA,
         "small_sample": paired < MIN_SAMPLE,
+        **({"cost_per_success": _paired_cost(a, b, cases)} if metric == "success" else {}),
     }
 
 
@@ -244,7 +315,15 @@ def benchmark_report(
 
     Every arm is paired with every later arm, on the job's outcome and, where
     both ran them, on hidden tests.
+
+    Raises:
+        InvalidBenchmarkIdError: An ``arms``/``cases`` entry is not an id
+            Updraft's dispatch would accept.
+        BenchmarkTooLargeError: More than :data:`MAX_ARMS` arms or
+            :data:`MAX_CASES` cases, counting those asked for and those seen.
     """
+    _check_ids("arm", arms)
+    _check_ids("case", cases)
     grouped: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
     unlabelled = 0
     for job in jobs:
@@ -258,6 +337,7 @@ def benchmark_report(
 
     arm_names = _ordered(arms, (arm for _, arm in grouped))
     case_ids = _ordered(cases, (case_id for case_id, _ in grouped))
+    _check_size(arm_names, case_ids)
     duplicates = 0
     table: list[dict[str, tuple[dict[str, Any], Mapping[str, Any] | None]]] = []
     for case_id in case_ids:

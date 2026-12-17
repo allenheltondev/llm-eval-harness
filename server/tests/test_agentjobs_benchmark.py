@@ -303,12 +303,60 @@ def test_acceptance_rounds_cost_and_duration_are_summarized():
     assert flash["acceptance_met_rate"]["successes"] == 1
     assert flash["acceptance_met_rate"]["trials"] == 2
     assert flash["mean_rounds"] == pytest.approx(2.0)
-    # Cost per success over costed cases only: (0.3 + 0.1) / 1, c3 sent none.
-    assert flash["cost_per_success"] == pytest.approx(0.4)
+    # c3 reported no cost, so cost per success is unknown rather than (0.3 + 0.1) / 1.
+    assert flash["cost_per_success"] is None
+    assert flash["cost_coverage"] == {"costed": 2, "decided": 3}
     assert flash["median_duration_ms"] == pytest.approx(2000)
     c1 = report["cases"][0]["results"]["flash"]
     assert c1["merged"] is True and c1["rounds"] == 1 and c1["cost_usd"] == 0.3
     assert c1["id"] == "updraft-prod#run-1-c1-flash"
+
+
+def test_an_arm_whose_failures_are_unpriced_does_not_look_cheap():
+    """One $1 success and nine unpriced failures is not $1 per success."""
+    jobs = [job("c0", "partial", telemetry={"costUsd": 1.0})]
+    jobs += [job(f"c{i}", "partial", ok=False, telemetry={}) for i in range(1, 10)]
+    jobs += [job(f"c{i}", "full", ok=i == 0, telemetry={"costUsd": 1.0}) for i in range(10)]
+
+    report = bench.benchmark_report(jobs, "run-1")
+
+    partial, full = report["summary"]["partial"], report["summary"]["full"]
+    assert partial["cost_per_success"] is None
+    assert partial["cost_coverage"] == {"costed": 1, "decided": 10}
+    assert full["cost_per_success"] == pytest.approx(10.0)
+    assert full["cost_coverage"] == {"costed": 10, "decided": 10}
+    # Compared on the one case both arms decided and costed: $1 each.
+    success = pair(report)
+    assert {success["a"], success["b"]} == {"partial", "full"}
+    assert success["cost_per_success"] == {"a": 1.0, "b": 1.0, "cases": 1}
+
+
+def test_paired_cost_is_null_with_no_common_costed_case():
+    jobs = [job("c1", "flash", telemetry={}), job("c1", "baseline", telemetry={"costUsd": 1})]
+    assert pair(bench.benchmark_report(jobs, "run-1"))["cost_per_success"] is None
+
+
+@pytest.mark.parametrize("bad", ["", "-lead", "has space", "x" * 65, "a/b"])
+def test_an_arm_or_case_that_is_not_a_dispatch_id_is_refused(bad):
+    with pytest.raises(bench.InvalidBenchmarkIdError):
+        bench.benchmark_report([], "run-1", arms=[bad], cases=["c1"])
+    with pytest.raises(bench.InvalidBenchmarkIdError):
+        bench.benchmark_report([], "run-1", arms=["a"], cases=[bad])
+
+
+def test_too_many_arms_or_cases_are_refused_before_the_grid_is_built():
+    too_many_arms = [f"a{i}" for i in range(bench.MAX_ARMS + 1)]
+    with pytest.raises(bench.BenchmarkTooLargeError):
+        bench.benchmark_report([], "run-1", arms=too_many_arms, cases=["c1"])
+    too_many_cases = [f"c{i}" for i in range(bench.MAX_CASES + 1)]
+    with pytest.raises(bench.BenchmarkTooLargeError):
+        bench.benchmark_report([], "run-1", arms=["a"], cases=too_many_cases)
+    # Labels seen on stored jobs count toward the cap too, not just those asked for.
+    seen = [job("c1", f"a{i}") for i in range(bench.MAX_ARMS)]
+    with pytest.raises(bench.BenchmarkTooLargeError):
+        bench.benchmark_report(seen, "run-1", arms=["extra"])
+    at_cap = bench.benchmark_report(seen, "run-1")
+    assert len(at_cap["arms"]) == bench.MAX_ARMS
 
 
 def test_runs_are_listed_newest_first():
@@ -415,5 +463,16 @@ async def test_the_api_lists_runs_and_404s_an_unknown_one(client, table):
         params={"since": WINDOW["until"], "until": WINDOW["since"]},
     )
     assert backwards.status_code == 400
+    bad_id = await client.get(
+        "/api/v1/agent-jobs/benchmarks/run-1", params={**WINDOW, "arm": "../x", "case": "c1"}
+    )
+    assert bad_id.status_code == 400
+    assert bad_id.json()["error"]["code"] == "invalid_benchmark_id"
+    too_big = await client.get(
+        "/api/v1/agent-jobs/benchmarks/run-1",
+        params={**WINDOW, "arm": "a", "case": [f"c{i}" for i in range(bench.MAX_CASES + 1)]},
+    )
+    assert too_big.status_code == 400
+    assert too_big.json()["error"]["code"] == "benchmark_too_large"
     # The benchmark routes do not shadow, and are not shadowed by, a job's own route.
     assert (await client.get("/api/v1/agent-jobs/updraft-prod%23run-1-c1-flash")).status_code == 200
