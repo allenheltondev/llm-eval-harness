@@ -596,9 +596,11 @@ def check_run_identity(suite: Suite, run_id: str) -> None:
     """Refuse a resumed run that grades differently from what the run already dispatched.
 
     A new arm on a resumed run is paired with the arms already dispatched, so it must
-    get the same repository, workflow and, case by case, the same issue and hidden
-    tests (or the same absence of them). Any change is refused before anything is
-    dispatched; a manifest from before these were recorded checks what it has.
+    get the same repository, workflow and config version and, case by case, the same
+    issue and hidden tests (or the same absence of them); an arm already dispatched
+    keeps its agent, or two agents' jobs would be reported as one arm. Any change is
+    refused before anything is dispatched; a manifest from before these were recorded
+    checks what it has.
     """
     earlier = load_manifest(run_id) or {}
     problems: list[str] = []
@@ -608,6 +610,22 @@ def check_run_identity(suite: Suite, run_id: str) -> None:
             problems.append(
                 f"{key}: run {run_id} dispatched {recorded!r}; a resumed run cannot change it"
             )
+    # Recorded as sent, absent included: a run pinned to a config version stays on it,
+    # and one that let Updraft pick the active version cannot be pinned halfway through.
+    if "config_version" in earlier and earlier["config_version"] != suite.config_version:
+        problems.append(
+            f"config_version: run {run_id} dispatched {earlier['config_version']!r}; "
+            "a resumed run cannot change it"
+        )
+    agents = earlier.get("arm_agents")
+    if isinstance(agents, dict):
+        for arm, agent in suite.arms.items():
+            recorded = agents.get(arm)
+            if recorded is not None and recorded != agent:
+                problems.append(
+                    f"arms.{arm}.agent: run {run_id} dispatched this arm as {recorded!r}; "
+                    "a resumed run cannot change an arm's agent (name a new arm instead)"
+                )
     specs = earlier.get("case_specs")
     if isinstance(specs, dict):
         for case in suite.cases:
@@ -708,6 +726,8 @@ def record_manifest(suite: Suite, run_id: str, stack: str | None, now: datetime)
         "since": since,
         "repository": suite.repository,
         "workflow": suite.workflow,
+        "config_version": suite.config_version,
+        "arm_agents": {**(earlier.get("arm_agents") or {}), **suite.arms},
         "case_specs": {
             **(earlier.get("case_specs") or {}),
             **{case["id"]: case_spec(case) for case in suite.cases},

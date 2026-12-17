@@ -842,6 +842,39 @@ class TestReportAndRuns:
             assert f"{key}: run r1 dispatched" in result.err
         assert len(world.dispatched) == sent
 
+    def test_a_resume_cannot_change_an_arms_agent_even_on_new_cases(self, world, suite_file):
+        """'baseline' was agent A on case 1; a new case 2 must not run 'baseline' as agent B."""
+        first = {**SUITE, "cases": [SUITE["cases"][1]]}
+        assert (
+            cli("bench", "run", "--suite", suite_file(first), "--run-id", "r1", "--no-wait").code
+            == 0
+        )
+        sent = len(world.dispatched)
+        swapped = {
+            **SUITE,
+            "arms": {**SUITE["arms"], "baseline": {"agent": "codex-gpt"}},
+            "cases": [SUITE["cases"][1], {"id": "new-case", "issue": 21}],
+        }
+        result = cli("bench", "run", "--suite", suite_file(swapped), "--run-id", "r1", "--no-wait")
+        assert result.code == 2
+        assert "arms.baseline.agent: run r1 dispatched this arm as 'claude-opus'" in result.err
+        assert len(world.dispatched) == sent
+        recorded = json.loads(bench.manifest_path("r1").read_text(encoding="utf-8"))
+        assert recorded["arm_agents"]["baseline"] == "claude-opus"
+        assert "new-case" not in recorded["cases"]
+
+    @pytest.mark.parametrize("version", [13, None], ids=["changed", "dropped"])
+    def test_a_resume_cannot_change_the_config_version(self, world, suite_file, version):
+        assert cli("bench", "run", "--suite", suite_file(), "--run-id", "r1", "--no-wait").code == 0
+        sent = len(world.dispatched)
+        changed = {k: v for k, v in SUITE.items() if k != "config_version"}
+        if version is not None:
+            changed["config_version"] = version
+        result = cli("bench", "run", "--suite", suite_file(changed), "--run-id", "r1", "--no-wait")
+        assert result.code == 2
+        assert "config_version: run r1 dispatched 12" in result.err
+        assert len(world.dispatched) == sent
+
     def test_a_resume_with_the_same_grading_and_a_new_arm_is_allowed(self, world, suite_file):
         assert cli("bench", "run", "--suite", suite_file(), "--run-id", "r1", "--no-wait").code == 0
         more = {**SUITE, "arms": {**SUITE["arms"], "nano": {"agent": "vibe-m5-nano"}}}
