@@ -92,12 +92,13 @@ export function findModel(models: ModelInfo[], modelId: string): ModelInfo | nul
 /* Model source grouping — shared by ModelPanel and DeterminismLauncher       */
 /* -------------------------------------------------------------------------- */
 
-const SOURCE_ORDER: ModelSource[] = ['bedrock', 'anthropic', 'openai', 'ollama']
+const SOURCE_ORDER: ModelSource[] = ['bedrock', 'anthropic', 'openai', 'mistral', 'ollama']
 
 const SOURCE_LABELS: Record<ModelSource, string> = {
   bedrock: 'Bedrock',
   anthropic: 'Anthropic',
   openai: 'OpenAI',
+  mistral: 'Mistral',
   ollama: 'Ollama (local)'
 }
 
@@ -138,7 +139,7 @@ export interface GroupedModels {
 
 /**
  * Group a flat model catalog into per-source buckets (Bedrock / Anthropic /
- * OpenAI / Ollama (local)), in that fixed order, folding in `providers` to
+ * OpenAI / Mistral / Ollama (local)), in that fixed order, folding in `providers` to
  * mark unconfigured/unreachable sources. With `providers` still `null` (the
  * catalog has not loaded) there is nothing to group and nothing to report.
  *

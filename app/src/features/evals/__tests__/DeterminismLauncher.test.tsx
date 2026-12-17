@@ -49,6 +49,7 @@ const ALL_PROVIDERS: ModelProviders = {
   bedrock: { configured: true },
   anthropic: { configured: true },
   openai: { configured: true },
+  mistral: { configured: false },
   ollama: { configured: true, reachable: true }
 }
 

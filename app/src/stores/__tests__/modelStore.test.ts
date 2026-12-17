@@ -24,6 +24,7 @@ const modelProviders: ModelProviders = {
   bedrock: { configured: true },
   anthropic: { configured: true },
   openai: { configured: false },
+  mistral: { configured: false },
   ollama: { configured: true, reachable: false }
 }
 
@@ -185,6 +186,7 @@ describe('groupModelsBySource', () => {
       bedrock: { configured: true },
       anthropic: { configured: true },
       openai: { configured: true },
+      mistral: { configured: false },
       ollama: { configured: true, reachable: true }
     })
 
@@ -198,6 +200,7 @@ describe('groupModelsBySource', () => {
       bedrock: { configured: true },
       anthropic: { configured: false },
       openai: { configured: true },
+      mistral: { configured: false },
       ollama: { configured: true, reachable: true }
     })
 
@@ -211,6 +214,7 @@ describe('groupModelsBySource', () => {
       bedrock: { configured: true },
       anthropic: { configured: true },
       openai: { configured: true },
+      mistral: { configured: false },
       ollama: { configured: true, reachable: false }
     })
 
@@ -232,6 +236,7 @@ describe('groupModelsBySource', () => {
       bedrock: { configured: true },
       anthropic: { configured: true },
       openai: { configured: true },
+      mistral: { configured: false },
       ollama: { configured: true, reachable: null }
     })
 
@@ -245,6 +250,7 @@ describe('groupModelsBySource', () => {
       bedrock: { configured: true },
       anthropic: { configured: true },
       openai: { configured: false },
+      mistral: { configured: true },
       ollama: { configured: false, reachable: null }
     })
 

@@ -47,6 +47,7 @@ async def health(settings: Settings = Depends(get_settings)) -> dict[str, Any]:
             "bedrock": {"configured": credentials == "ok"},
             "anthropic": {"configured": False},
             "openai": {"configured": False},
+            "mistral": {"configured": False},
             "ollama": {"configured": False, "reachable": None},
         }
 

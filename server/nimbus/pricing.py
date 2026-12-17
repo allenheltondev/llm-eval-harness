@@ -29,6 +29,9 @@ Where the numbers come from (as of :data:`PRICING_AS_OF`)
   are listed (GPT-4.1 and GPT-4o were left out: the search results conflicted).
   Every other OpenAI model reports an unknown cost until it is added here or
   in an override file.
+* **Mistral**: Mistral's launch brief for Mistral 5 (2026-12-17). Only the
+  Mistral 5 models are listed; every other Mistral API model reports an
+  unknown cost until it is added here or in an override file.
 
 Bedrock regional endpoints
 --------------------------
@@ -194,6 +197,14 @@ OPENAI_PRICES: dict[str, Price] = {
     "gpt-5.2": Price(1.75, 14.0, 0.175),
 }
 
+#: Mistral API models, keyed by id: the alias and its pinned ``-0-`` version.
+MISTRAL_PRICES: dict[str, Price] = {
+    "mistral-5-flash": Price(0.21, 0.6, 0.025),
+    "mistral-5-0-flash": Price(0.21, 0.6, 0.025),
+    "mistral-5-nano": Price(0.105, 0.3, 0.0125),
+    "mistral-5-0-nano": Price(0.105, 0.3, 0.0125),
+}
+
 # --------------------------------------------------------------------------- #
 # Model id normalization
 # --------------------------------------------------------------------------- #
@@ -347,6 +358,8 @@ def _builtin(provider: str, model_id: str) -> Price | None:
             return ANTHROPIC_PRICES.get(normalized)
         case "openai":
             return OPENAI_PRICES.get(normalized)
+        case "mistral":
+            return MISTRAL_PRICES.get(normalized)
         case _:
             return None
 
@@ -368,7 +381,7 @@ def cost_usd(provider: str, model_id: str, usage: Mapping[str, Any] | None) -> f
 
     ``usage`` is a run's ``metrics`` shape: ``input_tokens``, ``output_tokens``
     and optionally ``cache_read_input_tokens`` / ``cache_write_input_tokens``.
-    OpenAI counts cached tokens *inside* ``input_tokens``; Bedrock and
+    OpenAI and Mistral count cached tokens *inside* ``input_tokens``; Bedrock and
     Anthropic report them separately. Either way each token is priced once.
     """
     price = lookup(provider, model_id)
@@ -379,7 +392,7 @@ def cost_usd(provider: str, model_id: str, usage: Mapping[str, Any] | None) -> f
     output_tokens = int(usage.get("output_tokens") or 0)
     cache_read = int(usage.get("cache_read_input_tokens") or 0)
     cache_write = int(usage.get("cache_write_input_tokens") or 0)
-    if provider == "openai":
+    if provider in ("openai", "mistral"):
         input_tokens = max(0, input_tokens - cache_read)
     read_rate = price.input if price.cache_read is None else price.cache_read
     write_rate = price.input if price.cache_write is None else price.cache_write

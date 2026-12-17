@@ -178,7 +178,7 @@ export type RunStreamEventOf<K extends RunStreamEventType> = Extract<RunStreamEv
  * default everywhere a `provider`/`source` is omitted (older wire payloads,
  * fake-mode dev server).
  */
-export type ModelSource = 'bedrock' | 'anthropic' | 'openai' | 'ollama'
+export type ModelSource = 'bedrock' | 'anthropic' | 'openai' | 'mistral' | 'ollama'
 
 /* -------------------------------------------------------------------------- */
 /* Runs — engine/schemas.py + schemas/runs.py                                 */
@@ -839,6 +839,7 @@ export interface ModelProviders {
   bedrock: ProviderStatus
   anthropic: ProviderStatus
   openai: ProviderStatus
+  mistral: ProviderStatus
   ollama: OllamaProviderStatus
 }
 

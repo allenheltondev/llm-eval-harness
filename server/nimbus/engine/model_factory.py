@@ -2,14 +2,14 @@
 
 ``build_model`` turns a :class:`~nimbus.engine.schemas.RunRequest` into a
 Strands model provider, branching on ``request.provider``: a ``BedrockModel``,
-``AnthropicModel``, ``OpenAIModel`` or ``OllamaModel``, or the scripted
+``AnthropicModel``, ``OpenAIModel``, ``MistralModel`` or ``OllamaModel``, or the scripted
 ``FakeModel`` when ``NIMBUS_FAKE_MODEL`` is set (no network calls anywhere
 in the test suite). The fake-model check comes first and short-circuits
 everything, provider included.
 
 Mapping ``InferenceConfig``
 ---------------------------
-The four SDKs spell the same three knobs three different ways, so each branch
+The five SDKs spell the same three knobs three different ways, so each branch
 translates rather than splats:
 
 ===========  ======================================================================
@@ -21,6 +21,7 @@ anthropic    ``max_tokens`` is a top-level key **and is mandatory** -- Anthropic
              :data:`ANTHROPIC_DEFAULT_MAX_TOKENS`. The other two go in ``params``.
 openai       all three go in ``params``, forwarded verbatim into the chat
              completions body
+mistral      all three are top-level ``MistralConfig`` keys
 ollama       all three are top-level ``OllamaConfig`` keys (Strands rewrites
              ``max_tokens`` to ``options.num_predict``)
 ===========  ======================================================================
@@ -113,6 +114,8 @@ def build_model(request: RunRequest, settings: Settings) -> Model:
             return _build_anthropic(request, settings)
         case "openai":
             return _build_openai(request, settings)
+        case "mistral":
+            return _build_mistral(request, settings)
         case "ollama":
             return _build_ollama(request, settings)
         case _:
@@ -178,6 +181,19 @@ def _build_openai(request: RunRequest, settings: Settings) -> Model:
         model_id=request.model_id,
         stream=True,
         params=request.inference.as_model_config(),
+    )
+
+
+def _build_mistral(request: RunRequest, settings: Settings) -> Model:
+    """A ``MistralModel`` on Mistral's own API. Always streams."""
+    from strands.models.mistral import MistralModel
+
+    api_key = require_credential("mistral", settings.mistral_api_key)
+    return MistralModel(
+        api_key=api_key,
+        model_id=request.model_id,
+        stream=True,
+        **request.inference.as_model_config(),
     )
 
 

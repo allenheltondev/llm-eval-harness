@@ -1,7 +1,7 @@
 """The multi-provider model catalog behind ``GET /models``.
 
-Four independent listings -- Bedrock (:mod:`nimbus.awscat.catalog`),
-Anthropic, OpenAI, Ollama -- merged into one flat list where every entry carries
+Five independent listings -- Bedrock (:mod:`nimbus.awscat.catalog`),
+Anthropic, OpenAI, Mistral, Ollama -- merged into one flat list where every entry carries
 a ``source``, plus a ``providers`` block saying which are configured.
 
 Degradation
@@ -9,7 +9,7 @@ Degradation
 A provider that is not configured contributes nothing and is not called. A
 provider that *is* configured but fails -- expired key, 401, a laptop's Ollama
 that isn't running -- contributes an empty list and is logged, never an error:
-one dead provider must not take the model picker down for the other three.
+one dead provider must not take the model picker down for the other four.
 
 The one exception is Bedrock, which surfaces a ``ClientError`` as a ``502``
 from the endpoint. Bedrock is the default provider and a silent empty list
@@ -18,7 +18,7 @@ expired", which is the more expensive mistake.
 
 Caching
 -------
-Per provider, so a slow provider is only slow once: 600s for the three remote
+Per provider, so a slow provider is only slow once: 600s for the four remote
 catalogs (they change on the order of weeks) and 60s for Ollama, whose list
 changes the moment a developer runs ``ollama pull``.
 """
@@ -45,6 +45,7 @@ CACHE_TTL_SECONDS: dict[Provider, int] = {
     "bedrock": 600,
     "anthropic": 600,
     "openai": 600,
+    "mistral": 600,
     "ollama": 60,
 }
 
@@ -82,6 +83,8 @@ OPENAI_EXCLUDED_TOKENS = (
     "search",
     "instruct",
 )
+
+MISTRAL_MODELS_URL = "https://api.mistral.ai/v1/models"
 
 #: ``kind`` for providers that have exactly one sort of model. Bedrock is the
 #: only one that distinguishes (``foundation-model`` vs ``inference-profile``).
@@ -172,6 +175,32 @@ async def fetch_openai_models(api_key: str) -> list[ModelEntry]:
     ]
 
 
+async def fetch_mistral_models(api_key: str) -> list[ModelEntry]:
+    """List the chat-capable Mistral models this key can see. Raises on failure.
+
+    Unlike OpenAI's, Mistral's listing carries capability flags, so embedding,
+    OCR and moderation models are filtered on ``completion_chat`` rather than
+    by name.
+    """
+    async with httpx.AsyncClient(timeout=REMOTE_TIMEOUT_SECONDS) as client:
+        response = await client.get(
+            MISTRAL_MODELS_URL, headers={"Authorization": f"Bearer {api_key}"}
+        )
+    response.raise_for_status()
+    return [
+        {
+            "model_id": item["id"],
+            "name": item.get("name") or item["id"],
+            "provider": providers_mod.DISPLAY_NAMES["mistral"],
+            "supports_streaming": True,
+            "kind": PLAIN_MODEL_KIND,
+            "source": "mistral",
+        }
+        for item in response.json().get("data") or []
+        if item.get("id") and (item.get("capabilities") or {}).get("completion_chat")
+    ]
+
+
 async def fetch_ollama_models(base_url: str) -> list[ModelEntry]:
     """List the models pulled onto the Ollama server. Raises on failure."""
     async with httpx.AsyncClient(timeout=OLLAMA_TIMEOUT_SECONDS) as client:
@@ -259,6 +288,9 @@ class ProviderCatalog:
                 "anthropic", settings.anthropic_api_key, fetch_anthropic_models
             ),
             "openai": await self._listing("openai", settings.openai_api_key, fetch_openai_models),
+            "mistral": await self._listing(
+                "mistral", settings.mistral_api_key, fetch_mistral_models
+            ),
             "ollama": await self._listing("ollama", settings.ollama_base_url, fetch_ollama_models),
         }
 
@@ -274,7 +306,7 @@ class ProviderCatalog:
         """Build the whole ``GET /models`` payload.
 
         Never raises for a provider failure: Bedrock degrades to an empty
-        listing exactly like the other three, so an expired session or a
+        listing exactly like the other four, so an expired session or a
         missing profile reads as "no Bedrock models offered" (with the detail
         in the log and in ``/health``'s ``aws.credentials``), not a 502.
         """
@@ -294,7 +326,7 @@ class ProviderCatalog:
             models = []
 
         listings = await self._listings(settings)
-        for provider in ("anthropic", "openai", "ollama"):
+        for provider in ("anthropic", "openai", "mistral", "ollama"):
             models.extend(listings[provider].models)
 
         return CatalogResult(
@@ -326,6 +358,7 @@ def _provider_block(
         "bedrock": {"configured": bedrock_configured},
         "anthropic": {"configured": listings["anthropic"].configured},
         "openai": {"configured": listings["openai"].configured},
+        "mistral": {"configured": listings["mistral"].configured},
         "ollama": {
             "configured": listings["ollama"].configured,
             "reachable": listings["ollama"].reachable,

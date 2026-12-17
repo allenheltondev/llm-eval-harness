@@ -357,8 +357,17 @@ def test_doctor_as_json(listing, aws):
     assert payload["ok"] is False
     assert payload["version"] == cli_main.version()
     names = [check["name"] for check in payload["checks"]]
-    assert names == ["history", "bedrock", "anthropic", "openai", "ollama", "stack", "models"]
-    assert payload["checks"][5]["status"] == "off"
+    assert names == [
+        "history",
+        "bedrock",
+        "anthropic",
+        "openai",
+        "mistral",
+        "ollama",
+        "stack",
+        "models",
+    ]
+    assert payload["checks"][6]["status"] == "off"
 
 
 def test_verbose_lowers_a_quieter_root_level(noisy_command):

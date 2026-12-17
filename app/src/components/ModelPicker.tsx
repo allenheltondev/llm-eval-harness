@@ -6,7 +6,7 @@
  * choice straight into `runConfigStore.model_id` / `.provider`.
  *
  * Options are grouped by `ModelInfo.source` (Bedrock / Anthropic / OpenAI /
- * Ollama (local)) rather than the free-text `provider` display string, so an
+ * Mistral / Ollama (local)) rather than the free-text `provider` display string, so an
  * unconfigured or unreachable backend can be flagged consistently regardless
  * of what its models happen to be named. See `groupModelsBySource`.
  */
@@ -20,6 +20,7 @@ const PROVIDER_OPTIONS: Array<{ value: ModelSource; label: string }> = [
   { value: 'bedrock', label: 'Bedrock' },
   { value: 'anthropic', label: 'Anthropic' },
   { value: 'openai', label: 'OpenAI' },
+  { value: 'mistral', label: 'Mistral' },
   { value: 'ollama', label: 'Ollama' }
 ]
 

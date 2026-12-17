@@ -26,6 +26,7 @@ Status = Literal["ok", "off", "fail"]
 _PROVIDER_SETTING = {
     "anthropic": "ANTHROPIC_API_KEY",
     "openai": "OPENAI_API_KEY",
+    "mistral": "MISTRAL_API_KEY",
     "ollama": "OLLAMA_HOST",
 }
 

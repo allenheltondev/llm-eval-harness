@@ -48,6 +48,8 @@ ok  bedrock    42 models in us-east-1
                -> set ANTHROPIC_API_KEY
 --  openai     not configured
                -> set OPENAI_API_KEY
+--  mistral    not configured
+               -> set MISTRAL_API_KEY
 --  ollama     not configured
                -> set OLLAMA_HOST
 --  stack      not signed in; commands run on this machine
@@ -466,7 +468,7 @@ so starting it is a subcommand rather than a separate thing to learn.
 
 The CLI reads the same environment as the server (see the Configuration section
 of the README) — `NIMBUS_`-prefixed variables, plus the standard
-`ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / `OLLAMA_HOST` names.
+`ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / `MISTRAL_API_KEY` / `OLLAMA_HOST` names.
 
 The command was called `evalharness` before the rename to Nimbus. The old
 `EVALHARNESS_*` variables are still read (after their `NIMBUS_*` names), the

@@ -18,8 +18,8 @@ starts them.
 ```
  +------------------+        +---------------------------+        +------------------------+
  |  app/ (React)    |  HTTP  |  server/ (FastAPI)         |        |  Bedrock / Anthropic / |
- |  Vite, :3000      | -----> |  uvicorn --reload, :8000   | -----> |  OpenAI / Ollama       |
- |  zero AWS creds   |        |  routes under /api/v1      |        |  (via Strands Agents)  |
+ |  Vite, :3000      | -----> |  uvicorn --reload, :8000   | -----> |  OpenAI / Mistral /    |
+ |  zero AWS creds   |        |  routes under /api/v1      |        |  Ollama (via Strands)  |
  +------------------+        |                             |        +------------------------+
                               |  runs/evaluations/models/   |
                               |  tools/guardrails/health    |        +------------------------+
@@ -39,7 +39,7 @@ starts them.
 ```
 
 - **`server/`** — FastAPI + [Strands Agents SDK](https://strandsagents.com/). Executes runs
-  against four providers, runs Python `@tool` handlers when a run names a toolset, runs
+  against five providers, runs Python `@tool` handlers when a run names a toolset, runs
   determinism and grading evaluations (`strands-agents-evals`), authors Bedrock guardrails, and
   stores history in SQLite (`server/data/`). This is where the product lives; the UI is one
   client of it.
@@ -54,7 +54,7 @@ starts them.
 - Node.js 22+ and npm
 - Python 3.12+ and [uv](https://docs.astral.sh/uv/)
 - Credentials for at least one model provider: the AWS credential chain for Bedrock, or an
-  `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / `OLLAMA_HOST` (see [Configuration](#configuration))
+  `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / `MISTRAL_API_KEY` / `OLLAMA_HOST` (see [Configuration](#configuration))
 - [AWS SAM CLI](https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/install-sam-cli.html) —
   only to deploy `infra/`
 
@@ -558,6 +558,7 @@ to `~/.config/nimbus` the first time it is read.
 | `NIMBUS_PRICING_FILE` | *(unset)* | JSON file of per-model prices (USD per 1M tokens) that adds to or overrides the built-in table behind run and evaluation cost estimates — see [docs/suites.md](docs/suites.md#cost-and-budgets) |
 | `NIMBUS_ANTHROPIC_API_KEY` | *(unset)* | Anthropic API key — enables the `anthropic` provider (falls back to `ANTHROPIC_API_KEY`) |
 | `NIMBUS_OPENAI_API_KEY` | *(unset)* | OpenAI API key — enables the `openai` provider (falls back to `OPENAI_API_KEY`) |
+| `NIMBUS_MISTRAL_API_KEY` | *(unset)* | Mistral API key — enables the `mistral` provider (falls back to `MISTRAL_API_KEY`) |
 | `NIMBUS_ANTHROPIC_BASE_URL` | *(unset)* | Alternative Anthropic API endpoint, e.g. an LLM gateway (falls back to `ANTHROPIC_BASE_URL`) |
 | `NIMBUS_OPENAI_BASE_URL` | *(unset)* | Alternative OpenAI API endpoint including its version path, e.g. `https://gateway.example/v1` (falls back to `OPENAI_BASE_URL`) |
 | `NIMBUS_SPEND_LIMIT_USD` | *(unset)* | Most a signed-in user may spend per window; over it, new evaluations and runs get `402`. Unset counts spend without capping — see [docs/serverless-deploy.md](docs/serverless-deploy.md#per-user-spend) |
