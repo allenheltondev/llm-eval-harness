@@ -333,6 +333,7 @@ nimbus bench init                          # write a commented starter bench.yam
 nimbus bench run --suite bench.yaml        # dispatch, wait, report (the run id is printed first)
 nimbus bench run --suite bench.yaml --no-wait            # dispatch, print the run id, return
 nimbus bench run --suite bench.yaml --run-id <run-id>    # resume: safe to repeat
+nimbus bench validate --suite bench.yaml [--case ID]     # check the hidden tests locally first
 nimbus bench report <run-id> [--json]      # the paired report, any time later
 nimbus bench runs                          # recent benchmark runs
 ```
@@ -376,6 +377,53 @@ an error, exit 2, and nothing is dispatched. The SHA used for each case is recor
 (below), and a `--run-id` resume reuses it rather than resolving again, so a ref that moved in
 between does not split a case across commits. A resume whose file names a different `sha` or
 `ref` for a case than the run recorded is refused, exit 2.
+
+### `nimbus bench validate`
+
+A hidden test that passes before the fix, or fails on a correct solution, grades noise.
+`nimbus bench validate --suite bench.yaml [--case ID] [--timeout-seconds N] [--json]` checks
+that on this machine, with your own git credentials, before any paid run; nothing is dispatched.
+A case with `hidden_tests` may name two more keys, read only by `validate` (never sent to
+Updraft):
+
+```yaml
+cases:
+  - id: add-retry-backoff
+    issue: 14
+    base: main                                            # optional; default: the default branch
+    reference: refs/updraft/reference/add-retry-backoff   # optional; a known-good solution
+    hidden_tests: { ref: refs/updraft/hidden/add-retry-backoff, paths: [tests/hidden/], command: "npm test -- tests/hidden" }
+```
+
+`base` is what the agent starts from and `reference` holds a solution known to be correct; each
+is a branch, tag, full ref or commit SHA. For every case with `hidden_tests` (or only `--case
+ID`, repeatable), in a scratch repository that is removed afterwards, `validate` fetches `base`,
+`reference` and the hidden ref from `https://github.com/<repository>`, checks out `base`, checks
+out exactly the hidden `paths` from the hidden commit over it — as Updraft's runner does with a
+job's final head — and runs `command` (`sh -c`, in the checkout, with your environment): it must
+**fail**. Then the same on `reference`: it must **pass**. With `sha` in the file the hidden ref
+must be at that commit; without it the ref's current commit is used.
+
+| status | meaning |
+| --- | --- |
+| `ok` | fails on `base`, passes on `reference` |
+| `passes_on_base` | the hidden tests pass before the fix: they would pass anything |
+| `fails_on_reference` | the hidden tests fail on the known-good solution |
+| `no_reference` | fails on `base`, but the case names no `reference`: only half checked |
+| `error` | a git step failed, the hidden ref is not at its pinned `sha`, or the command timed out or could not start (exit 125, 126, 127) |
+
+Each run of a command has `--timeout-seconds` (default 600). A line per case goes to stderr, with
+the tail of the command's output for a case that is not `ok`; stdout is a table, or with `--json`
+one document: `{"type": "benchmark_validation", "suite", "repository", "ok", "cases": [{"case_id",
+"status", "ok", "ref", "sha", "base", "base_sha", "reference", "reference_sha", "base_run",
+"reference_run", "error"}]}`, where each run is `{"outcome": "passed" | "failed" | "error",
+"exit_code", "timed_out", "duration_ms"}` or `null` when it did not happen. Exit 0 only if every
+checked case is `ok`, otherwise 1 (2 for a bad file or an unknown `--case`).
+
+An `ok` case is recorded in `$XDG_DATA_HOME/nimbus/benchmarks/.validated.json`, beside the run
+records, for exactly what was checked: the repository, the hidden `ref`, commit, `paths` and
+`command`, and the case's `base` and `reference`. `bench run` prints one warning line naming the
+cases whose hidden tests have no such record at the SHA it pinned, and dispatches anyway.
 
 `run` signs each `POST` with your standard AWS credentials (`AWS_PROFILE`, SSO, environment);
 they must belong to the account Updraft trusts for benchmarks (`BENCHMARK_ACCOUNT_ID`). Dispatch

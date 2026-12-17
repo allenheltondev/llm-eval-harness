@@ -42,6 +42,11 @@ cases:
       ref: refs/updraft/hidden/add-retry-backoff
       paths: [tests/hidden/]
       command: npm test -- tests/hidden
+    # Optional, for `nimbus bench validate --suite bench.yaml`, which checks locally
+    # that the hidden tests fail on `base` (default: the default branch) and pass on
+    # `reference` (a branch, tag, ref or SHA holding a known-good solution).
+    # base: main
+    # reference: refs/updraft/reference/add-retry-backoff
   - id: fix-pagination
     issue: 15
 
