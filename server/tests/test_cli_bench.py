@@ -170,6 +170,7 @@ class World:
 def world(tmp_path, monkeypatch) -> World:
     monkeypatch.setenv("NIMBUS_CONFIG_DIR", str(tmp_path / "config"))
     monkeypatch.delenv("EVALHARNESS_CONFIG_DIR", raising=False)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     remote.save_login(remote.Login(url=STACK))
     world = World()
     monkeypatch.setattr(remote, "transport", httpx.MockTransport(world.handle))
@@ -276,6 +277,78 @@ class TestSuite:
         with pytest.raises(bench.BenchSuiteError) as caught:
             bench.parse_suite({**SUITE, **change})
         assert message in str(caught.value)
+
+    @pytest.mark.parametrize(
+        ("hidden", "message"),
+        [
+            ({"ref": "refs/heads/main"}, "hidden_tests.ref"),
+            ({"ref": "refs/tags/v1"}, "hidden_tests.ref"),
+            ({"ref": "refs/pull/1/head"}, "hidden_tests.ref"),
+            ({"ref": "updraft/hidden/x"}, "hidden_tests.ref"),
+            ({"ref": "refs/updraft/../x"}, "hidden_tests.ref"),
+            ({"ref": "refs/updraft//x"}, "hidden_tests.ref"),
+            ({"ref": "refs/updraft/.x"}, "hidden_tests.ref"),
+            ({"ref": "refs/updraft/x.lock"}, "hidden_tests.ref"),
+            ({"ref": "refs/updraft/x y"}, "hidden_tests.ref"),
+            ({"ref": "refs/" + "a" * 241}, "hidden_tests.ref"),
+            ({"paths": []}, "1-50 paths"),
+            ({"paths": [f"t{i}" for i in range(51)]}, "1-50 paths"),
+            ({"paths": "tests/"}, "1-50 paths"),
+            ({"paths": ["tests/*.js"]}, "must be relative"),
+            ({"paths": ["/abs"]}, "must be relative"),
+            ({"paths": ["./tests"]}, "must be relative"),
+            ({"paths": ["tests/../x"]}, "must be relative"),
+            ({"paths": [".git/hooks"]}, "must be relative"),
+            ({"paths": ["a/.GIT"]}, "must be relative"),
+            ({"paths": ["-rf"]}, "must be relative"),
+            ({"paths": ["a//b"]}, "must be relative"),
+            ({"paths": [""]}, "must be relative"),
+            ({"paths": ["a" * 257]}, "must be relative"),
+            ({"paths": [7]}, "must be relative"),
+            ({"command": "npm test\nrm -rf /"}, "hidden_tests.command"),
+            ({"command": "npm\ttest"}, "hidden_tests.command"),
+            ({"command": "  "}, "hidden_tests.command"),
+            ({"command": "x" * 1001}, "hidden_tests.command"),
+            ({"timeout": 5}, "unknown key 'timeout'"),
+        ],
+    )
+    def test_hidden_tests_follow_updrafts_rules(self, hidden, message):
+        spec = {
+            "ref": "refs/updraft/hidden/a",
+            "paths": ["tests/hidden/"],
+            "command": "npm test",
+            **hidden,
+        }
+        with pytest.raises(bench.BenchSuiteError) as caught:
+            bench.parse_suite({**SUITE, "cases": [{"id": "a", "issue": 1, "hidden_tests": spec}]})
+        assert message in str(caught.value)
+
+    @pytest.mark.parametrize(
+        "hidden",
+        [
+            {"ref": "refs/updraft/hidden/a_b.c-1", "paths": ["tests/hidden/"], "command": "t"},
+            {"ref": "refs/x", "paths": ["a@b+c=d,e.f", "dir/"], "command": "x" * 1000},
+            {"ref": "refs/" + "a" * 240, "paths": ["a" * 256] * 50, "command": "make test"},
+        ],
+    )
+    def test_hidden_tests_updraft_accepts(self, hidden):
+        suite = bench.parse_suite(
+            {**SUITE, "cases": [{"id": "a", "issue": 1, "hidden_tests": hidden}]}
+        )
+        assert suite.cases[0]["hidden_tests"] == hidden
+
+    def test_one_invalid_case_dispatches_nothing(self, world, suite_file):
+        invalid = {
+            "id": "bad",
+            "issue": 16,
+            "hidden_tests": {"ref": "refs/heads/main", "paths": ["t/"], "command": "t"},
+        }
+        spec = {**SUITE, "cases": [SUITE["cases"][0], invalid]}
+        result = cli("bench", "run", "--suite", suite_file(spec), "--run-id", "r1")
+        assert result.code == 2
+        assert "cases[1].hidden_tests.ref" in result.err
+        assert world.dispatched == []
+        assert not bench.manifest_path("r1").exists()
 
     def test_every_problem_is_reported_at_once(self):
         with pytest.raises(bench.BenchSuiteError) as caught:
@@ -449,7 +522,8 @@ class TestWait:
         # Every dispatched arm and case is named, so unfinished cells show as pending.
         assert params.get_list("arm") == ["baseline", "flash"]
         assert params.get_list("case") == ["add-retry-backoff", "fix-pagination"]
-        assert "since" not in params  # a hand-picked run id: the server's default window
+        # A hand-picked run id: the window starts at its first dispatch, as recorded.
+        assert params["since"] == bench.load_manifest("r1")["since"]
         # Arms in the file's order (safe_dump sorted them), done/pending per arm.
         assert "| waiting (1m): baseline 0/2 done, flash 0/2 done" in result.err
         assert "baseline 1/2 done, flash 1/2 done" in result.err
@@ -527,6 +601,11 @@ class TestReportAndRuns:
         result = cli("bench", "report", "r9")
         assert result.code == 0
         assert f"| on {STACK}" in result.err
+        # Not dispatched from here: what finished, never called complete.
+        assert "no dispatch record for this run" in result.err
+        assert json.loads(result.out)["observation_only"] is True
+        assert json.loads(result.out)["complete"] is False
+        assert "arm" not in world.harness[0].url.params
         assert "| benchmark r9" in result.err
         assert json.loads(result.out)["basis"] == "paired"
         assert cli("bench", "report", "r9", "--json").out.startswith('{"type": "benchmark_report"')
@@ -535,6 +614,52 @@ class TestReportAndRuns:
         cli("bench", "report", "r9", "--since", "2026-12-01T00:00:00Z", "--stack", "prod")
         assert world.harness[-1].url.params["since"] == "2026-12-01T00:00:00Z"
         assert world.harness[-1].url.params["stack"] == "prod"
+
+    def test_no_wait_then_report_uses_the_recorded_grid(self, world, suite_file):
+        dispatched = cli("bench", "run", "--suite", suite_file(), "--no-wait", "--stack", "prod")
+        run_id = dispatched.out.strip()
+        manifest = json.loads(bench.manifest_path(run_id).read_text(encoding="utf-8"))
+        assert manifest["arms"] == ["baseline", "flash"]
+        assert manifest["cases"] == ["add-retry-backoff", "fix-pagination"]
+        # One cell has finished: the other arm is still shown, pending, and nothing is complete.
+        world.reports = [report(run_id, {("add-retry-backoff", "flash"): "success"})]
+        result = cli("bench", "report", run_id, "--json")
+        assert result.code == 0
+        params = world.harness[-1].url.params
+        assert params.get_list("arm") == ["baseline", "flash"]
+        assert params.get_list("case") == ["add-retry-backoff", "fix-pagination"]
+        assert params["stack"] == "prod"
+        assert params["since"] == manifest["since"]
+        document = json.loads(result.out)
+        assert document["observation_only"] is False
+        assert document["complete"] is False and document["pending"] == 3
+        assert document["summary"]["baseline"]["pending"] == 2
+        assert "no dispatch record" not in result.err
+
+    def test_a_resumed_run_widens_the_recorded_grid(self, world, suite_file, tmp_path):
+        path = suite_file()
+        assert cli("bench", "run", "--suite", path, "--run-id", "r1", "--no-wait").code == 0
+        first = json.loads(bench.manifest_path("r1").read_text(encoding="utf-8"))
+        more = {**SUITE, "arms": {**SUITE["arms"], "nano": {"agent": "vibe-m5-nano"}}}
+        assert (
+            cli("bench", "run", "--suite", suite_file(more), "--run-id", "r1", "--no-wait").code
+            == 0
+        )
+        second = json.loads(bench.manifest_path("r1").read_text(encoding="utf-8"))
+        assert second["arms"] == ["baseline", "flash", "nano"]
+        assert second["since"] == first["since"]  # the earliest dispatch bounds the window
+        world.reports = [report("r1", ALL_DONE)]
+        cli("bench", "run", "--suite", path, "--run-id", "r1")
+        assert world.harness[-1].url.params.get_list("arm") == ["baseline", "flash", "nano"]
+
+    def test_an_unreadable_manifest_is_no_manifest(self, world):
+        bench.manifest_path("r1").parent.mkdir(parents=True)
+        bench.manifest_path("r1").write_text("{not json", encoding="utf-8")
+        assert bench.load_manifest("r1") is None
+        bench.manifest_path("r1").write_text('{"arms": "x"}', encoding="utf-8")
+        assert bench.load_manifest("r1") is None
+        bench.manifest_path("r1").write_text('{"arms": [], "cases": 1}', encoding="utf-8")
+        assert bench.load_manifest("r1") is None
 
     def test_report_for_an_unknown_run(self, world):
         world.reports = [404]
@@ -583,6 +708,23 @@ class TestReportAndRuns:
 
 
 class TestRender:
+    def test_partial_cost_coverage_and_pair_costs(self):
+        document = report("r1", ALL_DONE)
+        document["summary"]["flash"]["cost_per_success"] = None
+        document["summary"]["flash"]["cost_coverage"] = {"costed": 1, "decided": 10}
+        document["pairs"][0]["cost_per_success"] = {"a": 0.5, "b": 1.25, "cases": 3}
+        lines = render.benchmark_report_lines(document)
+        assert "- (1/10 costed)" in lines[2]
+        assert "~$0.2400" in lines[3]
+        assert any(
+            "cost/success on 3 common costed case(s): flash ~$0.5000, baseline ~$1.25" in line
+            for line in lines
+        )
+        document["summary"]["flash"].pop("cost_coverage")
+        document["pairs"][0]["cost_per_success"] = None
+        lines = render.benchmark_report_lines(document)
+        assert "cost/success on" not in "\n".join(lines)
+
     def test_rates_in_every_shape(self):
         assert bench_rate(0.5) == "50%"
         assert bench_rate(None) == "-"

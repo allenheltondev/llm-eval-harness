@@ -22,8 +22,10 @@ import argparse
 import asyncio
 import contextlib
 import json
+import os
 import re
 import secrets
+import tempfile
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -37,7 +39,7 @@ import httpx
 import yaml
 
 from nimbus.cli import remote, render
-from nimbus.config import Settings
+from nimbus.config import Settings, user_data_dir
 from nimbus.errors import AppError
 
 EXIT_OK = 0
@@ -65,6 +67,14 @@ _UPDRAFT_KEYS = {"url", "region"}
 _ARM_KEYS = {"agent"}
 _CASE_KEYS = {"id", "issue", "hidden_tests"}
 _HIDDEN_KEYS = {"ref", "paths", "command"}
+#: Updraft's hidden-test rules (cloud/server/src/benchmarks/hidden-tests.ts, #225).
+_HIDDEN_REF = re.compile(r"refs/[A-Za-z0-9._/-]{1,240}")
+_VISIBLE_REF = re.compile(r"refs/(heads|tags|pull)/")
+_HIDDEN_SEGMENT = re.compile(r"[A-Za-z0-9_@+=,.-]+")
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+MAX_HIDDEN_PATHS = 50
+MAX_HIDDEN_PATH_LENGTH = 256
+MAX_HIDDEN_COMMAND_LENGTH = 1000
 
 DEFAULT_TIMEOUT_MINUTES = 180
 #: How many dispatch requests are in flight at once.
@@ -138,28 +148,68 @@ def _unknown(keys: Any, allowed: set[str], where: str, problems: list[str]) -> N
         problems.append(f"{where}unknown key {key!r} (expected: {', '.join(sorted(allowed))})")
 
 
+def hidden_ref_ok(ref: Any) -> bool:
+    """A full ref outside heads/tags/pull, valid for git (Updraft's ``refOk``)."""
+    if not isinstance(ref, str) or not _HIDDEN_REF.fullmatch(ref) or _VISIBLE_REF.match(ref):
+        return False
+    parts = ref.split("/")
+    return ".." not in ref and all(
+        part and not part.startswith(".") and not part.endswith(".lock") for part in parts
+    )
+
+
+def hidden_path_ok(path: Any) -> bool:
+    """A repository-relative path (Updraft's ``hiddenTestsPathOk``)."""
+    if not isinstance(path, str) or not 1 <= len(path) <= MAX_HIDDEN_PATH_LENGTH:
+        return False
+    parts = (path[:-1] if path.endswith("/") else path).split("/")
+    return all(
+        _HIDDEN_SEGMENT.fullmatch(part)
+        and part not in (".", "..")
+        and part.lower() != ".git"
+        and not part.startswith("-")
+        for part in parts
+    )
+
+
 def _hidden_tests(raw: Any, where: str, problems: list[str]) -> dict[str, Any] | None:
+    """The rules Updraft applies to ``hiddenTests`` (benchmarks/hidden-tests.ts), so a suite
+    it would refuse part of is refused here, before any paid job starts."""
     if not isinstance(raw, dict):
         problems.append(f"{where}: expected a mapping of ref, paths, command")
         return None
     _unknown(raw, _HIDDEN_KEYS, f"{where}: ", problems)
     for key in sorted(_HIDDEN_KEYS - set(raw)):
         problems.append(f"{where}: missing {key!r}")
-    if "ref" in raw and not (isinstance(raw["ref"], str) and raw["ref"].strip()):
-        problems.append(f"{where}.ref: expected a git ref")
-    if "command" in raw and not (isinstance(raw["command"], str) and raw["command"].strip()):
-        problems.append(f"{where}.command: expected a command")
-    paths = raw.get("paths")
-    if "paths" in raw and (
-        not isinstance(paths, list)
-        or not paths
-        or not all(isinstance(path, str) and path.strip() for path in paths)
+    if "ref" in raw and not hidden_ref_ok(raw["ref"]):
+        problems.append(
+            f"{where}.ref: expected a full ref such as refs/updraft/hidden/<case>, "
+            "not under refs/heads, refs/tags or refs/pull, with no '..', empty, "
+            "dot-led or .lock components"
+        )
+    command = raw.get("command")
+    if "command" in raw and not (
+        isinstance(command, str)
+        and command.strip()
+        and len(command) <= MAX_HIDDEN_COMMAND_LENGTH
+        and not _CONTROL.search(command)
     ):
-        problems.append(f"{where}.paths: expected a list of paths")
-    elif isinstance(paths, list):
-        for path in paths:
-            if path.startswith("/") or ".." in Path(path).parts:
-                problems.append(f"{where}.paths: {path!r} must be relative, with no '..'")
+        problems.append(
+            f"{where}.command: expected one line of at most {MAX_HIDDEN_COMMAND_LENGTH} "
+            "characters, with no control characters"
+        )
+    paths = raw.get("paths")
+    if "paths" in raw:
+        if not isinstance(paths, list) or not 1 <= len(paths) <= MAX_HIDDEN_PATHS:
+            problems.append(f"{where}.paths: expected a list of 1-{MAX_HIDDEN_PATHS} paths")
+        else:
+            for path in paths:
+                if not hidden_path_ok(path):
+                    problems.append(
+                        f"{where}.paths: {path!r} must be relative (1-{MAX_HIDDEN_PATH_LENGTH} "
+                        "characters; letters, digits, _@+=,.- in each component; no '.', "
+                        "'..', '.git', leading '-' or wildcards)"
+                    )
     return dict(raw)
 
 
@@ -460,6 +510,69 @@ def run_since(run_id: str, now: datetime) -> str | None:
     return None
 
 
+# --------------------------------------------------------------------------- #
+# The dispatch manifest
+# --------------------------------------------------------------------------- #
+
+#: Under the user data directory, beside the history: one file per run id.
+MANIFEST_DIR_NAME = "benchmarks"
+
+
+def manifest_path(run_id: str) -> Path:
+    return user_data_dir() / MANIFEST_DIR_NAME / f"{run_id}.json"
+
+
+def load_manifest(run_id: str) -> dict[str, Any] | None:
+    """What ``bench run`` dispatched for this run id, or ``None`` (not from here, or unreadable)."""
+    try:
+        data = json.loads(manifest_path(run_id).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("arms"), list):
+        return None
+    if not isinstance(data.get("cases"), list):
+        return None
+    return data
+
+
+def record_manifest(suite: Suite, run_id: str, stack: str | None, now: datetime) -> dict[str, Any]:
+    """Record the run's expected grid before dispatching, merged with what an earlier
+    invocation of the same run id recorded; written to a temporary file and moved into
+    place, as the saved login is."""
+    earlier = load_manifest(run_id) or {}
+    since = run_since(run_id, now) or (now - SINCE_SLACK).isoformat()
+    if earlier.get("since"):
+        since = min(since, str(earlier["since"]), key=datetime.fromisoformat)
+    manifest = {
+        "run_id": run_id,
+        "arms": list(dict.fromkeys([*(earlier.get("arms") or []), *suite.arms])),
+        "cases": list(
+            dict.fromkeys([*(earlier.get("cases") or []), *(c["id"] for c in suite.cases)])
+        ),
+        "stack": stack if stack is not None else earlier.get("stack"),
+        "since": since,
+    }
+    path = manifest_path(run_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".manifest-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(manifest, handle, indent=2)
+        os.replace(temporary, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
+        raise
+    return manifest
+
+
+#: In a report read without the run's manifest (``observation_only``).
+OBSERVATION_ONLY_WARNING = (
+    "no dispatch record for this run on this machine: the report shows only the arms and "
+    "cases with finished jobs, so it cannot say whether the run is complete"
+)
+
+
 def _outcome(report: dict[str, Any] | None, case_id: str, arm: str) -> str:
     for case in (report or {}).get("cases") or []:
         if case.get("case_id") == case_id:
@@ -501,6 +614,8 @@ async def wait_for_report(
     stack: str | None,
     err: TextIO,
     since: str | None = None,
+    arms: list[str] | None = None,
+    cases: list[str] | None = None,
 ) -> tuple[dict[str, Any] | None, list[Cell]]:
     """Poll the report until no dispatched cell is pending, or the timeout passes."""
     started = time.monotonic()
@@ -516,8 +631,8 @@ async def wait_for_report(
                 run_id,
                 stack=stack,
                 since=since,
-                arms=list(dict.fromkeys(cell.arm for cell in cells)),
-                cases=list(dict.fromkeys(cell.case_id for cell in cells)),
+                arms=arms or list(dict.fromkeys(cell.arm for cell in cells)),
+                cases=cases or list(dict.fromkeys(cell.case_id for cell in cells)),
             )
         waiting = pending_cells(report, cells)
         elapsed = time.monotonic() - started
@@ -575,6 +690,7 @@ async def _run(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     _write(
         err, f"| benchmark run {run_id}: {len(suite.cases)} case(s) x {len(suite.arms)} arm(s)\n"
     )
+    manifest = record_manifest(suite, run_id, args.stack, datetime.now(UTC))
     cells = await dispatch(suite, run_id, err)
     failed = [cell for cell in cells if not cell.dispatched]
     duplicates = sum(1 for cell in cells if cell.dispatched and cell.disposition == "duplicate")
@@ -600,9 +716,16 @@ async def _run(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         args.timeout_minutes if args.timeout_minutes is not None else suite.timeout_minutes
     ) * 60
     async with report_api(args, err) as api:
-        since = run_since(run_id, datetime.now(UTC))
         report, waiting = await wait_for_report(
-            api, run_id, cells, timeout, args.stack, err, since=since
+            api,
+            run_id,
+            cells,
+            timeout,
+            manifest["stack"],
+            err,
+            since=manifest["since"],
+            arms=manifest["arms"],
+            cases=manifest["cases"],
         )
     if report is not None:
         _present(args, report, out, err)
@@ -619,16 +742,31 @@ async def _run(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
 
 
 async def _report(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
+    """The run's report, over the grid ``bench run`` recorded for it.
+
+    Without that record the report holds only what has finished, so it is marked
+    ``observation_only`` and never called complete.
+    """
+    manifest = load_manifest(args.run_id)
+    recorded = manifest or {}
     async with report_api(args, err) as api:
         try:
             report = await fetch_report(
                 api,
                 args.run_id,
-                stack=args.stack,
-                since=args.since or run_since(args.run_id, datetime.now(UTC)),
+                stack=args.stack or recorded.get("stack"),
+                since=args.since
+                or recorded.get("since")
+                or run_since(args.run_id, datetime.now(UTC)),
+                arms=recorded.get("arms"),
+                cases=recorded.get("cases"),
             )
         except remote.RemoteNotFoundError:
             raise AppError(f"no benchmark run {args.run_id!r} has reported yet") from None
+    report["observation_only"] = manifest is None
+    if manifest is None:
+        report["complete"] = False
+        _write(err, f"| warning: {OBSERVATION_ONLY_WARNING}\n")
     _present(args, report, out, err)
     return EXIT_OK
 

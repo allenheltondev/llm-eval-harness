@@ -360,7 +360,11 @@ timeout_minutes: 180           # optional; how long `run` waits (default 180)
 The whole file is checked before anything is dispatched: unknown keys, missing fields, duplicate
 case ids, and ids outside Updraft's pattern (`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`) are all
 reported at once, exit 2. `hidden_tests` is optional and passed to Updraft as `hiddenTests`:
-tests the agent never sees, run against its final head.
+tests the agent never sees, run against its final head. It is checked by Updraft's own rules, so
+no case is dispatched from a file Updraft would refuse part of: `ref` is a full ref outside
+`refs/heads`, `refs/tags` and `refs/pull`; `paths` holds 1–50 relative paths (no `.`, `..`,
+`.git`, leading `-` or wildcards, 256 characters each); `command` is one line of at most 1000
+characters.
 
 `run` signs each `POST` with your standard AWS credentials (`AWS_PROFILE`, SSO, environment);
 they must belong to the account Updraft trusts for benchmarks (`BENCHMARK_ACCOUNT_ID`). Dispatch
@@ -376,8 +380,16 @@ the table on stderr — success rate, hidden-test pass rate where hidden tests r
 rounds, cost per success, median time — and each pair of arms with McNemar's test, then the
 report's warnings; stdout is the report as JSON (`--json`: one `"type": "benchmark_report"`
 document). On timeout it exits 1, lists what is still pending, and prints the command that
-resumes. A generated run id carries its start time, which bounds the window the report reads;
-`bench report --since` sets it for a run id you chose. `--stack` filters on Updraft's stack.
+resumes. `--stack` filters on Updraft's stack. Per-arm cost per success is shown only when every decided
+job was costed (otherwise how many were, e.g. `- (1/10 costed)`); each pair also shows both arms'
+cost per success over the cases both costed.
+
+Before dispatching, `run` records the run's arms, cases, stack and start time in
+`$XDG_DATA_HOME/nimbus/benchmarks/<run-id>.json` (default `~/.local/share/nimbus/...`), beside
+the history. `bench report` and a resumed `run` read it, so the report holds every arm and case
+dispatched, pending until it finishes, and its window starts at the first dispatch. A run with no
+record on this machine is still reported, from what has finished alone: it is marked
+`"observation_only": true`, never `complete`, with a warning on stderr. `--since` sets its window.
 
 ## Running on a deployed stack
 

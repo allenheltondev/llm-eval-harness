@@ -441,6 +441,28 @@ def _bench_rate(value: Any) -> str:
     return text
 
 
+def _bench_cost(entry: dict[str, Any]) -> str:
+    """Cost per success; when not every decided job was costed, how many were."""
+    if entry.get("cost_per_success") is not None:
+        return usd(entry["cost_per_success"])
+    coverage = entry.get("cost_coverage") or {}
+    if isinstance(coverage.get("costed"), int) and isinstance(coverage.get("decided"), int):
+        return f"- ({coverage['costed']}/{coverage['decided']} costed)"
+    return "-"
+
+
+def _pair_cost(pair: dict[str, Any]) -> str:
+    """A pair's cost per success over the cases both arms have costed."""
+    cost = pair.get("cost_per_success")
+    if not isinstance(cost, dict):
+        return ""
+    a, b = pair.get("a"), pair.get("b")
+    return (
+        f"; cost/success on {cost.get('cases', 0)} common costed case(s): "
+        f"{a} {usd(cost.get('a'))}, {b} {usd(cost.get('b'))}"
+    )
+
+
 def benchmark_report_lines(report: dict[str, Any]) -> list[str]:
     """A paired benchmark report (``GET /agent-jobs/benchmarks/{run_id}``) for a human.
 
@@ -468,7 +490,7 @@ def benchmark_report_lines(report: dict[str, Any]) -> list[str]:
         cells += [
             _bench_rate(entry.get("acceptance_met_rate")),
             "-" if not isinstance(rounds, int | float) else f"{rounds:.1f}",
-            "-" if entry.get("cost_per_success") is None else usd(entry["cost_per_success"]),
+            _bench_cost(entry),
             "-" if not isinstance(duration, int | float) else _duration(int(duration)),
         ]
         rows.append(cells)
@@ -485,6 +507,7 @@ def benchmark_report_lines(report: dict[str, Any]) -> list[str]:
             f"both {pair.get('both', 0)}, neither {pair.get('neither', 0)}"
             + (f"; McNemar p={p:.2f}" if isinstance(p, int | float) else "")
             + f" ({verdict})"
+            + _pair_cost(pair)
         )
     for warning in report.get("warnings") or []:
         message = warning.get("message") if isinstance(warning, dict) else warning
