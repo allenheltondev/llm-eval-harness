@@ -34,6 +34,21 @@ reports who judged it. Acceptance graded by the arm's own model family, by
 different judges for different arms, or for only some of the jobs is not one
 independent verdict, and the report warns of each.
 
+A judged job's outcome is still the arm's own. Updraft reports the *event's*
+outcome -- the worst of the arm's job and the judge's -- at the job level, and
+(for a job of one arm) on the implement step too. Two things follow:
+
+* A judge's *verdict* never changes it: a review that completes, asking for
+  changes or not, is a succeeded reviewer run, so the job is a ``success``
+  exactly when the arm's own work was. The verdict is in ``judge_verdict``
+  and the criteria in ``acceptance``, apart from the outcome.
+* A judge's *run* that fails fails the whole job. The review is only ever
+  queued once the arm's work succeeded and was published, so a job that is not
+  a success and whose review step did not succeed is the judge's failure, not
+  the arm's: ``excluded`` as ``judge_failed``, counted per arm, never a failure
+  and never in an acceptance rate. (Only an implement step that itself reports
+  a failed verification keeps the failure.)
+
 **Trials.** A run may repeat every case/arm (software-factory-cli #227:
 ``benchmark.trial``, 1-based; a job without one is trial 1). Each trial is its
 own job and is judged like any other. An arm's rates count *trials*. Two arms
@@ -219,6 +234,23 @@ def _judge_step(job: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
     return reviews[-1] if reviews else None
 
 
+#: A step outcome under which the step's own run did what it was asked.
+STEP_SUCCEEDED = "succeeded"
+
+
+def _judge_failed(job: Mapping[str, Any]) -> bool:
+    """Whether a job that is not a success failed in its judge's run, not its arm's.
+
+    The review step says how the judge's own run went. One without an outcome
+    (an event from before steps carried them) says nothing, and the job keeps
+    the outcome it has.
+    """
+    review = _judge_step(job)
+    if review is None or review.get("outcome") in (None, STEP_SUCCEEDED):
+        return False
+    return (primary_step(job) or {}).get("verification_passed") is not False
+
+
 def _families_of(models: Iterable[Any]) -> set[str]:
     return {model_family(str(model)) for model in models if model}
 
@@ -265,6 +297,7 @@ def _pending() -> dict[str, Any]:
         "hidden_tests": None,
         "acceptance": None,
         "judge_model": None,
+        "judge_verdict": None,
         "rounds": None,
         "merged": None,
         "cost_usd": None,
@@ -280,6 +313,10 @@ def case_result(job: Mapping[str, Any] | None) -> dict[str, Any]:
     decided = verdict in DECIDED
     quality = job.get("quality") or {}
     loop = job.get("loop") or {}
+    judge = _judge_step(job)
+    # The judge's failure is not the arm's (see the module docstring).
+    judge_failed = verdict != "success" and _judge_failed(job)
+    decided = decided and not judge_failed
     return {
         "job_id": job.get("job_id"),
         # The id ``GET /agent-jobs/{id}`` serves the whole job under.
@@ -287,11 +324,15 @@ def case_result(job: Mapping[str, Any] | None) -> dict[str, Any]:
         "outcome": verdict if decided else "excluded",
         "excluded_reason": None
         if decided
+        else "judge_failed"
+        if judge_failed
         else ("not_attributable" if verdict == "not_attributable" else "unresolved_outcome"),
         "hidden_tests": quality.get("hidden_tests"),
         "acceptance": quality.get("acceptance"),
         # The model whose review ``acceptance`` is, when a judge reviewed the job.
-        "judge_model": (_judge_step(job) or {}).get("model"),
+        "judge_model": (judge or {}).get("model"),
+        # What the judge concluded, when its review completed. Never part of ``outcome``.
+        "judge_verdict": loop.get("verdict") if judge is not None and not judge_failed else None,
         "rounds": loop.get("rounds"),
         "merged": loop.get("merged"),
         "cost_usd": (job.get("telemetry") or {}).get("cost_usd"),
@@ -501,6 +542,8 @@ def _summarize(cells: list[Cell]) -> dict[str, Any]:
         "median_duration_ms": statistics.median(durations) if durations else None,
         "decided": len(decided),
         "excluded": sum(1 for r, _ in results if r["outcome"] == "excluded"),
+        # Of those, the ones left out because the judge's run failed.
+        "judge_failed": sum(1 for r, _ in results if r["excluded_reason"] == "judge_failed"),
         "completed": len(results) - pending,
         "pending": pending,
         # Cases, not trials: repeating three cases ten times is still three cases.
@@ -723,7 +766,14 @@ def _warnings(
         return warnings
     if pending:
         warnings.append(f"{pending} case/arm result(s) are still pending.")
-    excluded = sum(s["excluded"] for s in summary.values())
+    judge_failed = {arm: s["judge_failed"] for arm, s in summary.items() if s["judge_failed"]}
+    if judge_failed:
+        warnings.append(
+            f"{sum(judge_failed.values())} result(s) left out because the judge's run failed ("
+            + ", ".join(f"{arm}: {count}" for arm, count in judge_failed.items())
+            + "): that is not the arm's failure. Re-run them under a new trial or run id."
+        )
+    excluded = sum(s["excluded"] - s["judge_failed"] for s in summary.values())
     if excluded:
         warnings.append(
             f"{excluded} result(s) had an outcome that was not the agent's or was not known, "

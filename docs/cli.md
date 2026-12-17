@@ -387,7 +387,10 @@ refuse that arm). Pick a judge from a model family no arm is in: the report warn
 isn't, when arms were judged by different models, and when some decided jobs carry no judge
 review; with a judge, the arm table says who judged each arm and how many of its jobs
 (see [The judge](agent-jobs.md#the-judge)). The judge is recorded with the run, and a resume
-that changes, adds or drops it is refused, exit 2. If the run named a judge and no decided job
+that changes, adds or drops it is refused, exit 2 (Updraft would answer `409` for each arm
+already dispatched). A judge's verdict never changes an arm's outcome, and a job whose judge's
+run failed is left out as `judge_failed` rather than counted against the arm: run those again
+under a new run id. If the run named a judge and no decided job
 carries a review, `run` and `report` add a warning of their own: Updraft's dispatch may not
 support `judge` yet.
 
