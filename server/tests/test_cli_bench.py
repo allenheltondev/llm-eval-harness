@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 import json
+import subprocess
 import types
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -23,6 +24,8 @@ from nimbus.cli import bench, remote, render
 from nimbus.cli.main import main
 from nimbus.errors import AppError
 
+SHA_A = "a" * 40
+SHA_B = "b" * 40
 UPDRAFT = "https://updraft.example.com/api/benchmark/jobs"
 STACK = "https://harness.example.com"
 
@@ -138,6 +141,13 @@ class World:
         #: Successive answers to the report route: a dict, or 404.
         self.reports: list[dict[str, Any] | int] = []
         self.runs_page: dict[str, Any] = {"items": []}
+        #: What `git ls-remote` finds: ref -> sha (missing: nothing).
+        self.refs: dict[str, str] = {"refs/updraft/hidden/add-retry-backoff": SHA_A}
+        self.ls_remote_calls: list[tuple[str, str]] = []
+
+    def ls_remote(self, repository: str, ref: str) -> str | None:
+        self.ls_remote_calls.append((repository, ref))
+        return self.refs.get(ref)
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         if request.url.host == "updraft.example.com":
@@ -175,6 +185,7 @@ def world(tmp_path, monkeypatch) -> World:
     world = World()
     monkeypatch.setattr(remote, "transport", httpx.MockTransport(world.handle))
     monkeypatch.setattr(bench, "aws_credentials", lambda: Credentials("AKIDEXAMPLE", "secret"))
+    monkeypatch.setattr(bench, "ls_remote", world.ls_remote)
     monkeypatch.setattr(bench, "DISPATCH_RETRY_SECONDS", (0.0, 0.0))
     monkeypatch.setattr(bench, "POLL_INITIAL_SECONDS", 0.0)
     # A clock that moves a minute every time it is read, so waiting is instant
@@ -310,6 +321,10 @@ class TestSuite:
             ({"command": "  "}, "hidden_tests.command"),
             ({"command": "x" * 1001}, "hidden_tests.command"),
             ({"timeout": 5}, "unknown key 'timeout'"),
+            ({"sha": "A" * 40}, "hidden_tests.sha"),
+            ({"sha": "a" * 39}, "hidden_tests.sha"),
+            ({"sha": "g" * 40}, "hidden_tests.sha"),
+            ({"sha": "a" * 40 + "\n"}, "hidden_tests.sha"),
         ],
     )
     def test_hidden_tests_follow_updrafts_rules(self, hidden, message):
@@ -327,6 +342,12 @@ class TestSuite:
         "hidden",
         [
             {"ref": "refs/updraft/hidden/a_b.c-1", "paths": ["tests/hidden/"], "command": "t"},
+            {
+                "ref": "refs/x",
+                "paths": ["t"],
+                "command": "t",
+                "sha": "0123456789abcdef" * 2 + "0" * 8,
+            },
             {"ref": "refs/x", "paths": ["a@b+c=d,e.f", "dir/"], "command": "x" * 1000},
             {"ref": "refs/" + "a" * 240, "paths": ["a" * 256] * 50, "command": "make test"},
         ],
@@ -384,6 +405,97 @@ class TestSuite:
 
 
 class TestDispatch:
+    def test_an_explicit_sha_is_sent_and_nothing_is_resolved(self, world, suite_file):
+        case = {
+            **SUITE["cases"][0],
+            "hidden_tests": {**SUITE["cases"][0]["hidden_tests"], "sha": SHA_B},
+        }
+        spec = {**SUITE, "cases": [case, SUITE["cases"][1]]}
+        result = cli("bench", "run", "--suite", suite_file(spec), "--run-id", "r1", "--no-wait")
+        assert result.code == 0
+        shas = {b["hiddenTests"]["sha"] for b, _ in world.dispatched if "hiddenTests" in b}
+        assert shas == {SHA_B}
+        assert world.ls_remote_calls == []
+        assert bench.load_manifest("r1")["hidden_tests"] == {
+            "add-retry-backoff": {"ref": "refs/updraft/hidden/add-retry-backoff", "sha": SHA_B}
+        }
+
+    def test_an_unresolvable_ref_dispatches_nothing(self, world, suite_file):
+        world.refs = {}
+        result = cli("bench", "run", "--suite", suite_file(), "--run-id", "r1")
+        assert result.code == 2
+        assert "does not resolve to a commit in owner/benchmark-repo" in result.err
+        assert world.dispatched == []
+        assert not bench.manifest_path("r1").exists()
+
+    def test_a_resume_reuses_the_recorded_sha_after_the_ref_moved(self, world, suite_file):
+        path = suite_file()
+        assert cli("bench", "run", "--suite", path, "--run-id", "r1", "--no-wait").code == 0
+        world.refs["refs/updraft/hidden/add-retry-backoff"] = SHA_B  # the ref moved
+        world.dispatched.clear()
+        assert cli("bench", "run", "--suite", path, "--run-id", "r1", "--no-wait").code == 0
+        shas = {b["hiddenTests"]["sha"] for b, _ in world.dispatched if "hiddenTests" in b}
+        assert shas == {SHA_A}
+        assert len(world.ls_remote_calls) == 1  # never re-resolved
+        assert bench.load_manifest("r1")["hidden_tests"]["add-retry-backoff"]["sha"] == SHA_A
+
+    def test_a_resume_cannot_change_the_sha_or_ref(self, world, suite_file):
+        assert cli("bench", "run", "--suite", suite_file(), "--run-id", "r1", "--no-wait").code == 0
+        world.dispatched.clear()
+        hidden = SUITE["cases"][0]["hidden_tests"]
+        for change, message in (
+            ({"sha": SHA_B}, "hidden_tests.sha: run r1 dispatched " + SHA_A),
+            ({"ref": "refs/updraft/hidden/other"}, "hidden_tests.ref: run r1 dispatched"),
+        ):
+            case = {**SUITE["cases"][0], "hidden_tests": {**hidden, **change}}
+            spec = {**SUITE, "cases": [case, SUITE["cases"][1]]}
+            result = cli("bench", "run", "--suite", suite_file(spec), "--run-id", "r1")
+            assert result.code == 2
+            assert message in result.err
+        # The same explicit sha as recorded is fine.
+        case = {**SUITE["cases"][0], "hidden_tests": {**hidden, "sha": SHA_A}}
+        spec = {**SUITE, "cases": [case, SUITE["cases"][1]]}
+        assert (
+            cli("bench", "run", "--suite", suite_file(spec), "--run-id", "r1", "--no-wait").code
+            == 0
+        )
+        assert world.dispatched
+
+    def test_ls_remote(self, monkeypatch):
+        calls = []
+
+        def fake_run(argv, **kwargs):
+            calls.append((argv, kwargs["env"]["GIT_TERMINAL_PROMPT"]))
+            out = f"{SHA_B}\trefs/updraft/hidden/a-b\n{SHA_A}\trefs/updraft/hidden/a\n"
+            return types.SimpleNamespace(returncode=0, stdout=out)
+
+        monkeypatch.setattr(bench.subprocess, "run", fake_run)
+        assert bench.ls_remote("o/r", "refs/updraft/hidden/a") == SHA_A
+        assert calls[0] == (
+            ["git", "ls-remote", "--", "https://github.com/o/r", "refs/updraft/hidden/a"],
+            "0",
+        )
+        assert bench.ls_remote("o/r", "refs/updraft/hidden/none") is None
+        monkeypatch.setattr(
+            bench.subprocess,
+            "run",
+            lambda argv, **kw: types.SimpleNamespace(returncode=128, stdout=""),
+        )
+        assert bench.ls_remote("o/r", "refs/updraft/hidden/a") is None
+
+        def timeout(argv, **kwargs):
+            raise subprocess.TimeoutExpired(argv, 60)
+
+        monkeypatch.setattr(bench.subprocess, "run", timeout)
+        assert bench.ls_remote("o/r", "refs/x") is None
+
+        def missing(argv, **kwargs):
+            raise FileNotFoundError("git")
+
+        monkeypatch.setattr(bench.subprocess, "run", missing)
+        with pytest.raises(AppError, match="need `git`"):
+            bench.ls_remote("o/r", "refs/x")
+
     def test_every_case_and_arm_is_posted_signed(self, world, suite_file):
         result = cli("bench", "run", "--suite", suite_file(), "--run-id", "r1", "--no-wait")
         assert result.code == 0
@@ -405,8 +517,12 @@ class TestDispatch:
                 "ref": "refs/updraft/hidden/add-retry-backoff",
                 "paths": ["tests/hidden/"],
                 "command": "npm test -- tests/hidden",
+                "sha": SHA_A,  # resolved from the ref
             },
         }
+        assert world.ls_remote_calls == [
+            ("owner/benchmark-repo", "refs/updraft/hidden/add-retry-backoff")
+        ]  # once per run, not once per arm
         assert "hiddenTests" not in bodies[2]  # fix-pagination has none
         for _, headers in world.dispatched:
             authorization = headers["authorization"]

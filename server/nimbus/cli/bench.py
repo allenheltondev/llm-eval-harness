@@ -25,6 +25,7 @@ import json
 import os
 import re
 import secrets
+import subprocess
 import tempfile
 import time
 from collections.abc import AsyncIterator
@@ -44,6 +45,7 @@ from nimbus.errors import AppError
 
 EXIT_OK = 0
 EXIT_FAILED = 1
+EXIT_USAGE = 2
 
 #: Updraft's benchmark identity pattern (run id, case id, arm): benchmarks/config.ts.
 ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
@@ -67,6 +69,9 @@ _UPDRAFT_KEYS = {"url", "region"}
 _ARM_KEYS = {"agent"}
 _CASE_KEYS = {"id", "issue", "hidden_tests"}
 _HIDDEN_KEYS = {"ref", "paths", "command"}
+#: ``sha`` is optional in the file (resolved from ``ref`` when absent), required by Updraft.
+_HIDDEN_OPTIONAL = {"sha"}
+_HIDDEN_SHA = re.compile(r"[0-9a-f]{40}")
 #: Updraft's hidden-test rules (cloud/server/src/benchmarks/hidden-tests.ts, #225).
 _HIDDEN_REF = re.compile(r"refs/[A-Za-z0-9._/-]{1,240}")
 _VISIBLE_REF = re.compile(r"refs/(heads|tags|pull)/")
@@ -85,6 +90,7 @@ DISPATCH_RETRY_SECONDS = (2.0, 5.0)
 #: The report is polled at this interval, growing by half each time up to the cap.
 POLL_INITIAL_SECONDS = 15.0
 POLL_MAX_SECONDS = 120.0
+LS_REMOTE_TIMEOUT_SECONDS = 60
 #: The longest window the report routes read.
 MAX_WINDOW_DAYS = 366
 
@@ -178,7 +184,9 @@ def _hidden_tests(raw: Any, where: str, problems: list[str]) -> dict[str, Any] |
     if not isinstance(raw, dict):
         problems.append(f"{where}: expected a mapping of ref, paths, command")
         return None
-    _unknown(raw, _HIDDEN_KEYS, f"{where}: ", problems)
+    _unknown(raw, _HIDDEN_KEYS | _HIDDEN_OPTIONAL, f"{where}: ", problems)
+    if "sha" in raw and not (isinstance(raw["sha"], str) and _HIDDEN_SHA.fullmatch(raw["sha"])):
+        problems.append(f"{where}.sha: expected a full commit SHA (40 lowercase hex characters)")
     for key in sorted(_HIDDEN_KEYS - set(raw)):
         problems.append(f"{where}: missing {key!r}")
     if "ref" in raw and not hidden_ref_ok(raw["ref"]):
@@ -535,6 +543,79 @@ def load_manifest(run_id: str) -> dict[str, Any] | None:
     return data
 
 
+def ls_remote(repository: str, ref: str) -> str | None:
+    """The commit ``ref`` names in the GitHub repository, by ``git ls-remote`` with the
+    user's own git credentials (the benchmark repository is private); ``None`` when it
+    names none. Tests replace this."""
+    try:
+        listed = subprocess.run(
+            ["git", "ls-remote", "--", f"https://github.com/{repository}", ref],
+            capture_output=True,
+            text=True,
+            timeout=LS_REMOTE_TIMEOUT_SECONDS,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+            check=False,
+        )
+    except FileNotFoundError:
+        raise AppError("hidden tests need `git` to resolve their ref to a commit") from None
+    except subprocess.TimeoutExpired:
+        return None
+    if listed.returncode != 0:
+        return None
+    for line in listed.stdout.splitlines():
+        sha, _, name = line.partition("\t")
+        if name == ref and _HIDDEN_SHA.fullmatch(sha):
+            return sha
+    return None
+
+
+async def pin_hidden_tests(suite: Suite, run_id: str) -> None:
+    """Give every case's hidden tests the commit its arms all run against.
+
+    An explicit ``sha`` is used as written; otherwise a resumed run reuses the SHA
+    its manifest recorded (never re-resolved, so every arm of a case gets the same
+    commit even if the ref has moved since), and a new one resolves its ref once.
+    Raises :class:`BenchSuiteError`, before anything is dispatched, for a ref that
+    resolves to nothing or a suite that contradicts what the run recorded.
+    """
+    recorded = (load_manifest(run_id) or {}).get("hidden_tests") or {}
+    resolved: dict[str, str | None] = {}
+    problems: list[str] = []
+    for case in suite.cases:
+        hidden = case.get("hidden_tests")
+        if hidden is None:
+            continue
+        where = f"cases[{case['id']}].hidden_tests"
+        earlier = recorded.get(case["id"]) if isinstance(recorded, dict) else None
+        if isinstance(earlier, dict) and earlier.get("sha"):
+            if earlier.get("ref") != hidden["ref"]:
+                problems.append(
+                    f"{where}.ref: run {run_id} dispatched {earlier.get('ref')!r}; "
+                    "a resumed run cannot change it"
+                )
+            elif hidden.get("sha") not in (None, earlier["sha"]):
+                problems.append(
+                    f"{where}.sha: run {run_id} dispatched {earlier['sha']}; "
+                    "a resumed run cannot change it"
+                )
+            hidden["sha"] = earlier["sha"]
+            continue
+        if hidden.get("sha"):
+            continue
+        ref = hidden["ref"]
+        if ref not in resolved:
+            resolved[ref] = await asyncio.to_thread(ls_remote, suite.repository, ref)
+        if resolved[ref] is None:
+            problems.append(
+                f"{where}.ref: {ref!r} does not resolve to a commit in {suite.repository} "
+                "(git ls-remote); push it, or give `sha`"
+            )
+        else:
+            hidden["sha"] = resolved[ref]
+    if problems:
+        raise BenchSuiteError("; ".join(problems))
+
+
 def record_manifest(suite: Suite, run_id: str, stack: str | None, now: datetime) -> dict[str, Any]:
     """Record the run's expected grid before dispatching, merged with what an earlier
     invocation of the same run id recorded; written to a temporary file and moved into
@@ -551,6 +632,14 @@ def record_manifest(suite: Suite, run_id: str, stack: str | None, now: datetime)
         ),
         "stack": stack if stack is not None else earlier.get("stack"),
         "since": since,
+        "hidden_tests": {
+            **(earlier.get("hidden_tests") or {}),
+            **{
+                case["id"]: {"ref": case["hidden_tests"]["ref"], "sha": case["hidden_tests"]["sha"]}
+                for case in suite.cases
+                if case.get("hidden_tests") is not None
+            },
+        },
     }
     path = manifest_path(run_id)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -690,6 +779,11 @@ async def _run(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     _write(
         err, f"| benchmark run {run_id}: {len(suite.cases)} case(s) x {len(suite.arms)} arm(s)\n"
     )
+    try:
+        await pin_hidden_tests(suite, run_id)
+    except BenchSuiteError as exc:
+        _write(err, f"nimbus: --suite {args.suite}: {exc}\n")
+        return EXIT_USAGE
     manifest = record_manifest(suite, run_id, args.stack, datetime.now(UTC))
     cells = await dispatch(suite, run_id, err)
     failed = [cell for cell in cells if not cell.dispatched]

@@ -364,7 +364,16 @@ tests the agent never sees, run against its final head. It is checked by Updraft
 no case is dispatched from a file Updraft would refuse part of: `ref` is a full ref outside
 `refs/heads`, `refs/tags` and `refs/pull`; `paths` holds 1–50 relative paths (no `.`, `..`,
 `.git`, leading `-` or wildcards, 256 characters each); `command` is one line of at most 1000
-characters.
+characters; `sha`, if given, is a full 40-character lowercase commit SHA.
+
+Updraft runs a case's hidden tests at one commit, and that commit is part of each arm's identity,
+so every arm of a case must get the same one. Without `sha`, `run` resolves each `ref` once with
+`git ls-remote https://github.com/<repository> <ref>` (your own git credentials: the benchmark
+repository is usually private) before dispatching anything; a ref that resolves to nothing is
+an error, exit 2, and nothing is dispatched. The SHA used for each case is recorded with the run
+(below), and a `--run-id` resume reuses it rather than resolving again, so a ref that moved in
+between does not split a case across commits. A resume whose file names a different `sha` or
+`ref` for a case than the run recorded is refused, exit 2.
 
 `run` signs each `POST` with your standard AWS credentials (`AWS_PROFILE`, SSO, environment);
 they must belong to the account Updraft trusts for benchmarks (`BENCHMARK_ACCOUNT_ID`). Dispatch
@@ -384,7 +393,7 @@ resumes. `--stack` filters on Updraft's stack. Per-arm cost per success is shown
 job was costed (otherwise how many were, e.g. `- (1/10 costed)`); each pair also shows both arms'
 cost per success over the cases both costed.
 
-Before dispatching, `run` records the run's arms, cases, stack and start time in
+Before dispatching, `run` records the run's arms, cases, stack, start time and hidden-test SHAs in
 `$XDG_DATA_HOME/nimbus/benchmarks/<run-id>.json` (default `~/.local/share/nimbus/...`), beside
 the history. `bench report` and a resumed `run` read it, so the report holds every arm and case
 dispatched, pending until it finishes, and its window starts at the first dispatch. A run with no

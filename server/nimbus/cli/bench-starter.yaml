@@ -36,7 +36,8 @@ cases:
     issue: 14
     # Optional. Tests the agent never sees, run against its final head: the
     # strongest quality signal. `ref` holds the files, `paths` are overlaid from
-    # it, then `command` runs.
+    # it, then `command` runs. `sha` pins the commit; without it the ref is
+    # resolved once per run (`git ls-remote`) and every arm gets that commit.
     hidden_tests:
       ref: refs/updraft/hidden/add-retry-backoff
       paths: [tests/hidden/]
