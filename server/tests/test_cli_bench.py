@@ -324,6 +324,10 @@ class TestSuite:
             ({"command": "x" * 1001}, "hidden_tests.command"),
             ({"timeout": 5}, "unknown key 'timeout'"),
             ({"sha": "A" * 40}, "hidden_tests.sha"),
+            *(
+                ({"expectedTotal": n}, "hidden_tests.expectedTotal")
+                for n in (None, True, False, 1.5, "1", 0, -1, 10_000_001)
+            ),
             ({"sha": "a" * 39}, "hidden_tests.sha"),
             ({"sha": "g" * 40}, "hidden_tests.sha"),
             ({"sha": "a" * 40 + "\n"}, "hidden_tests.sha"),
@@ -421,6 +425,38 @@ class TestSuite:
 
 
 class TestDispatch:
+    @pytest.mark.parametrize("expected", [1, 10_000_000])
+    def test_pinned_count_dispatch_resume_and_cache(self, world, suite_file, expected):
+        from nimbus.cli.bench_validate import validation_key
+
+        spec = json.loads(json.dumps(SUITE))
+        case = spec["cases"][0]
+
+        def suite_key():
+            return validation_key(spec["repository"], case)
+
+        original = suite_key()
+        case["hidden_tests"]["expectedTotal"] = expected
+        pinned = suite_key()
+        assert original != pinned
+        args = ("--run-id", "pinned", "--no-wait")
+        assert cli("bench", "run", "--suite", suite_file(spec), *args).code == 0
+        assert [
+            body["hiddenTests"]["expectedTotal"]
+            for body, _ in world.dispatched
+            if "hiddenTests" in body
+        ] == [expected] * len(spec["arms"])
+        sent = len(world.dispatched)
+        for changed in (2, None):
+            if changed:
+                case["hidden_tests"]["expectedTotal"] = changed
+            else:
+                del case["hidden_tests"]["expectedTotal"]
+            assert suite_key() != pinned
+            result = cli("bench", "run", "--suite", suite_file(spec), *args)
+            assert result.code == 2 and "must grade it the same way" in result.err
+            assert len(world.dispatched) == sent
+
     def test_an_explicit_sha_is_sent_and_nothing_is_resolved(self, world, suite_file):
         case = {
             **SUITE["cases"][0],

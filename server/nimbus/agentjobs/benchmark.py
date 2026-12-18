@@ -223,8 +223,28 @@ def _in_scope(job: Mapping[str, Any], stack: str | None) -> bool:
     return bool(_benchmark(job).get("run_id"))
 
 
+def _pinned_suite(job: Mapping[str, Any]) -> bool:
+    suite = (job.get("quality") or {}).get("hidden_tests") or {}
+    expected = suite.get("expected_total")
+    if type(expected) is not int or not 1 <= expected <= 10_000_000:
+        return False
+    # A build failure or no PR may have no observed count. A pass must have one.
+    return suite.get("total") == expected or (
+        suite.get("total") is None and suite.get("status") in {"failed", "not-run"}
+    )
+
+
 def _hidden_pass(job: Mapping[str, Any]) -> bool | None:
     status = ((job.get("quality") or {}).get("hidden_tests") or {}).get("status")
+    quality = job.get("quality") or {}
+    if status == "passed" and quality.get("case_fingerprint"):
+        suite = quality["hidden_tests"]
+        if (
+            not suite.get("passed")
+            or suite.get("failed") != 0
+            or suite["passed"] != suite.get("total")
+        ):
+            return None
     return HIDDEN_TEST_PASSES.get(status) if isinstance(status, str) else None
 
 
@@ -233,7 +253,7 @@ def _acceptance_met(job: Mapping[str, Any]) -> bool | None:
     total, met = acceptance.get("total"), acceptance.get("met")
     if not total or met is None:
         return None
-    return met >= total
+    return met == total
 
 
 def _judge_step(job: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
@@ -325,6 +345,53 @@ def _pending() -> dict[str, Any]:
     }
 
 
+def _grade(job: Mapping[str, Any], outcome: str, reviewed: bool) -> dict[str, Any]:
+    """Rubric v1. Never reweight a submission around missing evidence."""
+    q = job.get("quality") or {}
+    ac = q.get("acceptance") or {}
+    rubric = q.get("rubric") or {}
+    total, met = ac.get("total"), ac.get("met")
+    coverage = met / total if reviewed and total and met is not None and 0 <= met <= total else None
+    verified = job.get("verification_passed")
+    blockers = (q.get("findings") or {}).get("blocker")
+    verdict = (job.get("loop") or {}).get("verdict")
+    passed = _hidden_pass(job)
+    weights = {"implementation": 10, "tests": 10, "security": 5, "conventions": 5}
+    score = ready = None
+    if outcome == "failure" or passed is False or verified is False:
+        ready = False
+    if reviewed and (
+        blockers or verdict == "changes-requested" or (coverage is not None and coverage < 1)
+    ):
+        ready = False
+    if (
+        q.get("case_fingerprint")
+        and outcome in DECIDED
+        and coverage is not None
+        and verified is not None
+        and passed is not None
+        and _pinned_suite(job)
+        and blockers is not None
+        and verdict in ("ready-to-merge", "changes-requested")
+        and rubric.keys() == weights.keys()
+    ):
+        score = round(
+            40 * passed
+            + 20 * coverage
+            + 10 * verified
+            + sum(weight * rubric[key] / 4 for key, weight in weights.items()),
+            2,
+        )
+        if ready is None:
+            ready = outcome == "success" and verdict == "ready-to-merge" and blockers == 0
+    return {
+        "requirements_coverage": coverage,
+        "quality_score": score,
+        "merge_ready": ready,
+        "rubric": rubric if reviewed and rubric else None,
+    }
+
+
 def case_result(job: Mapping[str, Any] | None) -> dict[str, Any]:
     """One case/arm's result from its job, or ``pending`` with none."""
     if job is None:
@@ -342,6 +409,7 @@ def case_result(job: Mapping[str, Any] | None) -> dict[str, Any]:
         decided = verified is not None
         verdict = "success" if verified else "failure"
     return {
+        **_grade(job, verdict if decided else "excluded", judge is not None and not judge_failed),
         "job_id": job.get("job_id"),
         # The id ``GET /agent-jobs/{id}`` serves the whole job under.
         "id": job.get("id"),
@@ -528,6 +596,7 @@ def _families(
         family: {
             "arms": arms,
             **_summarize([[trial for arm in arms for trial in row[arm]] for row in table]),
+            "headline": summary[arms[0]]["headline"],
         }
         for family, arms in members.items()
     }
@@ -560,12 +629,23 @@ def _summarize(cells: list[Cell]) -> dict[str, Any]:
     costed_successes = sum(1 for r in costed if r["outcome"] == "success")
     fully_costed = len(costed) == len(decided)
     pending = sum(1 for r, _ in results if r["outcome"] == "pending")
+    ready = [r["merge_ready"] for r, _ in decided if r["merge_ready"] is not None]
+    scores = [r["quality_score"] for r, _ in decided if r["quality_score"] is not None]
+    coverage = [
+        r["requirements_coverage"] for r, _ in decided if r["requirements_coverage"] is not None
+    ]
     return {
+        "quality_score": statistics.fmean(scores) if scores else None,
+        "scored_trials": len(scores),
+        "requirements_coverage": statistics.fmean(coverage) if coverage else None,
+        "coverage_trials": len(coverage),
+        "merge_ready_rate": _rate(sum(ready), len(ready)),
+        "cost_per_merge_ready": sum(r["cost_usd"] for r in costed) / sum(ready)
+        if fully_costed and len(ready) == len(decided) and sum(ready)
+        else None,
         "success_rate": _rate(succeeded, len(decided)),
         "hidden_test_pass_rate": _rate(sum(hidden), len(hidden)),
         "acceptance_met_rate": _rate(sum(accepted), len(accepted)),
-        # Hidden tests, where they ran, are what the arm's quality is judged on.
-        "headline": "hidden_test_pass_rate" if hidden else "success_rate",
         "mean_rounds": statistics.fmean(rounds) if rounds else None,
         "cost_per_success": _cost_per_success(costed)
         if fully_costed and costed_successes
@@ -695,7 +775,6 @@ def _pair(
         # difference or cost here until every trial of both has finished.
         "pending_cases": pending_cases,
         "mcnemar_p": p,
-        "distinguishable": p is not None and p < ALPHA,
         "small_sample": paired < MIN_SAMPLE,
         # rate(a) - rate(b) per case, averaged over the cases both decided.
         "pass_rate_difference": {
@@ -707,6 +786,66 @@ def _pair(
         else None,
         **({"cost_per_success": _paired_cost(a, b, cases)} if metric == "success" else {}),
     }
+
+
+def _grading_issues(
+    table: list[dict[str, Cell]], jobs: list[Mapping[str, Any]], hidden: bool
+) -> list[str]:
+    issues = []
+    if not hidden or any(_hidden_pass(job) is None for job in jobs):
+        issues.append("Incomplete hidden-test coverage. No quality ranking.")
+    if hidden and any(not _pinned_suite(job) for job in jobs):
+        issues.append("Missing or mismatched expectedTotal. Hidden results are descriptive only.")
+    if any(not (j.get("quality") or {}).get("case_fingerprint") for j in jobs):
+        issues.append("Missing case fingerprints. Re-run with a grading-capable runner.")
+    judges = {
+        tuple((_judge_step(j) or {}).get(k) for k in ("agent", "adapter", "model", "effort"))
+        for j in jobs
+    }
+    if any(
+        j.get("config_version") is None or not j.get("repository") or not j.get("issue")
+        for j in jobs
+    ):
+        issues.append("Missing published configuration or issue identity.")
+    builders: dict[str, set[tuple]] = {}
+    for job in jobs:
+        builder = primary_step(job) or {}
+        identity = tuple(builder.get(key) for key in ("agent", "model", "adapter", "effort"))
+        builders.setdefault(_benchmark(job)["arm"], set()).add(identity)
+    if any(len(ids) != 1 or not all(identity[1] for identity in ids) for ids in builders.values()):
+        issues.append("Builder configuration varies or its model is unknown within an arm.")
+    if len(judges) > 1:
+        issues.append("Judge configuration varies within the run.")
+    for row in table:
+        totals = {
+            s.get("expected_total", s.get("total"))
+            for cell in row.values()
+            for _, j in cell
+            if j
+            if (s := (j.get("quality") or {}).get("hidden_tests") or {})
+        }
+        if len(totals) > 1:
+            issues.append("Hidden suite sizes differ within a case.")
+            break
+        signatures = {
+            (
+                j.get("stack"),
+                j.get("tenant_id"),
+                j.get("repository"),
+                j.get("issue"),
+                j.get("config_version"),
+                (j.get("quality") or {}).get("case_fingerprint"),
+            )
+            for cell in row.values()
+            for _, j in cell
+            if j
+        }
+        if len(signatures) > 1:
+            issues.append("Case inputs or grader configuration differ across arms or trials.")
+            break
+    if any(r["outcome"] == "excluded" for row in table for cell in row.values() for r, _ in cell):
+        issues.append("Excluded trials prevent a complete comparison.")
+    return issues
 
 
 def benchmark_report(
@@ -787,9 +926,34 @@ def benchmark_report(
         if (pair := _pair(a, b, metric, table)) is not None
     ]
     pending = sum(s["pending"] for s in summary.values())
+    current_jobs = [job for row in table for cell in row.values() for _, job in cell if job]
+    has_hidden = any((j.get("quality") or {}).get("hidden_tests") for j in current_jobs)
+    primary = "hidden_test_pass_rate" if has_hidden else "success_rate"
+    for arm_summary in summary.values():
+        arm_summary["headline"] = primary
+    issues = _grading_issues(table, current_jobs, has_hidden)
+    eligible = (
+        bool(table)
+        and len(arm_names) > 1
+        and not pending
+        and not issues
+        and not duplicates
+        and not unlabelled
+    )
+    comparisons = math.comb(len(arm_names), 2)
+    for pair in pairs:
+        p = pair["mcnemar_p"]
+        pair["adjusted_p"] = min(1.0, p * comparisons) if p is not None else None
+        pair["distinguishable"] = p is not None and p * comparisons < ALPHA
+        pair["ranking_eligible"] = (
+            eligible and not pair["small_sample"] and pair["metric"] == "hidden_tests"
+        )
     return {
         "run_id": run_id,
         "basis": "paired",
+        "primary_metric": primary,
+        "grading_issues": issues,
+        "ranking_eligible": any(pair["ranking_eligible"] for pair in pairs),
         "arms": arm_names,
         "trials": trial_count,
         "cases": [
@@ -801,9 +965,8 @@ def benchmark_report(
         "pairs": pairs,
         "pending": pending,
         "complete": bool(table) and pending == 0,
-        "warnings": _warnings(
-            summary, pairs, pending, duplicates, unlabelled, bool(table), trial_count
-        ),
+        "warnings": issues
+        + _warnings(summary, pairs, pending, duplicates, unlabelled, bool(table), trial_count),
     }
 
 

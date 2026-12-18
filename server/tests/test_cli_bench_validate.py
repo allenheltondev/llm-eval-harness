@@ -127,6 +127,53 @@ class TestSuiteKeys:
 
 
 class TestValidate:
+    def test_pinned_launcher_can_write_to_report_descriptor(self, repo, suite_file):
+        command = (
+            f"if {COMMAND} 3>&-; then echo 'Tests: 1 passed, 1 total' >&3; "
+            "else echo 'Tests: 1 failed, 1 total' >&3; exit 1; fi"
+        )
+        result, document = validate(
+            suite_file(reference="solution", hidden={"command": command, "expectedTotal": 1})
+        )
+        assert result.code == 0 and document["ok"]
+
+    @pytest.mark.parametrize(
+        "report",
+        [
+            "true",
+            "echo 'Tests: 100 passed, 100 total'; echo 'Tests: 100 passed, 100 total' >&2",
+            "echo 'Tests: 1 passed, 1 total' >&3",
+            "echo 'Tests: 0 passed, 0 total' >&3",
+            "echo 'Tests 99 passed | 1 skipped (100)' >&3",
+        ],
+    )
+    def test_invalid_reference_report_never_cached(self, repo, suite_file, report):
+        command = f"if {COMMAND} 3>&-; then {report}; else exit 1; fi"
+        result, document = validate(
+            suite_file(reference="solution", hidden={"command": command, "expectedTotal": 100})
+        )
+        case = document["cases"][0]
+        assert result.code == 1 and case["status"] == "error"
+        assert "reference" in case["error"]
+        assert not bench_validate.load_validated()
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "true",
+            "echo 'Tests: 1 passed, 1 total' >&3; exit 1",
+            "echo 'Tests: 1 failed, 1 total' >&3; exit 125",
+        ],
+    )
+    def test_grader_error_is_not_a_failing_base(self, repo, suite_file, command):
+        result, document = validate(
+            suite_file(reference="solution", hidden={"command": command, "expectedTotal": 1})
+        )
+        case = document["cases"][0]
+        assert result.code == 1 and case["status"] == "error"
+        assert case["reference_run"] is None
+        assert not bench_validate.load_validated()
+
     def test_ok_fails_on_base_and_passes_on_reference(self, repo, suite_file, tmp_path):
         result, document = validate(suite_file(reference="solution"))
         assert result.code == 0
@@ -315,3 +362,24 @@ class TestRunWarning:
         assert bench_validate.resolve_ref("o/r", "refs/heads/main") == repo.base
         assert bench_validate.resolve_ref("o/r", "v1") == repo.solution  # the tag's commit
         assert bench_validate.resolve_ref("o/r", "no-such") is None
+
+
+@pytest.mark.parametrize(
+    ("report", "counts"),
+    [
+        (" Tests  1 passed (1)\n Tests  1 failed | 1 skipped (2)", (1, 1, 3)),
+        ("Tests: 1 passed, 1 total\nTests: 2 passed, 2 total", (3, 0, 3)),
+        ("=== 2 passed, 1 error, 1 xfailed in 0.1s ===", (2, 1, 4)),
+        ("test result: ok. 2 passed; 0 failed; 1 ignored;", (2, 0, 3)),
+        ("--- PASS: a\n--- FAIL: b\n--- SKIP: c", (1, 1, 3)),
+        ("ok pkg (cached)\nFAIL pkg2 0.1s", (1, 1, 2)),
+        ("  3 passing\n  2 failing\n  1 pending", (3, 2, 6)),
+        ("3 examples, 1 failure, 1 pending", (1, 1, 3)),
+        ("# pass 2\n# fail 1\n# skipped 0", (2, 1, 3)),
+        ("No tests found", None),
+    ],
+)
+def test_runner_summary_formats(report, counts):
+    from nimbus.cli.bench_report_counts import parse_counts
+
+    assert parse_counts(report) == counts

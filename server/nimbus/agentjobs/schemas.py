@@ -180,6 +180,9 @@ class HiddenTests(_Lenient):
     ingestion; the report only counts the ones it knows.
     """
 
+    expected_total: int | None = Field(
+        default=None, alias="expectedTotal", strict=True, ge=1, le=10_000_000
+    )
     status: str | None = Field(default=None, max_length=32)
     passed: int | None = _COUNT
     failed: int | None = _COUNT
@@ -190,6 +193,12 @@ class HiddenTests(_Lenient):
 class Quality(_Lenient):
     """Updraft's quality signals for the job: counts only, never text (#223)."""
 
+    case_fingerprint: str | None = Field(
+        default=None, alias="caseFingerprint", pattern=r"^[a-f0-9]{64}$"
+    )
+    rubric: dict[_Severity, Annotated[int, Field(strict=True, ge=0, le=4)]] | None = Field(
+        default=None, max_length=4
+    )
     acceptance: Acceptance | None = None
     #: Open findings on the final review, by severity as Updraft names them.
     findings: dict[_Severity, _Count] | None = Field(

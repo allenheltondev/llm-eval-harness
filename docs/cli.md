@@ -372,6 +372,13 @@ no case is dispatched from a file Updraft would refuse part of: `ref` is a full 
 `.git`, leading `-` or wildcards, 256 characters each); `command` is one line of at most 1000
 characters; `sha`, if given, is a full 40-character lowercase commit SHA.
 
+For ranked comparisons, set `expectedTotal` in each `hidden_tests` mapping to
+the known suite size (integer 1–10,000,000). Unpinned suites remain descriptive.
+Changing or removing the count requires a new run ID and invalidates cached validation.
+The pinned command must use a trusted launcher from the hidden ref that sends
+its summary to file descriptor 3 (`>&3`) and closes it for submission code
+(`3>&-`). Normal stdout and stderr are diagnostic only on the runner.
+
 `trials: N` dispatches every case x arm N times, each as its own job (`benchmark.trial` 1…N in
 the request; with `trials: 1` no trial is sent, so the request and the job ids are what they
 always were). One run holds at most 16 arms, 500 cases and 8,000 jobs in all, so
@@ -434,6 +441,13 @@ out exactly the hidden `paths` from the hidden commit over it — as Updraft's r
 job's final head — and runs `command` (`sh -c`, in the checkout, with your environment): it must
 **fail**. Then the same on `reference`: it must **pass**. With `sha` in the file the hidden ref
 must be at that commit; without it the ref's current commit is used.
+
+With `expectedTotal`, local validation reads only the grader's descriptor 3.
+A passing reference must exit zero and report exactly that many passed tests.
+An empty, skipped or short passing report, or a nonzero exit with an all-passing
+summary, is a grader error on either checkout. A nonzero build failure with
+no summary still counts as a failure. Revalidate pinned cases cached before
+report checking was introduced.
 
 | status | meaning |
 | --- | --- |
