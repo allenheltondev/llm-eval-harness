@@ -784,11 +784,13 @@ class TestTrials:
         document = report("r1", ALL_DONE)
         document["trials"] = 3
         document["pairs"][0].update(
-            ties=2, pass_rate_difference={"mean": -0.125, "interval": [-0.4, 0.1], "cases": 8}
+            ties=2,
+            pending_cases=3,
+            pass_rate_difference={"mean": -0.125, "interval": [-0.4, 0.1], "cases": 8},
         )
         lines = render.benchmark_report_lines(document)
         assert lines[1] == "| 3 trials of each case and arm; DONE and the rates count trials"
-        assert any(", tied 2;" in line for line in lines)
+        assert any(", tied 2, waiting 3;" in line for line in lines)
         assert any("mean pass-rate difference -12 pts (-40 to +10)" in line for line in lines)
         document["pairs"][0]["pass_rate_difference"]["interval"] = None
         assert any(

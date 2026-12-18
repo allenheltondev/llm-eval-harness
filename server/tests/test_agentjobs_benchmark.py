@@ -479,6 +479,70 @@ def test_pairs_use_each_cases_majority_and_count_ties():
     assert (tied["outcome"], tied["excluded_reason"]) == ("excluded", "tied_trials")
 
 
+def test_a_case_is_paired_only_when_every_trial_of_both_arms_has_finished():
+    """Trial 1 alone is not the case's majority: trials 2 and 3 can reverse it."""
+    whole = trials_of("c1", "a", [True, True, False], telemetry={"costUsd": 1.0})
+    whole += trials_of("c1", "b", [False, False, True], telemetry={"costUsd": 2.0})
+    costed = {"telemetry": {"costUsd": 1.0}}
+
+    def report_of(extra: list[dict[str, Any]]) -> dict[str, Any]:
+        return bench.benchmark_report(
+            whole + extra, "run-1", arms=["a", "b"], cases=["c1", "c2"], trials=3
+        )
+
+    complete = {"a_only": 1, "b_only": 0, "both": 0, "neither": 0, "cases": 1, "ties": 0}
+
+    def counts(report: dict[str, Any]) -> dict[str, int]:
+        return {key: pair(report)[key] for key in complete}
+
+    # One arm partial: a leads c2 on the only trial in, and b has finished it.
+    one_partial = report_of(
+        [trial_job("c2", "a", 1, **costed)] + trials_of("c2", "b", [False] * 3, **costed)
+    )
+    # Both partial: a won trial 1 and b lost it, with two trials each to come.
+    both_partial = report_of(
+        [trial_job("c2", "a", 1, **costed), trial_job("c2", "b", 1, ok=False, **costed)]
+    )
+    for partial in (one_partial, both_partial):
+        assert counts(partial) == complete  # c2 is in none of the counts
+        assert pair(partial)["pending_cases"] == 1
+        assert pair(partial)["pass_rate_difference"]["cases"] == 1
+        assert pair(partial)["pass_rate_difference"]["mean"] == pytest.approx(1 / 3)
+        assert pair(partial)["cost_per_success"] == {"a": 1.5, "b": 6.0, "cases": 1}
+        assert any(
+            "left out of that pair (a vs b: 1)" in w and "every trial" in w
+            for w in partial["warnings"]
+        )
+        assert any("are still pending" in w and "provisional" in w for w in partial["warnings"])
+    # The arm's own rate still counts the trial that finished.
+    assert one_partial["summary"]["a"]["success_rate"]["trials"] == 4
+
+    # All complete: c2 is paired, by its majority, as before.
+    done = report_of(
+        trials_of("c2", "a", [True, False, False], **costed)
+        + trials_of("c2", "b", [False] * 3, **costed)
+    )
+    assert counts(done) == {**complete, "neither": 1, "cases": 2}
+    assert pair(done)["pending_cases"] == 0
+    assert pair(done)["pass_rate_difference"]["cases"] == 2
+    assert pair(done)["cost_per_success"]["cases"] == 2
+    assert not any("left out of that pair" in w for w in done["warnings"])
+
+
+def test_a_partial_case_is_left_out_of_the_hidden_test_pair_too():
+    def graded(case, arm, statuses):
+        return [
+            trial_job(case, arm, n, quality=hidden(status)) for n, status in enumerate(statuses, 1)
+        ]
+
+    jobs = graded("c1", "a", ["passed", "passed"]) + graded("c1", "b", ["failed", "failed"])
+    jobs += graded("c2", "a", ["passed"]) + graded("c2", "b", ["failed", "failed"])
+    report = bench.benchmark_report(jobs, "run-1")
+    hidden_pair = pair(report, "hidden_tests")
+    assert (hidden_pair["a_only"], hidden_pair["cases"], hidden_pair["pending_cases"]) == (1, 1, 1)
+    assert hidden_pair["pass_rate_difference"]["cases"] == 1
+
+
 def test_the_bootstrap_interval_is_deterministic_and_needs_two_cases():
     values = [0.5, -0.25, 1.0, 0.0, 0.25, -0.5, 0.75]
     first = bench.bootstrap_mean_interval(values)
