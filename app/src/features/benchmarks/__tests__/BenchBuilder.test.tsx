@@ -239,12 +239,25 @@ describe('BenchEditor', () => {
             arms: { flash: { name: 'flash' } },
             plan: { cases: ['issue-41'], arms: ['flash'], trials: 1, cells: 1 },
             hash: `sha256:${'9'.repeat(64)}`
-          }
+          },
+          issue_drift: [
+            {
+              case: 'issue-41',
+              issue: 41,
+              captured_title: 'Okra upload',
+              title: 'Okra upload v2',
+              body_changed: false,
+              fingerprint: 'sha256:n'
+            }
+          ]
         })}
       />
     )
     expect(await screen.findByTestId('bench-frozen')).toHaveTextContent(
       'Launched from suite core@2 with manifest 999999999999'
+    )
+    expect(screen.getByTestId('bench-frozen')).toHaveTextContent(
+      'changed since capture (issue-41), so it compares with no other run'
     )
     await waitFor(() => expect(benches.catalog).toHaveBeenCalled())
     expect(screen.queryByTestId('add-arm')).toBeNull()

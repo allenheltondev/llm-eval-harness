@@ -309,11 +309,21 @@ from the start, and an experiment `manifest`. The manifest records:
 
 Its `hash` covers all of it. Arms and cases cannot be added to such a bench (`409`), and
 every dispatch checks the bench still matches its manifest, so resuming a run
-(`POST /benches/{run_id}/dispatch` again) sends exactly what was planned. A launch warns when
-an issue's title has changed since its case was captured.
+(`POST /benches/{run_id}/dispatch` again) sends exactly what was planned.
+
+**Changed issues.** Updraft gives an arm the live issue, so an issue edited since its case
+was captured is another task under the same number. Each case keeps a fingerprint of its
+issue: the title, plus a digest of the body when the catalog shows it (`body` or
+`bodySha256`). Without the body in the catalog, only the title can be checked.
+- A launch on a changed issue is refused (`409`, `detail.issue_drift`).
+- Every dispatch of a launched run checks again, so a resume is refused too.
+- `accept_issue_drift: true` (CLI `--accept-issue-drift`, or the app's checkbox at launch)
+  runs it anyway, and records the drift on the run (`issue_drift`). Such a run never compares
+  with another.
+- To measure on the new text, make a new suite revision instead.
 
 **Comparing runs.** Two runs compare only when their suite hash and their *grading identity*
-match. The grading identity is the suite hash, workflow, judge (agent, adapter, model, effort)
+match, and neither ran a changed issue. The grading identity is the suite hash, workflow, judge (agent, adapter, model, effort)
 and rubric version. The arms may differ, which is the point when comparing model releases, and
 so may the config version that brought them. A run not launched from a suite version is
 descriptive only and never compares.

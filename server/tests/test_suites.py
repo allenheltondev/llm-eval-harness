@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import io
 import json
 import types
@@ -17,6 +18,7 @@ from nimbus.agentjobs import suites as suite_mod
 from nimbus.agentjobs.benches import BenchStore, new_bench
 from nimbus.agentjobs.suites import (
     SuiteStore,
+    check_issues,
     check_manifest,
     comparability,
     content_hash,
@@ -165,6 +167,7 @@ def _case(**overrides: Any) -> dict[str, Any]:
         (_case(tags=["no spaces"]), "tags must be"),
         (_case(difficulty="trivial"), "difficulty must be"),
         (_case(issue_fingerprint="sha256:0"), "issue_fingerprint does not match"),
+        (_case(issue_body_sha256="abc"), "issue_body_sha256 must be"),
         (_case(validation="x"), "validation must be"),
         (_case(validation={"id": "v"}), "validation.id"),
         (_case(validation={"id": VAL, "base": OTHER}), "validation.base"),
@@ -345,10 +348,67 @@ def test_a_launch_is_refused_when_it_could_not_run_the_version_as_captured(monke
         launch({"arms": {"a": "flash", "b": "sonnet"}})
 
 
-def test_an_issue_retitled_since_capture_is_a_warning():
+def test_a_changed_issue_refuses_a_launch_unless_accepted_and_then_never_compares():
+    v = version()
     retitled = catalog(issues=[{"number": 17, "title": "Retry backoff, but different"}])
-    _, warnings = launch(cat=retitled)
-    assert len(warnings) == 1 and "issue #17 is now titled" in warnings[0]
+    with pytest.raises(ConflictError, match="not the task captured") as refused:
+        launch({"run_id": "b"}, retitled, v=v)
+    assert refused.value.detail["issue_drift"][0]["case"] == "retry"
+
+    a, warnings = launch({"run_id": "a"}, v=v)
+    assert warnings == [] and "issue_drift" not in a
+    b, warnings = launch({"run_id": "b", "accept_issue_drift": True}, retitled, v=v)
+    assert "is now 'Retry backoff, but different'" in warnings[0]
+    assert b["issue_drift"][0]["title"] == "Retry backoff, but different"
+    # Same suite hash and grading identity, but other task text: not comparable.
+    assert grading_identity(a)["hash"] == grading_identity(b)["hash"]
+    result = comparability([a, b])
+    assert not result["comparable"]
+    assert "ran issues that changed since their cases were captured (retry)" in result["reasons"][0]
+    assert result["runs"][1]["issue_drift"][0]["case"] == "retry"
+
+    # An issue the catalog no longer lists cannot be checked, and is not drift.
+    _, warnings = launch({"run_id": "c"}, catalog(issues=[]), v=v)
+    assert warnings == []
+
+
+def _body_version(body: str) -> dict[str, Any]:
+    cat = catalog(issues=[{"number": 17, "title": "Retry backoff", "body": body}])
+    return SuiteStore(FakeTable()).save("core", from_bench(stored_bench(), cat), source="bench")[0]
+
+
+def test_an_issue_body_edited_under_the_same_title_is_drift_where_the_catalog_shows_it():
+    v = _body_version("Back off exponentially.")
+    retry = next(c for c in v["cases"] if c["id"] == "retry")
+    digest = hashlib.sha256(b"Back off exponentially.").hexdigest()
+    assert retry["issue_body_sha256"] == digest
+    assert retry["issue_fingerprint"] == issue_fingerprint(REPO, 17, "Retry backoff", digest)
+
+    edited = catalog(issues=[{"number": 17, "title": "Retry backoff", "body": "Retry forever."}])
+    with pytest.raises(ConflictError, match="its body was edited"):
+        launch(cat=edited, v=v)
+    # The catalog's own digest counts as the body.
+    same = catalog(issues=[{"number": 17, "title": "Retry backoff", "bodySha256": digest}])
+    assert launch(cat=same, v=v)[1] == []
+    # A catalog that does not show bodies checks the title only.
+    assert launch(v=v)[1] == []
+
+
+def test_a_resumed_run_is_checked_against_its_issues_again():
+    bench, _ = launch()
+    assert check_issues(bench, catalog()) is bench
+    retitled = catalog(issues=[{"number": 17, "title": "Renamed"}])
+    legacy = stored_bench()  # not launched from a suite version: nothing captured to check
+    assert check_issues(legacy, retitled) is legacy
+    with pytest.raises(ConflictError, match="not be dispatched"):
+        check_issues(bench, retitled)
+    recorded = check_issues(bench, retitled, accept=True)
+    assert recorded["issue_drift"][0]["title"] == "Renamed"
+    check_manifest(recorded)  # drift is recorded beside the manifest, not in it
+    # Drift already accepted is not asked about again; new drift is.
+    assert check_issues(recorded, retitled) is recorded
+    with pytest.raises(ConflictError):
+        check_issues(recorded, catalog(issues=[{"number": 17, "title": "Renamed again"}]))
 
 
 def test_an_agent_the_catalog_no_longer_describes_is_kept_by_name():
@@ -596,6 +656,19 @@ async def test_a_launched_run_dispatches_resumes_and_compares(client, table, upd
     assert {r["run_id"] for r in runs["items"]} == {"run-a", "run-b"}
     assert len({r["grading"]["hash"] for r in runs["items"]}) == 1
 
+    # An issue changed since capture: the resume is refused, or accepted and recorded.
+    updraft.catalog = catalog(issues=[{"number": 17, "title": "Renamed"}])
+    stale = await client.post("/api/v1/benches/run-a/dispatch", json={"pass": "p5"})
+    assert stale.status_code == 409 and stale.json()["error"]["detail"]["issue_drift"]
+    accepted = await client.post(
+        "/api/v1/benches/run-a/dispatch", json={"pass": "p6", "accept_issue_drift": True}
+    )
+    assert accepted.status_code == 200
+    assert BenchStore(table).require("run-a")["issue_drift"][0]["case"] == "retry"
+    after = (await client.get("/api/v1/suites/compare?run=run-a&run=run-b")).json()
+    assert after["comparable"] is False
+    updraft.catalog = catalog()
+
     # A stored run changed behind the manifest's back is not dispatched.
     stored = BenchStore(table)
     bench = stored.require("run-b")
@@ -689,11 +762,20 @@ def test_the_cli_launches_resumes_and_compares_runs(local, updraft):
     assert refused.code == 1
 
 
-def test_the_cli_says_when_a_launch_warns(local, monkeypatch, updraft):
+def test_the_cli_refuses_a_changed_issue_unless_accepted(local, monkeypatch, updraft):
     cli("snapshot", "pilot", "--suite-id", "core")
+    cli("launch", "core", "--workflow", "build", "--arm", "a=flash", "--run-id", "early",
+        "--no-dispatch")  # fmt: skip
     updraft.catalog = catalog(issues=[{"number": 17, "title": "Renamed"}])
-    result = cli("launch", "core", "--workflow", "build", "--arm", "a=flash", "--no-dispatch")
-    assert result.code == 0 and "warning: retry: issue #17 is now titled" in result.err
+    argv = ("launch", "core", "--workflow", "build", "--arm", "a=flash", "--no-dispatch")
+    refused = cli(*argv)
+    assert refused.code == 1 and "not the task captured" in refused.err
+    accepted = cli(*argv, "--accept-issue-drift")
+    assert accepted.code == 0 and "warning: retry: issue #17 is not the task" in accepted.err
+    # A run launched before the issue changed is refused on resume, unless accepted.
+    assert cli("dispatch", "early").code == 1
+    assert cli("dispatch", "early", "--accept-issue-drift").code == 0
+    assert "issues that changed" in cli("compare", "early", accepted.out.strip()).out
 
 
 def test_a_launch_with_no_arms_is_refused_before_any_request():

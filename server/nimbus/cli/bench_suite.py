@@ -178,14 +178,24 @@ async def _clone(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     return _saved(args, version, out, err)
 
 
-async def dispatch_all(api: remote.RemoteApi, run_id: str, err: TextIO) -> dict[str, Any]:
+async def dispatch_all(
+    api: remote.RemoteApi, run_id: str, err: TextIO, *, accept_issue_drift: bool = False
+) -> dict[str, Any]:
     """Send every cell of a stored run not yet dispatched, a batch at a time, under one
-    pass (each cell tried once); how many went, and what was refused."""
+    pass (each cell tried once); how many went, and what was refused. A run whose issues
+    changed since its suite version captured them is refused unless ``accept_issue_drift``
+    (it is then recorded as not comparable)."""
     pass_id = f"cli-{secrets.token_hex(4)}"
     sent, refused, total = 0, [], 0
     remaining = 0
     for _ in range(MAX_DISPATCH_ROUNDS):
-        batch = await api.post(f"/benches/{quote(run_id)}/dispatch", {"pass": pass_id})
+        batch = await api.post(
+            f"/benches/{quote(run_id)}/dispatch",
+            {
+                "pass": pass_id,
+                **({"accept_issue_drift": True} if accept_issue_drift else {}),
+            },
+        )
         sent += len(batch.get("sent") or [])
         refused += batch.get("refused") or []
         total = batch.get("total", total)
@@ -216,6 +226,7 @@ async def _launch(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         **({"run_id": args.run_id} if args.run_id else {}),
         **({"actor": args.actor} if args.actor else {}),
         **({"judge": args.judge} if args.judge else {}),
+        **({"accept_issue_drift": True} if args.accept_issue_drift else {}),
     }
     async with report_api(args, err) as api:
         bench = await api.post(f"{_version_path(suite_id, revision)}/launch", body)
@@ -228,7 +239,11 @@ async def _launch(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         )
         for warning in bench.get("warnings") or []:
             _write(err, f"| warning: {warning}\n")
-        result = None if args.no_dispatch else await dispatch_all(api, run_id, err)
+        result = (
+            None
+            if args.no_dispatch
+            else await dispatch_all(api, run_id, err, accept_issue_drift=args.accept_issue_drift)
+        )
     if args.json:
         _write(out, render.dumps({"bench": bench, "dispatch": result}) + "\n")
     else:
@@ -239,7 +254,9 @@ async def _launch(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
 
 async def _dispatch(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     async with report_api(args, err) as api:
-        result = await dispatch_all(api, args.run_id, err)
+        result = await dispatch_all(
+            api, args.run_id, err, accept_issue_drift=args.accept_issue_drift
+        )
     _write(out, (render.dumps(result) if args.json else args.run_id) + "\n")
     return EXIT_FAILED if result["refused"] or result["remaining"] else EXIT_OK
 
@@ -338,6 +355,13 @@ def add_parser(actions: Any, output: argparse.ArgumentParser) -> None:
         "dispatch", parents=[output], help="resume a stored run: send what was not dispatched"
     )
     dispatch.add_argument("run_id", metavar="RUN_ID", help="the stored run")
+    for command in (launch, dispatch):
+        command.add_argument(
+            "--accept-issue-drift",
+            action="store_true",
+            help="run even if an issue changed since its case was captured (the run is "
+            "then recorded as not comparable)",
+        )
     compare = commands.add_parser(
         "compare", parents=[output], help="whether runs compare: same suite and grading"
     )

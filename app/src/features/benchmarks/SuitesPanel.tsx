@@ -397,6 +397,7 @@ function LaunchFields({
   const [trials, setTrials] = useState('1')
   const [runId, setRunId] = useState('')
   const [agents, setAgents] = useState<string[]>([])
+  const [acceptDrift, setAcceptDrift] = useState(false)
   const workflow = catalog.workflows.find(w => w.id === workflowId) ?? catalog.workflows[0]
 
   function toggle(name: string) {
@@ -410,7 +411,8 @@ function LaunchFields({
       workflow: workflow.id,
       trials: Number(trials),
       judge: judge || null,
-      arms: Object.fromEntries(agents.map(name => [slug(name), name]))
+      arms: Object.fromEntries(agents.map(name => [slug(name), name])),
+      ...(acceptDrift ? { accept_issue_drift: true } : {})
     })
     if (launched) onLaunched(launched)
   }
@@ -476,6 +478,15 @@ function LaunchFields({
           </label>
         ))}
       </fieldset>
+      <label className="flex items-center gap-1 text-xs text-muted-foreground">
+        <input
+          type="checkbox"
+          checked={acceptDrift}
+          onChange={() => setAcceptDrift(!acceptDrift)}
+          data-testid="suite-launch-accept-drift"
+        />
+        Launch even if an issue changed since its case was captured (the run will not compare)
+      </label>
       {warnings.map(w => (
         <Alert key={w} variant="info" data-testid="suite-launch-warning">
           {w}
@@ -494,6 +505,7 @@ function RunsList() {
     return <p className="text-xs text-muted-foreground">No runs launched from these cases yet.</p>
   }
   const identities = new Set(runs.map(r => r.grading?.hash))
+  const drifted = runs.filter(r => r.issue_drift.length > 0).length
   return (
     <section className="space-y-1" data-testid="suite-runs">
       <h5 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
@@ -503,6 +515,7 @@ function RunsList() {
         {identities.size === 1
           ? 'All graded the same way: these runs compare.'
           : `${identities.size} grading identities: only runs with the same one compare.`}
+        {drifted > 0 && ` ${drifted} ran changed issues and compare with none.`}
       </p>
       <ul className="text-sm">
         {runs.map(r => (
@@ -514,6 +527,7 @@ function RunsList() {
                 .map(a => a.model ?? a.name)
                 .join(', ')}{' '}
               · grading <span className="font-mono">{shortHash(r.grading?.hash)}</span>
+              {r.issue_drift.length > 0 && ' · issue changed: not comparable'}
             </span>
           </li>
         ))}

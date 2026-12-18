@@ -1432,6 +1432,8 @@ export interface StoredBench {
   suite?: SuiteRef
   /** The frozen experiment plan of a run launched from a suite version. */
   manifest?: ExperimentManifest
+  /** Issues changed since their cases were captured, run anyway: the run does not compare. */
+  issue_drift?: IssueDrift[]
 }
 
 export interface BenchCreate {
@@ -1487,6 +1489,8 @@ export interface SuiteCase {
   issue: number
   issue_title: string | null
   issue_fingerprint: string
+  /** A digest of the issue's body, when the catalog showed it at capture. */
+  issue_body_sha256?: string | null
   base_sha: string
   hidden_tests: BenchHiddenTests | null
   /** A finished validation at exactly this base and these hidden tests, when there was one. */
@@ -1537,6 +1541,18 @@ export interface SuiteSave {
 
 export interface SuiteLaunch extends BenchCreate {
   arms: Record<string, string>
+  /** Launch even if an issue changed since its case was captured; the run then does not compare. */
+  accept_issue_drift?: boolean
+}
+
+/** A case whose issue is no longer the task its suite version captured. */
+export interface IssueDrift {
+  case: string
+  issue: number
+  captured_title: string | null
+  title: string | null
+  body_changed: boolean
+  fingerprint: string
 }
 
 export interface ExperimentManifest {
@@ -1570,6 +1586,7 @@ export interface SuiteRun {
   arms: Record<string, Partial<CatalogAgent>>
   config_version: number | null
   trials: number | null
+  issue_drift: IssueDrift[]
 }
 
 export interface SuiteComparability {

@@ -118,7 +118,8 @@ function run(runId: string, grading: string | null): SuiteRun {
       : null,
     arms: { a: { name: 'flash', model: 'mistral-flash' }, b: { name: 'sonnet' } },
     config_version: 7,
-    trials: 1
+    trials: 1,
+    issue_drift: []
   }
 }
 
@@ -295,13 +296,30 @@ describe('SuitesPanel', () => {
   it('says when runs of a version are graded differently', async () => {
     suites.runs.mockResolvedValueOnce({
       hash: HASH,
-      items: [run('a', 'sha256:g1'), run('b', 'sha256:g2'), run('c', null)]
+      items: [
+        run('a', 'sha256:g1'),
+        run('b', 'sha256:g2'),
+        {
+          ...run('c', 'sha256:g1'),
+          issue_drift: [
+            {
+              case: 'retry',
+              issue: 17,
+              captured_title: 'Retry backoff',
+              title: 'Renamed',
+              body_changed: false,
+              fingerprint: 'sha256:n'
+            }
+          ]
+        }
+      ]
     })
     open()
     await openVersion()
-    expect(await screen.findByTestId('suite-runs-comparable')).toHaveTextContent(
-      '3 grading identities'
-    )
+    const verdict = await screen.findByTestId('suite-runs-comparable')
+    expect(verdict).toHaveTextContent('2 grading identities')
+    expect(verdict).toHaveTextContent('1 ran changed issues and compare with none.')
+    expect(screen.getByTestId('suite-runs')).toHaveTextContent('issue changed: not comparable')
   })
 
   it('says when a version cannot be opened', async () => {
@@ -344,6 +362,7 @@ describe('SuitesPanel', () => {
     fireEvent.change(within(form).getByTestId('suite-launch-run-id'), {
       target: { value: 'Run A' }
     })
+    fireEvent.click(within(form).getByTestId('suite-launch-accept-drift'))
     fireEvent.click(go)
     await waitFor(() => expect(onLaunched).toHaveBeenCalledWith('run-new'))
     expect(suites.launch).toHaveBeenCalledWith('core', 2, {
@@ -351,7 +370,8 @@ describe('SuitesPanel', () => {
       workflow: 'build',
       trials: 3,
       judge: 'judge',
-      arms: { flash: 'flash' }
+      arms: { flash: 'flash' },
+      accept_issue_drift: true
     })
   })
 

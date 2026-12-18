@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 from typing import Any
@@ -94,6 +95,7 @@ _CASE_KEYS = {
     "issue",
     "issue_title",
     "issue_fingerprint",
+    "issue_body_sha256",
     "base_sha",
     "hidden_tests",
     "validation",
@@ -122,9 +124,27 @@ def content_hash(value: Any) -> str:
     return "sha256:" + hashlib.sha256(canonical.encode()).hexdigest()
 
 
-def issue_fingerprint(repository: str, issue: int, title: str | None) -> str:
-    """What the issue was when the case was captured: its repository, number and title."""
-    return content_hash({"repository": repository, "issue": issue, "title": title})
+def issue_fingerprint(
+    repository: str, issue: int, title: str | None, body_sha256: str | None = None
+) -> str:
+    """What the issue -- the task an arm is given -- was when the case was captured: its
+    repository, number, title and, when the catalog showed it, a digest of its body."""
+    task = {"repository": repository, "issue": issue, "title": title}
+    return content_hash(task if body_sha256 is None else {**task, "body_sha256": body_sha256})
+
+
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
+
+
+def catalog_issue(entry: Mapping[str, Any]) -> tuple[str | None, str | None]:
+    """An issue as Updraft's catalog lists it: its title, and a digest of its body when the
+    catalog gives the body (``body``) or its digest (``bodySha256``)."""
+    title = entry.get("title")
+    digest = entry.get("bodySha256")
+    if not (isinstance(digest, str) and _HEX64.fullmatch(digest)):
+        body = entry.get("body")
+        digest = hashlib.sha256(body.encode()).hexdigest() if isinstance(body, str) else None
+    return (title if isinstance(title, str) else None), digest
 
 
 def suite_id_ok(value: Any) -> str:
@@ -245,7 +265,10 @@ def suite_case(repository: str, raw: Any) -> dict[str, Any]:
     difficulty = raw.get("difficulty")
     if difficulty is not None and difficulty not in DIFFICULTIES:
         raise _problem(case_id, f"difficulty must be one of {', '.join(DIFFICULTIES)}")
-    fingerprint = issue_fingerprint(repository, issue, title)
+    body_sha = raw.get("issue_body_sha256")
+    if body_sha is not None and (not isinstance(body_sha, str) or not _HEX64.fullmatch(body_sha)):
+        raise _problem(case_id, "issue_body_sha256 must be a sha256 hex digest")
+    fingerprint = issue_fingerprint(repository, issue, title, body_sha)
     if raw.get("issue_fingerprint") not in (None, fingerprint):
         raise _problem(case_id, "issue_fingerprint does not match its issue and title")
     return {
@@ -253,6 +276,7 @@ def suite_case(repository: str, raw: Any) -> dict[str, Any]:
         "issue": issue,
         "issue_title": title,
         "issue_fingerprint": fingerprint,
+        "issue_body_sha256": body_sha,
         "base_sha": base_sha,
         "hidden_tests": hidden,
         "validation": _evidence(case_id, raw.get("validation"), base_sha, hidden),
@@ -313,8 +337,8 @@ def from_bench(
     """The content of a version snapshotting a bench's cases: each case's validation kept
     as evidence only when it finished at the case's pinned base and hidden tests; the
     issue title from the catalog when it lists the issue."""
-    titles = {
-        issue.get("number"): issue.get("title") for issue in (catalog or {}).get("issues") or []
+    issues = {
+        issue.get("number"): catalog_issue(issue) for issue in (catalog or {}).get("issues") or []
     }
     cases = []
     for case in bench["cases"]:
@@ -331,7 +355,8 @@ def from_bench(
             {
                 "id": case["id"],
                 "issue": case["issue"],
-                "issue_title": titles.get(case["issue"]),
+                "issue_title": issues.get(case["issue"], (None, None))[0],
+                "issue_body_sha256": issues.get(case["issue"], (None, None))[1],
                 "base_sha": case.get("base_sha"),
                 "hidden_tests": hidden,
                 "validation": {k: done.get(k) for k in _VALIDATION_KEYS if k in done}
@@ -556,6 +581,7 @@ def case_inputs(case: Mapping[str, Any]) -> dict[str, Any]:
     its issue, the commit every arm starts from and its pinned hidden tests."""
     return {
         "issue": case.get("issue"),
+        "issue_fingerprint": case.get("issue_fingerprint"),
         "base_sha": case.get("base_sha"),
         "hidden_tests": case.get("hidden_tests"),
     }
@@ -627,6 +653,9 @@ def launch_bench(
         {
             "id": case["id"],
             "issue": case["issue"],
+            "issue_title": case.get("issue_title"),
+            "issue_fingerprint": case.get("issue_fingerprint"),
+            "issue_body_sha256": case.get("issue_body_sha256"),
             "hidden_tests": case.get("hidden_tests"),
             "base_sha": case["base_sha"],
             "tags": list(case.get("tags") or []),
@@ -647,16 +676,78 @@ def launch_bench(
         "hash": version["hash"],
     }
     bench["manifest"] = experiment_manifest(bench, catalog)
-    titles = {issue.get("number"): issue.get("title") for issue in catalog.get("issues") or []}
-    warnings = [
-        f"{case['id']}: issue #{case['issue']} is now titled {titles[case['issue']]!r}, "
-        f"not {case['issue_title']!r} as when the case was captured"
-        for case in cases
-        if case.get("issue_title") is not None
-        and case["issue"] in titles
-        and titles[case["issue"]] != case["issue_title"]
-    ]
-    return bench, warnings
+    drift = issue_drift(bench, catalog)
+    if drift:
+        if spec.get("accept_issue_drift") is not True:
+            raise _drift_error(drift, "launched")
+        # Run anyway, on record: a run on other task text is never comparable.
+        bench["issue_drift"] = drift
+    return bench, [_drift_text(d) for d in drift]
+
+
+def issue_drift(bench: Mapping[str, Any], catalog: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The cases whose issue is not the task captured: Updraft gives an arm the live issue,
+    so a retitled or (where the catalog shows bodies) edited issue is another task under
+    the same number. An issue the catalog does not list cannot be checked and is skipped
+    (Updraft refuses an issue no longer labeled); a body the catalog does not show is
+    taken as captured, so only the title is checked then."""
+    listed = {issue.get("number"): issue for issue in catalog.get("issues") or []}
+    drift = []
+    for case in bench["cases"]:
+        entry = listed.get(case["issue"])
+        if entry is None or not case.get("issue_fingerprint"):
+            continue
+        title, body_sha = catalog_issue(entry)
+        if body_sha is None:
+            body_sha = case.get("issue_body_sha256")
+        current = issue_fingerprint(bench["repository"], case["issue"], title, body_sha)
+        if current != case["issue_fingerprint"]:
+            drift.append(
+                {
+                    "case": case["id"],
+                    "issue": case["issue"],
+                    "captured_title": case.get("issue_title"),
+                    "title": title,
+                    "body_changed": body_sha != case.get("issue_body_sha256"),
+                    "fingerprint": current,
+                }
+            )
+    return drift
+
+
+def _drift_text(drift: Mapping[str, Any]) -> str:
+    what = "its body was edited" if drift["body_changed"] else f"it is now {drift['title']!r}"
+    return (
+        f"{drift['case']}: issue #{drift['issue']} is not the task captured "
+        f"({drift['captured_title']!r}): {what}"
+    )
+
+
+def _drift_error(drift: list[dict[str, Any]], verb: str) -> ConflictError:
+    return ConflictError(
+        "; ".join(_drift_text(d) for d in drift)
+        + f". The run would not be {verb} on the tasks the suite version captured: make a new "
+        "suite revision, or accept the drift (accept_issue_drift) to run it marked not "
+        "comparable",
+        detail={"issue_drift": drift},
+    )
+
+
+def check_issues(
+    bench: dict[str, Any], catalog: Mapping[str, Any], *, accept: bool = False
+) -> dict[str, Any]:
+    """Before a run launched from a suite version is dispatched (or resumed): refuse when
+    an issue has drifted since the drift already accepted, unless ``accept``; then the
+    bench returned records it (save it), and the run is not comparable."""
+    if not bench.get("suite"):
+        return bench
+    known = {(d["case"], d["fingerprint"]) for d in bench.get("issue_drift") or []}
+    new = [d for d in issue_drift(bench, catalog) if (d["case"], d["fingerprint"]) not in known]
+    if not new:
+        return bench
+    if not accept:
+        raise _drift_error(new, "dispatched")
+    return {**bench, "issue_drift": [*(bench.get("issue_drift") or []), *new]}
 
 
 def ensure_open(bench: Mapping[str, Any]) -> None:
@@ -725,6 +816,7 @@ def run_identity(bench: Mapping[str, Any]) -> dict[str, Any]:
         "arms": manifest.get("arms") or {arm: {"name": a} for arm, a in bench["arms"].items()},
         "config_version": bench.get("config_version"),
         "trials": bench.get("trials"),
+        "issue_drift": list(bench.get("issue_drift") or []),
     }
 
 
@@ -738,6 +830,12 @@ def comparability(benches: list[Mapping[str, Any]]) -> dict[str, Any]:
             reasons.append(
                 f"{run['run_id']} was not launched from a suite version: its cases and "
                 "grading are not pinned, so it is descriptive only"
+            )
+        elif run["issue_drift"]:
+            cases = ", ".join(sorted({d["case"] for d in run["issue_drift"]}))
+            reasons.append(
+                f"{run['run_id']} ran issues that changed since their cases were captured "
+                f"({cases}): its tasks are not the suite's"
             )
     pinned = [run for run in runs if run["grading"] is not None]
     if pinned:

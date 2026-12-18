@@ -25,7 +25,7 @@ from nimbus.agentjobs.benches import (
     save_validation,
     validation_body,
 )
-from nimbus.agentjobs.suites import check_manifest, ensure_open
+from nimbus.agentjobs.suites import check_issues, check_manifest, ensure_open
 from nimbus.config import Settings, get_settings
 from nimbus.errors import AppError, BadRequestError
 from nimbus.evals.ddb_reader import build_table
@@ -129,8 +129,14 @@ def dispatch_bench(
         raise BadRequestError("pass must be an id (letters, digits, '_', '.', '-')")
     # Frozen first, so no case's start can change once any attempt to start it is made.
     bench = store.require(run_id)
-    # A run launched from a suite version sends exactly what its manifest planned.
+    # A run launched from a suite version sends exactly what its manifest planned, on the
+    # issues it captured: a drifted issue is refused, or accepted and recorded.
     check_manifest(bench)
+    if bench.get("suite"):
+        accept = (spec or {}).get("accept_issue_drift") is True
+        checked = check_issues(bench, updraft.catalog(), accept=accept)
+        if checked is not bench:
+            bench = store.save(checked, expected_version=bench["version"])
     bench = freeze_cases(bench, store)
     return run_bench(bench, store, updraft, pass_id=pass_id)
 
