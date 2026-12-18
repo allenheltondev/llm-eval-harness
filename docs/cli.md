@@ -442,6 +442,13 @@ job's final head — and runs `command` (`sh -c`, in the checkout, with your env
 **fail**. Then the same on `reference`: it must **pass**. With `sha` in the file the hidden ref
 must be at that commit; without it the ref's current commit is used.
 
+With `expectedTotal`, local validation reads only the grader's descriptor 3.
+A passing reference must exit zero and report exactly that many passed tests.
+An empty, skipped or short passing report, or a nonzero exit with an all-passing
+summary, is a grader error on either checkout. A nonzero build failure with
+no summary still counts as a failure. Revalidate pinned cases cached before
+report checking was introduced.
+
 | status | meaning |
 | --- | --- |
 | `ok` | fails on `base`, passes on `reference` |

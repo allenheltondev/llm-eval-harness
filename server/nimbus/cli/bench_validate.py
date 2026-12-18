@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from nimbus.cli import bench, render
+from nimbus.cli.bench_report_counts import parse_counts
 from nimbus.config import user_data_dir
 from nimbus.errors import AppError
 
@@ -96,49 +97,70 @@ def _git(directory: Path, *args: str) -> str:
     return done.stdout.strip()
 
 
-def run_command(command: str, directory: Path, timeout_seconds: float) -> dict[str, Any]:
+def run_command(
+    command: str, directory: Path, timeout_seconds: float, *, expected_total: int | None = None
+) -> dict[str, Any]:
     """Run the suite's test command in the scratch checkout, as Updraft does (``sh -c``).
 
-    ``outcome`` is ``passed`` (exit 0), ``failed`` (any other exit) or ``error``: killed
-    at the time limit, or never started as a test (exit 125, 126 or 127).
+    Pinned suites use the hidden runner report and exit rules. Unpinned suites use exit status.
     """
+    if expected_total is not None:
+        # Only the launcher's fd 3 reaches the report pipe, as on the runner.
+        command = "exec 3>&1 1>&2\n" + command
     started = time.monotonic()
     process = subprocess.Popen(
         ["/bin/sh", "-c", command],
         cwd=directory,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
+        stderr=subprocess.PIPE if expected_total is not None else subprocess.STDOUT,
         text=True,
         errors="replace",
         start_new_session=True,
     )
     timed_out = False
     try:
-        output, _ = process.communicate(timeout=timeout_seconds)
+        output, diagnostics = process.communicate(timeout=timeout_seconds)
     except subprocess.TimeoutExpired:
         timed_out = True
         # The whole group: a test runner's children would otherwise keep running.
         with contextlib.suppress(OSError):
             os.killpg(process.pid, signal.SIGKILL)
-        output, _ = process.communicate()
+        output, diagnostics = process.communicate()
     code = None if timed_out else process.returncode
     if timed_out or code in _NOT_RUN_CODES or (code is not None and code < 0):
         outcome = "error"
-    else:
+    elif expected_total is None:
         outcome = "passed" if code == 0 else "failed"
+    else:
+        counts = parse_counts(output)
+        if code != 0:
+            # No summary can mean a build failure. All passing but nonzero is a grader error.
+            outcome = "error" if counts and counts.failed == 0 else "failed"
+        elif counts and counts.failed > 0:
+            outcome = "failed"
+        elif counts and counts.passed > 0 and counts.passed == counts.total == expected_total:
+            outcome = "passed"
+        else:
+            outcome = "error"
     return {
         "outcome": outcome,
         "exit_code": code,
         "timed_out": timed_out,
         "duration_ms": int((time.monotonic() - started) * 1000),
-        "output_tail": (output or "")[-OUTPUT_TAIL_CHARS:],
+        "output_tail": ((diagnostics or "") + output)[-OUTPUT_TAIL_CHARS:],
     }
 
 
 def _why_error(run: dict[str, Any], where: str, timeout_seconds: float) -> str:
     if run["timed_out"]:
         return f"the command timed out after {timeout_seconds:g} s on {where}"
+    if (
+        run["exit_code"] is not None
+        and run["exit_code"] >= 0
+        and run["exit_code"] not in _NOT_RUN_CODES
+    ):
+        return f"bad report on {where} (exit {run['exit_code']}): check fd 3 and expectedTotal"
     return f"the command could not run on {where} (exit {run['exit_code']})"
 
 
@@ -183,10 +205,12 @@ def validate_case(repository: str, case: dict[str, Any], timeout_seconds: float)
             _git(scratch, "checkout", "-q", "-f", "--detach", ref)
             _git(scratch, "clean", "-q", "-f", "-d", "-x")
             _git(scratch, "checkout", "-q", at, "--", *hidden["paths"])
-            command = hidden["command"]
-            if "expectedTotal" in hidden:
-                command = "exec 3>&1 1>&2\n" + command
-            return run_command(command, scratch, timeout_seconds)
+            return run_command(
+                hidden["command"],
+                scratch,
+                timeout_seconds,
+                expected_total=hidden.get("expectedTotal"),
+            )
 
         on_base = result["base_run"] = overlay_and_run(_BASE_REF)
         if on_base["outcome"] == "error":
@@ -233,7 +257,11 @@ def validation_key(repository: str, case: dict[str, Any]) -> str:
         "sha": hidden.get("sha"),
         "paths": list(hidden["paths"]),
         "command": hidden["command"],
-        **({"expectedTotal": hidden["expectedTotal"]} if "expectedTotal" in hidden else {}),
+        **(
+            {"expectedTotal": hidden["expectedTotal"], "report_version": 1}
+            if "expectedTotal" in hidden
+            else {}
+        ),
         "base": case.get("base"),
         "reference": case.get("reference"),
     }
