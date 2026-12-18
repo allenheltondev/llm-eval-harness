@@ -174,7 +174,9 @@ def validate_case(repository: str, case: dict[str, Any], timeout_seconds: float)
                 f"{hidden['ref']} is at {at[:12]}, not the pinned {hidden['sha'][:12]}"
             )
         result["sha"] = at
-        result["base_sha"] = _git(scratch, "rev-parse", "--verify", "--quiet", _BASE_REF)
+        result["base_sha"] = _git(
+            scratch, "rev-parse", "--verify", "--quiet", f"{_BASE_REF}^{{commit}}"
+        )
 
         def overlay_and_run(ref: str) -> dict[str, Any]:
             # A clean checkout of the head, then exactly the hidden paths over it.
@@ -192,7 +194,9 @@ def validate_case(repository: str, case: dict[str, Any], timeout_seconds: float)
         if not case.get("reference"):
             result["status"] = NO_REFERENCE
             return result
-        result["reference_sha"] = _git(scratch, "rev-parse", "--verify", "--quiet", _REFERENCE_REF)
+        result["reference_sha"] = _git(
+            scratch, "rev-parse", "--verify", "--quiet", f"{_REFERENCE_REF}^{{commit}}"
+        )
         on_reference = result["reference_run"] = overlay_and_run(_REFERENCE_REF)
         if on_reference["outcome"] == "error":
             raise _StepError(_why_error(on_reference, "reference", timeout_seconds))
@@ -257,6 +261,8 @@ def record_validations(
                 "case_id": case["id"],
                 "ref": result["ref"],
                 "sha": result["sha"],
+                "base_sha": result["base_sha"],
+                "reference_sha": result["reference_sha"],
                 "validated_at": now.isoformat(),
             }
         else:
@@ -274,15 +280,69 @@ def record_validations(
         raise
 
 
+def resolve_ref(repository: str, ref: str) -> str | None:
+    """The commit ``ref`` (a branch, tag, full ref or ``HEAD``) names in the repository
+    now, by ``git ls-remote`` as :func:`nimbus.cli.bench.ls_remote` does; ``None`` when
+    it names none or the lookup fails. Tests replace this."""
+    try:
+        listed = subprocess.run(
+            ["git", "ls-remote", "--", clone_url(repository), ref, f"{ref}^{{}}"],
+            capture_output=True,
+            text=True,
+            timeout=bench.LS_REMOTE_TIMEOUT_SECONDS,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if listed.returncode != 0:
+        return None
+    found = dict(
+        reversed(line.split("\t", 1)) for line in listed.stdout.splitlines() if "\t" in line
+    )
+    # The order `git fetch` resolves a short name in; an annotated tag's commit is its `^{}` line.
+    for name in (ref, f"refs/{ref}", f"refs/tags/{ref}", f"refs/heads/{ref}"):
+        sha = found.get(f"{name}^{{}}") or found.get(name)
+        if sha and bench._HIDDEN_SHA.fullmatch(sha):
+            return sha
+    return None
+
+
 def unvalidated_cases(suite: bench.Suite) -> list[str]:
     """The cases whose hidden tests have no ``ok`` validation at their pinned SHA
-    (call after :func:`nimbus.cli.bench.pin_hidden_tests`)."""
+    (call after :func:`nimbus.cli.bench.pin_hidden_tests`).
+
+    A record counts only while the case's ``base`` and ``reference`` still name the
+    commits it was validated on: each distinct ref is looked up once (a full SHA needs
+    no lookup), and one that has moved, or cannot be looked up, leaves the case unvalidated.
+    """
     validated = load_validated()
+    resolved: dict[str, str | None] = {}
+
+    def current(ref: str) -> str | None:
+        if bench._HIDDEN_SHA.fullmatch(ref):
+            return ref
+        if ref not in resolved:
+            resolved[ref] = resolve_ref(suite.repository, ref)
+        return resolved[ref]
+
+    def still_valid(case: dict[str, Any]) -> bool:
+        record = validated.get(validation_key(suite.repository, case))
+        if not isinstance(record, dict):
+            return False
+        for ref, key in (
+            (case.get("base") or "HEAD", "base_sha"),
+            (case["reference"], "reference_sha"),
+        ):
+            now = current(ref)
+            if now is None or now != record.get(key):
+                return False
+        return True
+
     return [
         case["id"]
         for case in suite.cases
-        if case.get("hidden_tests") is not None
-        and validation_key(suite.repository, case) not in validated
+        if case.get("hidden_tests") is not None and not still_valid(case)
     ]
 
 

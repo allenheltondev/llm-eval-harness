@@ -422,8 +422,11 @@ checked case is `ok`, otherwise 1 (2 for a bad file or an unknown `--case`).
 
 An `ok` case is recorded in `$XDG_DATA_HOME/nimbus/benchmarks/.validated.json`, beside the run
 records, for exactly what was checked: the repository, the hidden `ref`, commit, `paths` and
-`command`, and the case's `base` and `reference`. `bench run` prints one warning line naming the
-cases whose hidden tests have no such record at the SHA it pinned, and dispatches anyway.
+`command`, and the case's `base` and `reference` with the commits they named. `bench run` prints
+one warning line naming the cases whose hidden tests have no such record at the SHA it pinned, and
+dispatches anyway. A record counts only while `base` and `reference` still name those commits:
+`run` looks each one up once (`git ls-remote`; a full SHA needs no lookup), and a ref that has
+moved — the default branch taking the fix, say — or cannot be looked up leaves the case unvalidated.
 
 `run` signs each `POST` with your standard AWS credentials (`AWS_PROFILE`, SSO, environment);
 they must belong to the account Updraft trusts for benchmarks (`BENCHMARK_ACCOUNT_ID`). Dispatch

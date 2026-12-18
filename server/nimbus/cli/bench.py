@@ -907,7 +907,7 @@ async def _run(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         return EXIT_USAGE
     from nimbus.cli import bench_validate
 
-    _write(err, bench_validate.run_warning(suite, args.suite) or "")
+    _write(err, await asyncio.to_thread(bench_validate.run_warning, suite, args.suite) or "")
     manifest = record_manifest(suite, run_id, args.stack, datetime.now(UTC))
     cells = await dispatch(suite, run_id, err)
     failed = [cell for cell in cells if not cell.dispatched]

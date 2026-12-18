@@ -262,3 +262,56 @@ class TestRunWarning:
         git(repo.path, "checkout", "-q", "main")
         assert cli("bench", "validate", "--suite", path).code == 1
         assert "never validated" in cli("bench", "run", "--suite", path, "--no-wait").err
+
+    def test_a_base_that_moved_is_unvalidated_again(self, world, repo, suite_file):
+        path = suite_file(reference="solution")  # base: the default branch
+        assert cli("bench", "validate", "--suite", path).code == 0
+        assert "never validated" not in cli("bench", "run", "--suite", path, "--no-wait").err
+        # main takes the fix: the hidden tests would now pass on base, at the same hidden SHA.
+        commit(repo.path, {"value.txt": "fixed\n"}, "the fix lands on main")
+        assert world.refs[HIDDEN_REF] == repo.hidden
+        assert "never validated" in cli("bench", "run", "--suite", path, "--no-wait").err
+
+    def test_a_reference_that_moved_is_unvalidated_again(self, world, repo, suite_file):
+        path = suite_file(base="main", reference="solution")
+        assert cli("bench", "validate", "--suite", path).code == 0
+        git(repo.path, "checkout", "-q", "solution")
+        commit(repo.path, {"notes.txt": "more\n"}, "the solution moves")
+        git(repo.path, "checkout", "-q", "main")
+        assert "never validated" in cli("bench", "run", "--suite", path, "--no-wait").err
+
+    def test_each_ref_is_looked_up_once_and_a_failed_lookup_warns(
+        self, world, repo, suite_file, monkeypatch
+    ):
+        path = suite_file(base="main", reference="solution")
+        assert cli("bench", "validate", "--suite", path).code == 0
+        real, calls = bench_validate.resolve_ref, []
+
+        def counted(repository: str, ref: str) -> str | None:
+            calls.append(ref)
+            return real(repository, ref)
+
+        monkeypatch.setattr(bench_validate, "resolve_ref", counted)
+        assert "never validated" not in cli("bench", "run", "--suite", path, "--no-wait").err
+        assert sorted(calls) == ["main", "solution"]
+
+        monkeypatch.setattr(bench_validate, "resolve_ref", lambda repository, ref: None)
+        assert "never validated" in cli("bench", "run", "--suite", path, "--no-wait").err
+
+    def test_refs_given_as_commits_need_no_lookup(self, world, repo, suite_file, monkeypatch):
+        path = suite_file(base=repo.base, reference=repo.solution)
+        assert cli("bench", "validate", "--suite", path).code == 0
+
+        def never(repository: str, ref: str) -> str | None:
+            raise AssertionError(f"looked up {ref}")
+
+        monkeypatch.setattr(bench_validate, "resolve_ref", never)
+        assert "never validated" not in cli("bench", "run", "--suite", path, "--no-wait").err
+
+    def test_resolve_ref_reads_branches_tags_and_head(self, repo):
+        git(repo.path, "tag", "-a", "v1", "-m", "annotated", repo.solution)
+        assert bench_validate.resolve_ref("o/r", "HEAD") == repo.base
+        assert bench_validate.resolve_ref("o/r", "solution") == repo.solution
+        assert bench_validate.resolve_ref("o/r", "refs/heads/main") == repo.base
+        assert bench_validate.resolve_ref("o/r", "v1") == repo.solution  # the tag's commit
+        assert bench_validate.resolve_ref("o/r", "no-such") is None
