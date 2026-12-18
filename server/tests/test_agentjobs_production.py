@@ -230,9 +230,19 @@ def test_config_drift_is_flagged_and_holds_the_route():
     assert "config_drift" in dear["flags"]
     assert dear["production"]["off_config"] == 25
     assert any("Config drift in routine" in w for w in result["warnings"])
-    # The route is to m-cheap, whose row has no production jobs: only the drifted row says.
+    # The route is to m-cheap, which production never ran: its row is benchmark-only and
+    # carries no flag, but the incumbent (m-dear) was only seen under config 8, so the
+    # tier's route is held, not proposed.
+    cheap = row(result, "routine", "m-cheap")
+    assert cheap["population"] == "benchmark_only"
+    assert "config_drift" not in cheap["flags"]
     routine = proposal(result, "routine")
-    assert routine["status"] == "proposed"
+    assert routine["current"]["model"] == "m-dear"
+    assert routine["status"] == "hold"
+    assert any("in this tier ran under a config version" in r for r in routine["reasons"])
+    # Drift in another tier holds nothing here.
+    other = compare(tier_run(n=72), many(25, "complex", "m-other", config=8))
+    assert proposal(other, "routine")["status"] == "proposed"
 
     drifted_target = compare(tier_run(n=72), many(25, "routine", "m-cheap", config=8))
     routine = proposal(drifted_target, "routine")
@@ -325,6 +335,39 @@ def test_two_arms_on_one_model_are_an_ambiguous_join_and_an_arm_without_one_is_n
             del job["steps"][0]["model"]
     unknown = compare(jobs, [], arms=["a", "b"])
     assert any("no single model" in w and "b" in w for w in unknown["warnings"])
+
+
+def test_a_recommended_second_arm_on_a_shared_model_keeps_its_own_evidence():
+    # Two arms on one model: "lo" (listed first) fails most complex cases, "hi" passes all.
+    jobs = []
+    for i in range(72):
+        for arm, ok, cost in (("lo", i % 4 == 0, 0.1), ("hi", True, 1.0)):
+            item = tiered(f"x{i}", arm, "complex", ok=ok, cost=cost)
+            item["steps"][0]["model"] = "shared"
+            jobs.append(item)
+    report = bench.benchmark_report(jobs, "run-1", arms=["lo", "hi"])
+    assert report["tiers"]["complex"]["recommendation"]["arm"] == "hi"
+    context = prod.benchmark_context(report, jobs)
+    result = prod.production_comparison(report, many(30, "complex", "shared"), context)
+
+    shared = row(result, "complex", "shared")
+    assert shared["benchmark_arms"] == ["lo", "hi"]
+    assert shared["recommended"] is True
+    # The recommended arm's own benchmark results, not the first arm's.
+    assert shared["benchmark"]["arm"] == "hi"
+    assert shared["benchmark"]["success_rate"]["rate"] == 1.0
+    # Production on the shared model is neither arm's: no difference is drawn.
+    assert shared["difference"] is None
+    assert "ambiguous_join" in shared["flags"] and "inconsistent" not in shared["flags"]
+    complex_ = proposal(result, "complex")
+    assert complex_["status"] == "no_change"  # production already runs "shared"
+    assert any("Another benchmark arm ran this model" in r for r in complex_["reasons"])
+
+    # With another incumbent, the route is held rather than proposed on mixed evidence.
+    moved = prod.production_comparison(report, many(30, "complex", "m-other"), context)
+    held = proposal(moved, "complex")
+    assert held["status"] == "hold"
+    assert held["rollback"]["floor_basis"] == "current_production"
 
 
 def test_a_recommendation_without_a_model_or_an_arm_is_not_proposed():

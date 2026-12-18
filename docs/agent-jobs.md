@@ -314,7 +314,7 @@ Each row is flagged where its numbers may not transfer:
 | `workload_mismatch` | Production jobs from repositories the benchmark never ran on. |
 | `trend_shift` | The row's production success rate in the window's later half is distinguishable from its earlier half. |
 | `inconsistent` | Production and benchmark success rates are distinguishable. |
-| `ambiguous_join` | Two benchmark arms ran the same model. |
+| `ambiguous_join` | Two benchmark arms ran the same model. The row's benchmark side is the recommended arm's, and no difference is drawn. |
 
 The comparison is observational, and it says so (`caveat`): production issues aren't the
 benchmark's, the router chose each job's model, and people merge where the benchmark's judge
@@ -324,7 +324,8 @@ grades. A gap may be the work, the selection or the model.
 (its most common model). Every proposal has `requires_human_approval: true` and `applied:
 false`. Its `status`:
 - `proposed`: the route differs from production and nothing holds it.
-- `hold`: config drift, a benchmark arm under 20 decided jobs, or production doing
+- `hold`: config drift anywhere in the tier (the current route's jobs included), a benchmark
+  arm under 20 decided jobs, another arm on the same model, or production doing
   distinguishably worse with that model in that tier than the benchmark did.
 - `no_change`: production already runs the tier on that model.
 - `none`: the benchmark named no route for the tier, with its reasons.

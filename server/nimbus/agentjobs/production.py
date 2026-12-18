@@ -35,14 +35,16 @@ here says which (``caveat``). Each row says why its numbers may not transfer:
   distinguishable from its earlier half (drift over time);
 * ``inconsistent`` -- production and benchmark success rates are distinguishable;
 * ``ambiguous_join`` -- two benchmark arms ran the same model, so production cannot tell
-  them apart.
+  them apart: the row's benchmark side is the recommended arm's (else the first's) and no
+  difference is drawn.
 
 **Proposals, never changes.** For each tier the benchmark routes, ``proposals`` sets its
 route beside what production runs that tier on now (the most common model among the
 tier's decided production jobs). A proposal is only ever a suggestion for a person to
 approve (``requires_human_approval``) and is never applied (``applied: false``). It is
-``none`` when the benchmark could not rank the tier, and ``hold`` when the config drifted,
-the benchmark arm is a small sample, or production contradicts the benchmark for that
+``none`` when the benchmark could not rank the tier, and ``hold`` when the config drifted
+anywhere in the tier (the incumbent route's jobs included), the benchmark arm is a small
+sample, another arm ran the same model, or production contradicts the benchmark for that
 model. Each carries
 rollback criteria fixed before the change: the success-rate floor, the most a job may
 cost, and the config version the evidence holds for.
@@ -470,9 +472,21 @@ def _proposal(
         }
     row = rows.get((tier, rec["model"])) or {}
     reasons: list[str] = []
-    if "config_drift" in row.get("flags", []):
+    # Drift anywhere in the tier, the incumbent route's included: a route with no
+    # production history of its own would otherwise replace one seen only under a newer config.
+    if any(
+        "config_drift" in other.get("flags", [])
+        for (other_tier, _), other in rows.items()
+        if other_tier == tier
+    ):
         reasons.append(
-            "Production ran under a config version the benchmark did not; re-run it first."
+            "Production in this tier ran under a config version the benchmark did not; "
+            "re-run it first."
+        )
+    if "ambiguous_join" in row.get("flags", []):
+        reasons.append(
+            "Another benchmark arm ran this model too, so production evidence cannot be "
+            "credited to the recommended arm."
         )
     if (row.get("benchmark") or {}).get("small_sample", True):
         reasons.append(f"Fewer than {MIN_SAMPLE} decided benchmark jobs for this arm and tier.")
@@ -540,8 +554,13 @@ def production_comparison(
                 continue
             bench_side = _benchmark_side(report, tier, arm)
             key = (tier, model)
-            if key in rows:  # a second arm on the same model: keep the first, flag it
+            if key in rows:
+                # A second arm on the same model: production cannot tell the two apart
+                # (flagged ``ambiguous_join``), but the row's benchmark side is always the
+                # recommended arm's own, never another arm's.
                 rows[key]["benchmark_arms"].append(arm)
+                if arm == recommended:
+                    rows[key] |= {"recommended": True, "benchmark": bench_side}
                 continue
             rows[key] = {
                 "tier": tier,
@@ -570,13 +589,15 @@ def production_comparison(
             row["population"] = "benchmark_only"
         bench_rate = (row["benchmark"] or {}).get("success_rate")
         prod_rate = (row["production"] or {}).get("success_rate")
-        row["difference"] = _difference(prod_rate, bench_rate)
+        ambiguous = model_counts[model] > 1
+        # Production on a model two arms ran is neither arm's: no difference is drawn.
+        row["difference"] = None if ambiguous else _difference(prod_rate, bench_rate)
         row["flags"] = _flags(
             row["benchmark"],
             row["production"],
             context,
             row["difference"],
-            model_counts[model] > 1,
+            ambiguous,
         )
 
     ordered = sorted(
