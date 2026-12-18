@@ -28,10 +28,21 @@ QUALITY = {
 }
 
 
+#: The commit every case of these runs is pinned to start from (software-factory-cli #239).
+BASE_SHA = "b" * 40
+
+
 def bench_detail(
-    case: str, arm: str, *, run: str = "run-1", ok: bool = True, **overrides: Any
+    case: str,
+    arm: str,
+    *,
+    run: str = "run-1",
+    ok: bool = True,
+    pinned: bool = True,
+    **overrides: Any,
 ) -> dict[str, Any]:
-    """A benchmark job's ``detail``: one case, one arm."""
+    """A benchmark job's ``detail``: one case, one arm, started from its pinned base
+    (``pinned=False``: a legacy job, with neither)."""
     body = {
         "jobId": f"{run}-{case}-{arm}",
         "benchmark": {"runId": run, "caseId": case, "arm": arm},
@@ -39,6 +50,8 @@ def bench_detail(
         "updraftOutcome": "succeeded" if ok else "failed",
     }
     body.update(overrides)
+    if pinned and isinstance(body.get("benchmark"), dict):
+        body["benchmark"] = {"baseSha": BASE_SHA, "startingSha": BASE_SHA, **body["benchmark"]}
     return detail(**body)
 
 
@@ -1693,3 +1706,146 @@ def test_an_arm_reports_how_many_jobs_priced_its_own_step():
     summary = bench.benchmark_report(jobs, "run-1")["summary"]["x"]
     assert summary["step_cost_coverage"] == {"costed": 3, "jobs": 4}
     assert summary["mean_step_cost_usd"] == pytest.approx(1.0)
+
+
+# --------------------------------------------------------------------------- #
+# The starting commit (#94, software-factory-cli #239)
+# --------------------------------------------------------------------------- #
+
+OTHER_SHA = "c" * 40
+
+
+def test_a_clean_pinned_run_has_no_base_issues_and_lists_each_case_base():
+    report = bench.benchmark_report([graded(), graded("b")], "run-1")
+    assert not report["grading_issues"]
+    assert report["cases"][0]["base"] == {
+        "planned": BASE_SHA,
+        "observed": [BASE_SHA],
+        "status": "pinned",
+    }
+    assert report["cases"][0]["results"]["a"]["base_check"] == "match"
+
+
+def test_a_legacy_unpinned_run_is_descriptive_only():
+    jobs = [job("c1", "a", pinned=False), job("c1", "b", pinned=False)]
+    report = bench.benchmark_report(jobs, "run-1")
+    assert report["cases"][0]["base"] == {"planned": None, "observed": [], "status": "unpinned"}
+    assert report["cases"][0]["results"]["a"]["outcome"] == "success"
+    assert any("without a pinned starting commit" in i for i in report["grading_issues"])
+    assert report["ranking_eligible"] is False
+
+
+def test_a_job_that_started_elsewhere_is_excluded_and_blocks_ranking():
+    # The default branch moved between the arms: b started from a newer commit.
+    moved = job(
+        "c1",
+        "b",
+        benchmark={
+            "runId": "run-1",
+            "caseId": "c1",
+            "arm": "b",
+            "baseSha": BASE_SHA,
+            "startingSha": OTHER_SHA,
+        },
+    )
+    report = bench.benchmark_report([job("c1", "a"), moved], "run-1")
+    b = report["cases"][0]["results"]["b"]
+    assert (b["outcome"], b["excluded_reason"], b["base_check"]) == (
+        "excluded",
+        "base_mismatch",
+        "mismatch",
+    )
+    assert b["starting_sha"] == OTHER_SHA
+    assert report["cases"][0]["base"] == {
+        "planned": BASE_SHA,
+        "observed": [BASE_SHA, OTHER_SHA],
+        "status": "mismatch",
+    }
+    assert report["summary"]["b"]["decided"] == 0 and report["summary"]["b"]["excluded"] == 1
+    assert any("did not start from their case's pinned base" in i for i in report["grading_issues"])
+    assert report["ranking_eligible"] is False
+
+
+def test_a_job_that_does_not_say_where_it_started_is_unverified():
+    silent = job(
+        "c1",
+        "a",
+        pinned=False,
+        benchmark={"runId": "run-1", "caseId": "c1", "arm": "a", "baseSha": BASE_SHA},
+    )
+    result = bench.benchmark_report([silent], "run-1")["cases"][0]["results"]["a"]
+    assert result["excluded_reason"] == "base_unverified"
+    assert result["hidden_test_passed"] is None
+
+
+def test_the_recorded_base_overrides_what_jobs_echo_and_a_differing_echo_mismatches():
+    # The stored bench pinned OTHER_SHA; the job was dispatched (and started) elsewhere.
+    report = bench.benchmark_report([job("c1", "a")], "run-1", bases={"c1": OTHER_SHA})
+    assert report["cases"][0]["base"]["planned"] == OTHER_SHA
+    assert report["cases"][0]["results"]["a"]["excluded_reason"] == "base_mismatch"
+    # Pinned in the record, a job that echoes nothing but started there matches.
+    echoless = job(
+        "c1",
+        "a",
+        pinned=False,
+        benchmark={"runId": "run-1", "caseId": "c1", "arm": "a", "startingSha": OTHER_SHA},
+    )
+    fine = bench.benchmark_report([echoless], "run-1", bases={"c1": OTHER_SHA})
+    assert fine["cases"][0]["results"]["a"]["base_check"] == "match"
+    # A pending case still names its planned base.
+    pending = bench.benchmark_report([], "run-1", arms=["a"], cases=["c2"], bases={"c2": OTHER_SHA})
+    assert pending["cases"][0]["base"] == {"planned": OTHER_SHA, "observed": [], "status": "pinned"}
+
+
+def test_repeated_trials_must_all_start_from_the_base():
+    trial = lambda n, started: job(  # noqa: E731
+        "c1",
+        "a",
+        jobId=f"t{n}",
+        benchmark={
+            "runId": "run-1",
+            "caseId": "c1",
+            "arm": "a",
+            "trial": n,
+            "baseSha": BASE_SHA,
+            "startingSha": started,
+        },
+    )
+    report = bench.benchmark_report([trial(1, BASE_SHA), trial(2, OTHER_SHA)], "run-1", trials=2)
+    trials = report["cases"][0]["results"]["a"]["trials"]
+    assert [t["base_check"] for t in trials] == ["match", "mismatch"]
+    assert report["summary"]["a"]["decided"] == 1
+
+
+def test_a_tier_with_a_mismatched_job_is_not_recommended():
+    routed = {"routing": {"assessedTier": "routine", "source": "fixed"}}
+    moved = job(
+        "c1",
+        "b",
+        **routed,
+        benchmark={
+            "runId": "run-1",
+            "caseId": "c1",
+            "arm": "b",
+            "baseSha": BASE_SHA,
+            "startingSha": OTHER_SHA,
+        },
+    )
+    report = bench.benchmark_report([job("c1", "a", **routed), moved], "run-1")
+    recommendation = report["tiers"]["routine"]["recommendation"]
+    assert recommendation["basis"] == "descriptive_only"
+    assert any("pinned base" in i for i in recommendation["issues"])
+
+
+def test_the_starting_commit_is_ingested_and_a_malformed_one_ignored():
+    stored = JobFinished.model_validate(bench_detail("c1", "a")).stored()
+    assert stored["benchmark"]["base_sha"] == BASE_SHA
+    assert stored["benchmark"]["starting_sha"] == BASE_SHA
+    with pytest.raises(ValueError):
+        JobFinished.model_validate(
+            bench_detail(
+                "c1",
+                "a",
+                benchmark={"runId": "r", "caseId": "c", "arm": "a", "startingSha": "main"},
+            )
+        )

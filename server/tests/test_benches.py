@@ -203,7 +203,13 @@ def test_a_case_is_pinned_to_the_commit_its_hidden_ref_is_at():
         catalog(),
     )
     assert b["cases"] == [
-        {"id": "retry", "issue": 17, "hidden_tests": {**HIDDEN, "sha": SHA}, "tags": ["ui"]}
+        {
+            "id": "retry",
+            "issue": 17,
+            "hidden_tests": {**HIDDEN, "sha": SHA},
+            "base_sha": None,
+            "tags": ["ui"],
+        }
     ]
     plain = add_case(bench(), {"id": "plain", "issue": 3}, catalog())
     assert plain["cases"][0]["hidden_tests"] is None
@@ -766,6 +772,7 @@ async def test_a_case_is_validated_through_updraft_and_its_result_kept(client, u
         "base": "main",
         "reference": "solution/retry",
         "checked_at": validation["checked_at"],
+        "hidden_sha": SHA,
     }
     sent = json.loads(updraft.requests[-1].content)
     assert sent == {
@@ -888,3 +895,307 @@ def test_an_unreachable_updraft_is_an_upstream_error():
     )
     with pytest.raises(bench_mod.UpdraftError, match="could not be reached"):
         client.validation(VAL)
+
+
+# --------------------------------------------------------------------------- #
+# The starting commit (#94, software-factory-cli #239)
+# --------------------------------------------------------------------------- #
+
+PINNED = "d" * 40
+
+
+def test_a_case_can_be_pinned_to_a_commit_and_every_cell_is_dispatched_from_it():
+    b = add_arm(bench(), "a", "flash", catalog())
+    b = add_case(b, {"id": "c", "issue": 17, "base_sha": PINNED}, catalog())
+    assert b["cases"][0]["base_sha"] == PINNED
+    assert dispatch_body(b, b["cases"][0], "a", None)["baseSha"] == PINNED
+    plain = add_case(b, {"id": "legacy", "issue": 17}, catalog())
+    assert "baseSha" not in dispatch_body(plain, plain["cases"][1], "a", None)
+    for bad in ("main", "D" * 40, "d" * 39, 7):
+        with pytest.raises(BadRequestError, match="full commit SHA"):
+            add_case(b, {"id": "x", "issue": 17, "base_sha": bad}, catalog())
+
+
+def test_a_case_keeps_its_starting_commit():
+    b = add_case(bench(), {"id": "c", "issue": 17, "base_sha": PINNED}, catalog())
+    # Retagging without naming it keeps it; naming another is another case.
+    retagged = add_case(b, {"id": "c", "issue": 17, "tags": ["x"]}, catalog())
+    assert retagged["cases"][0]["base_sha"] == PINNED
+    with pytest.raises(ConflictError, match="starts from another commit"):
+        add_case(b, {"id": "c", "issue": 17, "base_sha": "e" * 40}, catalog())
+    unpinned = add_case(bench(), {"id": "c", "issue": 17}, catalog())
+    with pytest.raises(ConflictError, match="starts from another commit"):
+        add_case(unpinned, {"id": "c", "issue": 17, "base_sha": PINNED}, catalog())
+
+
+def test_a_pinned_case_is_validated_at_its_own_base_only():
+    b = add_case(
+        bench(), {"id": "c", "issue": 17, "hidden_tests": HIDDEN, "base_sha": PINNED}, catalog()
+    )
+    assert bench_mod.validation_body(b, "c", None, "fix")["base"] == PINNED
+    assert bench_mod.validation_body(b, "c", PINNED, "fix")["base"] == PINNED
+    with pytest.raises(BadRequestError, match="validate it at that commit"):
+        bench_mod.validation_body(b, "c", "main", "fix")
+
+
+async def test_a_valid_validation_pins_an_unpinned_case_not_yet_dispatched(client, updraft):
+    await _bench_with_case(client)
+    await client.post(
+        "/api/v1/benches/pilot/cases/retry/validate", json={"base": "main", "reference": "fix"}
+    )
+    result = {"status": "valid", "base": {"status": "failed"}, "reference": {"status": "passed"}}
+    updraft.validation = {
+        "state": "finished",
+        "base": PINNED,
+        "reference": "c" * 40,
+        "result": result,
+    }
+    done = (await client.post("/api/v1/benches/pilot/cases/retry/validation/refresh")).json()
+    assert done["cases"][0]["base_sha"] == PINNED
+    # Validating again is at that commit, whatever base is asked for.
+    again = await client.post(
+        "/api/v1/benches/pilot/cases/retry/validate", json={"base": "main", "reference": "fix"}
+    )
+    assert again.status_code == 400
+    # Dispatched from it.
+    await client.post("/api/v1/benches/pilot/arms", json={"name": "a", "agent": "flash"})
+    await client.post("/api/v1/benches/pilot/dispatch", json={"pass": "p"})
+    sent = json.loads(updraft.requests[-1].content)
+    assert sent["baseSha"] == PINNED and sent["benchmark"]["caseId"] == "retry"
+
+
+@pytest.mark.parametrize("status", ["passes_on_base", "fails_on_reference", "error"])
+async def test_only_a_valid_validation_pins(client, updraft, status):
+    await _bench_with_case(client)
+    await client.post(
+        "/api/v1/benches/pilot/cases/retry/validate", json={"base": "main", "reference": "fix"}
+    )
+    result = {"status": status, "base": {"status": "failed"}, "reference": {"status": "failed"}}
+    updraft.validation = {
+        "state": "finished",
+        "base": PINNED,
+        "reference": "c" * 40,
+        "result": result,
+    }
+    done = (await client.post("/api/v1/benches/pilot/cases/retry/validation/refresh")).json()
+    assert done["cases"][0]["base_sha"] is None
+
+
+async def test_a_case_already_dispatched_unpinned_is_not_pinned_afterwards(client, updraft):
+    await _bench_with_case(client)
+    await client.post("/api/v1/benches/pilot/arms", json={"name": "a", "agent": "flash"})
+    await client.post("/api/v1/benches/pilot/dispatch", json={"pass": "p"})
+    await client.post(
+        "/api/v1/benches/pilot/cases/retry/validate", json={"base": "main", "reference": "fix"}
+    )
+    result = {"status": "valid", "base": {"status": "failed"}, "reference": {"status": "passed"}}
+    updraft.validation = {
+        "state": "finished",
+        "base": PINNED,
+        "reference": "c" * 40,
+        "result": result,
+    }
+    done = (await client.post("/api/v1/benches/pilot/cases/retry/validation/refresh")).json()
+    # Its arms may have started anywhere: pinning now would not make them comparable.
+    assert done["cases"][0]["base_sha"] is None
+    assert done["cases"][0]["validation"]["result"]["status"] == "valid"
+
+
+async def test_the_report_of_a_stored_bench_checks_each_job_against_its_cases_base(client, table):
+    await client.post("/api/v1/benches", json={"run_id": "run-1", "workflow": "build"})
+    await client.post("/api/v1/benches/run-1/arms", json={"name": "flash", "agent": "flash"})
+    await client.post(
+        "/api/v1/benches/run-1/cases", json={"id": "c1", "issue": 17, "base_sha": PINNED}
+    )
+    now = datetime.now(UTC)
+    # Updraft before #239 ignores baseSha: the job says nothing of where it started.
+    event = JobFinished.model_validate(
+        bench_detail("c1", "flash", finishedAt=now.isoformat(), pinned=False)
+    )
+    AgentJobStore(table).put(event, received_at=now)
+    report = (await client.get("/api/v1/agent-jobs/benchmarks/run-1")).json()
+    case = report["cases"][0]
+    assert case["base"] == {"planned": PINNED, "observed": [], "status": "mismatch"}
+    assert case["results"]["flash"]["excluded_reason"] == "base_unverified"
+    assert report["ranking_eligible"] is False
+
+
+async def test_a_finished_valid_answer_from_the_first_request_pins_at_once(client, updraft):
+    await _bench_with_case(client)
+    result = {"status": "valid", "base": {"status": "failed"}, "reference": {"status": "passed"}}
+    # The same suite and commits were validated before: Updraft answers finished at once.
+    updraft.answers = [
+        httpx.Response(
+            200,
+            json={
+                "status": 200,
+                "validationId": VAL,
+                "state": "finished",
+                "base": PINNED,
+                "reference": "c" * 40,
+                "result": result,
+            },
+        )
+    ]
+    asked = await client.post(
+        "/api/v1/benches/pilot/cases/retry/validate", json={"base": "main", "reference": "fix"}
+    )
+    case = asked.json()["cases"][0]
+    assert case["validation"]["state"] == "finished"
+    assert case["base_sha"] == PINNED
+
+
+async def test_dispatching_freezes_every_case_before_the_first_attempt(client, table, updraft):
+    await _bench_with_case(client)
+    await client.post("/api/v1/benches/pilot/arms", json={"name": "a", "agent": "flash"})
+    # Updraft takes it, but its answer is lost: the cell looks refused here.
+    updraft.answers = [httpx.Response(502), httpx.Response(502), httpx.Response(502)]
+    await client.post("/api/v1/benches/pilot/dispatch", json={"pass": "p"})
+    bench = BenchStore(table).require("pilot")
+    assert bench["frozen_cases"] == ["retry"]
+    assert not bench_mod.case_dispatched(bench, BenchStore(table), "retry")
+    # A valid result afterwards cannot pin it: an arm may have started anywhere.
+    await client.post(
+        "/api/v1/benches/pilot/cases/retry/validate", json={"base": "main", "reference": "fix"}
+    )
+    result = {"status": "valid", "base": {"status": "failed"}, "reference": {"status": "passed"}}
+    updraft.validation = {
+        "state": "finished",
+        "base": PINNED,
+        "reference": "c" * 40,
+        "result": result,
+    }
+    done = (await client.post("/api/v1/benches/pilot/cases/retry/validation/refresh")).json()
+    assert done["cases"][0]["base_sha"] is None
+    # A frozen bench is not saved again on the next dispatch.
+    version = BenchStore(table).require("pilot")["version"]
+    await client.post("/api/v1/benches/pilot/dispatch", json={"pass": "q"})
+    assert BenchStore(table).require("pilot")["version"] == version
+
+
+def _valid_case() -> dict[str, Any]:
+    b = add_arm(bench(), "a", "flash", catalog())
+    b = add_case(b, {"id": "c", "issue": 17, "hidden_tests": HIDDEN}, catalog())
+    return b
+
+
+def test_a_pin_saved_first_is_what_the_dispatch_sends():
+    store = BenchStore(FakeTable())
+    stale = store.create(_valid_case())
+    # Validation pins the case after the dispatch read the bench, before it froze it.
+    store.save(bench_mod.pin_base(stale, "c", PINNED), expected_version=stale["version"])
+    frozen = bench_mod.freeze_cases(stale, store)
+    assert frozen["frozen_cases"] == ["c"]
+    assert frozen["cases"][0]["base_sha"] == PINNED
+    sent = bench_mod.dispatch_body(frozen, frozen["cases"][0], "a", None)
+    assert sent["baseSha"] == PINNED
+
+
+def test_a_freeze_saved_first_stops_the_pin():
+    table = FakeTable()
+    store = BenchStore(table)
+    created = store.create(_valid_case())
+    answer = {
+        "validationId": VAL,
+        "state": "finished",
+        "base": PINNED,
+        "reference": "c" * 40,
+        "result": {
+            "status": "valid",
+            "base": {"status": "failed"},
+            "reference": {"status": "passed"},
+        },
+    }
+
+    class Racing(BenchStore):
+        """A dispatch freezes the bench between the validation's read and its save."""
+
+        raced = False
+
+        def save(self, bench_, *, expected_version):
+            if not self.raced:
+                self.raced = True
+                bench_mod.freeze_cases(BenchStore(table).require("pilot"), BenchStore(table))
+            return super().save(bench_, expected_version=expected_version)
+
+    saved = bench_mod.save_validation(Racing(table), "pilot", "c", answer)
+    assert created["version"] + 2 == saved["version"]  # the freeze, then the validation
+    assert saved["frozen_cases"] == ["c"]
+    assert saved["cases"][0]["base_sha"] is None
+    assert saved["cases"][0]["validation"]["result"]["status"] == "valid"
+
+
+def test_a_save_that_keeps_losing_gives_up():
+    store = BenchStore(FakeTable())
+    store.create(_valid_case())
+
+    class Busy(BenchStore):
+        def save(self, bench_, *, expected_version):
+            raise ConflictError("changed")
+
+    busy = Busy(store._table)
+    with pytest.raises(ConflictError, match="kept changing while it was being dispatched"):
+        bench_mod.freeze_cases(busy.require("pilot"), busy)
+    with pytest.raises(ConflictError, match="kept changing while the validation"):
+        bench_mod.save_validation(busy, "pilot", "c", {"validationId": VAL, "state": "pending"})
+
+
+VAL_B = "val_BBBBBBBBBBBBBBBB"
+VALID = {"status": "valid", "base": {"status": "failed"}, "reference": {"status": "passed"}}
+
+
+def _with_validation(store: BenchStore, validation: dict[str, Any]) -> None:
+    b = store.require("pilot")
+    cases = [{**c, "validation": validation} if c["id"] == "c" else c for c in b["cases"]]
+    store.save({**b, "cases": cases}, expected_version=b["version"])
+
+
+def test_a_late_refresh_of_an_older_validation_is_dropped():
+    store = BenchStore(FakeTable())
+    store.create(_valid_case())
+    # Validation B was started after A; A's refresh answers late, valid at an old base.
+    _with_validation(store, {"id": VAL_B, "state": "pending", "base": "main", "reference": "fix"})
+    late = {"validationId": VAL, "state": "finished", "base": "e" * 40, "result": VALID}
+    kept = bench_mod.save_validation(store, "pilot", "c", late, refreshing=VAL)
+    case = kept["cases"][0]
+    assert case["validation"]["id"] == VAL_B and case["validation"]["state"] == "pending"
+    assert case["base_sha"] is None
+
+
+def test_a_finished_validation_never_goes_back_to_pending():
+    store = BenchStore(FakeTable())
+    store.create(_valid_case())
+    done = {"id": VAL, "state": "finished", "base": PINNED, "reference": "c" * 40, "result": VALID}
+    _with_validation(store, done)
+    version = store.require("pilot")["version"]
+    stale = {"validationId": VAL, "state": "pending", "base": PINNED}
+    for kwargs in ({"refreshing": VAL}, {"prior": VAL}):
+        kept = bench_mod.save_validation(store, "pilot", "c", stale, **kwargs)
+        assert kept["cases"][0]["validation"]["result"] == VALID
+    assert store.require("pilot")["version"] == version
+
+
+def test_a_late_answer_to_a_request_does_not_replace_a_newer_one():
+    store = BenchStore(FakeTable())
+    store.create(_valid_case())
+    # Asked with no validation on the case; meanwhile another request saved B.
+    _with_validation(store, {"id": VAL_B, "state": "pending", "base": "main", "reference": "x"})
+    late = {"validationId": VAL, "state": "finished", "base": "e" * 40, "result": VALID}
+    with pytest.raises(ConflictError, match="Another validation of this case"):
+        bench_mod.save_validation(store, "pilot", "c", late, {"base": "main"}, prior=None)
+    assert store.require("pilot")["cases"][0]["validation"]["id"] == VAL_B
+
+
+def test_a_request_for_a_base_the_case_was_pinned_away_from_is_refused():
+    store = BenchStore(FakeTable())
+    created = store.create(_valid_case())
+    # Asked at main; meanwhile the case was pinned to PINNED.
+    store.save(bench_mod.pin_base(created, "c", PINNED), expected_version=created["version"])
+    answer = {"validationId": VAL, "state": "finished", "base": "e" * 40, "result": VALID}
+    with pytest.raises(ConflictError, match="pinned to another base meanwhile"):
+        bench_mod.save_validation(store, "pilot", "c", answer, {"base": "main"})
+    assert store.require("pilot")["cases"][0]["base_sha"] == PINNED
+    # Asked at the pinned base itself, it is kept.
+    asked = {"validationId": VAL, "state": "pending", "base": PINNED}
+    saved = bench_mod.save_validation(store, "pilot", "c", asked, {"base": PINNED})
+    assert saved["cases"][0]["validation"]["id"] == VAL

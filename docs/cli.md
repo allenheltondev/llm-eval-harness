@@ -416,13 +416,29 @@ an error, exit 2, and nothing is dispatched. The SHA used for each case is recor
 between does not split a case across commits. A resume whose file names a different `sha` or
 `ref` for a case than the run recorded is refused, exit 2.
 
+Every arm and trial of a case starts from one commit too, the case's **base**
+(software-factory-cli #239). A case may name `base` (a branch, tag, full ref or commit SHA, on
+any case); without it, the default branch. `run` resolves each base to its commit once with `git
+ls-remote` before dispatching anything, and sends it with every arm and trial as `baseSha`. A
+full SHA is used as written. The commit is recorded with the run, and a `--run-id` resume
+reuses it, so a branch that moved in between cannot move the experiment. A resume whose file
+names a different commit is refused, exit 2. A base that resolves to nothing is an error, exit
+2, and nothing is dispatched.
+
+Each job reports the commit it actually started from (`benchmark.startingSha`). The report
+checks it against the case's base: a job that started elsewhere, or did not say, is excluded
+(`base_mismatch`, `base_unverified`), and the run gets no quality ranking or tier
+recommendation. A run from before bases were pinned is descriptive only. `report` adds a
+`start:` line for each case that is not clean (see [The starting
+commit](agent-jobs.md#the-starting-commit)). A validation counts only at the pinned base.
+
 ### `nimbus bench validate`
 
 A hidden test that passes before the fix, or fails on a correct solution, grades noise.
 `nimbus bench validate --suite bench.yaml [--case ID] [--timeout-seconds N] [--json]` checks
 that on this machine, with your own git credentials, before any paid run; nothing is dispatched.
-A case with `hidden_tests` may name two more keys, read only by `validate` (never sent to
-Updraft):
+A case with `hidden_tests` may name two more keys. `reference` is read only by `validate`; `base`
+is also where `run` starts every arm (above):
 
 ```yaml
 cases:

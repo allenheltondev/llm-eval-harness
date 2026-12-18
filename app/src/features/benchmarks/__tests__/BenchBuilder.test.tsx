@@ -540,9 +540,9 @@ describe('validating a case', () => {
     expect(await screen.findByTestId('validation-status-okra')).toHaveTextContent(
       'Valid at base ddddddd'
     )
-    // Valid for that base only: the arms start from wherever the default branch is then.
+    // Valid, yet unpinned: it was dispatched before it could be pinned.
     expect(screen.getByTestId('validation-scope-okra')).toHaveTextContent(
-      'holds for base ddddddd only'
+      'dispatched before it was pinned'
     )
     expect(screen.getByTestId('validation-okra')).toHaveTextContent('base ddddddd · reference fix')
     expect(screen.getByTestId('validate-open-okra')).toHaveTextContent('Validate again')
@@ -577,5 +577,135 @@ describe('validating a case', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+})
+
+describe('the starting commit (#94)', () => {
+  const sha = 'd'.repeat(40)
+  const hidden = {
+    ref: 'refs/updraft/hidden/okra',
+    sha: 'b'.repeat(40),
+    paths: ['tests/'],
+    command: 'x',
+    expectedTotal: 8
+  }
+  const valid = (base: string, hiddenSha = hidden.sha) => ({
+    id: 'val_AAAAAAAAAAAAAAAA',
+    state: 'finished' as const,
+    base,
+    reference: 'c'.repeat(40),
+    checked_at: 't',
+    hidden_sha: hiddenSha,
+    result: {
+      status: 'valid' as const,
+      base: { status: 'failed' as const },
+      reference: { status: 'passed' as const, passed: 8, failed: 0, total: 8 }
+    }
+  })
+
+  it('says where each case starts, or why it is not pinned', async () => {
+    render(
+      <BenchEditor
+        bench={stored({
+          cases: [
+            { id: 'pinned', issue: 41, hidden_tests: null, tags: [], base_sha: sha },
+            { id: 'counted', issue: 42, hidden_tests: hidden, tags: [], base_sha: null },
+            { id: 'plain', issue: 43, hidden_tests: null, tags: [] }
+          ]
+        })}
+      />
+    )
+    expect(await screen.findByTestId('case-start-pinned')).toHaveTextContent(
+      'Every arm starts from ddddddd'
+    )
+    expect(screen.getByTestId('case-start-counted')).toHaveTextContent('a valid validation pins it')
+    expect(screen.getByTestId('case-start-plain')).toHaveTextContent('descriptive only')
+  })
+
+  it('adds a case pinned to a full commit, and refuses anything shorter', async () => {
+    benches.addCase.mockResolvedValue(stored())
+    render(<BenchEditor bench={stored()} />)
+    fireEvent.change(await screen.findByLabelText('Base commit'), { target: { value: 'main' } })
+    expect(screen.getByTestId('add-case')).toBeDisabled()
+    expect(screen.getByText('A full commit SHA: 40 hex characters')).toBeInTheDocument()
+    fireEvent.change(screen.getByLabelText('Base commit'), { target: { value: ` ${sha} ` } })
+    fireEvent.click(screen.getByTestId('add-case'))
+    await waitFor(() => expect(benches.addCase).toHaveBeenCalled())
+    expect(benches.addCase.mock.calls[0][1]).toMatchObject({ base_sha: sha })
+    await waitFor(() => expect(screen.getByLabelText('Base commit')).toHaveValue(''))
+  })
+
+  it('validates a pinned case at its own base only, and keeps a matching result', async () => {
+    benches.validateCase.mockResolvedValue(stored())
+    render(
+      <BenchEditor
+        bench={stored({
+          cases: [
+            {
+              id: 'okra',
+              issue: 41,
+              hidden_tests: hidden,
+              tags: [],
+              base_sha: sha,
+              validation: valid(sha)
+            }
+          ]
+        })}
+      />
+    )
+    expect(await screen.findByTestId('validation-status-okra')).toHaveTextContent('Valid at base')
+    // Pinned: the base is settled, so nothing to warn about.
+    expect(screen.queryByTestId('validation-scope-okra')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('validate-open-okra'))
+    const base = screen.getByLabelText('Base')
+    expect(base).toHaveValue(sha)
+    expect(base).toBeDisabled()
+    fireEvent.change(screen.getByLabelText('Reference'), { target: { value: 'fix' } })
+    fireEvent.click(screen.getByTestId('validate-run-okra'))
+    await waitFor(() =>
+      expect(benches.validateCase).toHaveBeenCalledWith('pilot', 'okra', {
+        base: sha,
+        reference: 'fix'
+      })
+    )
+  })
+
+  it('does not count a validation of another base or suite', async () => {
+    const { rerender } = render(
+      <BenchEditor
+        bench={stored({
+          cases: [
+            {
+              id: 'okra',
+              issue: 41,
+              hidden_tests: hidden,
+              tags: [],
+              base_sha: sha,
+              validation: valid('e'.repeat(40))
+            }
+          ]
+        })}
+      />
+    )
+    expect(await screen.findByTestId('validation-status-okra')).toHaveTextContent(
+      'For another base or suite: validate again'
+    )
+    rerender(
+      <BenchEditor
+        bench={stored({
+          cases: [
+            {
+              id: 'okra',
+              issue: 41,
+              hidden_tests: hidden,
+              tags: [],
+              base_sha: sha,
+              validation: valid(sha, 'f'.repeat(40))
+            }
+          ]
+        })}
+      />
+    )
+    expect(screen.getByTestId('validation-status-okra')).toHaveTextContent('For another base')
   })
 })

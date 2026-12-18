@@ -141,6 +141,11 @@ class Benchmark(_Lenient):
     #: Which repeat of the case/arm this is (software-factory-cli #227): 1-based,
     #: and absent on a run that dispatched each once.
     trial: int | None = Field(default=None, ge=1)
+    #: The commit the case is pinned to start from, as dispatched (software-factory-cli
+    #: #239): every arm and trial of a case starts here. Absent on a legacy, unpinned run.
+    base_sha: str | None = Field(default=None, alias="baseSha", pattern=r"^[0-9a-f]{40}$")
+    #: The commit the job's workspace actually started from, as the runner observed it.
+    starting_sha: str | None = Field(default=None, alias="startingSha", pattern=r"^[0-9a-f]{40}$")
 
 
 _COUNT = Field(default=None, ge=0)

@@ -409,3 +409,39 @@ it('says nothing of calibration where no recommendation is advisory (an older se
   await screen.findByTestId('tier-recommendations')
   expect(screen.queryByTestId('tier-advisory')).not.toBeInTheDocument()
 })
+
+describe('the starting commit (#94)', () => {
+  it('shows each case base beside it, and why a trial was excluded', async () => {
+    const a = 'a'.repeat(40)
+    listMock.mockResolvedValueOnce(listing('pilot'))
+    const base = report()
+    getMock.mockResolvedValueOnce({
+      ...base,
+      cases: [
+        {
+          ...base.cases[0],
+          base: { planned: a, observed: [a, 'b'.repeat(40)], status: 'mismatch' as const },
+          results: {
+            ...base.cases[0].results,
+            flash: { outcome: 'excluded', excluded_reason: 'base_mismatch', base_check: 'mismatch' }
+          }
+        },
+        { ...base.cases[1], base: { planned: null, observed: [], status: 'unpinned' as const } }
+      ]
+    })
+    render(<BenchmarksPage runId={null} onSelectRun={vi.fn()} />)
+    expect(await screen.findByTestId('case-base-c-2')).toHaveTextContent('base mismatch')
+    expect(screen.getByTestId('case-base-c-1')).toHaveTextContent('unpinned')
+    expect(
+      screen.getByText('excluded: started from another commit than its case')
+    ).toBeInTheDocument()
+  })
+
+  it('shows nothing beside a case from a server that predates bases', async () => {
+    listMock.mockResolvedValueOnce(listing('pilot'))
+    getMock.mockResolvedValueOnce(report())
+    render(<BenchmarksPage runId={null} onSelectRun={vi.fn()} />)
+    await screen.findByTestId('card-cases')
+    expect(screen.queryByTestId('case-base-c-2')).not.toBeInTheDocument()
+  })
+})

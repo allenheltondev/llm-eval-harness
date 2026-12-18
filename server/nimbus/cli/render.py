@@ -669,6 +669,31 @@ def calibration_report_lines(report: dict[str, Any]) -> list[str]:
     return lines
 
 
+def _bench_base_lines(report: dict[str, Any]) -> list[str]:
+    """Where each case's arms started: one line for a run that is all pinned and kept to
+    it, else a line for each case that is not (software-factory-cli #239)."""
+    cases = [c for c in report.get("cases") or [] if isinstance(c.get("base"), dict)]
+    if not cases:
+        return []
+    off = [c for c in cases if c["base"].get("status") != "pinned"]
+    if not off:
+        shas = {c["base"].get("planned") for c in cases}
+        where = f"{next(iter(shas))[:12]}" if len(shas) == 1 else f"{len(shas)} pinned commits"
+        return [f"start: every case started from its pinned base ({where})"]
+    lines = []
+    for case in off:
+        base = case["base"]
+        observed = ", ".join(sha[:12] for sha in base.get("observed") or []) or "not reported"
+        if base.get("status") == "unpinned":
+            lines.append(f"start: {case['case_id']} has no pinned base (legacy; descriptive only)")
+        else:
+            lines.append(
+                f"start: {case['case_id']} planned {str(base.get('planned'))[:12]}, "
+                f"started from {observed}; jobs elsewhere are excluded"
+            )
+    return lines
+
+
 def benchmark_report_lines(report: dict[str, Any]) -> list[str]:
     """A paired benchmark report (``GET /agent-jobs/benchmarks/{run_id}``) for a human.
 
@@ -725,6 +750,7 @@ def benchmark_report_lines(report: dict[str, Any]) -> list[str]:
             + _pair_difference(pair)
             + _pair_cost(pair)
         )
+    lines += _bench_base_lines(report)
     for warning in report.get("warnings") or []:
         message = warning.get("message") if isinstance(warning, dict) else warning
         lines.append(f"warning: {message}")

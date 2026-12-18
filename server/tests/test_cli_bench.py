@@ -7,6 +7,7 @@ credentials are fixed, and the wait loop runs on a fake clock.
 
 from __future__ import annotations
 
+import copy
 import io
 import json
 import subprocess
@@ -20,12 +21,14 @@ import yaml
 from botocore.credentials import Credentials
 from fastapi import FastAPI
 
-from nimbus.cli import bench, remote, render
+from nimbus.cli import bench, bench_validate, remote, render
 from nimbus.cli.main import main
 from nimbus.errors import AppError
 
 SHA_A = "a" * 40
 SHA_B = "b" * 40
+#: Where the default branch is (every case without a base starts there).
+HEAD_SHA = "e" * 40
 UPDRAFT = "https://updraft.example.com/api/benchmark/jobs"
 STACK = "https://harness.example.com"
 
@@ -144,6 +147,13 @@ class World:
         #: What `git ls-remote` finds: ref -> sha (missing: nothing).
         self.refs: dict[str, str] = {"refs/updraft/hidden/add-retry-backoff": SHA_A}
         self.ls_remote_calls: list[tuple[str, str]] = []
+        #: What a case's base resolves to (bench.pin_bases): the default branch by default.
+        self.bases: dict[str, str] = {"HEAD": HEAD_SHA}
+        self.base_calls: list[str] = []
+
+    def resolve_ref(self, repository: str, ref: str) -> str | None:
+        self.base_calls.append(ref)
+        return self.bases.get(ref)
 
     def ls_remote(self, repository: str, ref: str) -> str | None:
         self.ls_remote_calls.append((repository, ref))
@@ -188,6 +198,7 @@ def world(tmp_path, monkeypatch) -> World:
     monkeypatch.setattr(remote, "transport", httpx.MockTransport(world.handle))
     monkeypatch.setattr(bench, "aws_credentials", lambda: Credentials("AKIDEXAMPLE", "secret"))
     monkeypatch.setattr(bench, "ls_remote", world.ls_remote)
+    monkeypatch.setattr(bench_validate, "resolve_ref", world.resolve_ref)
     monkeypatch.setattr(bench, "DISPATCH_RETRY_SECONDS", (0.0, 0.0))
     monkeypatch.setattr(bench, "POLL_INITIAL_SECONDS", 0.0)
     # A clock that moves a minute every time it is read, so waiting is instant
@@ -572,7 +583,10 @@ class TestDispatch:
                 "command": "npm test -- tests/hidden",
                 "sha": SHA_A,  # resolved from the ref
             },
+            "baseSha": HEAD_SHA,  # the default branch, resolved once (#239)
         }
+        assert bodies[2]["baseSha"] == HEAD_SHA
+        assert world.base_calls.count("HEAD") == 1
         assert world.ls_remote_calls == [
             ("owner/benchmark-repo", "refs/updraft/hidden/add-retry-backoff")
         ]  # once per run, not once per arm
@@ -1491,3 +1505,89 @@ class TestRender:
 
 def bench_rate(value: Any) -> str:
     return render._bench_rate(value)
+
+
+class TestBases:
+    """Every case's arms and trials start from one commit (#94, software-factory-cli #239)."""
+
+    def test_a_named_base_is_resolved_once_and_a_sha_is_sent_as_written(
+        self, world, suite_file, monkeypatch
+    ):
+        world.bases["release"] = SHA_B
+        spec = copy.deepcopy(SUITE)
+        spec["cases"][0]["base"] = "release"
+        spec["cases"][1]["base"] = "c" * 40
+        assert (
+            cli("bench", "run", "--suite", suite_file(spec), "--run-id", "b1", "--no-wait").code
+            == 0
+        )
+        sent = {b["benchmark"]["caseId"]: b["baseSha"] for b, _ in world.dispatched}
+        assert sent == {spec["cases"][0]["id"]: SHA_B, spec["cases"][1]["id"]: "c" * 40}
+        assert world.base_calls.count("release") == 1
+        assert bench.load_manifest("b1")["bases"] == sent
+
+    def test_a_resume_keeps_the_recorded_base_after_the_branch_moved(self, world, suite_file):
+        assert cli("bench", "run", "--suite", suite_file(), "--run-id", "b2", "--no-wait").code == 0
+        world.bases["HEAD"] = "f" * 40  # the default branch moved
+        world.dispatched.clear()
+        assert cli("bench", "run", "--suite", suite_file(), "--run-id", "b2", "--no-wait").code == 0
+        assert {b["baseSha"] for b, _ in world.dispatched} == {HEAD_SHA}
+
+    def test_a_resume_cannot_start_a_case_from_another_commit(self, world, suite_file):
+        assert cli("bench", "run", "--suite", suite_file(), "--run-id", "b3", "--no-wait").code == 0
+        spec = copy.deepcopy(SUITE)
+        spec["cases"][0]["base"] = "c" * 40
+        result = cli("bench", "run", "--suite", suite_file(spec), "--run-id", "b3", "--no-wait")
+        assert result.code == 2
+        assert "a resumed run cannot change it" in result.err
+
+    def test_a_base_that_resolves_to_nothing_dispatches_nothing(self, world, suite_file):
+        spec = copy.deepcopy(SUITE)
+        spec["cases"][0]["base"] = "gone"
+        result = cli("bench", "run", "--suite", suite_file(spec), "--run-id", "b4", "--no-wait")
+        assert result.code == 2
+        assert "'gone' does not resolve to a commit" in result.err
+        assert world.dispatched == []
+
+    def test_a_case_without_hidden_tests_may_name_a_base_but_not_a_reference(self):
+        spec = copy.deepcopy(SUITE)
+        plain = next(c for c in spec["cases"] if "hidden_tests" not in c)
+        plain["base"] = "main"
+        suite = bench.parse_suite(spec)
+        assert next(c for c in suite.cases if c["id"] == plain["id"])["base"] == "main"
+        plain["reference"] = "fix"
+        with pytest.raises(bench.BenchSuiteError, match="only a case with hidden_tests"):
+            bench.parse_suite(spec)
+
+
+def test_the_report_says_where_each_case_started():
+    def case(case_id, planned, observed, status):
+        return {
+            "case_id": case_id,
+            "base": {"planned": planned, "observed": observed, "status": status},
+        }
+
+    assert render._bench_base_lines({"cases": []}) == []
+    clean = {"cases": [case("a", SHA_A, [SHA_A], "pinned"), case("b", SHA_A, [], "pinned")]}
+    assert render._bench_base_lines(clean) == [
+        f"start: every case started from its pinned base ({SHA_A[:12]})"
+    ]
+    two = {"cases": [case("a", SHA_A, [SHA_A], "pinned"), case("b", SHA_B, [SHA_B], "pinned")]}
+    assert render._bench_base_lines(two) == [
+        "start: every case started from its pinned base (2 pinned commits)"
+    ]
+    off = {
+        "cases": [
+            case("a", SHA_A, [SHA_A, SHA_B], "mismatch"),
+            case("b", SHA_A, [], "mismatch"),
+            case("c", None, [], "unpinned"),
+        ]
+    }
+    assert render._bench_base_lines(off) == [
+        f"start: a planned {SHA_A[:12]}, started from {SHA_A[:12]}, {SHA_B[:12]}; "
+        "jobs elsewhere are excluded",
+        f"start: b planned {SHA_A[:12]}, started from not reported; jobs elsewhere are excluded",
+        "start: c has no pinned base (legacy; descriptive only)",
+    ]
+    lines = render.benchmark_report_lines({"run_id": "r", "summary": {}, **off})
+    assert "| start: c has no pinned base (legacy; descriptive only)" in lines

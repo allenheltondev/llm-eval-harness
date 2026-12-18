@@ -1250,6 +1250,22 @@ export interface BenchmarkTrialResult {
   duration_ms?: number | null
   job_id?: string | null
   trial?: number
+  /** Why the report left it out, when it did (`base_mismatch`, `judge_failed`, ...). */
+  excluded_reason?: string | null
+  /**
+   * How the job's start compares with its case's pinned base (software-factory-cli #239):
+   * `match`, `mismatch`, `unverified` (it did not say), or `unpinned` (a legacy case).
+   */
+  base_check?: 'match' | 'mismatch' | 'unverified' | 'unpinned' | null
+  /** The commit the job's workspace started from, as its runner reported it. */
+  starting_sha?: string | null
+}
+
+/** Where a case's arms were meant to start, where they did, and how that went. */
+export interface BenchmarkCaseBase {
+  planned: string | null
+  observed: string[]
+  status: 'pinned' | 'mismatch' | 'unpinned'
 }
 
 export interface BenchmarkCellResult extends BenchmarkTrialResult {
@@ -1262,6 +1278,8 @@ export interface BenchmarkCellResult extends BenchmarkTrialResult {
 export interface BenchmarkCase {
   case_id: string
   tier?: string | null
+  /** Absent from servers that predate pinned bases. */
+  base?: BenchmarkCaseBase
   results: Record<string, BenchmarkCellResult>
 }
 
@@ -1352,6 +1370,11 @@ export interface BenchCase {
   id: string
   issue: number
   hidden_tests: BenchHiddenTests | null
+  /**
+   * The commit every arm and trial starts from (software-factory-cli #239); `null` for a
+   * case not pinned yet, whose results are descriptive only.
+   */
+  base_sha?: string | null
   tags: string[]
   /** The last validation of its hidden tests (software-factory-cli #236), when there was one. */
   validation?: BenchValidation
@@ -1382,6 +1405,8 @@ export interface BenchValidation {
   state: 'pending' | 'finished'
   base: string | null
   reference: string | null
+  /** The hidden tests' commit it ran: it holds only for that suite and that base. */
+  hidden_sha?: string
   checked_at: string
   result?:
     | { status: BenchValidationStatus; base: BenchValidationRun; reference: BenchValidationRun }
@@ -1416,6 +1441,8 @@ export interface BenchCreate {
 export interface BenchCaseCreate {
   id: string
   issue: number
+  /** The full commit every arm and trial starts from; else pinned by a valid validation. */
+  base_sha?: string | null
   hidden_tests?: Omit<BenchHiddenTests, 'sha'> | null
   tags?: string[]
 }

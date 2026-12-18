@@ -363,7 +363,8 @@ def unvalidated_cases(suite: bench.Suite) -> list[str]:
         if not isinstance(record, dict):
             return False
         for ref, key in (
-            (case.get("base") or "HEAD", "base_sha"),
+            # The commit the run pins its arms to (bench.pin_bases), once pinned.
+            (case.get("base_sha") or case.get("base") or "HEAD", "base_sha"),
             (case["reference"], "reference_sha"),
         ):
             now = current(ref)
