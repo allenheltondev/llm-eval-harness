@@ -15,6 +15,7 @@ from fastapi import APIRouter, Depends, Query
 from nimbus.agentjobs.benches import BenchStore, progress, tag_summary
 from nimbus.agentjobs.benchmark import MAX_TRIALS, benchmark_report, list_runs
 from nimbus.agentjobs.compare import DEFAULT_KIND, GroupBy, compare_jobs
+from nimbus.agentjobs.production import benchmark_context, production_comparison
 from nimbus.agentjobs.store import AgentJobStore
 from nimbus.config import Settings, get_settings
 from nimbus.errors import AppError, BadRequestError, NotFoundError
@@ -238,6 +239,68 @@ def get_benchmark_report(
             "so some cases may show as pending. Narrow it with since/until."
         )
     return report
+
+
+@router.get("/agent-jobs/benchmarks/{run_id}/production")
+def compare_benchmark_with_production(
+    run_id: str,
+    since: datetime | None = None,
+    until: datetime | None = None,
+    stack: str | None = None,
+    repository: str | None = None,
+    kind: Literal["implement", "revision", "review"] | None = Query(
+        default=None,
+        description="Production job kind to compare (default: the kind the run's jobs ran as).",
+    ),
+    store: AgentJobStore | None = Depends(get_agent_job_store),
+    benches: BenchStore | None = Depends(get_optional_bench_store),
+) -> dict[str, Any]:
+    """A benchmark run's difficulty-tier routes beside production outcomes (#98).
+
+    ``since``/``until`` bound the *production* window (default: the last 30 days); the
+    run's own jobs are read over its report's window. Read-only: proposals are
+    suggestions for a person to approve, never applied.
+    """
+    store = _require(store)
+    report = get_benchmark_report(
+        run_id,
+        since=None,
+        until=None,
+        stack=stack,
+        arm=[],
+        case=[],
+        trials=None,
+        store=store,
+        benches=benches,
+    )
+    start, end = _window(since, until)
+    bench_since = datetime.fromisoformat(report["window"]["since"])
+    bench_until = datetime.fromisoformat(report["window"]["until"])
+    # One read covers both windows; each population is taken from it by its own rule.
+    jobs, truncated = store.between(min(start, bench_since), max(end, bench_until))
+    production = [
+        job
+        for job in jobs
+        if job.get("finished_at") and start <= datetime.fromisoformat(job["finished_at"]) <= end
+    ]
+    bench = benches.get(run_id) if benches is not None else None
+    comparison = production_comparison(
+        report,
+        production,
+        benchmark_context(report, jobs, bench),
+        kind=kind,
+        stack=stack,
+        repository=repository,
+    )
+    comparison["window"] = {"since": start.isoformat(), "until": end.isoformat()}
+    comparison["benchmark_window"] = report["window"]
+    comparison["truncated"] = truncated or report["truncated"]
+    if comparison["truncated"]:
+        comparison["warnings"].append(
+            "The windows held more jobs than one read takes; the newest were left out. "
+            "Narrow them with since/until."
+        )
+    return comparison
 
 
 @router.get("/agent-jobs/{job_ref:path}")

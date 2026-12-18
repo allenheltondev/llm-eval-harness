@@ -102,6 +102,7 @@ answers `400 agent_jobs_unavailable`.
 | `GET /agent-jobs/compare` | A comparison of jobs grouped by model (below). |
 | `GET /agent-jobs/benchmarks` | Benchmark runs seen in a window (see [Paired benchmarks](#paired-benchmarks)). |
 | `GET /agent-jobs/benchmarks/{runId}` | One benchmark run, compared case by case. |
+| `GET /agent-jobs/benchmarks/{runId}/production` | The run's tier routes beside production outcomes (see [Benchmark vs production](#benchmark-vs-production)). |
 
 `compare` takes these query parameters:
 
@@ -413,6 +414,63 @@ Limitations:
 - Tuned weights are fitted to a few dozen patches: use them only once the held-out split
   agrees.
 - Human labels disagree too. Check the reviewers' own kappa before trusting either.
+
+### Benchmark vs production
+
+After a benchmark has routed its tiers (and the judge is calibrated), check those routes
+against real work: `GET /agent-jobs/benchmarks/{runId}/production`, `nimbus bench production
+RUN_ID`, or **Compare with production** on the Benchmarks tab. It is read-only. Nothing here
+changes a routing config.
+
+Two populations are summarized separately and never pooled:
+- **Benchmark:** the run's own jobs, each case at the tier its jobs report.
+- **Production:** jobs finished in the window (`since`/`until`, default the last 30 days) that
+  no benchmark dispatched and no smoke test sent, of one job kind (`kind`, default the kind the
+  run's jobs ran as; Updraft's event carries no workflow id). `stack` and `repository` narrow it.
+  A production job counts only with a known outcome, a difficulty tier
+  (`routing.assessedTier`) and a model; the rest are counted in `production.excluded`.
+
+They are joined on **tier × model**: each `rows[]` entry has both sides' decided-job counts,
+success rate with a 95% Wilson interval, mean cost per job and median duration (each over the
+jobs that reported it, with how many did), and the production − benchmark difference in success
+rate with a Newcombe interval. Hidden tests exist only in the benchmark and merges only in
+production, so each is reported on its own side (`benchmark.quality`, `production.approval_rate`)
+and never differenced. `coverage` says how many joinable production jobs ran a model the
+benchmark tested at their tier.
+
+Each row is flagged where its numbers may not transfer:
+
+| Flag | Meaning |
+|---|---|
+| `sparse` | Fewer than 20 decided jobs on a side, or a side missing. |
+| `config_drift` | Production ran under a config version the benchmark didn't, or the benchmark's is unknown. |
+| `selection_bias` | Most of the row's production jobs were tier-routed: the model was chosen for the issue. |
+| `workload_mismatch` | Production jobs from repositories the benchmark never ran on. |
+| `trend_shift` | The row's production success rate in the window's later half is distinguishable from its earlier half. |
+| `inconsistent` | Production and benchmark success rates are distinguishable. |
+| `ambiguous_join` | Two benchmark arms ran the same model. The row's benchmark side is the recommended arm's, and no difference is drawn. |
+
+The comparison is observational, and it says so (`caveat`): production issues aren't the
+benchmark's, the router chose each job's model, and people merge where the benchmark's judge
+grades. A gap may be the work, the selection or the model.
+
+`proposals[]` sets each tier's recommended route beside what production runs that tier on now
+(its most common model). Every proposal has `requires_human_approval: true` and `applied:
+false`. Its `status`:
+- `proposed`: the route differs from production and nothing holds it.
+- `hold`: config drift anywhere in the tier (the current route's jobs included), a benchmark
+  arm under 20 decided jobs, another arm on the same model, or production doing
+  distinguishably worse with that model in that tier than the benchmark did.
+- `no_change`: production already runs the tier on that model.
+- `none`: the benchmark named no route for the tier, with its reasons.
+
+An advisory recommendation (judge not yet calibrated) says so in `reasons`. Each proposal that
+would change routing carries `rollback` criteria fixed before the change: watch the first 20
+decided jobs on the new route, roll back if their success rate's 95% upper bound falls below the
+floor (the current production rate, or the benchmark's with no production history, less 5
+points), or if their mean cost per job exceeds 1.5× the reference, and re-run the benchmark
+before keeping the route under another config version. A scheduled run (#51) can call the same
+route to watch these over time.
 
 ### The starting commit
 

@@ -510,6 +510,23 @@ def build_parser() -> argparse.ArgumentParser:
     bench_blind.add_argument(
         "--seed", type=int, default=95, help="the order patches are shuffled into (default: 95)"
     )
+    bench_production = bench_actions.add_parser(
+        "production",
+        parents=[output],
+        help="compare a run's difficulty-tier routes with production outcomes (read-only)",
+    )
+    bench_production.add_argument("run_id", metavar="RUN_ID", help="the benchmark run id")
+    bench_production.add_argument(
+        "--since", help="production jobs finished after this ISO time (default: the last 30 days)"
+    )
+    bench_production.add_argument("--until", help="production jobs finished before this ISO time")
+    bench_production.add_argument("--stack", help=stack_help)
+    bench_production.add_argument("--repository", help="only production jobs on this repository")
+    bench_production.add_argument(
+        "--kind",
+        choices=["implement", "revision", "review"],
+        help="the production job kind (default: the kind the run's jobs ran as)",
+    )
     bench_runs = bench_actions.add_parser(
         "runs", parents=[output], help="list recent benchmark runs"
     )

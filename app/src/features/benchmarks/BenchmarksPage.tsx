@@ -26,6 +26,7 @@ import {
 import type { BenchmarkCaseBase, BenchmarkReport } from '../../api'
 import { selectBaseline, useBenchmarkStore } from '../../stores'
 import { BenchEditor, NewBenchForm } from './BenchBuilder'
+import ProductionCard from './ProductionCard'
 import { SuitesPanel } from './SuitesPanel'
 import {
   armRows,
@@ -346,6 +347,9 @@ function Charts({
       </div>
       <TagCard report={report} label={label} />
       <TierCard report={report} label={label} />
+      {report.tiers && Object.keys(report.tiers).length > 0 && (
+        <ProductionCard runId={report.run_id} />
+      )}
       <CasesCard report={report} />
     </>
   )

@@ -16,6 +16,7 @@ import type {
   BenchmarkCatalog,
   BenchmarkReport,
   BenchmarkRunList,
+  ProductionComparison,
   BenchPreflight,
   StoredBench,
   SuiteLaunch,
@@ -337,6 +338,15 @@ const benchmarks = {
   /** `GET /agent-jobs/benchmarks/{run_id}` -> the run's paired report. */
   get: (runId: string, options: CallOptions = {}): Promise<BenchmarkReport> =>
     http.get<BenchmarkReport>(`/agent-jobs/benchmarks/${encode(runId)}`, {
+      signal: options.signal
+    }),
+
+  /**
+   * `GET /agent-jobs/benchmarks/{run_id}/production` -> the run's tier routes beside production
+   * outcomes in the window (default: the last 30 days). Read-only: proposals are never applied.
+   */
+  production: (runId: string, options: CallOptions = {}): Promise<ProductionComparison> =>
+    http.get<ProductionComparison>(`/agent-jobs/benchmarks/${encode(runId)}/production`, {
       signal: options.signal
     })
 }

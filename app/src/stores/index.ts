@@ -12,6 +12,7 @@
  *   mcpServerStore   saved MCP servers, CRUD, connection tests
  *   settingsStore    UI preferences (persisted)
  *   benchmarkStore   Updraft benchmark runs + the open run's report
+ *   productionStore  the open run's tier routes beside production outcomes
  *   suiteStore       immutable benchmark suite versions + runs launched from them
  *
  * Stores never import React and never import each other's hooks for reading —
@@ -144,6 +145,14 @@ export {
   type BenchmarkActions,
   type BenchmarkStore
 } from './benchmarkStore'
+
+export {
+  useProductionStore,
+  INITIAL_PRODUCTION_STATE,
+  type ProductionStateData,
+  type ProductionActions,
+  type ProductionStore
+} from './productionStore'
 
 export {
   useSuiteStore,
