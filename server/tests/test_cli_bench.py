@@ -137,7 +137,7 @@ class World:
         self.harness: list[httpx.Request] = []
         #: (caseId, arm) -> (status, body) overrides; default 200 launched.
         self.refuse: dict[tuple[str, str], list[tuple[int, dict[str, Any]]]] = {}
-        self.seen: set[tuple[str, str, str]] = set()
+        self.seen: set[tuple[str, str, str, str]] = set()
         #: Successive answers to the report route: a dict, or 404.
         self.reports: list[dict[str, Any] | int] = []
         self.runs_page: dict[str, Any] = {"items": []}
@@ -158,11 +158,13 @@ class World:
             if self.refuse.get(key):
                 status, answer = self.refuse[key].pop(0)
                 return httpx.Response(status, json=answer)
-            full = (ident["runId"], *key)
+            # The trial is part of the job's identity only when it is sent (#227).
+            trial = f"_t{ident['trial']}" if "trial" in ident else ""
+            full = (ident["runId"], *key, trial)
             disposition = "duplicate" if full in self.seen else "launched"
             self.seen.add(full)
             return httpx.Response(
-                200, json={"disposition": disposition, "jobId": f"job_{key[0]}_{key[1]}"}
+                200, json={"disposition": disposition, "jobId": f"job_{key[0]}_{key[1]}{trial}"}
             )
         self.harness.append(request)
         path = request.url.path
@@ -633,6 +635,168 @@ class TestDispatch:
         monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "secret")
         monkeypatch.delenv("AWS_PROFILE", raising=False)
         assert bench.aws_credentials().access_key == "AKIDENV"
+
+
+# --------------------------------------------------------------------------- #
+# Trials (#81)
+# --------------------------------------------------------------------------- #
+
+
+def trial_report(run_id: str, done: set[tuple[str, str, int]], trials: int) -> dict[str, Any]:
+    """A report whose cells list their trials; one not in ``done`` is pending."""
+    document = report(run_id, {})
+    for case in document["cases"]:
+        for arm, cell in case["results"].items():
+            listed = [
+                {
+                    "trial": n,
+                    "outcome": "success" if (case["case_id"], arm, n) in done else "pending",
+                }
+                for n in range(1, trials + 1)
+            ]
+            cell["trials"] = listed
+            pending = any(t["outcome"] == "pending" for t in listed)
+            cell["outcome"] = "pending" if pending else "success"
+    cells = [cell for case in document["cases"] for cell in case["results"].values()]
+    document["pending"] = sum(
+        1 for cell in cells for t in cell["trials"] if t["outcome"] == "pending"
+    )
+    document["complete"] = document["pending"] == 0
+    document["trials"] = trials
+    return document
+
+
+class TestTrials:
+    @pytest.mark.parametrize("bad", [0, -1, 11, 1.5, "3", True, None])
+    def test_trials_is_an_integer_from_1_to_10(self, bad):
+        with pytest.raises(bench.BenchSuiteError, match="trials: expected an integer from 1 to 10"):
+            bench.parse_suite({**SUITE, "trials": bad})
+        assert bench.parse_suite(SUITE).trials == 1
+        assert bench.parse_suite({**SUITE, "trials": 10}).trials == 10
+
+    def test_total_cells_are_capped_before_anything_is_dispatched(self, world, suite_file):
+        cases = [{"id": f"c{i}", "issue": i + 1} for i in range(bench.MAX_CASES)]
+        arms = {f"a{i}": {"agent": f"agent-{i}"} for i in range(9)}
+        spec = {**SUITE, "arms": arms, "cases": cases, "trials": 2}
+        with pytest.raises(bench.BenchSuiteError, match="is 9000 jobs; one run holds at most 8000"):
+            bench.parse_suite(spec)
+        assert bench.parse_suite({**spec, "trials": 1}).trials == 1
+        result = cli("bench", "run", "--suite", suite_file(spec), "--no-wait")
+        assert result.code == 2 and world.dispatched == []
+
+    def test_a_resume_that_adds_arms_cannot_pass_the_cell_cap(self, world, suite_file):
+        suite = bench.parse_suite(
+            {
+                **SUITE,
+                "arms": {f"b{i}": {"agent": f"agent-{i}"} for i in range(8)},
+                "cases": [{"id": f"c{i}", "issue": i + 1} for i in range(bench.MAX_CASES)],
+                "trials": 2,
+            }
+        )
+        bench.check_run_grid(suite, "r1")  # 8 x 500 x 2 is exactly the cap
+        path = bench.manifest_path("r1")
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"arms": ["earlier"], "cases": [], "trials": 2}))
+        with pytest.raises(bench.BenchSuiteError, match="would have 9000 jobs"):
+            bench.check_run_grid(suite, "r1")
+
+    def test_every_trial_is_dispatched_with_its_number(self, world, suite_file):
+        path = suite_file({**SUITE, "trials": 3})
+        result = cli("bench", "run", "--suite", path, "--run-id", "r1", "--no-wait", "--json")
+        assert result.code == 0
+        assert "2 case(s) x 2 arm(s) x 3 trial(s)" in result.err
+        assert "dispatched 12 of 12" in result.err
+        idents = [body["benchmark"] for body, _ in world.dispatched]
+        assert sorted(
+            (i["caseId"], i["arm"], i["trial"]) for i in idents if i["caseId"] == "fix-pagination"
+        ) == [("fix-pagination", arm, n) for arm in ("baseline", "flash") for n in (1, 2, 3)]
+        cells = json.loads(result.out)["dispatch"]
+        assert [c["trial"] for c in cells[:3]] == [1, 2, 3]
+        assert cells[0]["job_id"] == "job_add-retry-backoff_baseline_t1"
+        assert "| add-retry-backoff x baseline #2: launched" in result.err
+        assert bench.load_manifest("r1")["trials"] == 3
+        # Every trial of a case gets the one resolved hidden-test commit.
+        assert len(world.ls_remote_calls) == 1
+
+    def test_one_trial_sends_the_body_it_always_did(self, world, suite_file):
+        path = suite_file({**SUITE, "trials": 1})
+        result = cli("bench", "run", "--suite", path, "--run-id", "r1", "--no-wait", "--json")
+        assert result.code == 0
+        assert all("trial" not in body["benchmark"] for body, _ in world.dispatched)
+        assert all("trial" not in cell for cell in json.loads(result.out)["dispatch"])
+        assert "trial(s)" not in result.err
+        assert bench.load_manifest("r1")["trials"] == 1
+
+    def test_a_resume_cannot_change_the_trials(self, world, suite_file):
+        path = suite_file({**SUITE, "trials": 2})
+        assert cli("bench", "run", "--suite", path, "--run-id", "r1", "--no-wait").code == 0
+        world.dispatched.clear()
+        for trials in (1, 3):
+            changed = suite_file({**SUITE, "trials": trials})
+            result = cli("bench", "run", "--suite", changed, "--run-id", "r1", "--no-wait")
+            assert result.code == 2
+            assert "trials: run r1 dispatched 2 trial(s)" in result.err
+        assert world.dispatched == []
+        same = suite_file({**SUITE, "trials": 2})
+        again = cli("bench", "run", "--suite", same, "--run-id", "r1", "--no-wait")
+        assert "(8 already dispatched)" in again.err
+
+    def test_a_run_recorded_before_trials_was_one_trial(self, world, suite_file):
+        assert cli("bench", "run", "--suite", suite_file(), "--run-id", "r1", "--no-wait").code == 0
+        manifest = bench.load_manifest("r1")
+        del manifest["trials"]
+        bench.manifest_path("r1").write_text(json.dumps(manifest))
+        world.dispatched.clear()
+        changed = suite_file({**SUITE, "trials": 2})
+        result = cli("bench", "run", "--suite", changed, "--run-id", "r1", "--no-wait")
+        assert result.code == 2 and "dispatched 1 trial(s)" in result.err
+        assert cli("bench", "run", "--suite", suite_file(), "--run-id", "r1", "--no-wait").code == 0
+
+    def test_the_wait_is_per_trial_and_the_report_is_asked_for_them(self, world, suite_file):
+        every = {(c, a, n) for (c, a) in ALL_DONE for n in (1, 2)}
+        late = ("fix-pagination", "baseline", 2)
+        world.reports = [trial_report("r1", every - {late}, 2), trial_report("r1", every, 2)]
+        path = suite_file({**SUITE, "trials": 2})
+        result = cli("bench", "run", "--suite", path, "--run-id", "r1")
+        assert result.code == 0
+        assert "baseline 3/4 done" in result.err and "baseline 4/4 done" in result.err
+        assert all(request.url.params["trials"] == "2" for request in world.harness)
+        assert "2 trials of each case and arm" in result.err
+        world.harness.clear()
+        assert cli("bench", "report", "r1").code == 0
+        assert world.harness[0].url.params["trials"] == "2"
+
+    def test_a_timeout_names_the_trial_still_pending(self, world, suite_file):
+        every = {(c, a, n) for (c, a) in ALL_DONE for n in (1, 2)}
+        world.reports = [trial_report("r1", every - {("fix-pagination", "flash", 2)}, 2)]
+        path = suite_file({**SUITE, "trials": 2, "timeout_minutes": 2})
+        result = cli("bench", "run", "--suite", path, "--run-id", "r1")
+        assert result.code == 1
+        assert "timed out with 1 job(s) still pending" in result.err
+        assert "|   fix-pagination x flash #2 job_fix-pagination_flash_t2" in result.err
+
+    def test_one_trial_asks_for_the_report_as_before(self, world, suite_file):
+        world.reports = [report("r1", ALL_DONE)]
+        assert cli("bench", "run", "--suite", suite_file(), "--run-id", "r1").code == 0
+        assert all("trials" not in request.url.params for request in world.harness)
+
+    def test_pairs_render_their_ties_and_difference(self):
+        document = report("r1", ALL_DONE)
+        document["trials"] = 3
+        document["pairs"][0].update(
+            ties=2,
+            pending_cases=3,
+            pass_rate_difference={"mean": -0.125, "interval": [-0.4, 0.1], "cases": 8},
+        )
+        lines = render.benchmark_report_lines(document)
+        assert lines[1] == "| 3 trials of each case and arm; DONE and the rates count trials"
+        assert any(", tied 2, waiting 3;" in line for line in lines)
+        assert any("mean pass-rate difference -12 pts (-40 to +10)" in line for line in lines)
+        document["pairs"][0]["pass_rate_difference"]["interval"] = None
+        assert any(
+            line.endswith("mean pass-rate difference -12 pts")
+            for line in render.benchmark_report_lines(document)
+        )
 
 
 # --------------------------------------------------------------------------- #

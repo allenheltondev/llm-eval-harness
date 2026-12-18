@@ -1,8 +1,8 @@
 """``nimbus bench``: a paired Updraft benchmark, end to end.
 
-``bench run`` dispatches every case x arm of a suite file to Updraft's
-``POST /api/benchmark/jobs`` (SigV4-signed, service ``execute-api``), waits for
-the jobs to finish by polling the harness's paired report
+``bench run`` dispatches every case x arm (x trial, when the suite repeats
+them) of a suite file to Updraft's ``POST /api/benchmark/jobs`` (SigV4-signed,
+service ``execute-api``), waits for the jobs to finish by polling the harness's paired report
 (``GET /agent-jobs/benchmarks/{run_id}``), and prints it. ``bench report`` and
 ``bench runs`` read the same routes later.
 
@@ -63,6 +63,7 @@ _TOP_KEYS = {
     "arms",
     "cases",
     "timeout_minutes",
+    "trials",
 }
 _REQUIRED = ("updraft", "repository", "workflow", "actor", "arms", "cases")
 _UPDRAFT_KEYS = {"url", "region"}
@@ -86,6 +87,10 @@ MAX_HIDDEN_PATHS = 50
 #: before any paid job is dispatched rather than producing a run nobody can report.
 MAX_ARMS = 16
 MAX_CASES = 500
+#: The most times a suite repeats each case x arm, and the most case x arm x trial
+#: cells one run holds (the report's own cap: what one trial of the largest grid is).
+MAX_TRIALS = 10
+MAX_CELLS = MAX_ARMS * MAX_CASES
 MAX_HIDDEN_PATH_LENGTH = 256
 MAX_HIDDEN_COMMAND_LENGTH = 1000
 
@@ -120,14 +125,18 @@ class Suite:
     cases: list[dict[str, Any]]
     config_version: int | None = None
     timeout_minutes: float = DEFAULT_TIMEOUT_MINUTES
+    #: How many times every case x arm is dispatched.
+    trials: int = 1
 
 
 @dataclass
 class Cell:
-    """One case x arm, and what Updraft said to dispatching it."""
+    """One case x arm (x trial), and what Updraft said to dispatching it."""
 
     case_id: str
     arm: str
+    #: ``None`` in a suite that runs each case x arm once: the body then names no trial.
+    trial: int | None = None
     status: int | None = None
     disposition: str | None = None
     job_id: str | None = None
@@ -141,6 +150,7 @@ class Cell:
         return {
             "case_id": self.case_id,
             "arm": self.arm,
+            **({} if self.trial is None else {"trial": self.trial}),
             "status": self.status,
             "disposition": self.disposition,
             "job_id": self.job_id,
@@ -265,6 +275,10 @@ def parse_suite(spec: Any) -> Suite:
     timeout = spec.get("timeout_minutes", DEFAULT_TIMEOUT_MINUTES)
     if isinstance(timeout, bool) or not isinstance(timeout, int | float) or timeout <= 0:
         problems.append("timeout_minutes: expected a positive number")
+    trials = spec.get("trials", 1)
+    if not _positive_int(trials) or trials > MAX_TRIALS:
+        problems.append(f"trials: expected an integer from 1 to {MAX_TRIALS}")
+        trials = 1
 
     arms: dict[str, str] = {}
     raw_arms = spec.get("arms")
@@ -336,6 +350,12 @@ def parse_suite(spec: Any) -> Suite:
     if len(cases) > MAX_CASES:
         problems.append(f"cases: at most {MAX_CASES} (one report covers no more), got {len(cases)}")
 
+    if len(arms) * len(cases) * trials > MAX_CELLS:
+        problems.append(
+            f"trials: {len(cases)} case(s) x {len(arms)} arm(s) x {trials} trial(s) is "
+            f"{len(arms) * len(cases) * trials} jobs; one run holds at most {MAX_CELLS}"
+        )
+
     if problems:
         raise BenchSuiteError("; ".join(problems))
     return Suite(
@@ -348,6 +368,7 @@ def parse_suite(spec: Any) -> Suite:
         cases=cases,
         config_version=config_version,
         timeout_minutes=float(timeout),
+        trials=trials,
     )
 
 
@@ -373,8 +394,15 @@ def new_run_id() -> str:
 # --------------------------------------------------------------------------- #
 
 
-def dispatch_body(suite: Suite, run_id: str, case: dict[str, Any], arm: str) -> dict[str, Any]:
-    """The ``POST /api/benchmark/jobs`` body for one case x arm."""
+def dispatch_body(
+    suite: Suite, run_id: str, case: dict[str, Any], arm: str, trial: int | None = None
+) -> dict[str, Any]:
+    """The ``POST /api/benchmark/jobs`` body for one case x arm.
+
+    ``trial`` is named only in a suite that repeats its cases (software-factory-cli
+    #227): it is part of the job's identity there, and without it the body -- and so
+    the job id -- is what a suite of one trial always sent.
+    """
     body: dict[str, Any] = {
         "repository": suite.repository,
         "issue": case["issue"],
@@ -385,6 +413,8 @@ def dispatch_body(suite: Suite, run_id: str, case: dict[str, Any], arm: str) -> 
     if suite.config_version is not None:
         body["configVersion"] = suite.config_version
     body["benchmark"] = {"runId": run_id, "caseId": case["id"], "arm": arm}
+    if trial is not None:
+        body["benchmark"]["trial"] = trial
     if case.get("hidden_tests") is not None:
         body["hiddenTests"] = case["hidden_tests"]
     return body
@@ -442,7 +472,7 @@ async def _dispatch_one(
 
 
 def _cell_line(cell: Cell) -> str:
-    where = f"{cell.case_id} x {cell.arm}"
+    where = f"{cell.case_id} x {cell.arm}" + ("" if cell.trial is None else f" #{cell.trial}")
     if cell.dispatched:
         return f"| {where}: {cell.disposition or 'dispatched'} {cell.job_id or ''}".rstrip()
     status = "" if cell.status is None else f"{cell.status} "
@@ -451,29 +481,34 @@ def _cell_line(cell: Cell) -> str:
 
 
 async def dispatch(suite: Suite, run_id: str, err: TextIO) -> list[Cell]:
-    """Dispatch every case x arm, a few at a time; a refused cell does not stop the rest."""
+    """Dispatch every case x arm x trial, a few at a time; a refused cell does not stop
+    the rest."""
     credentials = aws_credentials()
     gate = asyncio.Semaphore(DISPATCH_CONCURRENCY)
     cells: list[Cell] = []
 
-    async def one(http: httpx.AsyncClient, case: dict[str, Any], arm: str) -> None:
-        cell = Cell(case["id"], arm)
+    async def one(
+        http: httpx.AsyncClient, case: dict[str, Any], arm: str, trial: int | None
+    ) -> None:
+        cell = Cell(case["id"], arm, trial)
         cells.append(cell)
         async with gate:
             await _dispatch_one(
-                http, suite, credentials, cell, dispatch_body(suite, run_id, case, arm)
+                http, suite, credentials, cell, dispatch_body(suite, run_id, case, arm, trial)
             )
         _write(err, _cell_line(cell) + "\n")
 
     async with remote.http_client() as http:
-        await asyncio.gather(*(one(http, case, arm) for case in suite.cases for arm in suite.arms))
-    order = {(case["id"], arm): i for i, (case, arm) in enumerate(_grid(suite))}
-    cells.sort(key=lambda cell: order[(cell.case_id, cell.arm)])
+        await asyncio.gather(*(one(http, case, arm, trial) for case, arm, trial in _grid(suite)))
+    order = {(case["id"], arm, trial): i for i, (case, arm, trial) in enumerate(_grid(suite))}
+    cells.sort(key=lambda cell: order[(cell.case_id, cell.arm, cell.trial)])
     return cells
 
 
-def _grid(suite: Suite) -> list[tuple[dict[str, Any], str]]:
-    return [(case, arm) for case in suite.cases for arm in suite.arms]
+def _grid(suite: Suite) -> list[tuple[dict[str, Any], str, int | None]]:
+    """Every case x arm x trial; the trial is ``None`` in a suite of one."""
+    trials: list[int | None] = [None] if suite.trials == 1 else list(range(1, suite.trials + 1))
+    return [(case, arm, trial) for case in suite.cases for arm in suite.arms for trial in trials]
 
 
 # --------------------------------------------------------------------------- #
@@ -511,14 +546,17 @@ async def fetch_report(
     since: str | None = None,
     arms: list[str] | None = None,
     cases: list[str] | None = None,
+    trials: int | None = None,
 ) -> dict[str, Any]:
     """``GET /agent-jobs/benchmarks/{run_id}``.
 
     ``arm`` and ``case`` repeat once per dispatched arm and case: they are what
     makes a cell with no finished job yet show as ``pending`` rather than not
-    at all. ``since`` bounds the window the server reads (default: 30 days).
+    at all; ``trials`` (sent only for a run that repeats its cases) does the same
+    for each trial. ``since`` bounds the window the server reads (default: 30 days).
     """
     query = [("since", since), ("stack", stack)]
+    query += [("trials", str(trials))] if trials and trials > 1 else []
     query += [("arm", arm) for arm in arms or []]
     query += [("case", case) for case in cases or []]
     given = urlencode([(key, value) for key, value in query if value is not None])
@@ -617,7 +655,9 @@ def check_run_identity(suite: Suite, run_id: str) -> None:
     A new arm on a resumed run is paired with the arms already dispatched, so it must
     get the same repository, workflow and config version and, case by case, the same
     issue and hidden tests (or the same absence of them); an arm already dispatched
-    keeps its agent, or two agents' jobs would be reported as one arm. Any change is
+    keeps its agent, or two agents' jobs would be reported as one arm. The number of
+    trials is fixed too: it decides whether a job names its trial, so changing it would
+    dispatch the same work again under new job ids. Any change is
     refused before anything is dispatched; a manifest from before these were recorded
     checks what it has.
     """
@@ -635,6 +675,12 @@ def check_run_identity(suite: Suite, run_id: str) -> None:
         problems.append(
             f"config_version: run {run_id} dispatched {earlier['config_version']!r}; "
             "a resumed run cannot change it"
+        )
+    # A run recorded before trials existed dispatched each case x arm once.
+    if earlier and earlier.get("trials", 1) != suite.trials:
+        problems.append(
+            f"trials: run {run_id} dispatched {earlier.get('trials', 1)} trial(s) of each "
+            "case and arm; a resumed run cannot change it"
         )
     agents = earlier.get("arm_agents")
     if isinstance(agents, dict):
@@ -661,7 +707,8 @@ def check_run_identity(suite: Suite, run_id: str) -> None:
 
 def check_run_grid(suite: Suite, run_id: str) -> None:
     """Refuse a resumed run whose arms or cases, with those already recorded, would
-    exceed what one report covers (:data:`MAX_ARMS`, :data:`MAX_CASES`)."""
+    exceed what one report covers (:data:`MAX_ARMS`, :data:`MAX_CASES`, and
+    :data:`MAX_CELLS` once every one is repeated ``trials`` times)."""
     earlier = load_manifest(run_id) or {}
     arms = {*(earlier.get("arms") or []), *suite.arms}
     cases = {*(earlier.get("cases") or []), *(c["id"] for c in suite.cases)}
@@ -675,6 +722,13 @@ def check_run_grid(suite: Suite, run_id: str) -> None:
         problems.append(
             f"run {run_id} would have {len(cases)} cases with those already dispatched; "
             f"one report covers at most {MAX_CASES}"
+        )
+    cells = len(arms) * len(cases) * suite.trials
+    if cells > MAX_CELLS:
+        problems.append(
+            f"run {run_id} would have {cells} jobs ({len(cases)} cases x {len(arms)} arms x "
+            f"{suite.trials} trials) with those already dispatched; one run holds at most "
+            f"{MAX_CELLS}"
         )
     if problems:
         raise BenchSuiteError("; ".join(problems))
@@ -746,6 +800,7 @@ def record_manifest(suite: Suite, run_id: str, stack: str | None, now: datetime)
         "repository": suite.repository,
         "workflow": suite.workflow,
         "config_version": suite.config_version,
+        "trials": suite.trials,
         "arm_agents": {**(earlier.get("arm_agents") or {}), **suite.arms},
         "case_specs": {
             **(earlier.get("case_specs") or {}),
@@ -781,10 +836,18 @@ OBSERVATION_ONLY_WARNING = (
 )
 
 
-def _outcome(report: dict[str, Any] | None, case_id: str, arm: str) -> str:
+def _outcome(
+    report: dict[str, Any] | None, case_id: str, arm: str, trial: int | None = None
+) -> str:
+    """A cell's outcome in the report: its own trial's, where the report lists trials."""
     for case in (report or {}).get("cases") or []:
         if case.get("case_id") == case_id:
             result = (case.get("results") or {}).get(arm) or {}
+            listed = result.get("trials")
+            if trial is not None and isinstance(listed, list):
+                result = next(
+                    (t for t in listed if isinstance(t, dict) and t.get("trial") == trial), {}
+                )
             return str(result.get("outcome") or "pending")
     return "pending"
 
@@ -800,7 +863,7 @@ def pending_cells(report: dict[str, Any] | None, cells: list[Cell]) -> list[Cell
     return [
         cell
         for cell in cells
-        if cell.dispatched and _outcome(report, cell.case_id, cell.arm) == "pending"
+        if cell.dispatched and _outcome(report, cell.case_id, cell.arm, cell.trial) == "pending"
     ]
 
 
@@ -824,6 +887,7 @@ async def wait_for_report(
     since: str | None = None,
     arms: list[str] | None = None,
     cases: list[str] | None = None,
+    trials: int | None = None,
 ) -> tuple[dict[str, Any] | None, list[Cell]]:
     """Poll the report until no dispatched cell is pending, or the timeout passes."""
     started = time.monotonic()
@@ -841,6 +905,7 @@ async def wait_for_report(
                 since=since,
                 arms=arms or list(dict.fromkeys(cell.arm for cell in cells)),
                 cases=cases or list(dict.fromkeys(cell.case_id for cell in cells)),
+                trials=trials,
             )
         waiting = pending_cells(report, cells)
         elapsed = time.monotonic() - started
@@ -894,9 +959,12 @@ async def _init(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
 async def _run(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     suite: Suite = args.bench_suite
     run_id = args.run_id or new_run_id()
-    cells_total = len(suite.cases) * len(suite.arms)
+    cells_total = len(suite.cases) * len(suite.arms) * suite.trials
     _write(
-        err, f"| benchmark run {run_id}: {len(suite.cases)} case(s) x {len(suite.arms)} arm(s)\n"
+        err,
+        f"| benchmark run {run_id}: {len(suite.cases)} case(s) x {len(suite.arms)} arm(s)"
+        + (f" x {suite.trials} trial(s)" if suite.trials > 1 else "")
+        + "\n",
     )
     try:
         check_run_identity(suite, run_id)
@@ -944,6 +1012,7 @@ async def _run(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
             since=manifest["since"],
             arms=manifest["arms"],
             cases=manifest["cases"],
+            trials=manifest["trials"],
         )
     if report is not None:
         _present(args, report, out, err)
@@ -954,7 +1023,10 @@ async def _run(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     if waiting:
         _write(err, f"| timed out with {len(waiting)} job(s) still pending:\n")
         for cell in waiting:
-            _write(err, f"|   {cell.case_id} x {cell.arm} {cell.job_id or ''}".rstrip() + "\n")
+            trial = "" if cell.trial is None else f" #{cell.trial}"
+            _write(
+                err, f"|   {cell.case_id} x {cell.arm}{trial} {cell.job_id or ''}".rstrip() + "\n"
+            )
         _write(err, f"| resume: nimbus bench run --suite {args.suite} --run-id {run_id}\n")
     return EXIT_FAILED if (waiting or failed) else EXIT_OK
 
@@ -978,6 +1050,7 @@ async def _report(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
                 or run_since(args.run_id, datetime.now(UTC)),
                 arms=recorded.get("arms"),
                 cases=recorded.get("cases"),
+                trials=recorded.get("trials"),
             )
         except remote.RemoteNotFoundError:
             raise AppError(f"no benchmark run {args.run_id!r} has reported yet") from None

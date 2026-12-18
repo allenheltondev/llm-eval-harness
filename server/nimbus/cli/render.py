@@ -463,11 +463,24 @@ def _pair_cost(pair: dict[str, Any]) -> str:
     )
 
 
+def _pair_difference(pair: dict[str, Any]) -> str:
+    """A pair's mean per-case pass-rate difference (a - b), with its bootstrap interval."""
+    difference = pair.get("pass_rate_difference")
+    if not isinstance(difference, dict) or not isinstance(difference.get("mean"), int | float):
+        return ""
+    text = f"; mean pass-rate difference {difference['mean'] * 100:+.0f} pts"
+    interval = difference.get("interval")
+    if isinstance(interval, list) and len(interval) == 2:
+        text += f" ({interval[0] * 100:+.0f} to {interval[1] * 100:+.0f})"
+    return text
+
+
 def benchmark_report_lines(report: dict[str, Any]) -> list[str]:
     """A paired benchmark report (``GET /agent-jobs/benchmarks/{run_id}``) for a human.
 
     One row per arm -- the headline quality rate next to the success rate -- then
-    each pair of arms on the cases both decided, then the report's warnings.
+    each pair of arms on the cases both decided (by each case's majority outcome
+    when the run repeats its cases), then the report's warnings.
     """
     summary = report.get("summary") or {}
     arms = list(report.get("arms") or summary)
@@ -495,6 +508,9 @@ def benchmark_report_lines(report: dict[str, Any]) -> list[str]:
         ]
         rows.append(cells)
     lines = [f"benchmark {report.get('run_id', '')}".rstrip()]
+    trials = report.get("trials")
+    if isinstance(trials, int) and trials > 1:
+        lines.append(f"{trials} trials of each case and arm; DONE and the rates count trials")
     lines += table(rows, headers).splitlines()
     for pair in report.get("pairs") or []:
         a, b = pair.get("a"), pair.get("b")
@@ -505,8 +521,11 @@ def benchmark_report_lines(report: dict[str, Any]) -> list[str]:
             f"{a} vs {b}{metric}: {a} only {pair.get('a_only', 0)}, "
             f"{b} only {pair.get('b_only', 0)}, "
             f"both {pair.get('both', 0)}, neither {pair.get('neither', 0)}"
+            + (f", tied {pair['ties']}" if pair.get("ties") else "")
+            + (f", waiting {pair['pending_cases']}" if pair.get("pending_cases") else "")
             + (f"; McNemar p={p:.2f}" if isinstance(p, int | float) else "")
             + f" ({verdict})"
+            + _pair_difference(pair)
             + _pair_cost(pair)
         )
     for warning in report.get("warnings") or []:

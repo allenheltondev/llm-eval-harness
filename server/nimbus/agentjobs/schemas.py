@@ -124,6 +124,9 @@ class Benchmark(_Lenient):
     run_id: str | None = Field(default=None, max_length=128, alias="runId")
     case_id: str | None = Field(default=None, max_length=256, alias="caseId")
     arm: str | None = _NAME
+    #: Which repeat of the case/arm this is (software-factory-cli #227): 1-based,
+    #: and absent on a run that dispatched each once.
+    trial: int | None = Field(default=None, ge=1)
 
 
 _COUNT = Field(default=None, ge=0)

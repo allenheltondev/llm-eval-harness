@@ -181,7 +181,13 @@ def test_expected_arms_and_cases_with_no_job_are_pending():
     assert results["c1"]["flash"]["outcome"] == "success"
     assert results["c1"]["baseline"]["outcome"] == "failure"
     assert results["c1"]["nano"]["outcome"] == "pending"
-    assert results["c2"]["baseline"] == bench.case_result(None)
+    assert results["c2"]["baseline"] == {
+        **bench.case_result(None),
+        "trials": [{**bench.case_result(None), "trial": 1}],
+        "passes": 0,
+        "decided": 0,
+        "pass_rate": None,
+    }
     assert results["c3"]["flash"]["job_id"] is None
     assert report["pending"] == 6 and report["complete"] is False
     assert report["summary"]["nano"]["success_rate"] is None
@@ -359,6 +365,259 @@ def test_too_many_arms_or_cases_are_refused_before_the_grid_is_built():
     assert len(at_cap["arms"]) == bench.MAX_ARMS
 
 
+# --------------------------------------------------------------------------- #
+# Trials (#81)
+# --------------------------------------------------------------------------- #
+
+
+def trial_job(case: str, arm: str, trial: int, **kwargs: Any) -> dict[str, Any]:
+    """One trial of a case/arm, as Updraft labels it (software-factory-cli #227)."""
+    return job(
+        case,
+        arm,
+        jobId=f"run-1-{case}-{arm}-t{trial}",
+        benchmark={"runId": "run-1", "caseId": case, "arm": arm, "trial": trial},
+        **kwargs,
+    )
+
+
+def trials_of(case: str, arm: str, outcomes: list[bool], **kwargs: Any) -> list[dict[str, Any]]:
+    return [trial_job(case, arm, n, ok=ok, **kwargs) for n, ok in enumerate(outcomes, 1)]
+
+
+def test_trial_is_ingested_and_an_event_without_one_is_stored_as_before():
+    with_trial = bench_detail("c1", "flash")
+    with_trial["benchmark"]["trial"] = 3
+    assert JobFinished.model_validate(with_trial).stored()["benchmark"]["trial"] == 3
+    assert (
+        "trial" not in JobFinished.model_validate(bench_detail("c1", "flash")).stored()["benchmark"]
+    )
+    with_trial["benchmark"]["trial"] = 0
+    with pytest.raises(ValueError):
+        JobFinished.model_validate(with_trial)
+
+
+def test_one_trial_keeps_the_single_result_fields_and_adds_the_trial_ones():
+    report = bench.benchmark_report([job("c1", "flash", telemetry={"costUsd": 0.3})], "run-1")
+    cell = report["cases"][0]["results"]["flash"]
+    single = bench.case_result(job("c1", "flash", telemetry={"costUsd": 0.3}))
+    assert {key: cell[key] for key in single} == single
+    assert cell["trials"] == [{**single, "trial": 1}]
+    assert (cell["passes"], cell["decided"], cell["pass_rate"]) == (1, 1, 1.0)
+    assert report["trials"] == 1
+    assert pair_free(report)
+
+
+def pair_free(report: dict[str, Any]) -> bool:
+    return report["pairs"] == []
+
+
+def test_each_cell_lists_its_trials_and_arm_rates_count_trials():
+    jobs = (
+        trials_of("c1", "flash", [True, True, False])
+        + trials_of("c2", "flash", [False, False, True])
+        + trials_of("c1", "baseline", [True, True, True])
+        + trials_of("c2", "baseline", [True, False])  # the third has not finished
+    )
+    report = bench.benchmark_report(jobs, "run-1", arms=["flash", "baseline"], trials=3)
+
+    assert report["trials"] == 3
+    results = {c["case_id"]: c["results"] for c in report["cases"]}
+    c1 = results["c1"]["flash"]
+    assert [t["trial"] for t in c1["trials"]] == [1, 2, 3]
+    assert [t["outcome"] for t in c1["trials"]] == ["success", "success", "failure"]
+    assert c1["trials"][2]["job_id"] == "run-1-c1-flash-t3"
+    assert (c1["passes"], c1["decided"]) == (2, 3)
+    assert c1["pass_rate"] == pytest.approx(2 / 3)
+    # The cell's own outcome is the majority; its per-job fields are in `trials`.
+    assert c1["outcome"] == "success" and c1["job_id"] is None
+    assert results["c2"]["flash"]["outcome"] == "failure"
+    # A cell with a trial still to finish is pending, and says what it has.
+    waiting = results["c2"]["baseline"]
+    assert waiting["outcome"] == "pending"
+    assert waiting["trials"][2]["outcome"] == "pending"
+    assert (waiting["passes"], waiting["decided"], waiting["pass_rate"]) == (1, 2, 0.5)
+
+    flash, baseline = report["summary"]["flash"], report["summary"]["baseline"]
+    assert (flash["success_rate"]["successes"], flash["success_rate"]["trials"]) == (3, 6)
+    assert (baseline["success_rate"]["successes"], baseline["success_rate"]["trials"]) == (4, 5)
+    assert (baseline["completed"], baseline["pending"], baseline["decided"]) == (5, 1, 5)
+    assert report["pending"] == 1 and report["complete"] is False
+    # Two cases, however often repeated, are a small sample.
+    assert flash["small_sample"] is True
+    assert any("Trials of one case are not independent" in w for w in report["warnings"])
+
+
+def test_pairs_use_each_cases_majority_and_count_ties():
+    jobs = (
+        trials_of("c1", "a", [True, True, False])  # majority pass
+        + trials_of("c1", "b", [False, False, True])  # majority fail
+        + trials_of("c2", "a", [True, False])  # tie (third trial excluded below)
+        + [trial_job("c2", "a", 3, outcome="throttled")]
+        + trials_of("c2", "b", [True, True, True])
+        + trials_of("c3", "a", [True, True, True])
+        + trials_of("c3", "b", [True, True, False])
+    )
+    report = bench.benchmark_report(jobs, "run-1", trials=3)
+    counts = pair(report)
+    assert {k: counts[k] for k in ("a_only", "b_only", "both", "neither", "cases", "ties")} == {
+        "a_only": 1,
+        "b_only": 0,
+        "both": 1,
+        "neither": 0,
+        "cases": 2,
+        "ties": 1,
+    }
+    assert counts["mcnemar_p"] == pytest.approx(1.0)
+    # (2/3 - 1/3), (1/2 - 1), (1 - 2/3): the tied case still counts here.
+    difference = counts["pass_rate_difference"]
+    assert difference["cases"] == 3
+    assert difference["mean"] == pytest.approx((1 / 3 - 1 / 2 + 1 / 3) / 3)
+    low, high = difference["interval"]
+    assert -0.5 <= low <= difference["mean"] <= high <= 1 / 3
+    tied = report["cases"][1]["results"]["a"]
+    assert (tied["outcome"], tied["excluded_reason"]) == ("excluded", "tied_trials")
+
+
+def test_a_case_is_paired_only_when_every_trial_of_both_arms_has_finished():
+    """Trial 1 alone is not the case's majority: trials 2 and 3 can reverse it."""
+    whole = trials_of("c1", "a", [True, True, False], telemetry={"costUsd": 1.0})
+    whole += trials_of("c1", "b", [False, False, True], telemetry={"costUsd": 2.0})
+    costed = {"telemetry": {"costUsd": 1.0}}
+
+    def report_of(extra: list[dict[str, Any]]) -> dict[str, Any]:
+        return bench.benchmark_report(
+            whole + extra, "run-1", arms=["a", "b"], cases=["c1", "c2"], trials=3
+        )
+
+    complete = {"a_only": 1, "b_only": 0, "both": 0, "neither": 0, "cases": 1, "ties": 0}
+
+    def counts(report: dict[str, Any]) -> dict[str, int]:
+        return {key: pair(report)[key] for key in complete}
+
+    # One arm partial: a leads c2 on the only trial in, and b has finished it.
+    one_partial = report_of(
+        [trial_job("c2", "a", 1, **costed)] + trials_of("c2", "b", [False] * 3, **costed)
+    )
+    # Both partial: a won trial 1 and b lost it, with two trials each to come.
+    both_partial = report_of(
+        [trial_job("c2", "a", 1, **costed), trial_job("c2", "b", 1, ok=False, **costed)]
+    )
+    for partial in (one_partial, both_partial):
+        assert counts(partial) == complete  # c2 is in none of the counts
+        assert pair(partial)["pending_cases"] == 1
+        assert pair(partial)["pass_rate_difference"]["cases"] == 1
+        assert pair(partial)["pass_rate_difference"]["mean"] == pytest.approx(1 / 3)
+        assert pair(partial)["cost_per_success"] == {"a": 1.5, "b": 6.0, "cases": 1}
+        assert any(
+            "left out of that pair (a vs b: 1)" in w and "every trial" in w
+            for w in partial["warnings"]
+        )
+        assert any("are still pending" in w and "provisional" in w for w in partial["warnings"])
+    # The arm's own rate still counts the trial that finished.
+    assert one_partial["summary"]["a"]["success_rate"]["trials"] == 4
+
+    # All complete: c2 is paired, by its majority, as before.
+    done = report_of(
+        trials_of("c2", "a", [True, False, False], **costed)
+        + trials_of("c2", "b", [False] * 3, **costed)
+    )
+    assert counts(done) == {**complete, "neither": 1, "cases": 2}
+    assert pair(done)["pending_cases"] == 0
+    assert pair(done)["pass_rate_difference"]["cases"] == 2
+    assert pair(done)["cost_per_success"]["cases"] == 2
+    assert not any("left out of that pair" in w for w in done["warnings"])
+
+
+def test_a_partial_case_is_left_out_of_the_hidden_test_pair_too():
+    def graded(case, arm, statuses):
+        return [
+            trial_job(case, arm, n, quality=hidden(status)) for n, status in enumerate(statuses, 1)
+        ]
+
+    jobs = graded("c1", "a", ["passed", "passed"]) + graded("c1", "b", ["failed", "failed"])
+    jobs += graded("c2", "a", ["passed"]) + graded("c2", "b", ["failed", "failed"])
+    report = bench.benchmark_report(jobs, "run-1")
+    hidden_pair = pair(report, "hidden_tests")
+    assert (hidden_pair["a_only"], hidden_pair["cases"], hidden_pair["pending_cases"]) == (1, 1, 1)
+    assert hidden_pair["pass_rate_difference"]["cases"] == 1
+
+
+def test_the_bootstrap_interval_is_deterministic_and_needs_two_cases():
+    values = [0.5, -0.25, 1.0, 0.0, 0.25, -0.5, 0.75]
+    first = bench.bootstrap_mean_interval(values)
+    assert first == bench.bootstrap_mean_interval(list(values))
+    assert first[0] < sum(values) / len(values) < first[1]
+    assert bench.bootstrap_mean_interval([]) is None
+    assert bench.bootstrap_mean_interval([0.5]) is None
+    assert bench.bootstrap_mean_interval([0.5, 0.5, 0.5]) == (0.5, 0.5)
+    jobs = trials_of("c1", "a", [True, False, True]) + trials_of("c1", "b", [False] * 3)
+    jobs += trials_of("c2", "a", [True] * 3) + trials_of("c2", "b", [True, False, False])
+    one, two = (bench.benchmark_report(jobs, "run-1") for _ in range(2))
+    assert pair(one)["pass_rate_difference"] == pair(two)["pass_rate_difference"]
+    assert pair(one)["pass_rate_difference"]["interval"] is not None
+
+
+def test_with_one_trial_the_difference_agrees_with_the_discordant_counts():
+    report = bench.benchmark_report(run_of([True, True, False, False], [True, False] * 2), "run-1")
+    counts = pair(report)  # a = baseline, b = flash
+    assert counts["ties"] == 0
+    assert counts["pass_rate_difference"]["cases"] == counts["cases"] == 4
+    assert counts["pass_rate_difference"]["mean"] == pytest.approx(
+        (counts["a_only"] - counts["b_only"]) / 4
+    )
+
+
+def test_hidden_tests_are_paired_by_majority_and_paired_cost_counts_every_trial():
+    def graded(case, arm, statuses):
+        return [
+            trial_job(case, arm, n, quality=hidden(status), telemetry={"costUsd": 1.0})
+            for n, status in enumerate(statuses, 1)
+        ]
+
+    jobs = graded("c1", "a", ["passed", "passed", "failed"])
+    jobs += graded("c1", "b", ["failed", "error", "failed"])  # `error` is not a vote
+    report = bench.benchmark_report(jobs, "run-1")
+    hidden_pair = pair(report, "hidden_tests")
+    assert (hidden_pair["a_only"], hidden_pair["cases"], hidden_pair["ties"]) == (1, 1, 0)
+    assert hidden_pair["pass_rate_difference"]["mean"] == pytest.approx(2 / 3)
+    assert hidden_pair["pass_rate_difference"]["interval"] is None  # one case
+    # Three $1 trials each, all successes.
+    assert pair(report)["cost_per_success"] == {"a": 1.0, "b": 1.0, "cases": 1}
+
+
+def test_a_trial_is_retried_and_duplicated_on_its_own():
+    jobs = [
+        trial_job("c1", "a", 1, retriedAs="other"),
+        trial_job("c1", "a", 2),
+        trial_job("c1", "a", 2, ok=False),
+    ]
+    report = bench.benchmark_report(jobs, "run-1")
+    cell = report["cases"][0]["results"]["a"]
+    assert [t["outcome"] for t in cell["trials"]] == ["pending", "failure"]
+    assert any("more than one current job" in w for w in report["warnings"])
+
+
+def test_trials_count_toward_the_cell_cap_before_the_grid_is_built():
+    arms = [f"a{i}" for i in range(bench.MAX_ARMS)]
+    cases = [f"c{i}" for i in range(bench.MAX_CASES)]
+    assert len(arms) * len(cases) == bench.MAX_CELLS
+    with pytest.raises(bench.BenchmarkTooLargeError) as refused:
+        bench.benchmark_report([], "run-1", arms=arms, cases=cases, trials=2)
+    assert refused.value.detail["cells"] == 2 * bench.MAX_CELLS
+    with pytest.raises(bench.BenchmarkTooLargeError):
+        bench.benchmark_report([], "run-1", arms=["a"], cases=["c"], trials=bench.MAX_TRIALS + 1)
+    # A trial number seen on a stored job counts, as arms and cases seen do.
+    with pytest.raises(bench.BenchmarkTooLargeError):
+        bench.benchmark_report([trial_job("c1", "a", bench.MAX_TRIALS + 1)], "run-1")
+    assert bench.benchmark_report([], "run-1", arms=arms[:8], cases=cases, trials=2)["trials"] == 2
+
+
+def test_runs_list_their_trials():
+    runs = bench.list_runs(trials_of("c1", "flash", [True, False, True]))
+    assert runs[0]["trials"] == 3 and runs[0]["jobs"] == 3
+
+
 def test_runs_are_listed_newest_first():
     jobs = [
         job("c1", "flash", finishedAt="2026-11-20T00:00:00Z"),
@@ -372,6 +631,7 @@ def test_runs_are_listed_newest_first():
         "run_id": "run-1",
         "arms": ["baseline", "flash"],
         "case_count": 2,
+        "trials": 1,
         "jobs": 2,
         "first_finished_at": "2026-11-20T00:00:00+00:00",
         "last_finished_at": "2026-11-21T00:00:00+00:00",
@@ -437,6 +697,28 @@ async def test_the_api_reports_a_run_with_some_cases_still_pending(client, table
         )
     ).json()
     assert done["complete"] is True and done["pending"] == 0
+
+
+async def test_the_api_takes_the_trials_the_run_dispatched(client, table):
+    for trial in (1, 2):
+        seed(
+            table,
+            "c1",
+            "flash",
+            jobId=f"run-1-c1-flash-t{trial}",
+            benchmark={"runId": "run-1", "caseId": "c1", "arm": "flash", "trial": trial},
+        )
+    path = "/api/v1/agent-jobs/benchmarks/run-1"
+    body = (await client.get(path, params={**WINDOW, "trials": 3})).json()
+    assert body["trials"] == 3 and body["pending"] == 1 and body["complete"] is False
+    cell = body["cases"][0]["results"]["flash"]
+    assert [t["outcome"] for t in cell["trials"]] == ["success", "success", "pending"]
+    assert cell["outcome"] == "pending" and cell["passes"] == 2
+    # Without it, the report knows the trials some job has reported.
+    seen = (await client.get(path, params=WINDOW)).json()
+    assert seen["trials"] == 2 and seen["complete"] is True
+    for bad in (0, bench.MAX_TRIALS + 1):
+        assert (await client.get(path, params={**WINDOW, "trials": bad})).status_code == 422
 
 
 async def test_the_api_lists_runs_and_404s_an_unknown_one(client, table):

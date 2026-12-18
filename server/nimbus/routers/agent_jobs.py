@@ -12,7 +12,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Query
 
-from nimbus.agentjobs.benchmark import benchmark_report, list_runs
+from nimbus.agentjobs.benchmark import MAX_TRIALS, benchmark_report, list_runs
 from nimbus.agentjobs.compare import DEFAULT_KIND, GroupBy, compare_jobs
 from nimbus.agentjobs.store import AgentJobStore
 from nimbus.config import Settings, get_settings
@@ -158,13 +158,20 @@ def get_benchmark_report(
         description="A case the run dispatched (repeat the parameter for each); "
         "reported pending until its job finishes.",
     ),
+    trials: int | None = Query(
+        default=None,
+        ge=1,
+        le=MAX_TRIALS,
+        description="How many times the run dispatched each case and arm (default 1); "
+        "each trial is reported pending until its job finishes.",
+    ),
     store: AgentJobStore | None = Depends(get_agent_job_store),
 ) -> dict[str, Any]:
     """A benchmark run's arms, compared case by case (jobs finished in the window)."""
     store = _require(store)
     start, end = _window(since, until)
     jobs, truncated = store.between(start, end)
-    report = benchmark_report(jobs, run_id, stack=stack, arms=arm, cases=case)
+    report = benchmark_report(jobs, run_id, stack=stack, arms=arm, cases=case, trials=trials)
     # A run nothing has reported and nobody described is not one this server knows.
     if not report["cases"]:
         raise NotFoundError("Benchmark run not found in the window", detail={"run_id": run_id})
