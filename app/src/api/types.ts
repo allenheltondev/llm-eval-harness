@@ -1336,6 +1336,134 @@ export interface BenchmarkReport {
 }
 
 /* -------------------------------------------------------------------------- */
+/* Benchmark vs production (`/agent-jobs/benchmarks/{run}/production`, #98)    */
+/* -------------------------------------------------------------------------- */
+
+/** A mean and median over the jobs that reported the value, and how many did. */
+export interface ProductionMeasure {
+  mean: number | null
+  median: number | null
+  reported: number
+  of: number
+}
+
+export interface ProductionDifference {
+  difference: number
+  interval: [number, number]
+  distinguishable: boolean
+}
+
+export interface ProductionBenchmarkSide {
+  arm: string
+  cases: number
+  decided: number
+  pending: number
+  success_rate: BenchmarkRate | null
+  quality: { metric: string; rate: BenchmarkRate | null }
+  cost_usd: ProductionMeasure
+  duration_seconds: ProductionMeasure
+  small_sample: boolean
+}
+
+export interface ProductionSide {
+  decided: number
+  success_rate: BenchmarkRate | null
+  /** A person merged the pull request. */
+  approval_rate: BenchmarkRate | null
+  cost_usd: ProductionMeasure
+  duration_seconds: ProductionMeasure
+  routing_sources: Record<string, number>
+  config_versions: Record<string, number>
+  off_config: number
+  repositories: Record<string, number>
+  agents: Record<string, number>
+  trend: {
+    split_at: string
+    early: BenchmarkRate | null
+    late: BenchmarkRate | null
+    change: ProductionDifference | null
+  } | null
+  small_sample: boolean
+}
+
+export type ProductionFlag =
+  | 'sparse'
+  | 'config_drift'
+  | 'selection_bias'
+  | 'workload_mismatch'
+  | 'trend_shift'
+  | 'inconsistent'
+  | 'ambiguous_join'
+
+export interface ProductionRow {
+  tier: string
+  model: string
+  population: 'both' | 'benchmark_only' | 'production_only'
+  benchmark_arms: string[]
+  recommended: boolean
+  benchmark: ProductionBenchmarkSide | null
+  production: ProductionSide | null
+  /** Production minus benchmark success rate. */
+  difference: ProductionDifference | null
+  flags: ProductionFlag[]
+}
+
+export interface ProductionProposal {
+  tier: string
+  recommended: {
+    arm: string | null
+    agent: string | null
+    model: string | null
+    basis: string | null
+    advisory: boolean | null
+  }
+  current: { model: string; jobs: number; of: number; share: number } | null
+  status: 'proposed' | 'hold' | 'no_change' | 'none'
+  reasons: string[]
+  /** Always true: a person decides. */
+  requires_human_approval: boolean
+  /** Always false: nothing here changes a routing config. */
+  applied: boolean
+  rollback: {
+    min_jobs: number
+    success_rate_floor: number | null
+    floor_basis: string
+    max_cost_per_job_usd: number | null
+    config_versions: number[]
+    criteria: string[]
+  } | null
+}
+
+export interface ProductionComparison {
+  basis: 'observational'
+  caveat: string
+  run_id: string
+  kind: string
+  benchmark: {
+    run_id: string
+    jobs: number
+    config_versions: number[]
+    repositories: string[]
+    workflow: string | null
+    kind: string
+  }
+  production: { jobs_read: number; excluded: Record<string, number> }
+  coverage: {
+    decided: number
+    tiered: number
+    joinable: number
+    benchmarked: number
+    rate: number | null
+  }
+  rows: ProductionRow[]
+  proposals: ProductionProposal[]
+  warnings: string[]
+  window: { since: string; until: string }
+  benchmark_window: { since: string; until: string }
+  truncated: boolean
+}
+
+/* -------------------------------------------------------------------------- */
 /* Benches: benchmarks built in the app (`/benches`, `/benchmark-catalog`)     */
 /* -------------------------------------------------------------------------- */
 

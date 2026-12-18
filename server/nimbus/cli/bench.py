@@ -1332,6 +1332,12 @@ async def _validate(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     return await bench_validate.validate(args, out, err)
 
 
+async def _production(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
+    from nimbus.cli import bench_production
+
+    return await bench_production.production(args, out, err)
+
+
 async def _patch_jobs(
     api: remote.RemoteApi, dataset: Mapping[str, Any], err: TextIO
 ) -> dict[str, dict[str, Any]]:
@@ -1414,6 +1420,7 @@ _ACTIONS = {
     "validate": _validate,
     "calibrate": _calibrate,
     "blind": _blind,
+    "production": _production,
 }
 
 

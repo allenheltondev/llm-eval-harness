@@ -581,4 +581,14 @@ describe('api.benchmarks', () => {
     expect(runs.truncated).toBe(false)
     expect(report.run_id).toBe('pilot/1')
   })
+
+  it('fetches a run compared with production, the run id escaped', async () => {
+    const spy = mockFetch(jsonResponse({ run_id: 'pilot/1', rows: [], proposals: [] }))
+
+    const comparison = await api.benchmarks.production('pilot/1')
+
+    expect(urlOf(spy, 0)).toBe(`${BASE}/agent-jobs/benchmarks/pilot%2F1/production`)
+    expect(methodsOf(spy)).toEqual(['GET'])
+    expect(comparison.run_id).toBe('pilot/1')
+  })
 })

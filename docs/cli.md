@@ -336,6 +336,7 @@ nimbus bench run --suite bench.yaml --run-id <run-id>    # resume: safe to repea
 nimbus bench validate --suite bench.yaml [--case ID]     # check the hidden tests locally first
 nimbus bench report <run-id> [--json]      # the paired report, any time later
 nimbus bench runs                          # recent benchmark runs
+nimbus bench production <run-id>           # its tier routes beside production outcomes
 ```
 
 The file:
@@ -609,6 +610,17 @@ also covers every automated call measured, so a stored job that changes later gi
 hash.
 `tests/fixtures/calibration/fixture-v1.yaml` is a synthetic regression fixture with every
 number pinned in `tests/test_calibration.py`.
+
+### `nimbus bench production`
+
+`nimbus bench production RUN_ID [--since ISO] [--until ISO] [--stack S] [--repository OWNER/NAME]
+[--kind implement|revision|review] [--json]` sets the run's difficulty-tier routes beside
+production outcomes in the window (default: the last 30 days), from the signed-in stack or
+`--local`. The table goes to stderr and the JSON to stdout. Each tier × model row shows
+both populations' sample sizes, success rates with intervals, cost, median time and flags
+(`sparse`, `config_drift`, `selection_bias`, ...). Each proposal shows its status and rollback
+criteria. It is read-only: a proposal is for a person to approve and apply in Updraft's config.
+See [Benchmark vs production](agent-jobs.md#benchmark-vs-production) for what each field means.
 
 ## Running on a deployed stack
 
