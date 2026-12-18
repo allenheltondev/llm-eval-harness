@@ -26,7 +26,7 @@ from urllib.parse import quote
 
 from nimbus.agentjobs import suites
 from nimbus.cli import remote, render
-from nimbus.cli.bench import EXIT_FAILED, EXIT_OK, ID, _write, report_api
+from nimbus.cli.bench import EXIT_FAILED, EXIT_OK, EXIT_USAGE, ID, _write, report_api
 from nimbus.errors import AppError
 
 #: Batches one ``launch`` or ``dispatch`` sends at most (each up to 40 cells).
@@ -179,13 +179,46 @@ async def _clone(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     return _saved(args, version, out, err)
 
 
+async def clear(
+    api: remote.RemoteApi, run_id: str, err: TextIO, *, yes: bool
+) -> dict[str, Any] | None:
+    """The run's preflight (#97), printed as ``nimbus bench run`` prints it; ``None`` when
+    it may not be dispatched: a blocker, or warnings neither ``yes`` nor the person at the
+    terminal confirmed."""
+    from nimbus.cli import bench_preflight
+
+    checked = await api.post(f"/benches/{quote(run_id)}/preflight")
+    for line in bench_preflight.preflight_lines(checked):
+        _write(err, line + "\n")
+    if checked["blockers"]:
+        _write(err, "nimbus: not dispatched: the preflight found blockers\n")
+        return None
+    if checked["warnings"] and not (
+        yes
+        or bench_preflight.confirm(
+            f"| dispatch {checked['cells']['to_send']} job(s) despite "
+            f"{len(checked['warnings'])} warning(s)? [y/N] ",
+            err,
+        )
+    ):
+        _write(err, "nimbus: not dispatched: confirm the preflight's warnings, or pass --yes\n")
+        return None
+    return checked
+
+
 async def dispatch_all(
-    api: remote.RemoteApi, run_id: str, err: TextIO, *, accept_issue_drift: bool = False
+    api: remote.RemoteApi,
+    run_id: str,
+    err: TextIO,
+    clearance: dict[str, Any],
+    *,
+    accept_issue_drift: bool = False,
 ) -> dict[str, Any]:
     """Send every cell of a stored run not yet dispatched, a batch at a time, under one
-    pass (each cell tried once); how many went, and what was refused. A run whose issues
-    changed since its suite version captured them is refused unless ``accept_issue_drift``
-    (it is then recorded as not comparable)."""
+    pass (each cell tried once), each batch naming the ``plan`` its preflight
+    (``clearance``, :func:`clear`) checked and the warnings it confirmed; how many went,
+    and what was refused. A run whose issues changed since its suite version captured them
+    is refused unless ``accept_issue_drift`` (it is then recorded as not comparable)."""
     pass_id = f"cli-{secrets.token_hex(4)}"
     sent, refused, total = 0, [], 0
     remaining = 0
@@ -195,6 +228,12 @@ async def dispatch_all(
             f"/benches/{quote(run_id)}/dispatch",
             {
                 "pass": pass_id,
+                "plan": clearance["plan"],
+                **(
+                    {"acknowledge": clearance["acknowledge"]}
+                    if clearance.get("acknowledge") is not None
+                    else {}
+                ),
                 **({"accept_issue_drift": True} if accept_issue_drift else {}),
             },
         )
@@ -252,11 +291,20 @@ async def _launch(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         )
         for warning in bench.get("warnings") or []:
             _write(err, f"| warning: {warning}\n")
-        result = (
-            None
-            if args.no_dispatch
-            else await dispatch_all(api, run_id, err, accept_issue_drift=args.accept_issue_drift)
-        )
+        result = None
+        if not args.no_dispatch:
+            clearance = await clear(api, run_id, err, yes=args.yes)
+            if clearance is None:
+                _write(err, f"| launched, not dispatched: nimbus bench suite dispatch {run_id}\n")
+                _write(
+                    out,
+                    (render.dumps({"bench": bench, "dispatch": None}) if args.json else run_id)
+                    + "\n",
+                )
+                return EXIT_USAGE
+            result = await dispatch_all(
+                api, run_id, err, clearance, accept_issue_drift=args.accept_issue_drift
+            )
     if args.json:
         _write(out, render.dumps({"bench": bench, "dispatch": result}) + "\n")
     else:
@@ -267,8 +315,11 @@ async def _launch(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
 
 async def _dispatch(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     async with report_api(args, err) as api:
+        clearance = await clear(api, args.run_id, err, yes=args.yes)
+        if clearance is None:
+            return EXIT_USAGE
         result = await dispatch_all(
-            api, args.run_id, err, accept_issue_drift=args.accept_issue_drift
+            api, args.run_id, err, clearance, accept_issue_drift=args.accept_issue_drift
         )
     _write(out, (render.dumps(result) if args.json else args.run_id) + "\n")
     return EXIT_FAILED if result["refused"] or result["remaining"] else EXIT_OK
@@ -374,6 +425,9 @@ def add_parser(actions: Any, output: argparse.ArgumentParser) -> None:
             action="store_true",
             help="run even if an issue changed since its case was captured (the run is "
             "then recorded as not comparable)",
+        )
+        command.add_argument(
+            "--yes", action="store_true", help="dispatch despite the preflight's warnings"
         )
     compare = commands.add_parser(
         "compare", parents=[output], help="whether runs compare: same suite and grading"

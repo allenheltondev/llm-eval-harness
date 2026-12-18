@@ -333,6 +333,8 @@ nimbus bench init                          # write a commented starter bench.yam
 nimbus bench run --suite bench.yaml        # dispatch, wait, report (the run id is printed first)
 nimbus bench run --suite bench.yaml --no-wait            # dispatch, print the run id, return
 nimbus bench run --suite bench.yaml --run-id <run-id>    # resume: safe to repeat
+nimbus bench run --suite bench.yaml --preflight          # what would run and cost; dispatch nothing
+nimbus bench run --suite bench.yaml --yes                # dispatch despite the preflight's warnings
 nimbus bench validate --suite bench.yaml [--case ID]     # check the hidden tests locally first
 nimbus bench report <run-id> [--json]      # the paired report, any time later
 nimbus bench runs                          # recent benchmark runs
@@ -431,6 +433,32 @@ checks it against the case's base: a job that started elsewhere, or did not say,
 recommendation. A run from before bases were pinned is descriptive only. `report` adds a
 `start:` line for each case that is not clean (see [The starting
 commit](agent-jobs.md#the-starting-commit)). A validation counts only at the pinned base.
+
+### The preflight
+
+After the file is checked and its hidden tests and bases are pinned, and before anything is
+dispatched or recorded, `run` prints its preflight on stderr (the same checks as the app's,
+see [The preflight](agent-jobs.md#the-preflight)): the jobs to send, validation coverage, the
+config version, each arm's agent availability, estimated cost with its interval and how many
+stored jobs it rests on, and job time; then any blockers and warnings.
+
+- Agent, judge and hidden-ref availability come from Updraft's catalog, read signed beside
+  `updraft.url` (`.../api/benchmark/catalog`). If it cannot be read, that is a
+  `catalog_unavailable` warning and those checks are skipped.
+- Cost history comes from the signed-in stack (`GET /benchmark-cost-history`, or this
+  machine's API with `--local`). Without stored jobs every arm's cost is unknown, a warning;
+  a missing cost is never counted as zero.
+- Validation is this machine's `bench validate` record. Every outcome but `error` is also kept
+  by the exact base and hidden commit it ran on, so tests that already passed at a case's
+  pinned base (`passes_on_base`) are an incompatible base: a blocker, as in the app.
+- A `--run-id` resume counts as already dispatched only the cells the run's record says
+  Updraft took. A cell it refused, could not be reached for, or never attempted (an
+  interrupted run) is still to send, and in the estimate.
+
+A blocker stops the run, exit 2, even with `--yes`. Warnings need a `y` at the terminal, or
+`--yes`; without either (a script, CI) nothing is dispatched, exit 2. `--preflight` prints the
+preflight and returns (exit 0, or 1 with a blocker; `--json` prints it on stdout) and
+dispatches and records nothing.
 
 ### `nimbus bench validate`
 
@@ -638,7 +666,10 @@ nimbus bench suite compare release-11 release-12
 - `import` refuses an export edited after it was made. Remove its `hash` to import the edit
   as a new revision.
 - `launch` creates the run with its experiment manifest frozen, then dispatches every cell
-  once. `--no-dispatch` leaves dispatching to a later `dispatch`. It exits 1 when Updraft
+  once. `launch` and `dispatch` first show the run's preflight, as `bench run` does (see
+  [The preflight](#the-preflight)): a blocker stops them with exit 2, and warnings need a `y`
+  at the terminal or `--yes`. Each batch then names the plan the preflight checked, and the
+  warnings it confirmed. `--no-dispatch` leaves dispatching to a later `dispatch`. It exits 1 when Updraft
   refused a cell or some were left; run `dispatch` again to retry them.
 - `launch` and `dispatch` refuse a run whose issues changed since their cases were captured.
   `--accept-issue-drift` runs it anyway, recorded as not comparable.

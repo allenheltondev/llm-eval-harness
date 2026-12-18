@@ -398,13 +398,22 @@ def pin_base(bench: dict[str, Any], case_id: str, sha: str) -> dict[str, Any]:
 SAVE_ATTEMPTS = 4
 
 
-def freeze_cases(bench: dict[str, Any], store: BenchStore) -> dict[str, Any]:
+def freeze_cases(
+    bench: dict[str, Any],
+    store: BenchStore,
+    check: Callable[[Mapping[str, Any]], None] | None = None,
+) -> dict[str, Any]:
     """The bench with every case frozen (``frozen_cases``), saved before the first dispatch
     attempt of any of them: from then on how a case starts cannot change, as an attempt
     whose answer was lost may have started an arm. The save is conditional on the version
     read, so a pin saved meanwhile is seen -- the bench is read again and dispatched as it
-    now is -- and a pin read before it fails its own save (:func:`settle_validation`)."""
+    now is -- and a pin read before it fails its own save (:func:`settle_validation`).
+    ``check`` is called on every bench read before it is frozen, the one read again after a
+    lost race included; it raises to stop the freeze (a plan that changed since it was
+    cleared)."""
     for _ in range(SAVE_ATTEMPTS):
+        if check is not None:
+            check(bench)
         frozen = set(bench.get("frozen_cases") or [])
         ids = {case["id"] for case in bench["cases"]}
         if ids <= frozen:
@@ -920,6 +929,7 @@ def run_bench(
     batch: int = DISPATCH_BATCH,
     pass_id: str | None = None,
     budget: float = DISPATCH_BUDGET_SECONDS,
+    plan: str | None = None,
 ) -> dict[str, Any]:
     """Dispatch up to ``batch`` of the cells not yet dispatched; record how each went.
 
@@ -951,7 +961,10 @@ def run_bench(
             return None
         case, arm, trial = cell
         result = updraft.dispatch(dispatch_body(bench, case, arm, trial), deadline=deadline)
-        recorded = {**result, "pass": pass_id} if pass_id else result
+        recorded = {**result, "pass": pass_id} if pass_id else dict(result)
+        if plan is not None:
+            # The plan the pass was cleared for: a later batch goes on only under it.
+            recorded["plan"] = plan
         store.put_cell(bench["run_id"], cell_key(case["id"], arm, trial), recorded)
         return {"case_id": case["id"], "arm": arm, "trial": trial, **result}
 

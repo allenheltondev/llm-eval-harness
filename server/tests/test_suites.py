@@ -16,6 +16,7 @@ from fastapi import FastAPI
 
 from nimbus.agentjobs import suites as suite_mod
 from nimbus.agentjobs.benches import BenchStore, new_bench
+from nimbus.agentjobs.store import AgentJobStore
 from nimbus.agentjobs.suites import (
     SuiteStore,
     check_issues,
@@ -37,7 +38,7 @@ from nimbus.cli import bench as bench_cli
 from nimbus.cli import bench_suite
 from nimbus.cli.main import main
 from nimbus.errors import BadRequestError, ConflictError, NotFoundError, register_exception_handlers
-from nimbus.routers import benches, suites
+from nimbus.routers import agent_jobs, benches, suites
 from tests.fake_table import FakeTable
 from tests.test_benches import HIDDEN, SHA, VAL, FakeUpdraft, catalog
 
@@ -561,6 +562,7 @@ def make_app(table: FakeTable, updraft: FakeUpdraft | None) -> FastAPI:
     application.dependency_overrides[suites.get_suite_store] = lambda: SuiteStore(table)
     if updraft is not None:
         application.dependency_overrides[benches.get_updraft] = updraft.client
+    application.dependency_overrides[agent_jobs.get_agent_job_store] = lambda: AgentJobStore(table)
     application.dependency_overrides[suites.get_optional_updraft] = (
         updraft.client if updraft is not None else (lambda: None)
     )
@@ -675,6 +677,64 @@ def test_without_a_table_or_updraft_the_routes_say_so():
     assert isinstance(store, SuiteStore)
 
 
+async def dispatch(
+    client: httpx.AsyncClient, run_id: str, pass_id: str, **extra: Any
+) -> httpx.Response:
+    """One dispatch call cleared by the run's preflight, as the app and CLI make it (#97)."""
+    checked = (await client.post(f"/api/v1/benches/{run_id}/preflight")).json()
+    body = {"pass": pass_id, "plan": checked["plan"], "acknowledge": checked["acknowledge"]}
+    return await client.post(f"/api/v1/benches/{run_id}/dispatch", json={**body, **extra})
+
+
+async def test_a_launched_run_goes_through_the_preflight_and_its_own_checks(client, table, updraft):
+    """launch -> preflight -> dispatch: #97's clearance and #96's manifest, issue and task
+    checks all run on the same dispatch, and recording an unverified task never changes the
+    plan the preflight cleared."""
+    await client.post("/api/v1/suites", json={"suite_id": "core", "bench": "pilot"})
+    spec = {"run_id": "run-a", "workflow": "build", "judge": "judge", "arms": {"a": "flash"}}
+    assert (
+        await client.post("/api/v1/suites/core/revisions/1/launch", json=spec)
+    ).status_code == 201
+    url = "/api/v1/benches/run-a/dispatch"
+
+    checked = (await client.post("/api/v1/benches/run-a/preflight")).json()
+    assert checked["blockers"] == [] and checked["warnings"] and checked["acknowledge"]
+    assert checked["cells"]["to_send"] == 2
+
+    # No plan, or another one: refused before anything is sent.
+    for body in ({"pass": "p1"}, {"pass": "p1", "plan": "0" * 16}):
+        refused = await client.post(url, json=body)
+        assert refused.status_code == 409
+        assert refused.json()["error"]["code"] == "preflight_plan_changed"
+    # The plan, but warnings not confirmed.
+    unconfirmed = await client.post(url, json={"pass": "p1", "plan": checked["plan"]})
+    assert unconfirmed.status_code == 409
+    assert unconfirmed.json()["error"]["code"] == "preflight_unacknowledged"
+    assert not [r for r in updraft.requests if r.method == "POST"]
+
+    # The issue bodies are not shown now: the dispatch records the unverified task text on
+    # the run, and the plan it was cleared for still holds.
+    updraft.catalog = verified(
+        issues=[{"number": i["number"], "title": i["title"]} for i in ISSUES]
+    )
+    again = (await client.post("/api/v1/benches/run-a/preflight")).json()
+    assert again["plan"] == checked["plan"]
+    sent = await client.post(
+        url, json={"pass": "p1", "plan": again["plan"], "acknowledge": again["acknowledge"]}
+    )
+    assert sent.status_code == 200 and len(sent.json()["sent"]) == 2
+    assert sent.json()["task_unverified"]["retry"] == "the catalog does not show the issue's body"
+    stored = BenchStore(table).require("run-a")
+    assert set(stored["task_unverified"]) == {"docs", "retry"}
+    check_manifest(stored)
+
+    # The manifest check comes first: a tampered run is refused whatever plan it names.
+    stored = BenchStore(table).require("run-a")
+    BenchStore(table).save({**stored, "trials": 2}, expected_version=stored["version"])
+    tampered = await client.post(url, json={"pass": "p2", "plan": checked["plan"]})
+    assert tampered.status_code == 409 and "frozen experiment manifest" in tampered.text
+
+
 async def test_a_launched_run_dispatches_resumes_and_compares(client, table, updraft):
     await client.post("/api/v1/suites", json={"suite_id": "core", "bench": "pilot"})
     spec = {"run_id": "run-a", "workflow": "build", "judge": "judge", "arms": {"a": "flash"}}
@@ -692,15 +752,15 @@ async def test_a_launched_run_dispatches_resumes_and_compares(client, table, upd
 
     # One cell refused: the resumed dispatch sends only it, with the same base.
     updraft.answers.append(httpx.Response(409, json={"disposition": "throttled"}))
-    first = (await client.post("/api/v1/benches/run-a/dispatch", json={"pass": "p1"})).json()
+    first = (await dispatch(client, "run-a", "p1")).json()
     assert (len(first["sent"]), len(first["refused"])) == (1, 1)
     sent_before = len([r for r in updraft.requests if r.method == "POST"])
-    resumed = (await client.post("/api/v1/benches/run-a/dispatch", json={"pass": "p2"})).json()
+    resumed = (await dispatch(client, "run-a", "p2")).json()
     assert (len(resumed["sent"]), resumed["remaining"]) == (1, 0)
     posts = [json.loads(r.content) for r in updraft.requests if r.method == "POST"]
     assert len(posts) == sent_before + 1
     assert {p["baseSha"] for p in posts} <= {BASE, OTHER}
-    done = (await client.post("/api/v1/benches/run-a/dispatch", json={"pass": "p3"})).json()
+    done = (await dispatch(client, "run-a", "p3")).json()
     assert done["sent"] == [] and done["remaining"] == 0
 
     # A second run of the same version with another arm compares; a hand-built one does not.
@@ -720,11 +780,9 @@ async def test_a_launched_run_dispatches_resumes_and_compares(client, table, upd
 
     # An issue changed since capture: the resume is refused, or accepted and recorded.
     updraft.catalog = _retitled("Renamed")
-    stale = await client.post("/api/v1/benches/run-a/dispatch", json={"pass": "p5"})
+    stale = await dispatch(client, "run-a", "p5")
     assert stale.status_code == 409 and stale.json()["error"]["detail"]["issue_drift"]
-    accepted = await client.post(
-        "/api/v1/benches/run-a/dispatch", json={"pass": "p6", "accept_issue_drift": True}
-    )
+    accepted = await dispatch(client, "run-a", "p6", accept_issue_drift=True)
     assert accepted.status_code == 200
     assert BenchStore(table).require("run-a")["issue_drift"][0]["case"] == "retry"
     after = (await client.get("/api/v1/suites/compare?run=run-a&run=run-b")).json()
@@ -735,7 +793,7 @@ async def test_a_launched_run_dispatches_resumes_and_compares(client, table, upd
     stored = BenchStore(table)
     bench = stored.require("run-b")
     stored.save({**bench, "trials": 2}, expected_version=bench["version"])
-    tampered = await client.post("/api/v1/benches/run-b/dispatch", json={"pass": "p4"})
+    tampered = await dispatch(client, "run-b", "p4")
     assert tampered.status_code == 409
 
 
@@ -796,9 +854,10 @@ def test_the_cli_launches_resumes_and_compares_runs(local, updraft):
     cli("snapshot", "pilot", "--suite-id", "core")
     launched = cli(
         "launch", "core@1", "--workflow", "build", "--judge", "judge",
-        "--arm", "a=flash", "--run-id", "run-a",
+        "--arm", "a=flash", "--run-id", "run-a", "--yes",
     )  # fmt: skip
     assert launched.code == 0 and launched.out == "run-a\n"
+    assert "| preflight: 2 of 2 job(s) to send" in launched.err
     assert "launched run-a from core@1" in launched.err and "2 cell(s) sent" in launched.err
 
     waiting = cli(
@@ -807,9 +866,9 @@ def test_the_cli_launches_resumes_and_compares_runs(local, updraft):
     )  # fmt: skip
     assert json.loads(waiting.out)["dispatch"] is None
     updraft.answers.append(httpx.Response(409, json={"disposition": "throttled"}))
-    partial = cli("dispatch", "run-b")
+    partial = cli("dispatch", "run-b", "--yes")
     assert partial.code == 1 and "1 refused" in partial.err and "refused docs x b" in partial.err
-    resumed = cli("dispatch", "run-b", "--json")
+    resumed = cli("dispatch", "run-b", "--json", "--yes")
     assert resumed.code == 0 and json.loads(resumed.out)["sent"] == 1
 
     compared = cli("compare", "run-a", "run-b")
@@ -835,8 +894,8 @@ def test_the_cli_refuses_a_changed_issue_unless_accepted(local, monkeypatch, upd
     accepted = cli(*argv, "--accept-issue-drift")
     assert accepted.code == 0 and "warning: retry: issue #17 is not the task" in accepted.err
     # A run launched before the issue changed is refused on resume, unless accepted.
-    assert cli("dispatch", "early").code == 1
-    assert cli("dispatch", "early", "--accept-issue-drift").code == 0
+    assert cli("dispatch", "early", "--yes").code == 1
+    assert cli("dispatch", "early", "--yes", "--accept-issue-drift").code == 0
     assert "issues that changed" in cli("compare", "early", accepted.out.strip()).out
 
 
@@ -864,7 +923,7 @@ def test_the_cli_says_when_task_text_could_not_be_verified(local, updraft):
     cli("launch", "core", "--workflow", "build", "--arm", "a=flash", "--run-id", "r",
         "--no-dispatch")  # fmt: skip
     updraft.catalog = verified(issues=[{"number": 17, "title": "Retry backoff"}])
-    result = cli("dispatch", "r", "--json")
+    result = cli("dispatch", "r", "--json", "--yes")
     assert result.code == 0
     assert "warning: task text unverified for 2 case(s) (docs, retry)" in result.err
     assert "|   docs: the catalog does not list issue #18" in result.err
@@ -872,3 +931,45 @@ def test_the_cli_says_when_task_text_could_not_be_verified(local, updraft):
         "the catalog does not show the issue's body"
     )
     assert "task text unverified" in cli("compare", "r", "pilot").out
+
+
+def test_the_cli_dispatches_only_what_the_preflight_cleared(local, updraft, monkeypatch):
+    """``launch`` and ``dispatch`` show the preflight; warnings need a yes, blockers stop."""
+    from nimbus.cli import bench_preflight
+
+    cli("snapshot", "pilot", "--suite-id", "core")
+    asked: list[str] = []
+    monkeypatch.setattr(bench_preflight, "confirm", lambda q, err: asked.append(q) or False)
+    argv = ("launch", "core", "--workflow", "build", "--arm", "a=flash", "--run-id", "r")
+    declined = cli(*argv)
+    assert declined.code == 2 and declined.out == "r\n"
+    assert "| warning:" in declined.err and "confirm the preflight's warnings" in declined.err
+    assert "launched, not dispatched: nimbus bench suite dispatch r" in declined.err
+    assert asked and "despite" in asked[0]
+    assert not [r for r in updraft.requests if r.method == "POST"]
+    assert cli("dispatch", "r").code == 2  # declined again: nothing sent
+
+    monkeypatch.setattr(bench_preflight, "confirm", lambda q, err: True)
+    confirmed = cli("dispatch", "r", "--json")
+    assert confirmed.code == 0 and json.loads(confirmed.out)["sent"] == 2
+    posts = [r for r in updraft.requests if r.method == "POST"]
+    assert len(posts) == 2
+
+    # A blocker stops it whatever --yes says: Updraft no longer has the arm's agent.
+    gone = verified()
+    gone["workflows"][0]["builders"] = gone["workflows"][0]["builders"][1:]
+    cli(*argv[:-2], "--run-id", "s", "--no-dispatch")
+    updraft.catalog = gone
+    blocked = cli("dispatch", "s", "--yes")
+    assert blocked.code == 2 and "| blocker:" in blocked.err
+    assert "the preflight found blockers" in blocked.err
+    # Declined with --json: the run is there, nothing was dispatched.
+    updraft.catalog = verified()
+    monkeypatch.setattr(bench_preflight, "confirm", lambda q, err: False)
+    declined_json = cli(*argv[:-2], "--run-id", "u", "--json")
+    assert declined_json.code == 2
+    assert json.loads(declined_json.out) == {
+        "bench": json.loads(declined_json.out)["bench"],
+        "dispatch": None,
+    }
+    assert json.loads(declined_json.out)["bench"]["run_id"] == "u"

@@ -61,6 +61,8 @@ _NOT_RUN_CODES = {125, 126, 127}
 
 #: Beside the run manifests; the leading dot keeps it outside the run id pattern.
 VALIDATED_FILE_NAME = ".validated.json"
+#: Each case's last outcome at an exact base and hidden commit, whatever it was (#97).
+OUTCOMES_FILE_NAME = ".validation-outcomes.json"
 
 _BASE_REF = "refs/nimbus-validate/base"
 _REFERENCE_REF = "refs/nimbus-validate/reference"
@@ -276,11 +278,83 @@ def load_validated() -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+def outcomes_path() -> Path:
+    return user_data_dir() / bench.MANIFEST_DIR_NAME / OUTCOMES_FILE_NAME
+
+
+def outcome_key(repository: str, hidden: dict[str, Any], base_sha: str) -> str:
+    """What an outcome at a base holds for: the repository, the hidden tests at their exact
+    commit (ref, SHA, paths, command, expected count) and the exact base commit."""
+    covered = {
+        "repository": repository,
+        "ref": hidden["ref"],
+        "sha": hidden.get("sha"),
+        "paths": list(hidden["paths"]),
+        "command": hidden["command"],
+        "expectedTotal": hidden.get("expectedTotal"),
+        "base_sha": base_sha,
+    }
+    return hashlib.sha256(json.dumps(covered, sort_keys=True).encode()).hexdigest()
+
+
+def _load(path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def base_outcomes(suite: bench.Suite) -> dict[str, str]:
+    """Each case's last validation status at the base its arms are pinned to and its pinned
+    hidden commit (call after :func:`nimbus.cli.bench.pin_bases`); a case never checked
+    there is left out. An ``error`` is never recorded: it says nothing of the tests."""
+    recorded = _load(outcomes_path())
+    found = {}
+    for case in suite.cases:
+        hidden = case.get("hidden_tests")
+        if hidden is None or not hidden.get("sha") or not case.get("base_sha"):
+            continue
+        entry = recorded.get(outcome_key(suite.repository, hidden, case["base_sha"]))
+        if isinstance(entry, dict) and isinstance(entry.get("status"), str):
+            found[case["id"]] = entry["status"]
+    return found
+
+
+def _atomic_write(path: Path, data: dict[str, Any], prefix: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=prefix, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, indent=2)
+        os.replace(temporary, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
+        raise
+
+
 def record_validations(
     repository: str, checked: list[tuple[dict[str, Any], dict[str, Any]]], now: datetime
 ) -> None:
     """Record every ``ok`` case, and forget an earlier record of one that no longer is;
-    written to a temporary file and moved into place, as the run manifest is."""
+    written to a temporary file and moved into place, as the run manifest is. Every outcome
+    but ``error`` is also kept by the exact base and hidden commit it ran on
+    (:func:`base_outcomes`), so a run can refuse a base its tests already pass on."""
+    outcomes = _load(outcomes_path())
+    for case, result in checked:
+        if result["sha"] is None or result["base_sha"] is None or result["status"] == ERROR:
+            continue
+        hidden = {**case["hidden_tests"], "sha": result["sha"]}
+        outcomes[outcome_key(repository, hidden, result["base_sha"])] = {
+            "repository": repository,
+            "case_id": case["id"],
+            "status": result["status"],
+            "sha": result["sha"],
+            "base_sha": result["base_sha"],
+            "checked_at": now.isoformat(),
+        }
+    _atomic_write(outcomes_path(), outcomes, ".outcomes-")
     validated = load_validated()
     for case, result in checked:
         if result["sha"] is None:
@@ -379,9 +453,10 @@ def unvalidated_cases(suite: bench.Suite) -> list[str]:
     ]
 
 
-def run_warning(suite: bench.Suite, suite_path: Any) -> str | None:
-    """``bench run``'s one line about hidden tests never validated, or ``None``."""
-    cases = unvalidated_cases(suite)
+def run_warning(suite: bench.Suite, suite_path: Any, cases: list[str] | None = None) -> str | None:
+    """``bench run``'s one line about hidden tests never validated (``cases``, else looked
+    up), or ``None``."""
+    cases = unvalidated_cases(suite) if cases is None else cases
     if not cases:
         return None
     return (

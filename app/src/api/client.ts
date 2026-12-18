@@ -10,11 +10,13 @@ import { http } from './http'
 import { getNdjson, streamNdjson, type StreamOptions } from './stream'
 import type {
   BenchCaseCreate,
+  BenchClearance,
   BenchCreate,
   BenchDispatchResult,
   BenchmarkCatalog,
   BenchmarkReport,
   BenchmarkRunList,
+  BenchPreflight,
   StoredBench,
   SuiteLaunch,
   SuiteRun,
@@ -387,14 +389,27 @@ const benches = {
       { signal: options.signal }
     ),
 
+  /** `POST /benches/{run_id}/preflight` -> what a dispatch now would do; writes nothing. */
+  preflight: (runId: string, options: CallOptions = {}): Promise<BenchPreflight> =>
+    http.post<BenchPreflight>(`/benches/${encode(runId)}/preflight`, undefined, {
+      signal: options.signal
+    }),
+
   /**
    * `POST /benches/{run_id}/dispatch` -> one batch of cells sent. Call again with the same
-   * `pass` while `remaining`: a pass tries each cell once.
+   * `pass` while `remaining`: a pass tries each cell once. A pass starts only if its preflight
+   * has no blocker and `acknowledge` names its warnings, and every call is refused once the
+   * bench is no longer the `plan` the preflight checked (409 `preflight_*` otherwise).
    */
-  dispatch: (runId: string, pass: string, options: CallOptions = {}): Promise<BenchDispatchResult> =>
+  dispatch: (
+    runId: string,
+    pass: string,
+    clearance: BenchClearance | null = null,
+    options: CallOptions = {}
+  ): Promise<BenchDispatchResult> =>
     http.post<BenchDispatchResult>(
       `/benches/${encode(runId)}/dispatch`,
-      { pass },
+      { pass, ...(clearance?.plan ? { plan: clearance.plan } : {}), ...(clearance?.acknowledge ? { acknowledge: clearance.acknowledge } : {}) },
       { signal: options.signal }
     )
 }

@@ -457,6 +457,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="how long to wait for the jobs (default: the file's timeout_minutes, else 180)",
     )
     bench_run.add_argument("--stack", help=stack_help)
+    bench_run.add_argument(
+        "--preflight",
+        action="store_true",
+        help="print what would be dispatched, its checks and estimated cost; dispatch nothing",
+    )
+    bench_run.add_argument(
+        "--yes", action="store_true", help="dispatch despite the preflight's warnings"
+    )
     bench_validate = bench_actions.add_parser(
         "validate",
         parents=[output],

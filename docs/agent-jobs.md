@@ -244,10 +244,20 @@ the agents that can be an arm or the judge, the open `updraft:benchmark` issues,
   - an arm's agent, and a case's issue or hidden tests (ref, paths, command,
     `expectedTotal`), may not change, because the arms already run would no longer be
     comparable. Name a new arm or case instead.
-- `POST /benches/{run_id}/dispatch` sends up to 40 cells that have not been dispatched and
-  returns how many remain; the app calls it until none do. A cell Updraft refused (for
-  example, an issue without the label) is recorded and tried again on the next dispatch.
-  One Updraft already took is never sent again.
+- `POST /benches/{run_id}/preflight` says what a dispatch now would do, before anything is
+  sent (below). It writes nothing and dispatches nothing.
+- `POST /benches/{run_id}/dispatch` `{pass, plan, acknowledge}` sends up to 40 cells that have not
+  been dispatched and returns how many remain; the app calls it until none do. A cell Updraft
+  refused (for example, an issue without the label) is recorded and tried again on the next
+  dispatch. One Updraft already took is never sent again. The first call of a pass runs the
+  preflight again: a blocker is refused (`409 preflight_blocked`), and warnings are refused
+  (`409 preflight_unacknowledged`, with the current `acknowledge` in `detail`) unless
+  `acknowledge` names them as they are now. Later calls of the same pass go on. Every call
+  names the preflight's `plan`, a fingerprint of what would be sent (each arm and agent, each
+  case's issue, hidden tests and pinned base, trials, judge, config version), and is refused
+  (`409 preflight_plan_changed`) once the bench is another plan: an arm or case appended or a
+  base pinned after the preflight, seen before the freeze, on a freeze that lost a race and
+  read the bench again, or between batches. Then check the preflight again.
 - `POST /benches/{run_id}/cases/{case_id}/validate` `{base, reference}` checks a case's hidden
   tests before agents are spent on it (software-factory-cli #236). Updraft runs them with no
   agent, in the grading sandbox: at `base` (where an arm starts) they must fail, and at
@@ -308,7 +318,8 @@ from the start, and an experiment `manifest`. The manifest records:
   id fails the check.
 
 Its `hash` covers all of it. Arms and cases cannot be added to such a bench (`409`), and
-every dispatch checks the bench still matches its manifest, so resuming a run
+every dispatch checks the bench still matches its manifest, before the preflight's plan
+check (#97), so resuming a run
 (`POST /benches/{run_id}/dispatch` again) sends exactly what was planned.
 
 **Changed issues.** Updraft gives an arm the live issue, so an issue edited since its case
@@ -346,6 +357,46 @@ In the app, the **Suites** panel on the Benchmarks tab does all of this: snapsho
 bench, import, open a version, export it, clone or revise it, launch a run, and see whether
 its runs compare. From the terminal, use `nimbus bench suite` (see
 [the CLI](cli.md#nimbus-bench-suite)).
+
+### The preflight
+
+Before a bench is dispatched, the app's **Run** (and `nimbus bench run`, see the
+[CLI](cli.md#the-preflight)) shows its preflight and asks for confirmation:
+
+- **cells**: the case × arm × trial cells, how many are dispatched already (a resumed bench)
+  and how many would be sent, per arm;
+- **sample**: cases, arms and trials. Fewer than 20 cases is a `small_sample` warning; with
+  fewer than 6, no exact McNemar test can call any difference between two arms significant;
+- **validation**: each case's validation status (`valid`, `unvalidated`, `pending`, `stale`
+  for another base or hidden suite than it will run, `failed`, `incompatible_base`,
+  `no_hidden_tests`) and how many cases each covers;
+- **availability**: the pinned config version against Updraft's active one, and whether each
+  arm's agent and the judge can still run on it. When the versions differ, the catalog cannot
+  vouch for the pinned one, so availability is `unknown` and that is a `config_changed`
+  warning;
+- **estimates**: each arm's and the total cost, and each arm's job time (p50, p90), from the
+  stored jobs of the last 90 days credited to the same agent (`implement` jobs, benchmark jobs
+  only when the agent has any). Cost is the whole job's `telemetry.costUsd`, the judge's
+  included. A job that reported no cost is missing, never zero: the mean is over the jobs
+  that did, `coverage` says how many that was (`partial_cost` warns when not all), and an arm
+  with none has no estimate (`unknown_cost`). The total is then `null`, with
+  `known_cost_usd` and `unknown_arms` instead. The 95% interval covers both the jobs' own
+  spread and the uncertainty of the mean; it needs two costed jobs.
+
+**Blockers** refuse the dispatch: no arms or cases, too many cells, a repository, workflow,
+agent or judge Updraft no longer has on the pinned config, the judge as an arm's agent, hidden
+tests without a pinned commit or on a public repository, and an **incompatible pinned base**:
+a finished validation, at the case's pinned base and hidden suite, whose tests already pass
+there (`passes_on_base`), so they would grade nothing.
+
+**Warnings** need confirming: `validation_unvalidated`, `validation_pending`,
+`validation_stale`, `validation_failed`, `unpinned_base`, `hidden_ref_moved` (the run still
+uses the pinned commit), `hidden_ref_gone`, `config_changed`, `catalog_unavailable`,
+`small_sample`, `unknown_cost`, `partial_cost`. Only cases with cells still to send raise
+them. Each issue has a `code`, a `message` and its `subjects` (cases or arms). `acknowledge`
+is a fingerprint of the warnings' codes and subjects: a new warning, or one about another case
+or arm, needs confirming again. `GET /benchmark-cost-history?agent=a&agent=b` serves the same
+per-agent history to the CLI.
 
 ### Calibrating the judge
 
