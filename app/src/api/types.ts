@@ -1512,7 +1512,15 @@ export interface BenchPreflight {
   }
   blockers: BenchPreflightIssue[]
   warnings: BenchPreflightIssue[]
-  /** What a dispatch names to confirm these warnings; `null` when there are none. */
+  /** A fingerprint of the plan checked: a dispatch names it, and is refused once it changes. */
+  plan: string
+  /** What a dispatch names to confirm these warnings, for this plan; `null` when there are none. */
+  acknowledge: string | null
+}
+
+/** What a dispatch was cleared for: the preflight's plan, and its warnings confirmed. */
+export interface BenchClearance {
+  plan: string
   acknowledge: string | null
 }
 

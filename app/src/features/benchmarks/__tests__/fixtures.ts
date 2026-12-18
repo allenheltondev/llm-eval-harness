@@ -220,6 +220,7 @@ export function preflight(overrides: Partial<BenchPreflight> = {}): BenchPreflig
     },
     blockers: [],
     warnings: [],
+    plan: 'plan-1',
     acknowledge: null,
     ...overrides
   }

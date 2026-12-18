@@ -246,13 +246,18 @@ the agents that can be an arm or the judge, the open `updraft:benchmark` issues,
     comparable. Name a new arm or case instead.
 - `POST /benches/{run_id}/preflight` says what a dispatch now would do, before anything is
   sent (below). It writes nothing and dispatches nothing.
-- `POST /benches/{run_id}/dispatch` `{pass, acknowledge}` sends up to 40 cells that have not
+- `POST /benches/{run_id}/dispatch` `{pass, plan, acknowledge}` sends up to 40 cells that have not
   been dispatched and returns how many remain; the app calls it until none do. A cell Updraft
   refused (for example, an issue without the label) is recorded and tried again on the next
   dispatch. One Updraft already took is never sent again. The first call of a pass runs the
   preflight again: a blocker is refused (`409 preflight_blocked`), and warnings are refused
   (`409 preflight_unacknowledged`, with the current `acknowledge` in `detail`) unless
-  `acknowledge` names them as they are now. Later calls of the same pass go on.
+  `acknowledge` names them as they are now. Later calls of the same pass go on. Every call
+  names the preflight's `plan`, a fingerprint of what would be sent (each arm and agent, each
+  case's issue, hidden tests and pinned base, trials, judge, config version), and is refused
+  (`409 preflight_plan_changed`) once the bench is another plan: an arm or case appended or a
+  base pinned after the preflight, seen before the freeze, on a freeze that lost a race and
+  read the bench again, or between batches. Then check the preflight again.
 - `POST /benches/{run_id}/cases/{case_id}/validate` `{base, reference}` checks a case's hidden
   tests before agents are spent on it (software-factory-cli #236). Updraft runs them with no
   agent, in the grading sandbox: at `base` (where an arm starts) they must fail, and at

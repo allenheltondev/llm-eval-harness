@@ -28,7 +28,13 @@ from nimbus.agentjobs.benches import (
     save_validation,
     validation_body,
 )
-from nimbus.agentjobs.preflight import HISTORY_DAYS, agent_history, preflight, require_clearance
+from nimbus.agentjobs.preflight import (
+    HISTORY_DAYS,
+    agent_history,
+    preflight,
+    require_clearance,
+    require_plan,
+)
 from nimbus.agentjobs.store import AgentJobStore
 from nimbus.config import Settings, get_settings
 from nimbus.errors import AppError, BadRequestError
@@ -186,19 +192,30 @@ def dispatch_bench(
     """Send the cells not yet dispatched, a batch at a time: call again with the same
     ``pass`` while ``remaining``; each cell is tried at most once in a pass.
 
-    A pass starts only if its preflight finds no blocker and ``acknowledge`` names its
-    warnings as they are now (the preflight's ``acknowledge``); its later batches go on."""
+    Every call names the ``plan`` its preflight checked, and is refused (409
+    ``preflight_plan_changed``) once the bench is another plan -- an arm or case appended, a
+    base pinned -- whether that is seen before the freeze, on a freeze that lost a race, or
+    between batches. A pass starts only if its preflight finds no blocker and
+    ``acknowledge`` names its warnings as they are now (the preflight's ``acknowledge``);
+    a later batch of a pass started under the same plan goes on."""
     pass_id = (spec or {}).get("pass")
     if pass_id is not None and (not isinstance(pass_id, str) or not ID.fullmatch(pass_id)):
         raise BadRequestError("pass must be an id (letters, digits, '_', '.', '-')")
+    plan = (spec or {}).get("plan")
     bench = store.require(run_id)
     done = store.cells(run_id)
-    if pass_id is None or not any(r.get("pass") == pass_id for r in done.values()):
+    started = pass_id is not None and any(
+        r.get("pass") == pass_id and r.get("plan") == plan for r in done.values()
+    )
+    if started:
+        require_plan(bench, plan)
+    else:
         result = _preflight(bench, store, updraft, jobs, done)
-        require_clearance(result, (spec or {}).get("acknowledge"))
-    # Frozen first, so no case's start can change once any attempt to start it is made.
-    bench = freeze_cases(bench, store)
-    return run_bench(bench, store, updraft, pass_id=pass_id)
+        require_clearance(result, (spec or {}).get("acknowledge"), plan)
+    # Frozen first, so no case's start can change once any attempt to start it is made; the
+    # bench frozen (read again after a lost race) must still be the plan cleared.
+    bench = freeze_cases(bench, store, lambda current: require_plan(current, plan))
+    return run_bench(bench, store, updraft, pass_id=pass_id, plan=plan)
 
 
 @router.post("/benches/{run_id}/cases/{case_id}/validate")

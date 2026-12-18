@@ -819,7 +819,9 @@ function PreflightPanel({ preflight }: { preflight: BenchPreflight }) {
           size="sm"
           loading={saving}
           disabled={!canSend}
-          onClick={() => void dispatch(preflight.acknowledge)}
+          onClick={() =>
+            void dispatch({ plan: preflight.plan, acknowledge: preflight.acknowledge })
+          }
           data-testid="preflight-dispatch"
         >
           Dispatch {cells.to_send} {cells.to_send === 1 ? 'job' : 'jobs'}
@@ -870,7 +872,10 @@ function RunSection({ bench }: { bench: StoredBench }) {
         <p className="text-xs text-muted-foreground">Add at least one arm and one case to run.</p>
       )}
       {preflight && preflight.run_id === bench.run_id && (
-        <PreflightPanel key={preflight.acknowledge ?? 'clear'} preflight={preflight} />
+        <PreflightPanel
+          key={`${preflight.plan}/${preflight.acknowledge ?? ''}`}
+          preflight={preflight}
+        />
       )}
       {unfinished > 0 && (
         <Alert variant="info" data-testid="bench-unfinished">

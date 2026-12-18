@@ -397,7 +397,10 @@ describe('BenchEditor', () => {
     expect(await screen.findByTestId('bench-refused')).toHaveTextContent(
       'okra × flash: the issue is closed or not labeled'
     )
-    expect(benches.dispatch).toHaveBeenCalledWith('pilot', expect.any(String), null)
+    expect(benches.dispatch).toHaveBeenCalledWith('pilot', expect.any(String), {
+      plan: 'plan-1',
+      acknowledge: null
+    })
     expect(screen.queryByTestId('bench-preflight')).not.toBeInTheDocument()
 
     rerender(
@@ -474,7 +477,10 @@ describe('BenchEditor', () => {
       expect(send).toBeEnabled()
       fireEvent.click(send)
       await waitFor(() =>
-        expect(benches.dispatch).toHaveBeenCalledWith('pilot', expect.any(String), 'abc123')
+        expect(benches.dispatch).toHaveBeenCalledWith('pilot', expect.any(String), {
+          plan: 'plan-1',
+          acknowledge: 'abc123'
+        })
       )
     })
 

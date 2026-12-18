@@ -665,7 +665,7 @@ async def dispatch(client: httpx.AsyncClient, run_id: str, pass_id: str) -> http
     checked = (await client.post(f"/api/v1/benches/{run_id}/preflight")).json()
     return await client.post(
         f"/api/v1/benches/{run_id}/dispatch",
-        json={"pass": pass_id, "acknowledge": checked["acknowledge"]},
+        json={"pass": pass_id, "plan": checked["plan"], "acknowledge": checked["acknowledge"]},
     )
 
 

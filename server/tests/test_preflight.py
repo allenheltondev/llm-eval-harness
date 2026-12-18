@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import functools
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from typing import Any
@@ -11,19 +12,23 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
-from nimbus.agentjobs.benches import BenchStore, add_arm, add_case, cell_key
+from nimbus.agentjobs import benches as bench_mod
+from nimbus.agentjobs.benches import BenchStore, add_arm, add_case, cell_key, freeze_cases
 from nimbus.agentjobs.preflight import (
     INCOMPATIBLE_BASE,
     MIN_SIGNIFICANT_CASES,
     SMALL_SAMPLE_CASES,
+    PlanChangedError,
     PreflightBlockedError,
     PreflightUnacknowledgedError,
     acknowledgement,
     agent_history,
     case_validation,
     estimate,
+    plan_hash,
     preflight,
     require_clearance,
+    require_plan,
 )
 from nimbus.agentjobs.schemas import JobFinished
 from nimbus.agentjobs.store import AgentJobStore, build_item, record_of
@@ -429,16 +434,56 @@ def test_the_acknowledgement_names_the_warnings_not_their_wording():
 def test_clearance_refuses_blockers_and_unacknowledged_warnings():
     blocked = run(bench())
     with pytest.raises(PreflightBlockedError):
-        require_clearance(blocked, blocked["acknowledge"])
+        require_clearance(blocked, blocked["acknowledge"], blocked["plan"])
     warned = run(planned(1))
     assert warned["acknowledge"]
     with pytest.raises(PreflightUnacknowledgedError) as caught:
-        require_clearance(warned, None)
+        require_clearance(warned, None, warned["plan"])
     assert caught.value.detail["acknowledge"] == warned["acknowledge"]
     with pytest.raises(PreflightUnacknowledgedError):
-        require_clearance(warned, "stale-token")
-    require_clearance(warned, warned["acknowledge"])
-    require_clearance({"blockers": [], "acknowledge": None}, None)
+        require_clearance(warned, "stale-token", warned["plan"])
+    require_clearance(warned, warned["acknowledge"], warned["plan"])
+    require_clearance({"blockers": [], "acknowledge": None, "plan": "p"}, None, "p")
+    with pytest.raises(PlanChangedError) as changed:
+        require_clearance(warned, warned["acknowledge"], None)
+    assert changed.value.detail == {"plan": warned["plan"]}
+
+
+def test_the_plan_is_what_reaches_updraft():
+    b = valid(planned(2))
+    same = copy.deepcopy(b)
+    same["cases"][0]["tags"] = ["new-tag"]
+    same["cases"][0]["validation"] = None
+    same["version"] += 3
+    assert plan_hash(same) == plan_hash(b)
+    for change in (
+        lambda x: x["arms"].update(extra="sonnet"),
+        lambda x: x["cases"].pop(),
+        lambda x: x["cases"][0].update(base_sha=OTHER),
+        lambda x: x["cases"][0]["hidden_tests"].update(sha=OTHER),
+        lambda x: x.update(trials=2),
+    ):
+        other = copy.deepcopy(b)
+        change(other)
+        assert plan_hash(other) != plan_hash(b)
+    # The acknowledgement is for one plan: the same warnings on another need confirming again.
+    warnings = [{"code": "x", "message": "m", "subjects": []}]
+    assert acknowledgement(warnings, "a") != acknowledgement(warnings, "b")
+    require_plan(b, plan_hash(b))
+    with pytest.raises(PlanChangedError):
+        require_plan(b, plan_hash(same | {"trials": 3}))
+
+
+def test_a_freeze_that_lost_a_race_rechecks_the_plan_it_read_again():
+    table = FakeTable()
+    store = BenchStore(table)
+    b = store.create(valid(planned(1)))
+    cleared = plan_hash(b)
+    # Someone appends after the dispatch read the bench, before it froze it.
+    store.save(add_case(b, {"id": "late", "issue": 17}, catalog()), expected_version=b["version"])
+    with pytest.raises(PlanChangedError):
+        freeze_cases(b, store, lambda current: require_plan(current, cleared))
+    assert "frozen_cases" not in store.require("pilot")
 
 
 # --------------------------------------------------------------------------- #
@@ -531,27 +576,98 @@ async def test_the_preflight_writes_nothing_and_dispatches_nothing(client, table
     assert (await client.post("/api/v1/benches/nope/preflight")).status_code == 404
 
 
-async def test_a_dispatch_must_acknowledge_the_warnings(client, table, updraft):
+async def _dispatch(client: httpx.AsyncClient, **body: Any) -> httpx.Response:
+    return await client.post("/api/v1/benches/pilot/dispatch", json=body)
+
+
+async def test_a_dispatch_must_name_its_plan_and_acknowledge_the_warnings(client, table, updraft):
     await _built(client, table)
+    plan = (await client.post("/api/v1/benches/pilot/preflight")).json()["plan"]
     writes = table.writes
-    refused = await client.post("/api/v1/benches/pilot/dispatch", json={"pass": "p1"})
+    unplanned = await _dispatch(client, **{"pass": "p1"})
+    assert unplanned.status_code == 409
+    assert unplanned.json()["error"]["code"] == "preflight_plan_changed"
+    refused = await _dispatch(client, **{"pass": "p1", "plan": plan})
     assert refused.status_code == 409
     body = refused.json()["error"]
     assert body["code"] == "preflight_unacknowledged"
     # Nothing sent, nothing written: the cases are not even frozen.
     assert table.writes == writes and _posts(updraft) == []
-    stale = await client.post(
-        "/api/v1/benches/pilot/dispatch", json={"pass": "p1", "acknowledge": "0" * 16}
-    )
+    stale = await _dispatch(client, **{"pass": "p1", "plan": plan, "acknowledge": "0" * 16})
     assert stale.status_code == 409
     token = body["detail"]["acknowledge"]
-    sent = await client.post(
-        "/api/v1/benches/pilot/dispatch", json={"pass": "p1", "acknowledge": token}
-    )
+    sent = await _dispatch(client, **{"pass": "p1", "plan": plan, "acknowledge": token})
     assert sent.status_code == 200 and len(sent.json()["sent"]) == 1
-    # A later batch of the same pass goes on without asking again.
-    again = await client.post("/api/v1/benches/pilot/dispatch", json={"pass": "p1"})
+    # A later batch of the same pass, under the same plan, goes on without asking again.
+    again = await _dispatch(client, **{"pass": "p1", "plan": plan})
     assert again.status_code == 200 and again.json()["remaining"] == 0
+
+
+async def test_an_append_between_preflight_and_dispatch_is_refused(client, table, updraft):
+    await _built(client, table)
+    checked = (await client.post("/api/v1/benches/pilot/preflight")).json()
+    await client.post("/api/v1/benches/pilot/arms", json={"name": "baseline", "agent": "sonnet"})
+    writes = table.writes
+    response = await _dispatch(
+        client, **{"pass": "p", "plan": checked["plan"], "acknowledge": checked["acknowledge"]}
+    )
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "preflight_plan_changed"
+    assert table.writes == writes and _posts(updraft) == []
+
+
+async def test_an_append_between_preflight_and_freeze_is_refused(table, updraft):
+    class RacingStore(BenchStore):
+        """Someone appends a case just as the dispatch saves its freeze."""
+
+        raced = False
+
+        def save(self, bench: dict[str, Any], *, expected_version: int) -> dict[str, Any]:
+            if "frozen_cases" in bench and not RacingStore.raced:
+                RacingStore.raced = True
+                current = self.require(bench["run_id"])
+                late = add_case(current, {"id": "late", "issue": 17}, catalog())
+                super().save(late, expected_version=current["version"])
+            return super().save(bench, expected_version=expected_version)
+
+    application = _app(table, updraft)
+    application.dependency_overrides[benches.get_bench_store] = lambda: RacingStore(table)
+    transport = httpx.ASGITransport(app=application)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
+        await _built(ac, table)
+        checked = (await ac.post("/api/v1/benches/pilot/preflight")).json()
+        response = await _dispatch(
+            ac, **{"pass": "p", "plan": checked["plan"], "acknowledge": checked["acknowledge"]}
+        )
+        assert RacingStore.raced
+        assert response.status_code == 409
+        assert response.json()["error"]["code"] == "preflight_plan_changed"
+        assert _posts(updraft) == []
+        assert "frozen_cases" not in (await ac.get("/api/v1/benches/pilot")).json()
+
+
+async def test_an_append_between_batches_stops_the_pass(client, table, updraft, monkeypatch):
+    monkeypatch.setattr(benches, "run_bench", functools.partial(bench_mod.run_bench, batch=1))
+    await _built(client, table)
+    await client.post("/api/v1/benches/pilot/cases", json={"id": "c1", "issue": 17})
+    checked = (await client.post("/api/v1/benches/pilot/preflight")).json()
+    cleared = {"pass": "p", "plan": checked["plan"], "acknowledge": checked["acknowledge"]}
+    first = await _dispatch(client, **cleared)
+    assert first.json()["remaining"] == 1
+    await client.post("/api/v1/benches/pilot/arms", json={"name": "baseline", "agent": "sonnet"})
+    posts = len(_posts(updraft))
+    stopped = await _dispatch(client, **{"pass": "p", "plan": checked["plan"]})
+    assert stopped.status_code == 409
+    assert stopped.json()["error"]["code"] == "preflight_plan_changed"
+    # Naming the new plan without its preflight is a new clearance, not the pass going on.
+    fresh = (await client.post("/api/v1/benches/pilot/preflight")).json()
+    unconfirmed = await _dispatch(client, **{"pass": "p", "plan": fresh["plan"]})
+    assert unconfirmed.json()["error"]["code"] == "preflight_unacknowledged"
+    assert len(_posts(updraft)) == posts
+    resumed = await _dispatch(
+        client, **{"pass": "p", "plan": fresh["plan"], "acknowledge": fresh["acknowledge"]}
+    )
+    assert resumed.status_code == 200 and len(resumed.json()["sent"]) == 1
 
 
 async def test_a_blocked_dispatch_sends_and_writes_nothing(client, table, updraft):
@@ -560,8 +676,8 @@ async def test_a_blocked_dispatch_sends_and_writes_nothing(client, table, updraf
     checked = (await client.post("/api/v1/benches/pilot/preflight")).json()
     assert checked["ready"] is False and codes(checked, "blockers") == ["agent_missing"]
     writes = table.writes
-    response = await client.post(
-        "/api/v1/benches/pilot/dispatch", json={"pass": "p", "acknowledge": checked["acknowledge"]}
+    response = await _dispatch(
+        client, **{"pass": "p", "plan": checked["plan"], "acknowledge": checked["acknowledge"]}
     )
     assert response.status_code == 409
     assert response.json()["error"]["code"] == "preflight_blocked"

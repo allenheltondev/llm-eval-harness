@@ -529,8 +529,9 @@ describe('a stored bench', () => {
       remaining: 0,
       total: 1
     })
-    expect(await useBenchmarkStore.getState().dispatch('k')).toBe(true)
-    expect(benches.dispatch).toHaveBeenCalledWith('pilot', expect.any(String), 'k')
+    const clearance = { plan: 'p', acknowledge: 'k' }
+    expect(await useBenchmarkStore.getState().dispatch(clearance)).toBe(true)
+    expect(benches.dispatch).toHaveBeenCalledWith('pilot', expect.any(String), clearance)
     expect(useBenchmarkStore.getState().preflight).toBeNull()
   })
 
@@ -541,14 +542,18 @@ describe('a stored bench', () => {
       new ApiError('review again', { code: 'preflight_unacknowledged', status: 409 })
     )
     benches.preflight.mockResolvedValueOnce(preflight({ acknowledge: 'new' }))
-    expect(await useBenchmarkStore.getState().dispatch('old')).toBe(false)
+    expect(await useBenchmarkStore.getState().dispatch({ plan: 'p', acknowledge: 'old' })).toBe(
+      false
+    )
     const state = useBenchmarkStore.getState()
     expect(state.preflight?.acknowledge).toBe('new')
     expect(state.editError?.code).toBe('preflight_unacknowledged')
 
     // Any other failure closes it.
     benches.dispatch.mockRejectedValueOnce(new ApiError('down', { code: 'updraft_error' }))
-    expect(await useBenchmarkStore.getState().dispatch('new')).toBe(false)
+    expect(await useBenchmarkStore.getState().dispatch({ plan: 'p', acknowledge: 'new' })).toBe(
+      false
+    )
     expect(useBenchmarkStore.getState().preflight).toBeNull()
   })
 

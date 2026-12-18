@@ -10,6 +10,7 @@ import { http } from './http'
 import { getNdjson, streamNdjson, type StreamOptions } from './stream'
 import type {
   BenchCaseCreate,
+  BenchClearance,
   BenchCreate,
   BenchDispatchResult,
   BenchmarkCatalog,
@@ -392,17 +393,18 @@ const benches = {
   /**
    * `POST /benches/{run_id}/dispatch` -> one batch of cells sent. Call again with the same
    * `pass` while `remaining`: a pass tries each cell once. A pass starts only if its preflight
-   * has no blocker and `acknowledge` names its warnings (409 `preflight_*` otherwise).
+   * has no blocker and `acknowledge` names its warnings, and every call is refused once the
+   * bench is no longer the `plan` the preflight checked (409 `preflight_*` otherwise).
    */
   dispatch: (
     runId: string,
     pass: string,
-    acknowledge: string | null = null,
+    clearance: BenchClearance | null = null,
     options: CallOptions = {}
   ): Promise<BenchDispatchResult> =>
     http.post<BenchDispatchResult>(
       `/benches/${encode(runId)}/dispatch`,
-      acknowledge ? { pass, acknowledge } : { pass },
+      { pass, ...(clearance?.plan ? { plan: clearance.plan } : {}), ...(clearance?.acknowledge ? { acknowledge: clearance.acknowledge } : {}) },
       { signal: options.signal }
     )
 }

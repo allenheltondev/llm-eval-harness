@@ -84,6 +84,46 @@ class PreflightUnacknowledgedError(ConflictError):
     code = "preflight_unacknowledged"
 
 
+class PlanChangedError(ConflictError):
+    """The bench is no longer the plan the dispatch was cleared for."""
+
+    code = "preflight_plan_changed"
+
+
+def plan_hash(bench: Mapping[str, Any]) -> str:
+    """A fingerprint of what a dispatch would send: the bench's repository, workflow, config
+    version, judge, trials, arms and agents, and each case's issue, hidden tests and pinned
+    base. Tags and validations never reach Updraft, so they are not part of it."""
+    plan = {
+        "repository": bench.get("repository"),
+        "workflow": bench.get("workflow"),
+        "config_version": bench.get("config_version"),
+        "judge": bench.get("judge"),
+        "trials": bench.get("trials"),
+        "arms": dict(sorted(dict(bench.get("arms") or {}).items())),
+        "cases": [
+            {
+                "id": case["id"],
+                "issue": case.get("issue"),
+                "hidden_tests": case.get("hidden_tests"),
+                "base_sha": case.get("base_sha"),
+            }
+            for case in bench.get("cases") or []
+        ],
+    }
+    return hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def require_plan(bench: Mapping[str, Any], plan: Any) -> None:
+    """Refuse a dispatch whose bench is not the plan (:func:`plan_hash`) it was cleared for."""
+    current = plan_hash(bench)
+    if plan != current:
+        raise PlanChangedError(
+            "The benchmark changed since its preflight was confirmed; check it again",
+            detail={"plan": current},
+        )
+
+
 # --------------------------------------------------------------------------- #
 # Validation
 # --------------------------------------------------------------------------- #
@@ -537,22 +577,29 @@ def preflight(
         "estimates": estimates,
         "blockers": blockers,
         "warnings": warnings,
-        "acknowledge": acknowledgement(warnings),
+        "plan": plan_hash(bench),
+        "acknowledge": acknowledgement(warnings, plan_hash(bench)),
     }
 
 
-def acknowledgement(warnings: list[Mapping[str, Any]]) -> str | None:
-    """The fingerprint a dispatch names to say these warnings were seen: their codes and
-    subjects, so a new warning (or one about another case or arm) needs seeing again."""
+def acknowledgement(warnings: list[Mapping[str, Any]], plan: str = "") -> str | None:
+    """The fingerprint a dispatch names to say these warnings were seen, for this plan: their
+    codes and subjects, so a new warning (or one about another case or arm), or another plan,
+    needs seeing again."""
     if not warnings:
         return None
     seen = sorted((w["code"], list(w.get("subjects") or [])) for w in warnings)
-    return hashlib.sha256(json.dumps(seen).encode()).hexdigest()[:16]
+    return hashlib.sha256(json.dumps([plan, seen]).encode()).hexdigest()[:16]
 
 
-def require_clearance(result: Mapping[str, Any], acknowledge: Any) -> None:
-    """Refuse a dispatch the preflight blocks, or whose warnings ``acknowledge`` does not
-    name as they are now."""
+def require_clearance(result: Mapping[str, Any], acknowledge: Any, plan: Any) -> None:
+    """Refuse a dispatch the preflight blocks, that names another ``plan`` than the one it
+    checked, or whose warnings ``acknowledge`` does not name as they are now."""
+    if plan != result["plan"]:
+        raise PlanChangedError(
+            "The benchmark changed since its preflight was confirmed; check it again",
+            detail={"plan": result["plan"]},
+        )
     if result["blockers"]:
         raise PreflightBlockedError(
             "The preflight found what makes this dispatch wrong: "

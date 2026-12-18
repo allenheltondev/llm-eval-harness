@@ -21,6 +21,7 @@ import { api } from '../api'
 import type {
   BenchCaseCreate,
   BenchCellResult,
+  BenchClearance,
   BenchCreate,
   BenchmarkCatalog,
   BenchmarkReport,
@@ -91,7 +92,7 @@ export interface BenchmarkActions {
    * Send every cell not yet dispatched, a batch at a time. Resolves `true` only when every
    * cell was tried; `false` on an error or when it stopped early (`unfinished`).
    */
-  dispatch(acknowledge?: string | null): Promise<boolean>
+  dispatch(clearance?: BenchClearance | null): Promise<boolean>
   /** Read the open bench's preflight (it dispatches nothing); `false` when it could not be read. */
   checkPreflight(): Promise<boolean>
   /** Close the preflight without dispatching. */
@@ -325,7 +326,7 @@ export const useBenchmarkStore = create<BenchmarkStore>()((set, get) => {
       set({ preflight: null })
     },
 
-    async dispatch(acknowledge = null) {
+    async dispatch(clearance = null) {
       const runId = get().runId
       if (!runId) return false
       set({ saving: true, editError: null, refused: [], unfinished: 0 })
@@ -338,7 +339,7 @@ export const useBenchmarkStore = create<BenchmarkStore>()((set, get) => {
       try {
         let left = 0
         for (let round = 0; round < MAX_DISPATCH_ROUNDS; round += 1) {
-          const result = await api.benches.dispatch(runId, pass, acknowledge)
+          const result = await api.benches.dispatch(runId, pass, clearance)
           refused.push(...result.refused)
           left = result.remaining
           // Done, or a call that tried nothing (the server ran out of time before a cell).
