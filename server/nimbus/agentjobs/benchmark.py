@@ -223,6 +223,17 @@ def _in_scope(job: Mapping[str, Any], stack: str | None) -> bool:
     return bool(_benchmark(job).get("run_id"))
 
 
+def _pinned_suite(job: Mapping[str, Any]) -> bool:
+    suite = (job.get("quality") or {}).get("hidden_tests") or {}
+    expected = suite.get("expected_total")
+    if type(expected) is not int or not 1 <= expected <= 10_000_000:
+        return False
+    # A build failure or no PR may have no observed count. A pass must have one.
+    return suite.get("total") == expected or (
+        suite.get("total") is None and suite.get("status") in {"failed", "not-run"}
+    )
+
+
 def _hidden_pass(job: Mapping[str, Any]) -> bool | None:
     status = ((job.get("quality") or {}).get("hidden_tests") or {}).get("status")
     quality = job.get("quality") or {}
@@ -359,6 +370,7 @@ def _grade(job: Mapping[str, Any], outcome: str, reviewed: bool) -> dict[str, An
         and coverage is not None
         and verified is not None
         and passed is not None
+        and _pinned_suite(job)
         and blockers is not None
         and verdict in ("ready-to-merge", "changes-requested")
         and rubric.keys() == weights.keys()
@@ -782,6 +794,8 @@ def _grading_issues(
     issues = []
     if not hidden or any(_hidden_pass(job) is None for job in jobs):
         issues.append("Incomplete hidden-test coverage. No quality ranking.")
+    if hidden and any(not _pinned_suite(job) for job in jobs):
+        issues.append("Missing or mismatched expectedTotal. Hidden results are descriptive only.")
     if any(not (j.get("quality") or {}).get("case_fingerprint") for j in jobs):
         issues.append("Missing case fingerprints. Re-run with a grading-capable runner.")
     judges = {
@@ -804,11 +818,11 @@ def _grading_issues(
         issues.append("Judge configuration varies within the run.")
     for row in table:
         totals = {
-            s.get("total")
+            s.get("expected_total", s.get("total"))
             for cell in row.values()
             for _, j in cell
             if j
-            if (s := (j.get("quality") or {}).get("hidden_tests") or {}).get("total")
+            if (s := (j.get("quality") or {}).get("hidden_tests") or {})
         }
         if len(totals) > 1:
             issues.append("Hidden suite sizes differ within a case.")

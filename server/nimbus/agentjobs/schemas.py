@@ -180,6 +180,9 @@ class HiddenTests(_Lenient):
     ingestion; the report only counts the ones it knows.
     """
 
+    expected_total: int | None = Field(
+        default=None, alias="expectedTotal", strict=True, ge=1, le=10_000_000
+    )
     status: str | None = Field(default=None, max_length=32)
     passed: int | None = _COUNT
     failed: int | None = _COUNT

@@ -1287,6 +1287,7 @@ def graded(arm="a", **quality):
         quality={
             **QUALITY,
             "caseFingerprint": "a" * 64,
+            "hiddenTests": {**QUALITY["hiddenTests"], "expectedTotal": 10},
             "acceptance": {"met": 5, "total": 5},
             "rubric": {"implementation": 4, "tests": 4, "security": 4, "conventions": 4},
             **quality,
@@ -1308,7 +1309,7 @@ def test_grade_v1_preserves_partial_credit_and_hard_gates():
     assert bench.case_result(graded(findings={"blocker": 1}))["merge_ready"] is False
     assert bench.case_result(graded(rubric=None))["quality_score"] is None
     assert bench.case_result(graded(hiddenTests={"status": "passed"}))["merge_ready"] is None
-    failed = bench.case_result(graded(hiddenTests={"status": "failed"}))
+    failed = bench.case_result(graded(hiddenTests={"status": "failed", "expectedTotal": 10}))
     assert failed["quality_score"] == 60 and failed["merge_ready"] is False
 
 
@@ -1349,7 +1350,14 @@ def test_complete_matched_cases_enable_hidden_ranking_only():
                 graded(arm)
                 if arm == "a"
                 else graded(
-                    arm, hiddenTests={"status": "failed", "total": 10, "failed": 1, "passed": 9}
+                    arm,
+                    hiddenTests={
+                        "status": "failed",
+                        "expectedTotal": 10,
+                        "total": 10,
+                        "failed": 1,
+                        "passed": 9,
+                    },
                 )
             )
             item["benchmark"]["case_id"] = str(i)
@@ -1364,3 +1372,21 @@ def test_complete_matched_cases_enable_hidden_ranking_only():
     jobs[0]["steps"][0]["model"] = "model-a"
     jobs[0]["config_version"] = 8
     assert not bench.benchmark_report(jobs, "run-1")["ranking_eligible"]
+
+
+@pytest.mark.parametrize("pin", [None, 100])
+def test_equally_filtered_suites_never_rank(pin):
+    jobs = []
+    for i in range(bench.MIN_SAMPLE):
+        for arm in ("a", "b"):
+            suite = {"status": "passed", "passed": 1, "failed": 0, "total": 1}
+            if pin is not None:
+                suite["expectedTotal"] = pin
+            item = graded(arm, hiddenTests=suite)
+            item["benchmark"]["case_id"] = str(i)
+            jobs.append(item)
+    report = bench.benchmark_report(jobs, "run-1")
+    assert not report["ranking_eligible"]
+    assert any("expectedTotal" in issue for issue in report["grading_issues"])
+    assert report["summary"]["a"]["quality_score"] is None
+    assert not pair(report, "hidden_tests")["ranking_eligible"]

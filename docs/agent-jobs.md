@@ -394,7 +394,7 @@ Use `primary_metric` for the entire run. Supply all expected arms, cases and tri
 counts so missing submissions appear as pending. Check each pair's
 `ranking_eligible` and `distinguishable` before drawing a conclusion. Only
 matched hidden-test pairs with at least 20 decided cases can qualify.
-Missing fingerprints, inconsistent case inputs, mixed judges, hidden-test
+Missing or mismatched xpectedTotal, missing fingerprints, inconsistent case inputs, mixed judges, hidden-test
 errors, excluded trials, pending trials and duplicate jobs prevent ranking.
 Historical results remain descriptive. Inspect `grading_issues` and `warnings`.
 
@@ -410,7 +410,7 @@ The diagnostic quality score uses these weights.
 | Security and robustness | 5 |
 | Repository conventions | 5 |
 
-The last four use evidence-backed 0–4 scores divided by four. Missing inputs
+The last four use evidence-backed 0 to 4 scores divided by four. Missing inputs
 leave `quality_score` null. `scored_trials` is the denominator for the mean.
 `requirements_coverage` averages per-trial fractions over `coverage_trials`.
 An unverified criterion earns zero credit. The acceptance counts distinguish

@@ -127,6 +127,13 @@ class TestSuiteKeys:
 
 
 class TestValidate:
+    def test_pinned_launcher_can_write_to_report_descriptor(self, repo, suite_file):
+        command = f"echo report >&3 && {COMMAND}"
+        result, document = validate(
+            suite_file(reference="solution", hidden={"command": command, "expectedTotal": 1})
+        )
+        assert result.code == 0 and document["ok"]
+
     def test_ok_fails_on_base_and_passes_on_reference(self, repo, suite_file, tmp_path):
         result, document = validate(suite_file(reference="solution"))
         assert result.code == 0

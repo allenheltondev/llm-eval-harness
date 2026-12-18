@@ -76,7 +76,7 @@ _CASE_KEYS = {"id", "issue", "hidden_tests", "tags", "base", "reference"}
 _COMMITTISH = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._/-]{0,239}")
 _HIDDEN_KEYS = {"ref", "paths", "command"}
 #: ``sha`` is optional in the file (resolved from ``ref`` when absent), required by Updraft.
-_HIDDEN_OPTIONAL = {"sha"}
+_HIDDEN_OPTIONAL = {"sha", "expectedTotal"}
 _HIDDEN_SHA = re.compile(r"[0-9a-f]{40}")
 #: Updraft's hidden-test rules (cloud/server/src/benchmarks/hidden-tests.ts, #225).
 _HIDDEN_REF = re.compile(r"refs/[A-Za-z0-9._/-]{1,240}")
@@ -209,6 +209,10 @@ def _hidden_tests(raw: Any, where: str, problems: list[str]) -> dict[str, Any] |
         problems.append(f"{where}: expected a mapping of ref, paths, command")
         return None
     _unknown(raw, _HIDDEN_KEYS | _HIDDEN_OPTIONAL, f"{where}: ", problems)
+    if "expectedTotal" in raw:
+        expected = raw["expectedTotal"]
+        if type(expected) is not int or not 1 <= expected <= 10_000_000:
+            problems.append(f"{where}.expectedTotal: expected an integer from 1 to 10000000")
     if "sha" in raw and not (isinstance(raw["sha"], str) and _HIDDEN_SHA.fullmatch(raw["sha"])):
         problems.append(f"{where}.sha: expected a full commit SHA (40 lowercase hex characters)")
     for key in sorted(_HIDDEN_KEYS - set(raw)):
@@ -681,14 +685,19 @@ def ls_remote(repository: str, ref: str) -> str | None:
 
 def case_spec(case: Mapping[str, Any]) -> dict[str, Any]:
     """What grades a case, as a resumed run must repeat it: its issue and its hidden
-    tests' ref, paths and command (or their absence). The SHA is pinned separately
+    tests' ref, paths, command and expected count (or their absence). The SHA is pinned separately
     (:func:`pin_hidden_tests`), as a suite may leave it to be resolved."""
     hidden = case.get("hidden_tests")
     return {
         "issue": case.get("issue"),
         "hidden_tests": None
         if hidden is None
-        else {"ref": hidden["ref"], "paths": list(hidden["paths"]), "command": hidden["command"]},
+        else {
+            "ref": hidden["ref"],
+            "paths": list(hidden["paths"]),
+            "command": hidden["command"],
+            **({"expectedTotal": hidden["expectedTotal"]} if "expectedTotal" in hidden else {}),
+        },
     }
 
 
@@ -751,7 +760,7 @@ def check_run_identity(suite: Suite, run_id: str) -> None:
                 problems.append(
                     f"cases[{case['id']}]: run {run_id} dispatched it with "
                     f"{json.dumps(recorded, sort_keys=True)}; a resumed run must grade it the "
-                    "same way (issue, hidden_tests ref/paths/command, or none)"
+                    "same way (issue, hidden_tests ref/paths/command/expectedTotal, or none)"
                 )
     if problems:
         raise BenchSuiteError("; ".join(problems))

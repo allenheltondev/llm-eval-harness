@@ -183,7 +183,10 @@ def validate_case(repository: str, case: dict[str, Any], timeout_seconds: float)
             _git(scratch, "checkout", "-q", "-f", "--detach", ref)
             _git(scratch, "clean", "-q", "-f", "-d", "-x")
             _git(scratch, "checkout", "-q", at, "--", *hidden["paths"])
-            return run_command(hidden["command"], scratch, timeout_seconds)
+            command = hidden["command"]
+            if "expectedTotal" in hidden:
+                command = "exec 3>&1 1>&2\n" + command
+            return run_command(command, scratch, timeout_seconds)
 
         on_base = result["base_run"] = overlay_and_run(_BASE_REF)
         if on_base["outcome"] == "error":
@@ -221,7 +224,7 @@ def validated_path() -> Path:
 
 def validation_key(repository: str, case: dict[str, Any]) -> str:
     """What a validation covers: the repository, the pinned hidden tests (ref, SHA,
-    paths, command) and the base and reference they were run on. Any change to
+    paths, command, expected count) and the base and reference they were run on. Any change to
     one of them is a different, unvalidated, thing."""
     hidden = case["hidden_tests"]
     covered = {
@@ -230,6 +233,7 @@ def validation_key(repository: str, case: dict[str, Any]) -> str:
         "sha": hidden.get("sha"),
         "paths": list(hidden["paths"]),
         "command": hidden["command"],
+        **({"expectedTotal": hidden["expectedTotal"]} if "expectedTotal" in hidden else {}),
         "base": case.get("base"),
         "reference": case.get("reference"),
     }
