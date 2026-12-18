@@ -121,6 +121,11 @@ class Routing(_Lenient):
     pool: str | None = _NAME
     tier: str | None = Field(default=None, max_length=64)
     risk: str | None = Field(default=None, max_length=64)
+    #: The issue's difficulty tier as Updraft's router assesses it, recorded
+    #: whatever chose the agent (a benchmark's fixed arm too), and what decided
+    #: it (``label``, ``heuristic`` or ``triage``).
+    assessed_tier: str | None = Field(default=None, max_length=64, alias="assessedTier")
+    assessed_by: str | None = Field(default=None, max_length=64, alias="assessedBy")
 
 
 class Telemetry(Usage):

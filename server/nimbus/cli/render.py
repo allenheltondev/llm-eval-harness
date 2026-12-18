@@ -566,6 +566,42 @@ def _bench_profile_lines(report: dict[str, Any], arms: list[str], hidden: bool) 
         for arm, result in (entry.get("arms") or {}).items()
     ]
     lines += table(rows, ["TAG", "ARM", "CASES", *graded]).splitlines()
+    return lines + _bench_tier_lines(report, rates, graded)
+
+
+#: How a tier's recommended arm was chosen, for a person.
+_TIER_BASIS = {
+    "cheapest_not_distinguishable": "cheapest of {candidates}, none distinguishable from {best}",
+    "best_distinguishable": "best; every other arm is distinguishably worse",
+    "best_too_few_cases": "best; too few cases to call a cheaper arm as good",
+    "best_unpriced": "best; {candidates} not distinguishable but not all priced",
+    "no_results": "no results yet",
+}
+
+
+def _bench_tier_lines(report: dict[str, Any], rates: Any, graded: list[str]) -> list[str]:
+    """Each difficulty tier's rates per arm, then the arm each tier would route to."""
+    tiers = report.get("tiers")
+    if not isinstance(tiers, dict) or not tiers:
+        return []
+    rows = [
+        [str(tier), str(arm), str(entry.get("cases", "-")), *rates(result), _bench_cost(result)]
+        for tier, entry in tiers.items()
+        for arm, result in (entry.get("arms") or {}).items()
+    ]
+    lines = table(rows, ["TIER", "ARM", "CASES", *graded, "COST/SUCCESS"]).splitlines()
+    for tier, entry in tiers.items():
+        rec = entry.get("recommendation")
+        if not isinstance(rec, dict):
+            continue
+        basis = _TIER_BASIS.get(str(rec.get("basis")), str(rec.get("basis"))).format(
+            candidates=", ".join(rec.get("candidates") or []), best=rec.get("best")
+        )
+        model = f" ({rec['model']})" if rec.get("model") else ""
+        lines.append(
+            f"route {tier} to {rec.get('arm') or '-'}{model}: {basis}"
+            + (" [provisional]" if rec.get("provisional") else "")
+        )
     return lines
 
 

@@ -74,6 +74,21 @@ tokens, the input-size buckets) is that credited step's own; cost per job and
 duration are the whole job's. ``families`` is the same summary over every arm
 of one model family. Arms on different adapters differ in model *and* harness,
 and the report says so.
+
+**Difficulty tiers.** Updraft records on every job the tier its router gives the
+issue -- ``routing.assessedTier``: ``routine``, ``standard``, ``complex`` or
+``high-risk`` -- even on a benchmark job, whose agent is fixed by its arm
+(software-factory-cli tier routing). Each case takes the tier its jobs report
+(the most common one, should they differ; ``None`` when none reports one), and
+``tiers`` gives each tier's arm rates over its cases, counted as ``summary``
+counts them. Each tier also names an arm to route that tier to: the cheapest
+arm that is *not distinguishable* from the tier's best arm on the headline
+metric -- an exact McNemar test on the tier's cases, Bonferroni-adjusted over
+the arms compared with the best -- and only where the pair covers at least
+``MIN_SAMPLE`` cases. With fewer, too few cases back calling a cheaper arm as
+good, and the recommendation is the best arm. Not distinguishable is not proof
+of equal: the recommendation is a starting point for a tier's pool, which the
+tier's own rates and intervals should confirm.
 """
 
 from __future__ import annotations
@@ -83,6 +98,7 @@ import math
 import random
 import re
 import statistics
+from collections import Counter
 from collections.abc import Iterable, Mapping
 from typing import Any, Literal
 
@@ -131,6 +147,23 @@ INPUT_BUCKETS: tuple[tuple[str, int | None], ...] = (
     ("<50k", 49_999),
     ("50-200k", 200_000),
     (">200k", None),
+)
+
+#: Updraft's difficulty tiers (``routing.assessedTier``), easiest first.
+TIERS = ("routine", "standard", "complex", "high-risk")
+#: What a tier's arms report: the fields of an arm's ``summary`` that say how
+#: well and how cheaply it did, without its full profile.
+TIER_FIELDS = (
+    "success_rate",
+    "hidden_test_pass_rate",
+    "acceptance_met_rate",
+    "cost_per_success",
+    "cost_coverage",
+    "mean_cost_usd",
+    "mean_step_cost_usd",
+    "decided",
+    "pending",
+    "small_sample",
 )
 
 #: One trial of a case/arm: its result and the job behind it (``None`` pending).
@@ -669,6 +702,121 @@ def _summarize(cells: list[Cell]) -> dict[str, Any]:
     }
 
 
+def _assessed_tier(job: Mapping[str, Any] | None) -> str | None:
+    tier = ((job or {}).get("routing") or {}).get("assessed_tier")
+    return tier if tier in TIERS else None
+
+
+def case_tier(row: Mapping[str, Cell]) -> tuple[str | None, bool]:
+    """The tier a case's jobs report, and whether they disagree.
+
+    Updraft assesses the issue the same way for every arm, so its jobs agree
+    unless the issue (its labels, say) changed between dispatches. Then the most
+    common tier wins, and of two as common, the harder one.
+    """
+    seen = Counter(
+        tier for cell in row.values() for _, job in cell if (tier := _assessed_tier(job))
+    )
+    if not seen:
+        return None, False
+    return max(seen, key=lambda tier: (seen[tier], TIERS.index(tier))), len(seen) > 1
+
+
+def _tier_cost(entry: Mapping[str, Any]) -> float | None:
+    """What one job of an arm costs, to compare arms by: the arm's own step when every
+    decided job reported its cost (a judge's cost is not the arm's), else ``None``."""
+    coverage = entry.get("cost_coverage") or {}
+    if not coverage.get("decided") or coverage.get("costed") != coverage.get("decided"):
+        return None
+    step = entry.get("mean_step_cost_usd")
+    return step if step is not None else entry.get("mean_cost_usd")
+
+
+def _recommend(
+    arm_names: list[str],
+    rows: list[dict[str, Cell]],
+    arms: Mapping[str, Mapping[str, Any]],
+    primary: str,
+) -> dict[str, Any] | None:
+    """The arm to route a tier to (module docstring), or ``None`` with under two arms."""
+    if len(arm_names) < 2:
+        return None
+    metric = "hidden_tests" if primary == "hidden_test_pass_rate" else "success"
+    rates = {arm: (arms[arm].get(primary) or {}).get("rate") for arm in arm_names}
+    rated = [arm for arm in arm_names if rates[arm] is not None]
+    if not rated:
+        return {
+            "metric": metric,
+            "best": None,
+            "arm": None,
+            "candidates": [],
+            "basis": "no_results",
+        }
+    # The highest rate; of equal rates, the arm listed first.
+    best = max(rated, key=lambda arm: (rates[arm], -arm_names.index(arm)))
+    comparisons = len(rated) - 1
+    candidates = [best]
+    short = False
+    for arm in rated:
+        if arm == best:
+            continue
+        pair = _pair(best, arm, metric, rows)
+        if pair is None or pair["cases"] < MIN_SAMPLE or pair["mcnemar_p"] is None:
+            short = True
+            continue
+        if min(1.0, pair["mcnemar_p"] * comparisons) >= ALPHA:
+            candidates.append(arm)
+    costs = {arm: _tier_cost(arms[arm]) for arm in candidates}
+    priced = [arm for arm in candidates if costs[arm] is not None]
+    if len(candidates) > 1 and len(priced) == len(candidates):
+        chosen = min(priced, key=lambda arm: (costs[arm], candidates.index(arm)))
+        basis = "cheapest_not_distinguishable"
+    else:
+        chosen = best
+        basis = (
+            "best_unpriced"
+            if len(candidates) > 1
+            else "best_too_few_cases"
+            if short
+            else "best_distinguishable"
+        )
+    return {
+        "metric": metric,
+        "best": best,
+        "arm": chosen,
+        "candidates": candidates,
+        "basis": basis,
+        "cost_usd": costs.get(chosen),
+        # What the tier's pool would be: the chosen arm's agent and model.
+        "agent": arms[chosen].get("agent"),
+        "model": arms[chosen].get("model"),
+    }
+
+
+def _tiers(
+    arm_names: list[str],
+    table: list[dict[str, Cell]],
+    tiers: list[str | None],
+    primary: str,
+) -> dict[str, Any]:
+    """Each difficulty tier's arm rates over its cases, and the arm to route it to."""
+    out: dict[str, Any] = {}
+    for tier in TIERS:
+        rows = [row for row, assessed in zip(table, tiers, strict=True) if assessed == tier]
+        if not rows:
+            continue
+        full = {arm: _summarize([row[arm] for row in rows]) for arm in arm_names}
+        arms = {arm: {key: full[arm].get(key) for key in TIER_FIELDS} for arm in arm_names}
+        recommendation = _recommend(
+            arm_names, rows, {arm: {**arms[arm], **full[arm]} for arm in arm_names}, primary
+        )
+        if recommendation is not None:
+            # Rates that count unfinished trials can still move.
+            recommendation["provisional"] = any(arms[arm]["pending"] for arm in arm_names)
+        out[tier] = {"cases": len(rows), "arms": arms, "recommendation": recommendation}
+    return out
+
+
 def _cost_per_success(results: Iterable[Mapping[str, Any]]) -> float | None:
     results = list(results)
     successes = sum(1 for r in results if r["outcome"] == "success")
@@ -931,6 +1079,8 @@ def benchmark_report(
     primary = "hidden_test_pass_rate" if has_hidden else "success_rate"
     for arm_summary in summary.values():
         arm_summary["headline"] = primary
+    assessed = [case_tier(row) for row in table]
+    case_tiers = [tier for tier, _ in assessed]
     issues = _grading_issues(table, current_jobs, has_hidden)
     eligible = (
         bool(table)
@@ -957,17 +1107,53 @@ def benchmark_report(
         "arms": arm_names,
         "trials": trial_count,
         "cases": [
-            {"case_id": case_id, "results": {arm: cell_result(row[arm]) for arm in arm_names}}
-            for case_id, row in zip(case_ids, table, strict=True)
+            {
+                "case_id": case_id,
+                "tier": tier,
+                "results": {arm: cell_result(row[arm]) for arm in arm_names},
+            }
+            for case_id, row, tier in zip(case_ids, table, case_tiers, strict=True)
         ],
         "summary": summary,
         "families": _families(arm_names, summary, table),
+        "tiers": _tiers(arm_names, table, case_tiers, primary),
         "pairs": pairs,
         "pending": pending,
         "complete": bool(table) and pending == 0,
         "warnings": issues
-        + _warnings(summary, pairs, pending, duplicates, unlabelled, bool(table), trial_count),
+        + _warnings(summary, pairs, pending, duplicates, unlabelled, bool(table), trial_count)
+        + _tier_warnings(case_ids, assessed, current_jobs),
     }
+
+
+def _tier_warnings(
+    case_ids: list[str],
+    assessed: list[tuple[str | None, bool]],
+    jobs: list[Mapping[str, Any]],
+) -> list[str]:
+    warnings = []
+    if jobs and not any(tier for tier, _ in assessed):
+        warnings.append(
+            "No job reports a difficulty tier (routing.assessedTier), so there is no "
+            "breakdown by tier: run the benchmark on an Updraft that records it."
+        )
+        return warnings
+    unassessed = [case for case, (tier, _) in zip(case_ids, assessed, strict=True) if not tier]
+    if jobs and unassessed:
+        warnings.append(
+            f"{len(unassessed)} case(s) have no difficulty tier and are in no tier: "
+            + ", ".join(unassessed[:5])
+            + ("..." if len(unassessed) > 5 else "")
+        )
+    split = [case for case, (_, disagree) in zip(case_ids, assessed, strict=True) if disagree]
+    if split:
+        warnings.append(
+            f"{len(split)} case(s) were assessed at different tiers by different jobs (did the "
+            "issue change between dispatches?); each counts at its most common tier: "
+            + ", ".join(split[:5])
+            + ("..." if len(split) > 5 else "")
+        )
+    return warnings
 
 
 def _warnings(

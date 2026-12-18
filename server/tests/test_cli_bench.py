@@ -995,6 +995,51 @@ class TestTags:
         assert size.split()[:4] == ["|", "flash", "50-200k", "2"]
         assert not any("<50k" in line for line in lines)
 
+    def test_difficulty_tiers_and_where_each_would_route_are_rendered(self):
+        document = report("r1", ALL_DONE)
+        rate = document["summary"]["flash"]["success_rate"]
+        document["tiers"] = {
+            "routine": {
+                "cases": 22,
+                "arms": {"flash": {"success_rate": rate, "cost_per_success": 0.12}},
+                "recommendation": {
+                    "arm": "flash",
+                    "best": "baseline",
+                    "candidates": ["baseline", "flash"],
+                    "basis": "cheapest_not_distinguishable",
+                    "model": "mistral-5-0-flash",
+                    "provisional": False,
+                },
+            },
+            "complex": {
+                "cases": 4,
+                "arms": {"flash": {"success_rate": rate}},
+                "recommendation": {
+                    "arm": "baseline",
+                    "best": "baseline",
+                    "candidates": ["baseline"],
+                    "basis": "best_too_few_cases",
+                    "provisional": True,
+                },
+            },
+        }
+        lines = render.benchmark_report_lines(document)
+        row = next(line for line in lines if line.startswith("| routine "))
+        assert row.split()[1:4] == ["routine", "flash", "22"]
+        assert "$0.12" in row
+        assert (
+            "| route routine to flash (mistral-5-0-flash): cheapest of baseline, flash, "
+            "none distinguishable from baseline"
+        ) in lines
+        assert (
+            "| route complex to baseline: best; too few cases to call a cheaper arm as good "
+            "[provisional]"
+        ) in lines
+
+    def test_a_report_without_tiers_renders_no_tier_table(self):
+        lines = render.benchmark_report_lines(report("r1", ALL_DONE))
+        assert not any("TIER" in line or "route " in line for line in lines)
+
 
 # --------------------------------------------------------------------------- #
 # The judge (#81)
