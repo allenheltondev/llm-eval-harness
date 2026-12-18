@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal
 
+from nimbus.agentjobs import updraft as contract
 from nimbus.config import Settings
 from nimbus.errors import UpstreamError
 
@@ -44,6 +45,22 @@ class StoredKey:
     source: KeySource
     #: When this key was set (the secret version's creation), ``None`` from the environment.
     set_at: str | None = None
+
+    @property
+    def valid(self) -> bool:
+        """Whether the value can be an Updraft API key: one that cannot is never sent."""
+        return contract.key_ok(self.api_key)
+
+    def checked(self) -> str:
+        """The key, or :class:`nimbus.agentjobs.updraft.UpdraftKeyInvalidError` naming where
+        it came from (never the value): every source is checked before it is used."""
+        return contract.require_key(self.api_key, SOURCE_NAMES[self.source])
+
+
+SOURCE_NAMES: dict[KeySource, str] = {
+    "secret": "the stack's secret (set it again on the Settings screen)",
+    "environment": "NIMBUS_UPDRAFT_API_KEY",
+}
 
 
 _cache: dict[str, tuple[float, StoredKey | None]] = {}
@@ -131,6 +148,8 @@ class SecretsManagerKeyStore:
     def put(self, api_key: str) -> StoredKey:
         """Make ``api_key`` the current key: a new version of the secret."""
         from botocore.exceptions import ClientError
+
+        contract.require_key(api_key, "the request")
 
         try:
             self._sm().put_secret_value(

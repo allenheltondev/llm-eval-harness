@@ -224,16 +224,20 @@ A run can also be built in the Benchmarks tab instead of from a suite file. This
 stack connected to Updraft (#105, software-factory-cli #241):
 
 - **`UpdraftUrl`**, Updraft's well-known URL (`make deploy-backend
-  UPDRAFT_URL=https://updraft.<domain>`). The server calls `{UpdraftUrl}/api/benchmark/...`,
+  UPDRAFT_URL=https://updraft.<domain>`): `https`, with no user info, query or fragment
+  (`http` only to exactly `localhost`/`127.0.0.1`/`::1`, for local development). The server calls `{UpdraftUrl}/api/benchmark/...`,
   which Updraft's CloudFront forwards to its API; the two stacks may be in different accounts.
 - **An API key** for this installation, created in Updraft with the scopes
   `benchmark:read` (the catalog), `benchmark:dispatch` (jobs) and `benchmark:validate`
   (validations). It is sent as `x-api-key` and kept in the stack's Secrets Manager secret
   `/nimbus/<stack>/updraft-api-key` (`UpdraftApiKeySecret`). Set or rotate it on the app's
   **Settings** screen: it is write-only there, showing only the key's first characters and
-  when it was set. The deploy can seed it instead (`UPDRAFT_API_KEY=...`, a `NoEcho`
-  parameter); only a change of that value rewrites the secret, so a key rotated in the app
-  survives later deploys. A local server reads `NIMBUS_UPDRAFT_URL` and
+  when it was set. From a terminal, `make set-updraft-key` does the same: it reads the key
+  from stdin (a hidden prompt, or a pipe) and writes it through a private temp file, so it is
+  never on a command line. No deploy parameter carries it, and the stack creates the secret
+  empty, so no deploy ever overwrites it. A key is one URL-safe ASCII token of 16-512
+  characters (letters, digits, `_.~+/=-`); anything else is refused, and a stored value that
+  is not one is never sent (`400 updraft_key_invalid`). A local server reads `NIMBUS_UPDRAFT_URL` and
   `NIMBUS_UPDRAFT_API_KEY` from its environment (an environment key wins over the secret,
   and cannot be changed from the app).
 

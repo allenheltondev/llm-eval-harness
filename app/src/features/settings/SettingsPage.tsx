@@ -40,11 +40,18 @@ function when(iso: string): string {
   return Number.isNaN(date.getTime()) ? iso : date.toLocaleString()
 }
 
-/** One Updraft API key: one printable token, no spaces (the server's own check). */
+/**
+ * One Updraft API key: a URL-safe ASCII token of 16–512 characters (the server's own
+ * check, `KEY_PATTERN` in nimbus/agentjobs/updraft.py). Never echoes the value.
+ */
 export function keyProblem(value: string): string | null {
   const key = value.trim()
   if (key === '') return 'Paste the API key Updraft showed when it was created.'
   if (/\s/.test(key)) return 'An API key has no spaces.'
+  if (!/^[A-Za-z0-9_.~+/=-]+$/.test(key)) {
+    return 'An API key is only letters, digits and _ . ~ + / = -'
+  }
+  if (key.length < 16) return 'That is too short to be an API key.'
   if (key.length > 512) return 'That is too long to be an API key.'
   return null
 }
@@ -119,7 +126,11 @@ function UpdraftCard({ updraft }: { updraft: UpdraftSettings }) {
           </dd>
           <dt className="text-muted-foreground">API key</dt>
           <dd data-testid="updraft-key">
-            {key.configured ? (
+            {key.configured && key.valid === false ? (
+              <span data-testid="updraft-key-invalid">
+                stored, but not a valid key — it is never sent; set it again
+              </span>
+            ) : key.configured ? (
               <>
                 <code>{key.prefix}…</code>
                 {key.set_at ? ` set ${when(key.set_at)}` : ''}

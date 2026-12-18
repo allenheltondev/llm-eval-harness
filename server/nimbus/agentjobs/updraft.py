@@ -17,7 +17,9 @@ most of one that is ever shown.
 
 from __future__ import annotations
 
+import re
 from typing import Any
+from urllib.parse import urlsplit
 
 from nimbus.errors import AppError
 
@@ -80,26 +82,103 @@ def base_url(url: str) -> str:
     return url
 
 
+#: Hosts a key may be sent to over plain ``http``: this machine, for local development.
+LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def checked_base_url(url: str) -> str:
+    """:func:`base_url`, checked: ``https`` (or ``http`` to exactly a loopback host), with a
+    host and no user info, query or fragment -- a key is only ever sent there.
+
+    Raises:
+        ValueError: naming what is wrong, never echoing the URL's user info.
+    """
+    base = base_url(url)
+    try:
+        parts = urlsplit(base)
+        port = parts.port  # raises on a malformed port
+    except ValueError:
+        raise ValueError("Updraft's URL is not a valid URL") from None
+    del port
+    if not parts.hostname:
+        raise ValueError("Updraft's URL must name a host")
+    if parts.username is not None or parts.password is not None or "@" in parts.netloc:
+        raise ValueError("Updraft's URL must not carry user info")
+    if parts.query or parts.fragment or "?" in base or "#" in base:
+        raise ValueError("Updraft's URL must not carry a query or fragment")
+    if parts.scheme == "https":
+        return base
+    if parts.scheme == "http" and parts.hostname in LOOPBACK_HOSTS:
+        return base
+    raise ValueError("Updraft's URL must start with https:// (http only to localhost)")
+
+
+def same_updraft(a: str, b: str) -> bool:
+    """Whether two URLs name the same Updraft: scheme, host, port and base path equal."""
+    try:
+        one, two = urlsplit(base_url(a)), urlsplit(base_url(b))
+        return (
+            one.scheme.lower() == two.scheme.lower()
+            and (one.hostname or "") == (two.hostname or "")
+            and (one.port or _default_port(one.scheme)) == (two.port or _default_port(two.scheme))
+            and one.path.rstrip("/") == two.path.rstrip("/")
+            and not (one.username or two.username or one.password or two.password)
+        )
+    except ValueError:
+        return False
+
+
+def _default_port(scheme: str) -> int | None:
+    return {"https": 443, "http": 80}.get(scheme.lower())
+
+
+#: An Updraft API key: one URL-safe ASCII token (letters, digits and ``_.~+/=-``) of
+#: :data:`MIN_KEY_LENGTH`-:data:`MAX_KEY_LENGTH` characters -- what a header can carry
+#: as-is. Adjust here if Updraft's key format (software-factory-cli #241) differs.
+KEY_PATTERN = re.compile(r"[A-Za-z0-9_.~+/=-]+")
+#: The shortest key accepted: long enough that its shown prefix is at most half of it.
+MIN_KEY_LENGTH = 2 * KEY_PREFIX_LENGTH
+
+
 def key_ok(key: Any) -> bool:
-    """Whether ``key`` can be an API key: one printable token, no whitespace."""
+    """Whether ``key`` can be an Updraft API key (:data:`KEY_PATTERN`)."""
     return (
         isinstance(key, str)
-        and 0 < len(key) <= MAX_KEY_LENGTH
-        and key.isprintable()
-        and not any(ch.isspace() for ch in key)
+        and MIN_KEY_LENGTH <= len(key) <= MAX_KEY_LENGTH
+        and KEY_PATTERN.fullmatch(key) is not None
     )
 
 
 def key_prefix(key: str | None) -> str | None:
-    """The first :data:`KEY_PREFIX_LENGTH` characters of a key, for recognising it."""
-    if not key:
+    """The first :data:`KEY_PREFIX_LENGTH` characters of a valid key, for recognising it;
+    ``None`` for anything else, so no part of an invalid value is ever shown."""
+    if not key_ok(key):
         return None
     return key[:KEY_PREFIX_LENGTH]
 
 
+class UpdraftKeyInvalidError(AppError):
+    """The configured key is not an Updraft API key: it is never sent."""
+
+    status_code = 400
+    code = "updraft_key_invalid"
+
+
+def require_key(key: Any, source: str) -> str:
+    """``key``, if it can be one; else :class:`UpdraftKeyInvalidError` naming ``source``
+    (never the value)."""
+    if not key_ok(key):
+        raise UpdraftKeyInvalidError(
+            f"The Updraft API key in {source} is not a valid key: set it again",
+            detail={"source": source},
+        )
+    return key
+
+
 def headers(api_key: str, *, json_body: bool = False) -> dict[str, str]:
-    """The headers of one keyed call."""
-    out = {API_KEY_HEADER: api_key}
+    """The headers of one keyed call; the key is checked first, so an invalid value never
+    reaches the HTTP client."""
+    out = {API_KEY_HEADER: require_key(api_key, "this request")}
     if json_body:
         out["Content-Type"] = "application/json"
     return out

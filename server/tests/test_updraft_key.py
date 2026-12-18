@@ -418,7 +418,13 @@ async def test_a_deployed_stack_shows_and_sets_its_key_write_only(deployed, secr
         "url": URL,
         "auth": "sigv4",
         "sigv4_fallback": True,
-        "api_key": {"configured": False, "prefix": None, "set_at": None, "source": None},
+        "api_key": {
+            "configured": False,
+            "valid": None,
+            "prefix": None,
+            "set_at": None,
+            "source": None,
+        },
         "can_set_key": True,
         "scopes": ["benchmark:dispatch", "benchmark:read", "benchmark:validate"],
     }
@@ -453,6 +459,7 @@ async def test_a_key_from_the_environment_is_changed_there(secrets):
         refused = await ac.put("/api/v1/settings/updraft/api-key", json={"api_key": "new"})
     assert shown["api_key"] == {
         "configured": True,
+        "valid": True,
         "prefix": "upd_live",
         "set_at": None,
         "source": "environment",
@@ -480,3 +487,96 @@ def test_a_secret_without_a_creation_date_still_reads():
     fake = FakeSecrets(json.dumps({"apiKey": KEY}))
     fake.get_secret_value = lambda SecretId: {"SecretString": fake.value}  # type: ignore[method-assign]
     assert store(fake).get() == StoredKey(KEY, "secret", None)
+
+
+# --------------------------------------------------------------------------- #
+# Review fixes: where a key may go, and what can be one
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://localhost.example.com",
+        "http://127.0.0.1.example.com",
+        "http://updraft.example.com",
+        "https://user:pw@updraft.example.com",
+        "https://updraft.example.com@evil.example",
+        "https://updraft.example.com/?next=x",
+        "https://updraft.example.com/#frag",
+        "https://",
+        "ftp://updraft.example.com",
+        "https://updraft.example.com:notaport",
+    ],
+)
+def test_a_deceptive_or_unsafe_url_is_refused(url):
+    with pytest.raises(ValueError):
+        contract.checked_base_url(url)
+    with pytest.raises(ValidationError):
+        Settings(updraft_url=url)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://updraft.example.com",
+        "http://localhost:3000",
+        "http://127.0.0.1:8080",
+        "http://[::1]:9",
+    ],
+)
+def test_https_or_exact_loopback_is_accepted(url):
+    assert contract.checked_base_url(url) == url
+
+
+def test_same_updraft_compares_origin_and_base_not_prefixes():
+    assert contract.same_updraft(f"{URL}/api/benchmark/jobs", f"{URL}/")
+    assert contract.same_updraft("https://UPDRAFT.example.com:443", URL)
+    assert not contract.same_updraft("https://updraft.example.com.evil.example", URL)
+    assert not contract.same_updraft("http://updraft.example.com", URL)
+    assert not contract.same_updraft(f"{URL}:8443", URL)
+    assert not contract.same_updraft(f"{URL}/other", URL)
+    assert not contract.same_updraft("https://u:p@updraft.example.com", URL)
+    assert not contract.same_updraft("https://x:bad", URL)
+
+
+@pytest.mark.parametrize(
+    "key", ["kéy_0123456789abcdef", "upd_live_0123456\u00a0", "short_key", "a" * 513]
+)
+def test_a_key_must_be_an_ascii_token(key):
+    assert not contract.key_ok(key)
+    assert contract.key_prefix(key) is None  # no part of an invalid value is shown
+    with pytest.raises(contract.UpdraftKeyInvalidError) as raised:
+        contract.headers(key)
+    assert key not in raised.value.message and key[:4] not in raised.value.message
+
+
+def test_an_invalid_key_is_never_handed_to_the_http_client():
+    recorder = Recorder()
+    with pytest.raises(contract.UpdraftKeyInvalidError):
+        UpdraftClient(
+            URL,
+            "us-east-1",
+            api_key="kéy_0123456789abcdef",
+            http=httpx.Client(transport=httpx.MockTransport(recorder)),
+        )
+    assert recorder.requests == []
+
+
+def test_every_key_source_is_checked_before_use(secrets):
+    with pytest.raises(contract.UpdraftKeyInvalidError) as env:
+        benches.get_updraft(Settings(updraft_url=URL, updraft_api_key="kéy_0123456789abcdef"))
+    assert env.value.detail == {"source": "NIMBUS_UPDRAFT_API_KEY"}
+    secrets.value = json.dumps({"apiKey": "tiny"})
+    with pytest.raises(contract.UpdraftKeyInvalidError) as stored:
+        benches.get_updraft(Settings(updraft_url=URL, updraft_api_key_secret=SECRET))
+    assert "Settings" in stored.value.detail["source"]
+    with pytest.raises(contract.UpdraftKeyInvalidError):
+        store(FakeSecrets()).put("tiny")
+
+
+async def test_an_invalid_stored_key_is_shown_as_such_and_not_at_all(deployed, secrets):
+    secrets.value = json.dumps({"apiKey": "tiny"})
+    shown = (await deployed.get("/api/v1/settings/updraft")).json()["api_key"]
+    assert shown["configured"] is True and shown["valid"] is False
+    assert shown["prefix"] is None

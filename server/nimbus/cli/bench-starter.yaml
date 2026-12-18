@@ -8,8 +8,9 @@
 # Reference: https://github.com/allenheltondev/llm-eval-harness/blob/main/docs/cli.md#nimbus-bench
 
 # Updraft's URL. Jobs are sent with this installation's Updraft API key (scopes
-# benchmark:read and benchmark:dispatch), read from NIMBUS_UPDRAFT_API_KEY; an
-# `api_key:` here works too, but keep it out of a file you commit. Without a key,
+# benchmark:read and benchmark:dispatch), read from NIMBUS_UPDRAFT_API_KEY when
+# NIMBUS_UPDRAFT_URL names this same URL; an `api_key:` here works too, but keep
+# it out of a file you commit. Without a key,
 # for one release, `region: us-east-1` here signs the requests with SigV4 from
 # your AWS credentials instead.
 updraft:

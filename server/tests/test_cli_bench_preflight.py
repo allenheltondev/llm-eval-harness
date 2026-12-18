@@ -227,6 +227,7 @@ def test_a_keyed_catalog_refused_for_the_key_stops_the_run(
 
     monkeypatch.setattr(remote, "transport", httpx.MockTransport(refuse))
     monkeypatch.setenv("NIMBUS_UPDRAFT_API_KEY", "upd_live_secretvalue")
+    monkeypatch.setenv("NIMBUS_UPDRAFT_URL", UPDRAFT)
     result = cli("bench", "run", "--suite", suite_file(), "--run-id", "r1", "--preflight")
     assert result.code == 1
     assert words in result.err and "NIMBUS_UPDRAFT_API_KEY" in result.err

@@ -521,8 +521,11 @@ moved — the default branch taking the fix, say — or cannot be looked up leav
 `run` sends each `POST` to `{updraft.url}/api/benchmark/jobs` with this installation's Updraft
 API key as `x-api-key` (software-factory-cli #241). The key needs the scopes `benchmark:read`
 and `benchmark:dispatch`. It is read from `NIMBUS_UPDRAFT_API_KEY`, else from the file's
-`updraft.api_key` (keep it out of a file you commit); the environment's wins. It is never
-printed. `updraft.url` is Updraft's base URL (`https://updraft.<domain>`); a file written
+`updraft.api_key` (keep it out of a file you commit). The environment's key is sent only
+when the file's `updraft.url` is the Updraft named by `NIMBUS_UPDRAFT_URL` (same scheme, host,
+port and base path) -- a suite file can name any host, and a reusable key never goes to one
+it was not configured for; there it wins over the file's key. Otherwise only the file's own
+key is used, and `run` says the environment's was not sent. It is never printed. `updraft.url` is Updraft's base URL (`https://updraft.<domain>`); a file written
 before API keys, naming the full `.../api/benchmark/jobs` route, still works. A cell refused
 for the key is reported as such: `401 updraft_key_rejected` (missing, unknown or revoked key)
 or `403 updraft_scope_missing` (the key lacks `benchmark:dispatch`).

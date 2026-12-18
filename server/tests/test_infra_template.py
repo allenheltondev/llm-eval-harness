@@ -485,15 +485,18 @@ def test_updraft_is_reached_by_url_with_a_key_kept_in_a_secret(
 ) -> None:
     parameters = template["Parameters"]
     assert parameters["UpdraftUrl"]["Default"] == ""
-    # The key parameter is never shown back by CloudFormation.
-    assert parameters["UpdraftApiKey"]["NoEcho"] is True
-    assert parameters["UpdraftApiKey"]["Default"] == ""
+    # No parameter carries the key: it would be on every deploy's command line.
+    assert not [name for name in parameters if "Key" in name and "Updraft" in name]
     secret = resources["UpdraftApiKeySecret"]
     assert secret["Type"] == "AWS::SecretsManager::Secret"
     assert secret["Condition"] == "DeployServer"
-    # Seeded only when the parameter is given; otherwise created empty for the app to set.
-    seed = secret["Properties"]["SecretString"]["Fn::If"]
-    assert seed[0] == "HasUpdraftApiKey" and seed[2] == {"Fn::Ref": "AWS::NoValue"}
+    # Created empty, so no deploy writes or overwrites it: Settings (or
+    # `make set-updraft-key`, from stdin) sets it.
+    assert "SecretString" not in secret["Properties"]
+    assert "GenerateSecretString" not in secret["Properties"]
+    assert template["Outputs"]["UpdraftApiKeySecretArn"]["Value"] == {
+        "Fn::Ref": "UpdraftApiKeySecret"
+    }
     env = _env(resources, "ServerFunction")
     assert env["NIMBUS_UPDRAFT_API_KEY_SECRET"] == {"Fn::Ref": "UpdraftApiKeySecret"}
     assert env["NIMBUS_UPDRAFT_URL"]["Fn::If"][1] == {"Fn::Ref": "UpdraftUrl"}

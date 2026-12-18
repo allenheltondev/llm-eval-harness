@@ -47,6 +47,8 @@ def _view(settings: Settings, stored: StoredKey | None) -> dict[str, Any]:
         "sigv4_fallback": bool(settings.updraft_api_url),
         "api_key": {
             "configured": stored is not None,
+            # A stored value that cannot be a key is never sent, and no part of it is shown.
+            "valid": stored.valid if stored else None,
             "prefix": contract.key_prefix(stored.api_key) if stored else None,
             "set_at": stored.set_at if stored else None,
             "source": stored.source if stored else None,
@@ -86,8 +88,8 @@ def set_updraft_key(
         key = key.strip()
     if not contract.key_ok(key):
         raise BadRequestError(
-            f"api_key must be one Updraft API key: 1-{contract.MAX_KEY_LENGTH} printable "
-            "characters, no spaces",
+            f"api_key must be one Updraft API key: {contract.MIN_KEY_LENGTH}-"
+            f"{contract.MAX_KEY_LENGTH} letters, digits or _.~+/=-",
             detail={"field": "api_key"},
         )
     return _view(settings, store.put(key))

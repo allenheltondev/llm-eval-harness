@@ -76,19 +76,10 @@ Parameters:
       calls Updraft's benchmark routes there -- the catalog, dispatch and
       validations -- with this installation's API key, so the Benchmarks tab can
       build and run benchmarks (docs/agent-jobs.md). The key lives in
-      UpdraftApiKeySecret: set it with UpdraftApiKey or, after the deploy, from
-      the app's Settings screen. Empty (and no UpdraftApiId): the tab only reads.
-
-  UpdraftApiKey:
-    Type: String
-    Default: ''
-    NoEcho: true
-    Description: >
-      Optional: this installation's Updraft API key (scopes benchmark:read,
-      benchmark:dispatch, benchmark:validate), written to UpdraftApiKeySecret.
-      Only a change of this value writes the secret, so a key rotated from the
-      app's Settings screen survives later deploys; leave it empty to manage the
-      key from the app alone.
+      UpdraftApiKeySecret, set after the deploy from the app's Settings screen
+      (or `make set-updraft-key`, which reads it from stdin) -- never a
+      parameter, which would put it on deploy command lines. Empty (and no
+      UpdraftApiId): the tab only reads.
 
   UpdraftApiId:
     Type: String
@@ -270,7 +261,6 @@ Conditions:
   # Building and running benchmarks from the app: by URL and API key (UpdraftUrl),
   # or -- deprecated, one release -- SigV4 on the execute-api URL (UpdraftApiId).
   HasUpdraftUrl: !Not [!Equals [!Ref UpdraftUrl, '']]
-  HasUpdraftApiKey: !Not [!Equals [!Ref UpdraftApiKey, '']]
   ServerReachesUpdraft: !And
     - !Condition DeployServer
     - !Not [!Equals [!Ref UpdraftApiId, '']]
@@ -572,8 +562,9 @@ Resources:
       ComparisonOperator: GreaterThanThreshold
       TreatMissingData: notBreaching
   # This installation's Updraft API key (#105), as {"apiKey": "..."}. Created
-  # empty unless UpdraftApiKey seeds it; the app's Settings screen sets and
-  # rotates it (PutSecretValue, a new version), and only the server reads it.
+  # empty -- no SecretString, so no deploy ever writes (or overwrites) it; the
+  # app's Settings screen sets and rotates it (PutSecretValue, a new version),
+  # as does `make set-updraft-key` from stdin, and only the server reads it.
   # Under the AWS-managed aws/secretsmanager key, so there is no key to grant.
   UpdraftApiKeySecret:
     Type: AWS::SecretsManager::Secret
@@ -581,10 +572,6 @@ Resources:
     Properties:
       Name: !Sub /nimbus/${AWS::StackName}/updraft-api-key
       Description: Nimbus -- this installation's Updraft API key (write-only from the app)
-      SecretString: !If
-        - HasUpdraftApiKey
-        - !Sub '{"apiKey":"${UpdraftApiKey}"}'
-        - !Ref AWS::NoValue
 
   ServerFunction:
     Type: AWS::Serverless::Function
@@ -1107,6 +1094,12 @@ Resources:
         # No CustomErrorResponses on purpose -- see SpaRouterFunction above.
 
 Outputs:
+  UpdraftApiKeySecretArn:
+    Condition: DeployServer
+    Description: >
+      The secret holding this installation's Updraft API key; `make
+      set-updraft-key` writes it (the key read from stdin).
+    Value: !Ref UpdraftApiKeySecret
   TableName:
     Description: DynamoDB table holding run/evaluation history and cloud-eval state (NIMBUS_EVAL_TABLE)
     Value: !Ref EvalTable

@@ -278,10 +278,12 @@ def parse_suite(spec: Any) -> Suite:
             _unknown(updraft, _UPDRAFT_KEYS, "updraft: ", problems)
             url, region = updraft.get("url"), updraft.get("region", "")
             api_key = updraft.get("api_key")
-            if not (isinstance(url, str) and url.startswith("https://") and len(url) > 8):
-                problems.append(
-                    "updraft.url: expected Updraft's https:// URL, e.g. https://updraft.example.com"
-                )
+            try:
+                if not isinstance(url, str):
+                    raise ValueError("expected Updraft's https:// URL")
+                contract.checked_base_url(url)
+            except ValueError as exc:
+                problems.append(f"updraft.url: {exc}, e.g. https://updraft.example.com")
             if region != "" and not (isinstance(region, str) and region.strip()):
                 problems.append("updraft.region: expected an AWS region, e.g. us-east-1")
             # Never echoed: it is a secret, whatever is wrong with it.
@@ -1518,7 +1520,24 @@ _ACTIONS = {
 
 async def bench(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO) -> int:
     suite = getattr(args, "bench_suite", None)
-    # The environment's key wins over one written in the suite file.
     if isinstance(suite, Suite) and settings.updraft_api_key:
-        suite.api_key = settings.updraft_api_key
+        _use_environment_key(suite, settings, err)
     return await _ACTIONS[args.bench_command](args, out, err)
+
+
+def _use_environment_key(suite: Suite, settings: Settings, err: TextIO) -> None:
+    """Give the suite ``NIMBUS_UPDRAFT_API_KEY`` -- winning over the file's own key -- only
+    when the suite's ``updraft.url`` is the Updraft named by ``NIMBUS_UPDRAFT_URL``: a suite
+    file names any host it likes, and a reusable key is never sent to one it was not issued
+    for. Elsewhere the file's own key (or the SigV4 fallback) is all the suite has."""
+    trusted = settings.updraft_url
+    if trusted and contract.same_updraft(suite.url, trusted):
+        suite.api_key = contract.require_key(settings.updraft_api_key, "NIMBUS_UPDRAFT_API_KEY")
+        return
+    if suite.api_key is None:
+        _write(
+            err,
+            "| NIMBUS_UPDRAFT_API_KEY is not sent: the suite's updraft.url is not "
+            + ("NIMBUS_UPDRAFT_URL" if trusted else "named by NIMBUS_UPDRAFT_URL (unset)")
+            + "\n",
+        )

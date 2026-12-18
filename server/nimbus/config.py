@@ -268,15 +268,13 @@ class Settings(BaseSettings):
     @classmethod
     def _updraft_url_is_https(cls, value: str | None) -> str | None:
         """Blank means unset; anything else is Updraft's ``https`` base URL (a full
-        ``/api/benchmark/...`` route is trimmed to it)."""
+        ``/api/benchmark/...`` route is trimmed to it), ``http`` only to exactly a
+        loopback host, with no user info, query or fragment: the key is sent there."""
         if value is None or not value.strip():
             return None
-        from nimbus.agentjobs.updraft import base_url
+        from nimbus.agentjobs.updraft import checked_base_url
 
-        value = base_url(value)
-        if not value.startswith(("https://", "http://localhost", "http://127.0.0.1")):
-            raise ValueError("Updraft's URL must start with https://")
-        return value
+        return checked_base_url(value)
 
     @field_validator("ollama_base_url")
     @classmethod

@@ -64,7 +64,7 @@ def get_updraft(settings: Settings = Depends(get_settings)) -> UpdraftClient:
     SigV4-signed on its execute-api URL (``UpdraftApiId``)."""
     stored = current_key(settings) if settings.updraft_url else None
     if settings.updraft_url and stored is not None:
-        return UpdraftClient(settings.updraft_url, settings.aws_region, api_key=stored.api_key)
+        return UpdraftClient(settings.updraft_url, settings.aws_region, api_key=stored.checked())
     if settings.updraft_api_url:
         return UpdraftClient(settings.updraft_api_url, settings.aws_region)
     if settings.updraft_url:

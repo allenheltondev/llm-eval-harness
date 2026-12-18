@@ -619,7 +619,13 @@ describe('api.settings (#105)', () => {
       url: 'https://updraft.example.com',
       auth: 'api_key',
       sigv4_fallback: false,
-      api_key: { configured: true, prefix: 'upd_live', set_at: null, source: 'secret' },
+      api_key: {
+        configured: true,
+        valid: true,
+        prefix: 'upd_live',
+        set_at: null,
+        source: 'secret'
+      },
       can_set_key: true,
       scopes: ['benchmark:read']
     }

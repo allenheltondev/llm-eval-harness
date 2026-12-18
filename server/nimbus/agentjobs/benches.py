@@ -593,7 +593,8 @@ class UpdraftClient:
     ) -> None:
         self._base = contract.base_url(base_url)
         self._region = region
-        self._api_key = api_key
+        # Checked before anything is built with it: an invalid value is never sent.
+        self._api_key = contract.require_key(api_key, "this request") if api_key else None
         self._credentials = credentials or _role_credentials
         self._http = http or httpx.Client(timeout=30.0)
         self._sleep = sleep

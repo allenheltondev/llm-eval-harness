@@ -33,7 +33,7 @@ function settings(overrides: Partial<UpdraftSettings> = {}): UpdraftSettings {
     url: 'https://updraft.example.com',
     auth: 'none',
     sigv4_fallback: false,
-    api_key: { configured: false, prefix: null, set_at: null, source: null },
+    api_key: { configured: false, valid: null, prefix: null, set_at: null, source: null },
     can_set_key: true,
     scopes: ['benchmark:dispatch', 'benchmark:read', 'benchmark:validate'],
     ...overrides
@@ -44,6 +44,7 @@ const WITH_KEY = settings({
   auth: 'api_key',
   api_key: {
     configured: true,
+    valid: true,
     prefix: 'upd_live',
     set_at: '2026-12-18T09:30:00+00:00',
     source: 'secret'
@@ -70,6 +71,9 @@ describe('keyProblem', () => {
     expect(keyProblem('  ')).toMatch(/Paste the API key/)
     expect(keyProblem('a b')).toMatch(/no spaces/)
     expect(keyProblem('x'.repeat(513))).toMatch(/too long/)
+    expect(keyProblem('upd_live_x')).toMatch(/too short/)
+    expect(keyProblem('kéy_0123456789abcdef')).toMatch(/only letters, digits/)
+    expect(keyProblem('kéy_0123456789abcdef')).not.toContain('kéy')
   })
 })
 
@@ -149,7 +153,13 @@ describe('SettingsPage', () => {
       settings({
         auth: 'api_key',
         can_set_key: false,
-        api_key: { configured: true, prefix: 'upd_live', set_at: null, source: 'environment' }
+        api_key: {
+          configured: true,
+          valid: true,
+          prefix: 'upd_live',
+          set_at: null,
+          source: 'environment'
+        }
       })
     )
     renderPage()
@@ -169,6 +179,18 @@ describe('SettingsPage', () => {
     getMock.mockResolvedValue(settings({ api_key: { ...WITH_KEY.api_key, set_at: 'sometime' } }))
     renderPage()
     expect(await screen.findByTestId('updraft-key')).toHaveTextContent('set sometime')
+  })
+
+  it('says a stored value that is not a key is never sent, and shows none of it', async () => {
+    getMock.mockResolvedValue(
+      settings({
+        auth: 'api_key',
+        api_key: { configured: true, valid: false, prefix: null, set_at: null, source: 'secret' }
+      })
+    )
+    renderPage()
+    expect(await screen.findByTestId('updraft-key-invalid')).toHaveTextContent('set it again')
+    expect(screen.getByRole('button', { name: 'Rotate key' })).toBeInTheDocument()
   })
 
   it('says when the settings cannot be read', async () => {

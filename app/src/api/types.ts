@@ -1682,7 +1682,9 @@ export interface UpdraftSettings {
   sigv4_fallback: boolean
   api_key: {
     configured: boolean
-    /** The key's first characters, for recognising it. */
+    /** Whether the stored value can be a key (one that cannot is never sent); `null` with none. */
+    valid: boolean | null
+    /** The key's first characters, for recognising it; `null` for an invalid value. */
     prefix: string | null
     /** ISO-8601; `null` for a key from the server's environment. */
     set_at: string | null
