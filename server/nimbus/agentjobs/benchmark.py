@@ -32,7 +32,11 @@ are still compared *case by case*: McNemar on each case's majority outcome (a
 case where either arm's decided trials split evenly is a tie, left out and
 counted), and the mean per-case difference in pass rate, with a bootstrap 95%
 interval that resamples cases -- trials of one case are not independent, cases
-are.
+are. A case is paired only once *every* trial of it has finished on both arms:
+a majority over the trials in so far can reverse, so a case with a trial still
+pending on either arm is left out of the pair (counted in ``pending_cases``)
+until it is whole. An arm's own rates count the trials finished so far, and
+are provisional while any is pending.
 
 **What an arm is.** Each arm's summary names what ran it -- agent, adapter,
 model, effort, as :func:`nimbus.agentjobs.compare` describes an arm, from the
@@ -466,13 +470,20 @@ def _decided_trials(cell: Cell) -> list[dict[str, Any]]:
     return [r for r, _ in cell if r["outcome"] in DECIDED]
 
 
+def _waiting(cell: Cell) -> bool:
+    """Whether a case/arm still has a trial with no result."""
+    return any(result["outcome"] == "pending" for result, _ in cell)
+
+
 def _paired_cost(a: str, b: str, cases: list[dict[str, Cell]]) -> dict[str, Any] | None:
-    """Each arm's cost per success over the cases both decided and both costed
+    """Each arm's cost per success over the cases both finished, decided and costed
     (every decided trial of the case, on both arms)."""
     common = [
         (_decided_trials(case[a]), _decided_trials(case[b]))
         for case in cases
-        if all(
+        if not _waiting(case[a])
+        and not _waiting(case[b])
+        and all(
             (decided := _decided_trials(case[arm]))
             and all(r["cost_usd"] is not None for r in decided)
             for arm in (a, b)
@@ -515,8 +526,14 @@ def _pair(
 ) -> dict[str, Any] | None:
     counts = {"a_only": 0, "b_only": 0, "both": 0, "neither": 0}
     ties = 0
+    pending_cases = 0
     differences: list[float] = []
     for case in cases:
+        # Trials in so far are not the case's result: its majority and its pass
+        # rate can both still move, so it is paired only when both arms are done.
+        if _waiting(case[a]) or _waiting(case[b]):
+            pending_cases += 1
+            continue
         va, vb = _votes(case[a], metric), _votes(case[b], metric)
         if not va or not vb:
             continue
@@ -541,6 +558,9 @@ def _pair(
         # Cases both arms decided where either's trials split evenly: no majority
         # to pair, so McNemar leaves them out. The difference below keeps them.
         "ties": ties,
+        # Cases with a trial still pending on either arm: in no count, test,
+        # difference or cost here until every trial of both has finished.
+        "pending_cases": pending_cases,
         "mcnemar_p": p,
         "distinguishable": p is not None and p < ALPHA,
         "small_sample": paired < MIN_SAMPLE,
@@ -668,7 +688,17 @@ def _warnings(
         warnings.append("No jobs for this run yet.")
         return warnings
     if pending:
-        warnings.append(f"{pending} case/arm result(s) are still pending.")
+        warnings.append(
+            f"{pending} case/arm result(s) are still pending: every rate counts only what has "
+            "finished and is provisional until they do."
+        )
+        waiting = [p for p in pairs if p["metric"] == "success" and p["pending_cases"]]
+        if waiting:
+            warnings.append(
+                "Cases with a trial still pending on either arm are left out of that pair ("
+                + "; ".join(f"{p['a']} vs {p['b']}: {p['pending_cases']}" for p in waiting)
+                + "): a case is compared only once every trial of it has finished on both arms."
+            )
     excluded = sum(s["excluded"] for s in summary.values())
     if excluded:
         warnings.append(

@@ -286,6 +286,11 @@ The response has these parts:
   on `metric: "hidden_tests"`. Only cases both arms decided count. `a_only`, `b_only`, `both` and
   `neither` count those cases. `mcnemar_p` is an exact McNemar test on the discordant cases, and
   `distinguishable` means `p < 0.05`. `small_sample` flags fewer than 20 paired cases.
+  - A case is paired only when every trial of it has finished on **both** arms. One with a trial
+    still pending on either is left out of the counts, McNemar, `pass_rate_difference` and
+    `cost_per_success`, and counted in `pending_cases`: a majority over the trials in so far can
+    reverse. The report warns while any pair has such cases. An arm's own rates in `summary`
+    count the trials finished so far, so they are provisional until `complete`.
   - With several trials a case passes for an arm when most of its decided trials did. A case
     where either arm's trials split evenly has no majority: it is left out of the counts and
     McNemar, and counted in `ties`.
