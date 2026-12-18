@@ -70,7 +70,10 @@ _REQUIRED = ("updraft", "repository", "workflow", "actor", "arms", "cases")
 _UPDRAFT_KEYS = {"url", "region"}
 _ARM_KEYS = {"agent"}
 _JUDGE_KEYS = {"agent"}
-_CASE_KEYS = {"id", "issue", "hidden_tests", "tags"}
+_CASE_KEYS = {"id", "issue", "hidden_tests", "tags", "base", "reference"}
+#: ``base`` and ``reference``: a branch, tag, full ref or commit SHA, read only by
+#: ``bench validate`` (never sent to Updraft).
+_COMMITTISH = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._/-]{0,239}")
 _HIDDEN_KEYS = {"ref", "paths", "command"}
 #: ``sha`` is optional in the file (resolved from ``ref`` when absent), required by Updraft.
 _HIDDEN_OPTIONAL = {"sha"}
@@ -363,6 +366,22 @@ def parse_suite(spec: Any) -> Suite:
                         )
                     else:
                         entry["tags"] = list(tags)
+                for key in ("base", "reference"):
+                    if key not in case:
+                        continue
+                    value = case[key]
+                    if "hidden_tests" not in case:
+                        problems.append(f"{where}.{key}: only a case with hidden_tests has one")
+                    elif not (
+                        isinstance(value, str)
+                        and _COMMITTISH.fullmatch(value)
+                        and ".." not in value
+                    ):
+                        problems.append(
+                            f"{where}.{key}: expected a branch, tag, full ref or commit SHA"
+                        )
+                    else:
+                        entry[key] = value
                 cases.append(entry)
 
     if len(arms) > MAX_ARMS:
@@ -1117,6 +1136,9 @@ async def _run(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     except BenchSuiteError as exc:
         _write(err, f"nimbus: --suite {args.suite}: {exc}\n")
         return EXIT_USAGE
+    from nimbus.cli import bench_validate
+
+    _write(err, await asyncio.to_thread(bench_validate.run_warning, suite, args.suite) or "")
     manifest = record_manifest(suite, run_id, args.stack, datetime.now(UTC))
     cells = await dispatch(suite, run_id, err)
     failed = [cell for cell in cells if not cell.dispatched]
@@ -1239,7 +1261,13 @@ async def _runs(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     return EXIT_OK
 
 
-_ACTIONS = {"init": _init, "run": _run, "report": _report, "runs": _runs}
+async def _validate(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
+    from nimbus.cli import bench_validate
+
+    return await bench_validate.validate(args, out, err)
+
+
+_ACTIONS = {"init": _init, "run": _run, "report": _report, "runs": _runs, "validate": _validate}
 
 
 async def bench(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO) -> int:
