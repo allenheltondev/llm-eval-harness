@@ -1,7 +1,7 @@
 /**
  * Public surface of the store layer.
  *
- * Ten independent slices, each a plain zustand store:
+ * Eleven independent slices, each a plain zustand store:
  *
  *   runConfigStore   workbench form state (persisted)
  *   runStore         the active run: stream, tools, metrics
@@ -14,6 +14,7 @@
  *   benchmarkStore   Updraft benchmark runs + the open run's report
  *   productionStore  the open run's tier routes beside production outcomes
  *   suiteStore       immutable benchmark suite versions + runs launched from them
+ *   installationStore  installation settings: the Updraft connection and its key
  *
  * Stores never import React and never import each other's hooks for reading —
  * the only cross-store traffic is an action calling another store's
@@ -161,3 +162,11 @@ export {
   type SuiteActions,
   type SuiteStore
 } from './suiteStore'
+
+export {
+  useInstallationStore,
+  INITIAL_INSTALLATION_STATE,
+  type InstallationStateData,
+  type InstallationActions,
+  type InstallationStore
+} from './installationStore'

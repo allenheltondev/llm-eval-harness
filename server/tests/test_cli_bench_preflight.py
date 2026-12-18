@@ -178,25 +178,62 @@ def test_an_arm_with_partial_history_says_so(world, suite_file):
     assert checked["estimates"]["per_arm"]["baseline"]["coverage"] == {"jobs": 0, "costed": 0}
 
 
-def test_the_catalog_url_is_beside_the_jobs_route(monkeypatch):
+def test_the_catalog_url_is_on_the_suites_updraft(monkeypatch):
     suite = types.SimpleNamespace(url=UPDRAFT, region="us-east-1")
     assert bench_preflight.catalog_url(suite) == (
         "https://updraft.example.com/api/benchmark/catalog"
     )
-    suite.url = "https://elsewhere.example.com/jobs"
-    assert bench_preflight.catalog_url(suite) is None
+    # Updraft's base URL, as suite files name it since API keys (#105).
+    suite.url = "https://updraft.example.com/"
+    assert bench_preflight.catalog_url(suite) == (
+        "https://updraft.example.com/api/benchmark/catalog"
+    )
 
 
 async def test_an_unreadable_catalog_is_none(world, monkeypatch):
     from nimbus.cli import remote
 
-    suite = types.SimpleNamespace(url="https://x.example.com/jobs", region="us-east-1")
+    suite = types.SimpleNamespace(
+        url="https://x.example.com/jobs", region="us-east-1", api_key=None
+    )
     assert await bench_preflight.fetch_catalog(suite) is None
     monkeypatch.setattr(
         remote, "transport", httpx.MockTransport(lambda r: httpx.Response(200, text="nope"))
     )
     suite.url = UPDRAFT
     assert await bench_preflight.fetch_catalog(suite) is None
+
+    def down(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("down")
+
+    monkeypatch.setattr(remote, "transport", httpx.MockTransport(down))
+    assert await bench_preflight.fetch_catalog(suite) is None
+
+
+@pytest.mark.parametrize(
+    ("status", "words"),
+    [(401, "rejected the API key"), (403, "lacks the benchmark:read scope")],
+)
+def test_a_keyed_catalog_refused_for_the_key_stops_the_run(
+    world, suite_file, monkeypatch, status, words
+):
+    from nimbus.cli import remote
+
+    seen: list[httpx.Request] = []
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(status, json={"message": "no"})
+
+    monkeypatch.setattr(remote, "transport", httpx.MockTransport(refuse))
+    monkeypatch.setenv("NIMBUS_UPDRAFT_API_KEY", "upd_live_secretvalue")
+    monkeypatch.setenv("NIMBUS_UPDRAFT_URL", UPDRAFT)
+    result = cli("bench", "run", "--suite", suite_file(), "--run-id", "r1", "--preflight")
+    assert result.code == 1
+    assert words in result.err and "NIMBUS_UPDRAFT_API_KEY" in result.err
+    assert "upd_live_secretvalue" not in result.err + result.out
+    assert seen[0].headers["x-api-key"] == "upd_live_secretvalue"
+    assert "authorization" not in seen[0].headers
 
 
 def test_confirm_asks_only_a_terminal(monkeypatch):

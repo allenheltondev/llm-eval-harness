@@ -11,7 +11,7 @@ from typing import Any
 
 from fastapi import APIRouter, Body, Depends, Query
 
-from nimbus.agentjobs.benches import BenchStore, UpdraftClient, progress
+from nimbus.agentjobs.benches import BenchStore, UpdraftClient, UpdraftUnavailableError, progress
 from nimbus.agentjobs.suites import (
     SuiteStore,
     comparability,
@@ -40,9 +40,10 @@ def get_suite_store(settings: Settings = Depends(get_settings)) -> SuiteStore:
 
 def get_optional_updraft(settings: Settings = Depends(get_settings)) -> UpdraftClient | None:
     """Updraft, when this stack is connected to it: a snapshot reads issue titles there."""
-    if not settings.updraft_api_url:
+    try:
+        return get_updraft(settings)
+    except UpdraftUnavailableError:
         return None
-    return get_updraft(settings)
 
 
 def _revision(value: str) -> int | None:

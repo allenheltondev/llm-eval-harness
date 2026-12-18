@@ -156,9 +156,21 @@ class Settings(BaseSettings):
     #: ``HistoryRetentionDays`` template parameter; SQLite history is never
     #: expired by the harness.
     history_retention_days: int = Field(default=0, ge=0)
-    #: Updraft Cloud's API (``https://{api}.execute-api.{region}.amazonaws.com/{stage}``),
-    #: whose IAM-authenticated benchmark routes the Benchmarks tab builds and runs
-    #: benchmarks through (nimbus.agentjobs.benches). ``None``: the tab only reads.
+    #: Updraft's well-known base URL (``https://updraft.<domain>``), whose API-key
+    #: benchmark routes the Benchmarks tab builds and runs benchmarks through
+    #: (nimbus.agentjobs.benches, software-factory-cli #241). ``None``: the tab only reads,
+    #: unless the SigV4 fallback below is set.
+    updraft_url: str | None = None
+    #: This installation's Updraft API key, sent as ``x-api-key``. A local server's; a
+    #: deployed one keeps it in Secrets Manager (``updraft_api_key_secret``). Set, it
+    #: wins over the secret. Never logged (nor in this object's ``repr``).
+    updraft_api_key: str | None = Field(default=None, repr=False)
+    #: The Secrets Manager secret (name or ARN) holding the key, set and rotated from the
+    #: app's Settings screen (nimbus.agentjobs.updraft_key). The template injects it.
+    updraft_api_key_secret: str | None = None
+    #: DEPRECATED, one release: Updraft's execute-api URL
+    #: (``https://{api}.execute-api.{region}.amazonaws.com/{stage}``), called SigV4-signed
+    #: with this server's role, used only when no API key is configured.
     updraft_api_url: str | None = None
 
     # -- saved MCP servers (nimbus.mcp) ------------------------------------- #
@@ -242,6 +254,8 @@ class Settings(BaseSettings):
         "auth_user_pool_id",
         "auth_client_id",
         "auth_required_group",
+        "updraft_api_key",
+        "updraft_api_key_secret",
     )
     @classmethod
     def _blank_key_is_unset(cls, value: str | None) -> str | None:
@@ -249,6 +263,18 @@ class Settings(BaseSettings):
         if value is None:
             return None
         return value.strip() or None
+
+    @field_validator("updraft_url")
+    @classmethod
+    def _updraft_url_is_https(cls, value: str | None) -> str | None:
+        """Blank means unset; anything else is Updraft's ``https`` base URL (a full
+        ``/api/benchmark/...`` route is trimmed to it), ``http`` only to exactly a
+        loopback host, with no user info, query or fragment: the key is sent there."""
+        if value is None or not value.strip():
+            return None
+        from nimbus.agentjobs.updraft import checked_base_url
+
+        return checked_base_url(value)
 
     @field_validator("ollama_base_url")
     @classmethod

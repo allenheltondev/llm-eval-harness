@@ -23,7 +23,8 @@ vi.mock('../api', async importOriginal => {
       tools: toolsMock,
       evaluations: { ...actual.api.evaluations, get: getEvaluationMock },
       // Never settles: the Benchmarks tab's data is not under test here.
-      benchmarks: { list: () => new Promise(() => {}), get: () => new Promise(() => {}) }
+      benchmarks: { list: () => new Promise(() => {}), get: () => new Promise(() => {}) },
+      settings: { ...actual.api.settings, updraft: () => new Promise(() => {}) }
     }
   }
 })
@@ -49,6 +50,7 @@ const PAGE_TEST_IDS: Record<string, string> = {
   benchmarks: 'benchmarks-page',
   guardrails: 'guardrails-page',
   tools: 'tools-page',
+  settings: 'settings-page',
   about: 'about-page'
 }
 
@@ -88,7 +90,7 @@ describe('AppShell', () => {
       name
     })
 
-  it('renders the Nimbus rail with exactly the seven sections, and no Scenarios', () => {
+  it('renders the Nimbus rail with exactly the eight sections, and no Scenarios', () => {
     render(<AppShell />)
 
     expect(screen.getByText('Nimbus')).toBeInTheDocument()
@@ -97,7 +99,16 @@ describe('AppShell', () => {
       within(nav)
         .getAllByRole('link')
         .map(item => item.textContent)
-    ).toEqual(['Workbench', 'Evals', 'History', 'Benchmarks', 'Guardrails', 'Tools', 'About'])
+    ).toEqual([
+      'Workbench',
+      'Evals',
+      'History',
+      'Benchmarks',
+      'Guardrails',
+      'Tools',
+      'Settings',
+      'About'
+    ])
     expect(within(nav).queryByRole('link', { name: 'Scenarios' })).not.toBeInTheDocument()
   })
 

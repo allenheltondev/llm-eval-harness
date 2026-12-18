@@ -2,7 +2,7 @@
 
 The suite, as a bench, goes through the same checks the app's Run does
 (:mod:`nimbus.agentjobs.preflight`): Updraft's catalog for its agents, judge and hidden
-refs (signed with the same credentials as the dispatch), this machine's validation
+refs (with the same API key, or credentials, as the dispatch), this machine's validation
 records, and the stack's stored jobs (``GET /benchmark-cost-history``) for its cost.
 Blockers stop the run; warnings need ``--yes``, or a "yes" at the terminal.
 
@@ -22,36 +22,35 @@ from typing import Any, TextIO
 import httpx
 
 from nimbus.agentjobs import preflight as checks
+from nimbus.agentjobs import updraft as contract
 from nimbus.cli import bench, remote
 from nimbus.errors import AppError
 
-_JOBS_PATH = "/api/benchmark/jobs"
 
-
-def catalog_url(suite: bench.Suite) -> str | None:
-    """Updraft's catalog beside the suite's jobs route, or ``None`` if it is not one."""
-    if not suite.url.rstrip("/").endswith(_JOBS_PATH):
-        return None
-    return suite.url.rstrip("/")[: -len(_JOBS_PATH)] + "/api/benchmark/catalog"
+def catalog_url(suite: bench.Suite) -> str:
+    """Updraft's catalog, on the suite's Updraft."""
+    return bench.updraft_url(suite, contract.CATALOG_PATH)
 
 
 async def fetch_catalog(suite: bench.Suite) -> dict[str, Any] | None:
     """Updraft's catalog, or ``None`` when it cannot be read: the checks it backs are then
-    reported unchecked, not failed."""
-    from botocore.auth import SigV4Auth
-    from botocore.awsrequest import AWSRequest
-
+    reported unchecked, not failed. A keyed call's ``401``/``403`` is raised instead: every
+    dispatch would be refused the same way."""
     url = catalog_url(suite)
-    if url is None:
-        return None
-    request = AWSRequest(method="GET", url=url, data=b"")
-    SigV4Auth(bench.aws_credentials(), "execute-api", suite.region).add_auth(request)
+    headers = bench.updraft_headers(suite, "GET", url, None)
     try:
         async with remote.http_client() as http:
-            response = await http.get(url, headers=dict(request.headers.items()))
-        body = response.json()
-    except (httpx.HTTPError, ValueError):
+            response = await http.get(url, headers=headers)
+    except httpx.HTTPError:
         return None
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    problem = contract.auth_error(response.status_code, contract.CATALOG_PATH, body)
+    if suite.api_key and problem is not None:
+        problem.message += " (NIMBUS_UPDRAFT_API_KEY, or the suite's updraft.api_key)"
+        raise problem
     return body if response.status_code == 200 and isinstance(body, dict) else None
 
 

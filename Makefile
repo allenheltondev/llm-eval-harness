@@ -1,6 +1,6 @@
 .PHONY: dev dev-server dev-app lint lint-app lint-server test test-app test-server \
 	install install-app install-server validate-template e2e smoke smoke-agent-jobs \
-	package-eval-worker package-server deploy-backend deploy-frontend deploy create-user grant-access revoke-access \
+	package-eval-worker package-server deploy-backend deploy-frontend deploy set-updraft-key create-user grant-access revoke-access \
 	destroy
 
 # CloudFormation stack the infra/ SAM template deploys into. Overriding this is
@@ -155,7 +155,9 @@ smoke-agent-jobs:
 #   HISTORY_RETENTION_DAYS=365 make deploy-backend  # expire history after a year (default: keep forever)
 #   make deploy-backend ACCESS_GROUP_NAME=nimbus-team  # access group on the shared pool (default: the stack name)
 #   make deploy-backend INGEST_AGENT_JOBS=true  # store Updraft Job Finished events (the intended stack only; docs/agent-jobs.md)
-#   make deploy-backend UPDRAFT_API_ID=abc123   # build and run benchmarks from the app through Updraft's API (docs/agent-jobs.md)
+#   make deploy-backend UPDRAFT_URL=https://updraft.example.com  # build and run benchmarks from the app through Updraft's API (docs/agent-jobs.md);
+#       # then set its API key on the app's Settings screen, or `make set-updraft-key` (reads it from stdin)
+#   make deploy-backend UPDRAFT_API_ID=abc123   # DEPRECATED (one release): SigV4 to Updraft's execute-api URL when no key is set
 #   make deploy-backend APP_DOMAIN_NAME=nimbus.example.com APP_HOSTED_ZONE_ID=Z123...
 #       # serve on a custom domain (production passes these). Left off, a deploy
 #       # keeps whatever the stack has -- sam deploy reuses the previous value of
@@ -211,6 +213,7 @@ deploy-backend:
 		$${SPEND_WINDOW:+"SpendWindow=$$SPEND_WINDOW"} \
 		$(if $(ACCESS_GROUP_NAME),"AccessGroupName=$(ACCESS_GROUP_NAME)",) \
 		$(if $(INGEST_AGENT_JOBS),"IngestAgentJobs=$(INGEST_AGENT_JOBS)",) \
+		$(if $(UPDRAFT_URL),"UpdraftUrl=$(UPDRAFT_URL)",) \
 		$(if $(UPDRAFT_API_ID),"UpdraftApiId=$(UPDRAFT_API_ID)",) \
 		$(if $(UPDRAFT_API_STAGE),"UpdraftApiStage=$(UPDRAFT_API_STAGE)",) \
 		$(call domain_override,AppDomainName,APP_DOMAIN_NAME) \
@@ -220,6 +223,11 @@ deploy-backend:
 	echo "  AppUrl:                        $$(resolve_output AppUrl)"; \
 	echo "  NIMBUS_EVAL_FUNCTION_NAME=$$(resolve_output EvalWorkerFunctionName)"; \
 	echo "  NIMBUS_EVAL_TABLE=$$(resolve_output TableName)"
+
+# Set or rotate the stack's Updraft API key (#105), read from stdin -- never a
+# make variable or argument, so it is in no command line (docs/agent-jobs.md).
+set-updraft-key:
+	@DEPLOY_REGION=$(DEPLOY_REGION) ./scripts/set-updraft-key.sh $(STACK_NAME)
 
 deploy-frontend:
 	@set -e; \

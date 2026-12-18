@@ -27,6 +27,7 @@ import type {
   StoredBench
 } from '../../api'
 import { useBenchmarkStore } from '../../stores'
+import { catalogProblem, updraftKeyProblem } from './updraftProblem'
 
 /** Where hidden tests usually live and how they run, offered as a starting point. */
 export const DEFAULT_HIDDEN_PATHS = 'tests/hidden/'
@@ -70,9 +71,7 @@ function useCatalog(): { catalog: BenchmarkCatalog | null; problem: ReactNode } 
   }, [catalog, loading, error, loadCatalog])
   const problem = error ? (
     <Alert variant="error" data-testid="catalog-error">
-      {error.code === 'updraft_unavailable'
-        ? 'This Nimbus stack is not connected to the software factory, so it can show results but not build benchmarks. Deploy it with UPDRAFT_API_ID set.'
-        : `The software factory's catalog could not be read: ${error.message}`}
+      {catalogProblem(error)}
     </Alert>
   ) : null
   return { catalog, problem }
@@ -83,7 +82,7 @@ function EditError() {
   if (!error) return null
   return (
     <Alert variant="error" data-testid="bench-edit-error">
-      {error.message}
+      {updraftKeyProblem(error) ?? error.message}
     </Alert>
   )
 }

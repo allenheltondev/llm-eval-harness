@@ -20,6 +20,7 @@ import {
 } from '@readysetcloud/ui'
 import type { BenchmarkCatalog, StoredBench, SuiteVersion } from '../../api'
 import { useBenchmarkStore, useSuiteStore } from '../../stores'
+import { updraftKeyProblem } from './updraftProblem'
 import { agentLabel, slug } from './BenchBuilder'
 
 /** `sha256:abcdef…` -> `abcdef012345`. */
@@ -374,7 +375,7 @@ function LaunchForm({ onLaunched }: { onLaunched: (runId: string) => void }) {
     return (
       <Alert variant="info" data-testid="suite-launch-unavailable">
         Runs are launched through the software factory, and its catalog could not be read:{' '}
-        {catalogError.message}
+        {updraftKeyProblem(catalogError) ?? catalogError.message}
       </Alert>
     )
   }

@@ -1,8 +1,10 @@
 """``nimbus bench``: a paired Updraft benchmark, end to end.
 
 ``bench run`` dispatches every case x arm (x trial, when the suite repeats
-them) of a suite file to Updraft's ``POST /api/benchmark/jobs`` (SigV4-signed,
-service ``execute-api``), waits for the jobs to finish by polling the harness's paired report
+them) of a suite file to Updraft's ``POST /api/benchmark/jobs`` (with this
+installation's API key, ``NIMBUS_UPDRAFT_API_KEY`` or the suite's ``updraft.api_key``;
+with neither, for one release, SigV4-signed for ``execute-api``), waits for the jobs
+to finish by polling the harness's paired report
 (``GET /agent-jobs/benchmarks/{run_id}``), and prints it. ``bench report`` and
 ``bench runs`` read the same routes later.
 
@@ -29,7 +31,7 @@ import subprocess
 import tempfile
 import time
 from collections.abc import AsyncIterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from importlib import resources
 from pathlib import Path
@@ -39,6 +41,7 @@ from urllib.parse import urlencode
 import httpx
 import yaml
 
+from nimbus.agentjobs import updraft as contract
 from nimbus.cli import remote, render
 from nimbus.config import Settings, user_data_dir
 from nimbus.errors import AppError
@@ -67,7 +70,7 @@ _TOP_KEYS = {
     "judge",
 }
 _REQUIRED = ("updraft", "repository", "workflow", "actor", "arms", "cases")
-_UPDRAFT_KEYS = {"url", "region"}
+_UPDRAFT_KEYS = {"url", "region", "api_key"}
 _ARM_KEYS = {"agent"}
 _JUDGE_KEYS = {"agent"}
 _CASE_KEYS = {"id", "issue", "hidden_tests", "tags", "base", "reference"}
@@ -120,7 +123,10 @@ class BenchSuiteError(Exception):
 
 @dataclass
 class Suite:
+    #: Updraft's base URL (``https://updraft.<domain>``), or -- as files written before
+    #: API keys name it -- the full jobs route; :func:`updraft_url` reads either.
     url: str
+    #: The AWS region to sign in, for the SigV4 fallback only (no API key); else empty.
     region: str
     repository: str
     workflow: str
@@ -133,6 +139,9 @@ class Suite:
     trials: int = 1
     #: The Updraft agent that reviews every arm's final head, or ``None``: no judge.
     judge: str | None = None
+    #: This installation's Updraft API key: ``NIMBUS_UPDRAFT_API_KEY``, else the file's
+    #: ``updraft.api_key``. Never printed (not in ``repr`` either).
+    api_key: str | None = field(default=None, repr=False)
 
 
 @dataclass
@@ -261,16 +270,25 @@ def parse_suite(spec: Any) -> Suite:
 
     updraft = spec.get("updraft")
     url = region = ""
+    api_key = None
     if "updraft" in spec:
         if not isinstance(updraft, dict):
-            problems.append("updraft: expected a mapping of url and region")
+            problems.append("updraft: expected a mapping of url (and api_key or region)")
         else:
             _unknown(updraft, _UPDRAFT_KEYS, "updraft: ", problems)
-            url, region = updraft.get("url"), updraft.get("region")
-            if not (isinstance(url, str) and url.startswith("https://") and len(url) > 8):
-                problems.append("updraft.url: expected the https:// URL of /api/benchmark/jobs")
-            if not (isinstance(region, str) and region.strip()):
+            url, region = updraft.get("url"), updraft.get("region", "")
+            api_key = updraft.get("api_key")
+            try:
+                if not isinstance(url, str):
+                    raise ValueError("expected Updraft's https:// URL")
+                contract.checked_base_url(url)
+            except ValueError as exc:
+                problems.append(f"updraft.url: {exc}, e.g. https://updraft.example.com")
+            if region != "" and not (isinstance(region, str) and region.strip()):
                 problems.append("updraft.region: expected an AWS region, e.g. us-east-1")
+            # Never echoed: it is a secret, whatever is wrong with it.
+            if api_key is not None and not contract.key_ok(api_key):
+                problems.append("updraft.api_key: expected one Updraft API key (no spaces)")
 
     repository, workflow, actor = spec.get("repository"), spec.get("workflow"), spec.get("actor")
     if "repository" in spec and not (isinstance(repository, str) and _REPOSITORY.match(repository)):
@@ -414,6 +432,7 @@ def parse_suite(spec: Any) -> Suite:
         timeout_minutes=float(timeout),
         trials=trials,
         judge=judge,
+        api_key=api_key,
     )
 
 
@@ -471,6 +490,32 @@ def dispatch_body(
     return body
 
 
+def updraft_url(suite: Suite, path: str) -> str:
+    """``path`` (one of :mod:`nimbus.agentjobs.updraft`'s routes) on the suite's Updraft."""
+    return contract.base_url(suite.url) + path
+
+
+def updraft_headers(
+    suite: Suite, method: str, url: str, payload: bytes | None, credentials: Any = None
+) -> dict[str, str]:
+    """The headers of one call to Updraft: the API key, or -- with none, for one release --
+    SigV4 (``credentials``, or the standard chain's)."""
+    if suite.api_key:
+        return contract.headers(suite.api_key, json_body=payload is not None)
+    if not suite.region:
+        raise AppError(
+            "no Updraft API key: set NIMBUS_UPDRAFT_API_KEY (or the suite's updraft.api_key); "
+            "updraft.region signs with AWS credentials instead, until that fallback is removed"
+        )
+    from botocore.auth import SigV4Auth
+    from botocore.awsrequest import AWSRequest
+
+    headers = {"Content-Type": "application/json"} if payload is not None else {}
+    request = AWSRequest(method=method, url=url, data=payload or b"", headers=headers)
+    SigV4Auth(credentials or aws_credentials(), "execute-api", suite.region).add_auth(request)
+    return dict(request.headers.items())
+
+
 def aws_credentials() -> Any:
     """The standard AWS credential chain, frozen; tests replace this."""
     import botocore.session
@@ -500,10 +545,11 @@ async def _dispatch_one(
     http: httpx.AsyncClient, suite: Suite, credentials: Any, cell: Cell, body: dict[str, Any]
 ) -> None:
     payload = json.dumps(body).encode()
+    url = updraft_url(suite, contract.JOBS_PATH)
     for attempt in range(len(DISPATCH_RETRY_SECONDS) + 1):
-        headers = signed_headers(suite.url, suite.region, payload, credentials)
+        headers = updraft_headers(suite, "POST", url, payload, credentials)
         try:
-            response = await http.post(suite.url, content=payload, headers=headers)
+            response = await http.post(url, content=payload, headers=headers)
         except httpx.HTTPError as exc:
             cell.status, cell.disposition, cell.message = None, "unreachable", str(exc)
         else:
@@ -516,6 +562,10 @@ async def _dispatch_one(
             cell.disposition = answer.get("disposition") or answer.get("message")
             cell.job_id = answer.get("jobId")
             cell.message = answer.get("message") or answer.get("reason")
+            problem = contract.auth_error(response.status_code, contract.JOBS_PATH, answer)
+            if suite.api_key and problem is not None:
+                # The key's problem, said as such: not the request's.
+                cell.disposition, cell.message = problem.code, problem.message
             if response.status_code != 429 and response.status_code < 500:
                 return
         if attempt < len(DISPATCH_RETRY_SECONDS):
@@ -534,7 +584,7 @@ def _cell_line(cell: Cell) -> str:
 async def dispatch(suite: Suite, run_id: str, err: TextIO) -> list[Cell]:
     """Dispatch every case x arm x trial, a few at a time; a refused cell does not stop
     the rest."""
-    credentials = aws_credentials()
+    credentials = None if suite.api_key else aws_credentials()
     gate = asyncio.Semaphore(DISPATCH_CONCURRENCY)
     cells: list[Cell] = []
 
@@ -1476,4 +1526,25 @@ _ACTIONS = {
 
 
 async def bench(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO) -> int:
+    suite = getattr(args, "bench_suite", None)
+    if isinstance(suite, Suite) and settings.updraft_api_key:
+        _use_environment_key(suite, settings, err)
     return await _ACTIONS[args.bench_command](args, out, err)
+
+
+def _use_environment_key(suite: Suite, settings: Settings, err: TextIO) -> None:
+    """Give the suite ``NIMBUS_UPDRAFT_API_KEY`` -- winning over the file's own key -- only
+    when the suite's ``updraft.url`` is the Updraft named by ``NIMBUS_UPDRAFT_URL``: a suite
+    file names any host it likes, and a reusable key is never sent to one it was not issued
+    for. Elsewhere the file's own key (or the SigV4 fallback) is all the suite has."""
+    trusted = settings.updraft_url
+    if trusted and contract.same_updraft(suite.url, trusted):
+        suite.api_key = contract.require_key(settings.updraft_api_key, "NIMBUS_UPDRAFT_API_KEY")
+        return
+    if suite.api_key is None:
+        _write(
+            err,
+            "| NIMBUS_UPDRAFT_API_KEY is not sent: the suite's updraft.url is not "
+            + ("NIMBUS_UPDRAFT_URL" if trusted else "named by NIMBUS_UPDRAFT_URL (unset)")
+            + "\n",
+        )

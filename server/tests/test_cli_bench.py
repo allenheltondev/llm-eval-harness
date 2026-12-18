@@ -701,6 +701,129 @@ class TestDispatch:
 
 
 # --------------------------------------------------------------------------- #
+# Updraft's API key (#105)
+# --------------------------------------------------------------------------- #
+
+KEY = "upd_live_0123456789abcdef"
+OTHER = "upd_live_ffffffffffffffff"
+KEYED = {**SUITE, "updraft": {"url": "https://updraft.example.com"}}
+
+
+class TestApiKey:
+    def test_the_url_may_be_updrafts_base_and_region_is_optional(self):
+        suite = bench.parse_suite(KEYED)
+        assert suite.region == "" and suite.api_key is None
+        assert bench.updraft_url(suite, "/api/benchmark/jobs") == UPDRAFT
+        # A file written before API keys keeps working: the jobs route names the base.
+        assert bench.updraft_url(bench.parse_suite(SUITE), "/api/benchmark/catalog") == (
+            "https://updraft.example.com/api/benchmark/catalog"
+        )
+
+    def test_a_key_in_the_file_is_never_shown(self):
+        suite = bench.parse_suite({**SUITE, "updraft": {"url": UPDRAFT, "api_key": KEY}})
+        assert suite.api_key == KEY and KEY not in repr(suite)
+        with pytest.raises(bench.BenchSuiteError) as caught:
+            bench.parse_suite({**SUITE, "updraft": {"url": UPDRAFT, "api_key": "has space"}})
+        assert "updraft.api_key" in str(caught.value) and "has space" not in str(caught.value)
+        with pytest.raises(bench.BenchSuiteError, match="updraft.api_key"):
+            bench.parse_suite({**SUITE, "updraft": {"url": UPDRAFT, "api_key": "ké" * 10}})
+        with pytest.raises(bench.BenchSuiteError, match="updraft.region"):
+            bench.parse_suite({**SUITE, "updraft": {"url": UPDRAFT, "region": 5}})
+
+    def test_the_environments_key_is_sent_and_no_aws_is_needed(
+        self, world, suite_file, monkeypatch
+    ):
+        def no_aws():
+            raise AssertionError("AWS credentials must not be read with a key")
+
+        monkeypatch.setattr(bench, "aws_credentials", no_aws)
+        monkeypatch.setenv("NIMBUS_UPDRAFT_API_KEY", KEY)
+        # The environment's key goes only to the Updraft it is configured for.
+        monkeypatch.setenv("NIMBUS_UPDRAFT_URL", "https://updraft.example.com/")
+        # The file's own key loses to the environment's.
+        spec = {**KEYED, "updraft": {"url": "https://updraft.example.com", "api_key": OTHER}}
+        result = cli("bench", "run", "--suite", suite_file(spec), "--run-id", "r1", "--no-wait")
+        assert result.code == 0, result.err
+        assert len(world.dispatched) == 4
+        for _, headers in world.dispatched:
+            assert headers["x-api-key"] == KEY
+            assert "authorization" not in headers
+            assert headers["content-type"] == "application/json"
+        assert world.preflight_reads[0].headers["x-api-key"] == KEY
+        assert KEY not in result.err + result.out
+
+    def test_the_files_key_is_used_without_the_environments(self, world, suite_file):
+        spec = {**KEYED, "updraft": {"url": "https://updraft.example.com", "api_key": KEY}}
+        assert cli("bench", "run", "--suite", suite_file(spec), "--no-wait").code == 0
+        assert {headers["x-api-key"] for _, headers in world.dispatched} == {KEY}
+
+    def test_no_key_and_no_region_is_a_clear_error(self, world, suite_file):
+        result = cli("bench", "run", "--suite", suite_file(KEYED), "--no-wait")
+        assert result.code == 1
+        assert "no Updraft API key: set NIMBUS_UPDRAFT_API_KEY" in result.err
+        assert world.dispatched == []
+
+    def test_a_scope_refusal_is_said_as_such_and_another_403_is_a_refusal(
+        self, world, suite_file, monkeypatch
+    ):
+        monkeypatch.setenv("NIMBUS_UPDRAFT_API_KEY", KEY)
+        monkeypatch.setenv("NIMBUS_UPDRAFT_URL", "https://updraft.example.com")
+        world.refuse[("fix-pagination", "flash")] = [(403, {"message": "Forbidden"})]
+        world.refuse[("fix-pagination", "baseline")] = [(403, {"disposition": "actor_not_allowed"})]
+        world.refuse[("add-retry-backoff", "flash")] = [(401, {"message": "Unauthorized"})]
+        result = cli("bench", "run", "--suite", suite_file(KEYED), "--no-wait", "--json")
+        assert result.code == 1
+        assert "FAILED 403 updraft_scope_missing" in result.err
+        assert "lacks the benchmark:dispatch scope" in result.err
+        assert "FAILED 403 actor_not_allowed" in result.err
+        assert "FAILED 401 updraft_key_rejected" in result.err
+        assert KEY not in result.err + result.out
+
+    @pytest.mark.parametrize(
+        "trusted",
+        [None, "https://updraft.example.com.evil.example", "https://evil.example"],
+    )
+    def test_the_environments_key_never_goes_to_another_suites_updraft(
+        self, world, suite_file, monkeypatch, trusted
+    ):
+        seen: list[httpx.Request] = []
+
+        def record(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            return world.handle(request)
+
+        monkeypatch.setattr(remote, "transport", httpx.MockTransport(record))
+        monkeypatch.setenv("NIMBUS_UPDRAFT_API_KEY", KEY)
+        if trusted:
+            monkeypatch.setenv("NIMBUS_UPDRAFT_URL", trusted)
+        # A shared suite file naming some other host: with a key of its own, that is what
+        # goes there; without one, nothing keyed is sent (no region: no fallback either).
+        elsewhere = {"url": "https://updraft.example.com"}
+        result = cli(
+            "bench", "run", "--suite", suite_file({**KEYED, "updraft": elsewhere}), "--preflight"
+        )
+        assert result.code == 1
+        assert "NIMBUS_UPDRAFT_API_KEY is not sent" in result.err
+        assert not [r for r in seen if "x-api-key" in r.headers]
+        assert KEY not in result.err + result.out
+
+        seen.clear()
+        own = {"url": "https://updraft.example.com", "api_key": OTHER}
+        result = cli("bench", "run", "--suite", suite_file({**KEYED, "updraft": own}), "--no-wait")
+        assert result.code == 0, result.err
+        keyed = [r.headers["x-api-key"] for r in seen if "x-api-key" in r.headers]
+        assert keyed and set(keyed) == {OTHER}
+
+    def test_an_invalid_environment_key_is_never_sent(self, world, suite_file, monkeypatch):
+        monkeypatch.setenv("NIMBUS_UPDRAFT_API_KEY", "ké" * 10)
+        monkeypatch.setenv("NIMBUS_UPDRAFT_URL", "https://updraft.example.com")
+        result = cli("bench", "run", "--suite", suite_file(KEYED), "--no-wait")
+        assert result.code == 1
+        assert "NIMBUS_UPDRAFT_API_KEY is not a valid key" in result.err
+        assert "ké" not in result.err and world.dispatched == []
+
+
+# --------------------------------------------------------------------------- #
 # Trials (#81)
 # --------------------------------------------------------------------------- #
 
