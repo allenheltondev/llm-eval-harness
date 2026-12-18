@@ -800,6 +800,339 @@ def test_families_roll_arms_up_and_count_a_case_once():
     assert families["claude"]["success_rate"] == report["summary"]["opus"]["success_rate"]
 
 
+# --------------------------------------------------------------------------- #
+# The judge (#81)
+# --------------------------------------------------------------------------- #
+
+MET = {"acceptance": {"total": 3, "met": 3}}
+UNMET = {"acceptance": {"total": 3, "met": 2}}
+
+
+def judged(
+    case: str,
+    arm: str,
+    model: str,
+    judge: str | None,
+    *,
+    quality: dict[str, Any] | None = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """A job by ``model``, reviewed once by ``judge`` (software-factory-cli #228)."""
+    steps = [{"kind": "implement", "agent": arm, "adapter": "vibe", "model": model}]
+    if judge is not None:
+        steps.append(
+            {
+                "kind": "review",
+                "agent": "the-judge",
+                "adapter": "codex",
+                "model": judge,
+                "effort": "high",
+            }
+        )
+    return job(case, arm, steps=steps, quality=quality or {}, **kwargs)
+
+
+def test_each_arm_reports_who_judged_it():
+    jobs = [
+        judged("c1", "flash", "mistral-medium", "gpt-5", quality=MET),
+        judged("c2", "flash", "mistral-medium", "gpt-5", quality=UNMET),
+        judged("c1", "small", "mistral-small", "gpt-5", quality=MET),
+    ]
+    report = bench.benchmark_report(jobs, "run-1", arms=["flash", "small"], cases=["c1", "c2"])
+    assert report["summary"]["flash"]["judge"] == {
+        "agent": "the-judge",
+        "adapter": "codex",
+        "model": "gpt-5",
+        "effort": "high",
+        "models": ["gpt-5"],
+        "model_family": "gpt",
+        "judged": 2,
+        "failed": 0,
+        "decided": 2,
+    }
+    assert report["summary"]["small"]["judge"]["judged"] == 1
+    assert report["cases"][0]["results"]["flash"]["judge_model"] == "gpt-5"
+    assert report["cases"][1]["results"]["small"]["judge_model"] is None  # pending
+    assert report["families"]["mistral"]["judge"]["judged"] == 3
+    assert not any("judge" in w.lower() for w in report["warnings"])
+
+
+def test_acceptance_counts_only_judged_jobs_and_says_how_many_were_not():
+    jobs = [
+        judged("c1", "flash", "mistral-medium", "gpt-5", quality=MET),
+        judged("c2", "flash", "mistral-medium", "gpt-5", quality=UNMET),
+        # Acceptance with no review behind it is nobody's verdict.
+        judged("c3", "flash", "mistral-medium", None, quality=MET),
+        judged("c4", "flash", "mistral-medium", None),
+    ]
+    report = bench.benchmark_report(jobs, "run-1")
+    flash = report["summary"]["flash"]
+    rate = flash["acceptance_met_rate"]
+    assert (rate["successes"], rate["trials"]) == (1, 2)
+    assert (flash["judge"]["judged"], flash["judge"]["decided"]) == (2, 4)
+    assert report["cases"][2]["results"]["flash"]["judge_model"] is None
+    assert any(
+        "2 decided job(s) have no judge review (flash: 2)" in w and "only over" in w
+        for w in report["warnings"]
+    )
+
+
+def test_a_run_with_no_judge_reports_no_acceptance_and_no_judge_warnings():
+    jobs = [judged("c1", "flash", "mistral-medium", None, quality=MET)]
+    report = bench.benchmark_report(jobs, "run-1")
+    flash = report["summary"]["flash"]
+    assert flash["acceptance_met_rate"] is None
+    assert flash["judge"] == {
+        "agent": None,
+        "adapter": None,
+        "model": None,
+        "effort": None,
+        "models": [],
+        "model_family": None,
+        "judged": 0,
+        "failed": 0,
+        "decided": 1,
+    }
+    assert not any("judge" in w.lower() for w in report["warnings"])
+
+
+def test_a_judge_of_an_arms_own_family_is_warned_about():
+    jobs = [
+        judged("c1", "opus", "us.anthropic.claude-opus-4", "claude-sonnet-4"),
+        judged("c1", "flash", "mistral-medium", "claude-sonnet-4"),
+        # Two models of one family: no single model, the family still counts.
+        judged("c1", "mixed", "claude-haiku-4", "claude-sonnet-4"),
+        judged("c2", "mixed", "claude-opus-4", "claude-sonnet-4"),
+    ]
+    report = bench.benchmark_report(jobs, "run-1", arms=["opus", "flash", "mixed"])
+    warning = next(w for w in report["warnings"] if "model family" in w)
+    assert "(claude) is also that of opus, mixed:" in warning
+    assert "flash" not in warning
+    assert not any("different models" in w for w in report["warnings"])
+
+
+def test_arms_judged_by_different_models_are_warned_about():
+    jobs = [
+        judged("c1", "a", "mistral-medium", "gpt-5"),
+        judged("c1", "b", "mistral-small", "gpt-5"),
+        judged("c2", "b", "mistral-small", "gemini-pro"),
+    ]
+    report = bench.benchmark_report(jobs, "run-1")
+    assert any(
+        "judged by different models (a: gpt-5; b: gemini-pro, gpt-5)" in w
+        for w in report["warnings"]
+    )
+    b = report["summary"]["b"]["judge"]
+    assert b["model"] is None and b["model_family"] is None
+    assert b["models"] == ["gemini-pro", "gpt-5"]
+
+
+def test_the_judge_is_the_last_review_and_never_the_credited_step():
+    steps = [
+        {"kind": "implement", "agent": "a", "adapter": "vibe", "model": "mistral-medium"},
+        {"kind": "review", "model": "early"},
+        {"kind": "review", "model": "gpt-5"},
+    ]
+    report = bench.benchmark_report([job("c1", "a", steps=steps)], "run-1")
+    assert report["summary"]["a"]["judge"]["models"] == ["gpt-5"]
+    assert report["summary"]["a"]["model"] == "mistral-medium"
+
+
+def reviewed(
+    case: str,
+    arm: str,
+    *,
+    implement: str,
+    review: str | None,
+    job_outcome: tuple[str, str],
+    verified: bool | None = True,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """A judged job as Updraft reports it: each step's own outcome, then the event's."""
+    step = {"kind": "implement", "agent": arm, "adapter": "vibe", "model": "mistral-medium"}
+    step |= {"outcome": implement}
+    step |= {} if verified is None else {"verificationPassed": verified}
+    steps = [step]
+    if review is not None:
+        steps.append({"kind": "review", "agent": "the-judge", "model": "gpt-5", "outcome": review})
+    runner, updraft = job_outcome
+    return job(case, arm, steps=steps, outcome=runner, updraftOutcome=updraft, **kwargs)
+
+
+JUDGE_DOWN = {"review": "failed", "job_outcome": ("failed", "failed")}
+JUDGED_OK = {"implement": "succeeded", "review": "succeeded", "job_outcome": ("succeeded",) * 2}
+
+
+def test_a_failed_judge_run_costs_only_the_judges_own_outputs():
+    # Updraft reports the event's worst outcome on the job and, for a job of one arm,
+    # on the implement step as well: both read `failed` when only the judge's run did.
+    spent = {"telemetry": {"costUsd": 2.0, "durationMs": 1000}}
+    jobs = [
+        # The arm's verification passed and it published (a review was queued): a success.
+        reviewed(
+            "c1",
+            "a",
+            implement="failed",
+            **JUDGE_DOWN,
+            **spent,
+            quality={**MET, **hidden("passed")},
+        ),
+        # A review that ran and could not be posted is the judge's failure too.
+        reviewed(
+            "c2",
+            "a",
+            implement="publish-failed",
+            review="publish-failed",
+            job_outcome=("failed", "publish-failed"),
+            **spent,
+            quality=hidden("failed"),
+        ),
+        # The arm's own verification failed: the arm's failure, whatever the judge did.
+        reviewed(
+            "c3",
+            "a",
+            implement="failed",
+            **JUDGE_DOWN,
+            verified=False,
+            **spent,
+            quality=hidden("failed"),
+        ),
+        # No verification reported: the arm's outcome is not known. Only that is lost.
+        reviewed(
+            "c4",
+            "a",
+            implement="failed",
+            **JUDGE_DOWN,
+            verified=None,
+            **spent,
+            quality=hidden("passed"),
+        ),
+        reviewed("c5", "a", **JUDGED_OK, **spent, quality={**MET, **hidden("passed")}),
+    ]
+    jobs += [
+        reviewed(f"c{i}", "b", **JUDGED_OK, **spent, quality=hidden("failed")) for i in range(1, 6)
+    ]
+    report = bench.benchmark_report(jobs, "run-1", arms=["a", "b"])
+    results = [case["results"]["a"] for case in report["cases"]]
+    assert [(r["outcome"], r["excluded_reason"], r["judge_failed"]) for r in results] == [
+        ("success", None, True),
+        ("success", None, True),
+        ("failure", None, True),
+        ("excluded", "judge_failed", True),
+        ("success", None, False),
+    ]
+    assert results[0]["judge_model"] == "gpt-5" and results[0]["judge_verdict"] is None
+    a = report["summary"]["a"]
+    assert (a["decided"], a["excluded"]) == (4, 1)
+    assert (a["judge_failed"], a["judge_failed_undecided"]) == (4, 1)
+    # Success: the four whose arm outcome is known.
+    assert (a["success_rate"]["successes"], a["success_rate"]["trials"]) == (3, 4)
+    # Hidden tests ran apart from the judge: all five count, passed and failed alike.
+    hidden_rate = a["hidden_test_pass_rate"]
+    assert (hidden_rate["successes"], hidden_rate["trials"]) == (3, 5)
+    # Acceptance is the judge's: c1 carried counts, but its judge failed.
+    assert (a["acceptance_met_rate"]["successes"], a["acceptance_met_rate"]["trials"]) == (1, 1)
+    judge = a["judge"]
+    assert (judge["judged"], judge["failed"], judge["decided"]) == (1, 3, 4)
+    # Cost and time: every observed job, the undecided one included.
+    assert a["mean_cost_usd"] == pytest.approx(2.0)
+    assert a["duration_ms_p50"] == pytest.approx(1000)
+    assert a["cost_coverage"] == {"costed": 4, "decided": 4}
+    assert a["cost_per_success"] == pytest.approx(8.0 / 3)
+
+    # Pairs: the hidden-test pair has all five cases, the success pair the four decided.
+    hidden_pair = pair(report, "hidden_tests")
+    assert (hidden_pair["a_only"], hidden_pair["neither"], hidden_pair["cases"]) == (3, 2, 5)
+    success_pair = pair(report)
+    assert (success_pair["both"], success_pair["b_only"], success_pair["cases"]) == (3, 1, 4)
+
+    warning = next(w for w in report["warnings"] if "judge's run failed" in w)
+    assert "Acceptance is missing for 4 job(s)" in warning and "(a: 4)" in warning
+    assert "1 reported none and are left out of the success rate only" in warning
+    assert "new trial" in warning
+    assert not any("was not the agent's or was not known" in w for w in report["warnings"])
+    assert not any("have no judge review" in w for w in report["warnings"])
+    assert report["summary"]["b"]["judge_failed"] == 0
+
+
+def test_a_judge_failed_job_keeps_its_place_in_the_input_size_buckets():
+    step = {"kind": "implement", "model": "mistral-medium", "usage": {"inputTokens": 10}}
+    review = {"kind": "review", "model": "gpt-5", "outcome": "failed"}
+    undecided = job("c1", "a", ok=False, steps=[step, review], quality=hidden("passed"))
+    size = bench.benchmark_report([undecided], "run-1")["summary"]["a"]["input_size"]
+    small = size["buckets"][0]
+    assert small["jobs"] == 1 and small["success_rate"] is None
+    assert small["hidden_test_pass_rate"]["successes"] == 1
+    assert bench.benchmark_report([undecided], "run-1")["summary"]["a"]["mean_input_tokens"] == 10
+
+
+def test_a_changes_requested_verdict_does_not_change_the_arms_outcome():
+    # A completed review is a succeeded reviewer run whatever it concluded.
+    asked = reviewed(
+        "c1",
+        "a",
+        implement="succeeded",
+        review="succeeded",
+        job_outcome=("succeeded", "succeeded"),
+        loop={"reviews": 1, "verdict": "changes-requested"},
+        quality={**UNMET, "findings": {"blocker": 2, "suggestion": 0}},
+    )
+    ready = reviewed(
+        "c2",
+        "a",
+        implement="succeeded",
+        review="succeeded",
+        job_outcome=("succeeded", "succeeded"),
+        loop={"reviews": 1, "verdict": "ready-to-merge"},
+        quality=MET,
+    )
+    report = bench.benchmark_report([asked, ready], "run-1")
+    first, second = (case["results"]["a"] for case in report["cases"])
+    assert (first["outcome"], first["judge_verdict"]) == ("success", "changes-requested")
+    assert (second["outcome"], second["judge_verdict"]) == ("success", "ready-to-merge")
+    a = report["summary"]["a"]
+    assert (a["success_rate"]["successes"], a["success_rate"]["trials"]) == (2, 2)
+    # What the judge found is reported apart from the outcome.
+    assert (a["acceptance_met_rate"]["successes"], a["acceptance_met_rate"]["trials"]) == (1, 2)
+    assert a["judge_failed"] == 0
+
+
+def test_an_arms_own_failure_stays_a_failure_judged_or_not():
+    lost = {"job_outcome": ("failed", "failed")}
+    jobs = [
+        # The arm failed: no pull request, so no review was ever queued.
+        reviewed("c1", "a", implement="failed", review=None, verified=False, **lost),
+        # A review that completed while the job failed did not cause the failure.
+        reviewed("c2", "a", implement="failed", review="succeeded", **lost),
+        # The runner's deadline, with the arm's work unfinished.
+        reviewed(
+            "c3",
+            "a",
+            implement="failed",
+            review=None,
+            verified=None,
+            job_outcome=("timed_out", "failed"),
+        ),
+    ]
+    report = bench.benchmark_report(jobs, "run-1")
+    results = [c["results"]["a"] for c in report["cases"]]
+    assert [(r["outcome"], r["judge_failed"]) for r in results] == [("failure", False)] * 3
+    assert report["summary"]["a"]["judge_failed"] == 0
+    assert not any("judge's run failed" in w for w in report["warnings"])
+
+
+def test_unjudged_jobs_and_reviews_without_an_outcome_are_judged_as_before():
+    # The default job's review step names no outcome (an older event): nothing is inferred.
+    failed = job("c1", "a", ok=False)
+    assert bench.case_result(failed)["outcome"] == "failure"
+    throttled = job("c2", "a", outcome="throttled")
+    assert bench.case_result(throttled)["excluded_reason"] == "not_attributable"
+    unjudged = bench.case_result(job("c3", "a", ok=False, steps=[{"kind": "implement"}]))
+    assert (unjudged["outcome"], unjudged["judge_verdict"]) == ("failure", None)
+    # A verdict on a job with no judge step is a reviewer loop's, not a judge's.
+    assert bench.case_result(job("c4", "a", steps=[{"kind": "implement"}]))["judge_verdict"] is None
+
+
 def test_runs_list_their_trials():
     runs = bench.list_runs(trials_of("c1", "flash", [True, False, True]))
     assert runs[0]["trials"] == 3 and runs[0]["jobs"] == 3
