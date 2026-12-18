@@ -303,7 +303,9 @@ from the start, and an experiment `manifest`. The manifest records:
 - the suite version, repository, workflow, actor and config version;
 - the judge and every arm, with the agent, adapter, model and effort the catalog showed at
   launch;
-- the rubric version and the trial plan (cases × arms × trials).
+- the rubric version and the trial plan (cases × arms × trials), with a digest of what each
+  case is dispatched with (issue, base commit, hidden tests), so a case changed under the same
+  id fails the check.
 
 Its `hash` covers all of it. Arms and cases cannot be added to such a bench (`409`), and
 every dispatch checks the bench still matches its manifest, so resuming a run

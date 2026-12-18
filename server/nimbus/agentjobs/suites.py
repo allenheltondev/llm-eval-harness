@@ -551,6 +551,16 @@ def _agent(catalog: Mapping[str, Any], workflow: str, name: str | None, pool: st
     return {"name": name}
 
 
+def case_inputs(case: Mapping[str, Any]) -> dict[str, Any]:
+    """What a case is dispatched and graded with (:func:`nimbus.agentjobs.benches.dispatch_body`):
+    its issue, the commit every arm starts from and its pinned hidden tests."""
+    return {
+        "issue": case.get("issue"),
+        "base_sha": case.get("base_sha"),
+        "hidden_tests": case.get("hidden_tests"),
+    }
+
+
 def _manifest_body(bench: Mapping[str, Any], agents: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "format": MANIFEST_FORMAT,
@@ -568,6 +578,9 @@ def _manifest_body(bench: Mapping[str, Any], agents: Mapping[str, Any]) -> dict[
             "arms": sorted(bench["arms"]),
             "trials": bench["trials"],
             "cells": len(cells(bench)),
+            # What each case is dispatched with: a case changed under the same id is
+            # another experiment, and fails the manifest check.
+            "case_inputs": {case["id"]: content_hash(case_inputs(case)) for case in bench["cases"]},
         },
     }
 

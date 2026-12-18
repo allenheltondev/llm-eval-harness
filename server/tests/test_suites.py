@@ -316,7 +316,12 @@ def test_a_launched_run_has_the_versions_cases_frozen_and_its_plan_in_a_manifest
         "arms": ["a", "b"],
         "trials": 2,
         "cells": 8,
+        "case_inputs": {c["id"]: content_hash(suite_mod.case_inputs(c)) for c in bench["cases"]},
     }
+    # Tags group a case in the report and never grade it: changing them is no new plan.
+    bench["cases"][0]["tags"] = ["renamed"]
+    check_manifest(bench)
+    bench["cases"][0]["tags"] = []
     assert manifest["config_version"] == 7 and manifest["rubric_version"] == 1
     body = {k: val for k, val in manifest.items() if k != "hash"}
     assert manifest["hash"] == content_hash(body)
@@ -366,6 +371,13 @@ def test_an_agent_the_catalog_no_longer_describes_is_kept_by_name():
         lambda b: b["cases"].pop(),
         lambda b: b["manifest"].update({"actor": "mallory"}),
         lambda b: b["manifest"]["arms"]["a"].update({"model": "other"}),
+        # The same case ids, dispatched with other inputs.
+        lambda b: b["cases"][1].update({"base_sha": "f" * 40}),
+        lambda b: b["cases"][1]["hidden_tests"].update({"sha": "f" * 40}),
+        lambda b: b["cases"][1]["hidden_tests"].update({"command": "true"}),
+        lambda b: b["cases"][1]["hidden_tests"].update({"expectedTotal": 1}),
+        lambda b: b["cases"][0].update({"issue": 99}),
+        lambda b: b["cases"][0].update({"hidden_tests": pinned_hidden()}),
     ],
 )
 def test_a_run_that_no_longer_matches_its_manifest_is_not_dispatched(tamper):
