@@ -284,6 +284,19 @@ def test_a_shift_within_the_window_is_flagged_as_drift():
     assert "selection_bias" not in dear["flags"]
 
 
+def test_jobs_finishing_at_the_same_instant_split_by_id_without_error():
+    same = [
+        stored(**(production_detail(i, "routine", "m-dear", ok=i < 2) | {"finishedAt": t}))
+        for i, t in enumerate(["2026-11-21T00:00:00Z"] * 3 + ["2026-11-21T00:05:00Z"])
+    ]
+    trend = row(compare(tier_run(n=72), same), "routine", "m-dear")["production"]["trend"]
+    # Ids p-routine-m-dear-0..2 tie on time; id order puts the two successes first.
+    assert trend["early"]["successes"] == 2 and trend["early"]["trials"] == 2
+    assert trend["late"]["successes"] == 0 and trend["late"]["trials"] == 2
+    reversed_ = row(compare(tier_run(n=72), same[::-1]), "routine", "m-dear")["production"]
+    assert reversed_["trend"] == trend
+
+
 def test_other_repositories_are_a_workload_mismatch():
     result = compare(tier_run(n=72), many(25, "routine", "m-dear", repository="acme/other"))
     assert "workload_mismatch" in row(result, "routine", "m-dear")["flags"]

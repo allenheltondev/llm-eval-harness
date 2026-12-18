@@ -270,7 +270,11 @@ def _production_pool(
 
 def _halves(jobs: list[Mapping[str, Any]]) -> dict[str, Any] | None:
     """The success rate over the earlier and later half of the jobs, by finish time."""
-    timed = sorted((t, j) for j in jobs if (t := _finished(j)) is not None) if jobs else []
+    # By time, then id: never by the job itself (two jobs can finish at the same instant).
+    timed = sorted(
+        ((t, j) for j in jobs if (t := _finished(j)) is not None),
+        key=lambda pair: (pair[0], str(pair[1].get("id") or "")),
+    )
     if len(timed) < 2:
         return None
     middle = len(timed) // 2
