@@ -1278,3 +1278,89 @@ async def test_the_api_lists_runs_and_404s_an_unknown_one(client, table):
     assert too_big.json()["error"]["code"] == "benchmark_too_large"
     # The benchmark routes do not shadow, and are not shadowed by, a job's own route.
     assert (await client.get("/api/v1/agent-jobs/updraft-prod%23run-1-c1-flash")).status_code == 200
+
+
+def graded(arm="a", **quality):
+    return job(
+        "case",
+        arm,
+        quality={
+            **QUALITY,
+            "caseFingerprint": "a" * 64,
+            "acceptance": {"met": 5, "total": 5},
+            "rubric": {"implementation": 4, "tests": 4, "security": 4, "conventions": 4},
+            **quality,
+        },
+        loop={"verdict": "ready-to-merge", "reviews": 1},
+    )
+
+
+def test_grade_v1_preserves_partial_credit_and_hard_gates():
+    perfect = graded()
+    partial = graded("b", acceptance={"met": 4, "total": 5, "unverified": 1})
+    report = bench.benchmark_report([perfect, partial], "run-1")
+    assert not report["grading_issues"]
+    a, b = report["summary"]["a"], report["summary"]["b"]
+    assert a["quality_score"] == 100 and a["cost_per_merge_ready"] == 1.5
+    assert b["quality_score"] == 96 and b["requirements_coverage"] == 0.8
+    assert b["merge_ready_rate"]["rate"] == 0
+    assert b["cost_per_merge_ready"] is None
+    assert bench.case_result(graded(findings={"blocker": 1}))["merge_ready"] is False
+    assert bench.case_result(graded(rubric=None))["quality_score"] is None
+    assert bench.case_result(graded(hiddenTests={"status": "passed"}))["merge_ready"] is None
+    failed = bench.case_result(graded(hiddenTests={"status": "failed"}))
+    assert failed["quality_score"] == 60 and failed["merge_ready"] is False
+
+
+def test_incomparable_cases_never_rank_and_share_a_headline():
+    for other in (
+        graded("b", caseFingerprint="b" * 64),
+        graded("b", hiddenTests=None),
+        graded("b", hiddenTests={"status": "passed", "passed": 1, "failed": 0, "total": 1}),
+    ):
+        report = bench.benchmark_report([graded(), other], "run-1")
+        assert report["grading_issues"] and not report["ranking_eligible"]
+        assert {s["headline"] for s in report["summary"].values()} == {"hidden_test_pass_rate"}
+        assert all(not p["ranking_eligible"] for p in report["pairs"])
+
+
+def test_cost_includes_unsuccessful_attempts():
+    blocked = graded(findings={"blocker": 1})
+    blocked["benchmark"]["case_id"] = "other"
+    report = bench.benchmark_report([graded(), blocked], "run-1")
+    assert report["summary"]["a"]["cost_per_merge_ready"] == 3
+
+
+def test_calibration_uses_identical_patches():
+    from nimbus.agentjobs.calibration import agreement
+
+    labels = {"one": True, "two": False}
+    result = agreement(labels, {"one": False, "two": True})
+    assert result["cohens_kappa"] == -1 and result["false_approvals"] == 1
+    with pytest.raises(ValueError):
+        agreement(labels, {"two": True})
+
+
+def test_complete_matched_cases_enable_hidden_ranking_only():
+    jobs = []
+    for i in range(bench.MIN_SAMPLE):
+        for arm in ("a", "b", "c"):
+            item = (
+                graded(arm)
+                if arm == "a"
+                else graded(
+                    arm, hiddenTests={"status": "failed", "total": 10, "failed": 1, "passed": 9}
+                )
+            )
+            item["benchmark"]["case_id"] = str(i)
+            jobs.append(item)
+    report = bench.benchmark_report(jobs, "run-1")
+    assert report["ranking_eligible"]
+    for pair_result in report["pairs"]:
+        assert pair_result["ranking_eligible"] == (pair_result["metric"] == "hidden_tests")
+        assert pair_result["adjusted_p"] == min(1, 3 * pair_result["mcnemar_p"])
+    jobs[0]["steps"][0]["model"] = "different"
+    assert not bench.benchmark_report(jobs, "run-1")["ranking_eligible"]
+    jobs[0]["steps"][0]["model"] = "model-a"
+    jobs[0]["config_version"] = 8
+    assert not bench.benchmark_report(jobs, "run-1")["ranking_eligible"]

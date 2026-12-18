@@ -326,7 +326,7 @@ The response has these parts:
   20 cases that have a decided trial is flagged `small_sample`.
   - `cost_per_success` is `null` unless every decided job reported its cost, so an arm whose
     unpriced jobs are its failures can't look cheap. `cost_coverage` is `{costed, decided}`.
-  - Where hidden tests ran, `headline` is `hidden_test_pass_rate`. Otherwise it is `success_rate`.
+  - If any job reports a hidden suite, every arm and family uses `hidden_test_pass_rate` as its headline. Otherwise the run reports `success_rate` for operations only.
   - Hidden tests count only on decided cases. `passed` is a pass, while `failed` and `not-run` are
     fails, because `not-run` means the agent never produced a head to test. `error` is the
     harness's failure, so it is left out.
@@ -364,7 +364,7 @@ The response has these parts:
 - **`pairs`:** every pair of arms, on `metric: "success"` and, where both arms ran hidden tests,
   on `metric: "hidden_tests"`. Only cases both arms decided count. `a_only`, `b_only`, `both` and
   `neither` count those cases. `mcnemar_p` is an exact McNemar test on the discordant cases, and
-  `distinguishable` means `p < 0.05`. `small_sample` flags fewer than 20 paired cases.
+  `distinguishable` means `adjusted_p < 0.05` after Bonferroni correction across arm pairs within the metric. `small_sample` flags fewer than 20 paired cases.
   - A case is paired only when every trial of it has finished on **both** arms. One with a trial
     still pending on either is left out of the counts, McNemar, `pass_rate_difference` and
     `cost_per_success`, and counted in `pending_cases`: a majority over the trials in so far can
@@ -387,3 +387,50 @@ The response has these parts:
 The event's `quality` object (software-factory-cli #223 and #224) is stored with the job as sent,
 in snake_case. It holds `acceptance`, `findings`, `tests`, `checks` and `hidden_tests`, all
 optional and all counts.
+
+## Benchmark grading v1
+
+Use `primary_metric` for the entire run. Supply all expected arms, cases and trial
+counts so missing submissions appear as pending. Check each pair's
+`ranking_eligible` and `distinguishable` before drawing a conclusion. Only
+matched hidden-test pairs with at least 20 decided cases can qualify.
+Missing fingerprints, inconsistent case inputs, mixed judges, hidden-test
+errors, excluded trials, pending trials and duplicate jobs prevent ranking.
+Historical results remain descriptive. Inspect `grading_issues` and `warnings`.
+
+The diagnostic quality score uses these weights.
+
+| Component | Points |
+| --- | ---: |
+| Entire hidden suite passes | 40 |
+| Fraction of mandatory requirements verified | 20 |
+| Configured verification passes | 10 |
+| Implementation quality | 10 |
+| Submitted tests | 10 |
+| Security and robustness | 5 |
+| Repository conventions | 5 |
+
+The last four use evidence-backed 0–4 scores divided by four. Missing inputs
+leave `quality_score` null. `scored_trials` is the denominator for the mean.
+`requirements_coverage` averages per-trial fractions over `coverage_trials`.
+An unverified criterion earns zero credit. The acceptance counts distinguish
+unverified, unclear and unmet items. A complete score alone cannot grant
+`merge_ready`. The job and both test gates must succeed, all requirements
+must be verified, and the judge must report zero blockers and ready-to-merge.
+`merge_ready_rate` uses known decisions only. `cost_per_merge_ready` includes
+the costs of unsuccessful attempts and requires known readiness and cost
+for every decided trial. Compare rates alongside their denominators.
+
+### Judge calibration
+
+Randomly sample immutable patch revisions, including failures. Have people
+label the same patches independently with author and model information hidden.
+For each patch use the same opaque ID for every rater. Save labels like
+`{"reference":{"p1":true,"p2":false},"judge":{"p1":true,"p2":true}}`
+where true means ready. From the server directory run
+`uv run python -m nimbus.agentjobs.calibration reviews.json`.
+The output includes agreement, its Wilson interval, Cohen's kappa, counts of
+false approvals and rejections, and IDs for adjudication. Kappa is null when
+both raters always give the same constant label. Repeat with a second judge
+or a second review of the same patches to measure consistency. Keep calibration
+samples separate from final evaluation cases.
