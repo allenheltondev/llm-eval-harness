@@ -6,3 +6,77 @@
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
+
+/*
+ * Chart colors for the Benchmarks tab. The design system has no data-viz
+ * palette, so the charts carry their own, as roles: model-family identity
+ * (three categorical slots, validated colorblind-safe on both surfaces, plus a
+ * neutral for any further family), result status, and a one-hue sequential ramp
+ * for rates. Dark values are stepped for the dark surface, not inverted, and
+ * follow the design system's own switch: system preference unless
+ * [data-theme] says otherwise.
+ */
+@layer base {
+  .bench-viz {
+    --viz-family-0: #257de0;
+    --viz-family-1: #f47230;
+    --viz-family-2: #00b894;
+    --viz-family-none: #8a8a8a;
+    --viz-pass: #0aac23;
+    --viz-fail: #dc3c3d;
+    --viz-error: #fbb315;
+    --viz-pending: #c2c2c2;
+    --viz-seq-0: #cce3fd;
+    --viz-seq-1: #9dc8f7;
+    --viz-seq-2: #6aabf1;
+    --viz-seq-3: #338ced;
+    --viz-seq-4: #2370cd;
+    --viz-seq-5: #0f4a96;
+    --viz-seq-ink-0: #0b0b0b;
+    --viz-seq-ink-1: #0b0b0b;
+    --viz-seq-ink-2: #0b0b0b;
+    --viz-seq-ink-3: #0b0b0b;
+    --viz-seq-ink-4: #ffffff;
+    --viz-seq-ink-5: #ffffff;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme]) .bench-viz {
+      --viz-family-0: #338ced;
+      --viz-family-1: #e76624;
+      --viz-family-2: #00a888;
+      --viz-family-none: #8f8f8f;
+      --viz-pending: #474747;
+      --viz-seq-0: #0f4a96;
+      --viz-seq-1: #1757ac;
+      --viz-seq-2: #1b64be;
+      --viz-seq-3: #2370cd;
+      --viz-seq-4: #338ced;
+      --viz-seq-5: #84b9f3;
+      --viz-seq-ink-0: #ffffff;
+      --viz-seq-ink-1: #ffffff;
+      --viz-seq-ink-2: #ffffff;
+      --viz-seq-ink-3: #ffffff;
+      --viz-seq-ink-4: #0b0b0b;
+      --viz-seq-ink-5: #0b0b0b;
+    }
+  }
+  :root[data-theme='dark'] .bench-viz {
+    --viz-family-0: #338ced;
+    --viz-family-1: #e76624;
+    --viz-family-2: #00a888;
+    --viz-family-none: #8f8f8f;
+    --viz-pending: #474747;
+    --viz-seq-0: #0f4a96;
+    --viz-seq-1: #1757ac;
+    --viz-seq-2: #1b64be;
+    --viz-seq-3: #2370cd;
+    --viz-seq-4: #338ced;
+    --viz-seq-5: #84b9f3;
+    --viz-seq-ink-0: #ffffff;
+    --viz-seq-ink-1: #ffffff;
+    --viz-seq-ink-2: #ffffff;
+    --viz-seq-ink-3: #ffffff;
+    --viz-seq-ink-4: #0b0b0b;
+    --viz-seq-ink-5: #0b0b0b;
+  }
+}

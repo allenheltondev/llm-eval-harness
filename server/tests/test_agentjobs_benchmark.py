@@ -1665,3 +1665,31 @@ def test_jobs_of_one_case_that_disagree_take_the_most_common_tier_and_are_warned
     assert any("different tiers" in w for w in report["warnings"])
     # Of two as common, the harder.
     assert bench.case_tier({"p": [({}, jobs[0])], "q": [({}, jobs[1])]}) == ("complex", True)
+
+
+# --------------------------------------------------------------------------- #
+# What the app's Benchmarks tab reads
+# --------------------------------------------------------------------------- #
+
+
+def test_each_result_carries_the_hidden_test_result_the_report_counts():
+    passed = tiered("a", "x", None, ok=True, cost=1)
+    failed = tiered("a", "y", None, ok=False, cost=1)
+    # A fingerprinted "passed" whose counts are not a clean, complete pass is ungraded.
+    malformed = tiered("a", "z", None, ok=True, cost=1)
+    malformed["quality"]["hidden_tests"]["passed"] = 9
+
+    assert bench.case_result(passed)["hidden_test_passed"] is True
+    assert bench.case_result(failed)["hidden_test_passed"] is False
+    assert bench.case_result(malformed)["hidden_tests"]["status"] == "passed"
+    assert bench.case_result(malformed)["hidden_test_passed"] is None
+    assert bench.case_result(None)["hidden_test_passed"] is None
+    no_suite = tiered("a", "x", None, ok=True, cost=1, hidden=False)
+    assert bench.case_result(no_suite)["hidden_test_passed"] is None
+
+
+def test_an_arm_reports_how_many_jobs_priced_its_own_step():
+    jobs = [tiered(f"c{i}", "x", None, ok=True, cost=1.0 if i else None) for i in range(4)]
+    summary = bench.benchmark_report(jobs, "run-1")["summary"]["x"]
+    assert summary["step_cost_coverage"] == {"costed": 3, "jobs": 4}
+    assert summary["mean_step_cost_usd"] == pytest.approx(1.0)

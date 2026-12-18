@@ -381,6 +381,7 @@ def _pending() -> dict[str, Any]:
         "outcome": "pending",
         "excluded_reason": None,
         "hidden_tests": None,
+        "hidden_test_passed": None,
         "acceptance": None,
         "judge_model": None,
         "judge_verdict": None,
@@ -455,7 +456,7 @@ def case_result(job: Mapping[str, Any] | None) -> dict[str, Any]:
         verified = (primary_step(job) or {}).get("verification_passed")
         decided = verified is not None
         verdict = "success" if verified else "failure"
-    return {
+    result = {
         **_grade(job, verdict if decided else "excluded", judge is not None and not judge_failed),
         "job_id": job.get("job_id"),
         # The id ``GET /agent-jobs/{id}`` serves the whole job under.
@@ -479,6 +480,11 @@ def case_result(job: Mapping[str, Any] | None) -> dict[str, Any]:
         "cost_usd": (job.get("telemetry") or {}).get("cost_usd"),
         "duration_ms": _duration_ms(job),
     }
+    # The hidden-test result as the report counts it -- a passed status with a
+    # fingerprint must also carry a complete, failure-free count -- or ``None``
+    # when the job was not observed or its suite did not grade.
+    result["hidden_test_passed"] = _hidden_pass(job) if _observed(result) else None
+    return result
 
 
 def cell_result(trials: Cell) -> dict[str, Any]:
@@ -621,6 +627,12 @@ def _profile(decided: list[Trial]) -> dict[str, Any]:
             [float(r["cost_usd"]) for r, _ in decided if r["cost_usd"] is not None]
         ),
         "mean_step_cost_usd": _mean(_reported(usage, "cost_usd")),
+        # How many of those jobs reported their own step's cost: the mean above is
+        # over the ``costed`` alone.
+        "step_cost_coverage": {
+            "costed": len(_reported(usage, "cost_usd")),
+            "jobs": len(jobs),
+        },
         "duration_ms_p50": _percentile(durations, 0.5),
         "duration_ms_p90": _percentile(durations, 0.9),
         "input_size": _input_size(decided),

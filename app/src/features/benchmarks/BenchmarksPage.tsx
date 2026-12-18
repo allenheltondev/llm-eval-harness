@@ -1,0 +1,836 @@
+/**
+ * The Benchmarks tab: one software factory benchmark run, drawn.
+ *
+ * Each card answers one question a model brief asks, in the order a reader
+ * weighs them: is it as good (quality, and against the baseline), what does it
+ * cost and how long does it take, can it be trusted with tools, does it hold up
+ * on big inputs and hard tasks, and where exactly did each arm pass or fail.
+ * Every chart can be swapped for the same numbers as a table.
+ */
+
+import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import {
+  Alert,
+  Button,
+  Card,
+  CardBody,
+  CardHeader,
+  EmptyState,
+  ErrorState,
+  SegmentedControl,
+  Select,
+  SkeletonLoader,
+  StatTile,
+  StatusBadge
+} from '@readysetcloud/ui'
+import type { BenchmarkReport } from '../../api'
+import { selectBaseline, useBenchmarkStore } from '../../stores'
+import {
+  armRows,
+  basisText,
+  caseRows,
+  duration,
+  familySlots,
+  frontier,
+  headlineLabel,
+  headlineOf,
+  inputSizeMatrix,
+  pct,
+  signedPoints,
+  tierView,
+  usd,
+  versusBaseline,
+  type ArmRow,
+  type CellStatus,
+  type CellView
+} from './benchmarkView'
+import {
+  BarChart,
+  FamilyLegend,
+  Heatmap,
+  IntervalChart,
+  RangeChart,
+  ScatterChart,
+  StatusLegend,
+  StatusSwatch
+} from './charts'
+
+export interface BenchmarksPageProps {
+  /** The run in the address bar, if any. */
+  runId: string | null
+  onSelectRun: (runId: string | null) => void
+}
+
+export default function BenchmarksPage({ runId, onSelectRun }: BenchmarksPageProps) {
+  const runs = useBenchmarkStore(state => state.runs)
+  const runsLoaded = useBenchmarkStore(state => state.runsLoaded)
+  const runsLoading = useBenchmarkStore(state => state.runsLoading)
+  const loadRuns = useBenchmarkStore(state => state.loadRuns)
+  const openRun = useBenchmarkStore(state => state.openRun)
+
+  useEffect(() => {
+    if (!runsLoaded && !runsLoading) void loadRuns()
+  }, [runsLoaded, runsLoading, loadRuns])
+
+  // The address bar decides the run; with none, the most recent run opens.
+  const current = runId ?? runs[0]?.run_id ?? null
+  useEffect(() => {
+    if (current) void openRun(current)
+  }, [current, openRun])
+
+  return (
+    <div className="bench-viz space-y-4" data-testid="benchmarks-page">
+      <PageBody runId={runId} current={current} onSelectRun={onSelectRun} />
+    </div>
+  )
+}
+
+function PageBody({
+  runId,
+  current,
+  onSelectRun
+}: {
+  runId: string | null
+  current: string | null
+  onSelectRun: (runId: string | null) => void
+}) {
+  const runs = useBenchmarkStore(state => state.runs)
+  const runsLoaded = useBenchmarkStore(state => state.runsLoaded)
+  const runsError = useBenchmarkStore(state => state.runsError)
+  const truncated = useBenchmarkStore(state => state.truncated)
+  const loadRuns = useBenchmarkStore(state => state.loadRuns)
+
+  if (runsError) {
+    return (
+      <ErrorState
+        heading="Benchmark runs could not be loaded"
+        message={runsError.message}
+        action={{ label: 'Try again', onClick: () => void loadRuns() }}
+      />
+    )
+  }
+  if (!runsLoaded) return <SkeletonLoader count={4} />
+  if (runs.length === 0 && !runId) {
+    return (
+      <EmptyState
+        title="No benchmark runs yet"
+        description={
+          <>
+            Runs dispatched with <code>nimbus bench run</code> appear here once their jobs finish.
+            This lists runs with jobs finished in the last 30 days.
+          </>
+        }
+      />
+    )
+  }
+
+  return (
+    <>
+      <RunControls current={current} onSelectRun={onSelectRun} />
+      {truncated && (
+        <Alert variant="info">
+          More jobs finished in the last 30 days than one listing reads, so older runs may be
+          missing.
+        </Alert>
+      )}
+      <ReportView />
+    </>
+  )
+}
+
+/* -------------------------------------------------------------------------- */
+/* The filter row                                                             */
+/* -------------------------------------------------------------------------- */
+
+function RunControls({
+  current,
+  onSelectRun
+}: {
+  current: string | null
+  onSelectRun: (runId: string | null) => void
+}) {
+  const runs = useBenchmarkStore(state => state.runs)
+  const report = useBenchmarkStore(state => state.report)
+  const baseline = useBenchmarkStore(selectBaseline)
+  const setBaseline = useBenchmarkStore(state => state.setBaseline)
+  const refresh = useBenchmarkStore(state => state.refresh)
+  const reportLoading = useBenchmarkStore(state => state.reportLoading)
+  const listed = runs.some(run => run.run_id === current)
+
+  return (
+    <div className="grid grid-cols-1 gap-3 sm:grid-cols-[2fr_1fr_auto] sm:items-end">
+      <Select
+        label="Run"
+        data-testid="benchmark-run"
+        value={current ?? ''}
+        onChange={event => onSelectRun(event.target.value || null)}
+      >
+        {!listed && current && <option value={current}>{current}</option>}
+        {runs.map(run => (
+          <option key={run.run_id} value={run.run_id}>
+            {run.run_id} · {run.arms.length} arms · {run.case_count} cases
+          </option>
+        ))}
+      </Select>
+      <Select
+        label="Compare against"
+        data-testid="benchmark-baseline"
+        value={baseline ?? ''}
+        disabled={!report}
+        onChange={event => setBaseline(event.target.value)}
+      >
+        {(report?.arms ?? []).map(arm => (
+          <option key={arm} value={arm}>
+            {arm}
+          </option>
+        ))}
+      </Select>
+      <Button variant="secondary" loading={reportLoading} onClick={() => void refresh()}>
+        Refresh
+      </Button>
+    </div>
+  )
+}
+
+/* -------------------------------------------------------------------------- */
+/* The report                                                                 */
+/* -------------------------------------------------------------------------- */
+
+function ReportView() {
+  const report = useBenchmarkStore(state => state.report)
+  const reportError = useBenchmarkStore(state => state.reportError)
+  const reportLoading = useBenchmarkStore(state => state.reportLoading)
+  const refresh = useBenchmarkStore(state => state.refresh)
+  const baseline = useBenchmarkStore(selectBaseline)
+
+  if (reportError) {
+    return (
+      <ErrorState
+        heading="This run's report could not be loaded"
+        message={reportError.message}
+        action={{ label: 'Try again', onClick: () => void refresh() }}
+      />
+    )
+  }
+  if (!report) return reportLoading ? <SkeletonLoader count={6} /> : null
+  return (
+    <div className={reportLoading ? 'space-y-4 opacity-60 transition-opacity' : 'space-y-4'}>
+      <Report report={report} baseline={baseline ?? report.arms[0]} />
+    </div>
+  )
+}
+
+function Report({ report, baseline }: { report: BenchmarkReport; baseline: string }) {
+  const rows = useMemo(() => armRows(report), [report])
+  const slots = useMemo(() => familySlots(report), [report])
+  const families = Object.entries(slots).map(([name, slot]) => ({ name, slot }))
+  const headline = headlineOf(report)
+  const label = headlineLabel(headline)
+  const issues = report.grading_issues ?? []
+
+  return (
+    <>
+      <Overview report={report} />
+      {issues.length > 0 && (
+        <Alert variant="error" data-testid="benchmark-grading-issues">
+          <p className="font-medium">Not a fair ranking yet</p>
+          <ul className="mt-1 list-disc space-y-1 pl-5 text-sm">
+            {issues.map(issue => (
+              <li key={issue}>{issue}</li>
+            ))}
+          </ul>
+        </Alert>
+      )}
+      {report.warnings.filter(w => !issues.includes(w)).length > 0 && (
+        <Alert variant="info" data-testid="benchmark-warnings">
+          <p className="font-medium">Before you rely on this</p>
+          <ul className="mt-1 list-disc space-y-1 pl-5 text-sm">
+            {report.warnings
+              .filter(w => !issues.includes(w))
+              .map(warning => (
+                <li key={warning}>{warning}</li>
+              ))}
+          </ul>
+        </Alert>
+      )}
+      <FamilyLegend families={families} />
+      <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+        <QualityCard rows={rows} label={label} />
+        <VersusCard report={report} rows={rows} baseline={baseline} label={label} />
+        <CostCard rows={rows} label={label} />
+        <TimeCard rows={rows} />
+        <ToolsCard rows={rows} />
+        <InputSizeCard report={report} label={label} />
+      </div>
+      <TierCard report={report} label={label} />
+      <CasesCard report={report} />
+    </>
+  )
+}
+
+function Overview({ report }: { report: BenchmarkReport }) {
+  const status = report.complete
+    ? { tone: 'success' as const, text: 'Complete' }
+    : { tone: 'warning' as const, text: `${report.pending} pending` }
+  return (
+    <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+      <StatTile label="Arms" value={report.arms.length} />
+      <StatTile label="Cases" value={report.cases.length} />
+      <StatTile label="Trials per case" value={report.trials} />
+      <StatTile
+        label="Status"
+        value={<StatusBadge tone={status.tone}>{status.text}</StatusBadge>}
+        data-testid="benchmark-status"
+      />
+    </div>
+  )
+}
+
+/* -------------------------------------------------------------------------- */
+/* Cards                                                                      */
+/* -------------------------------------------------------------------------- */
+
+type View = 'chart' | 'table'
+
+/** A card for one question: its title, what it answers, and a chart/table switch. */
+function ChartCard({
+  id,
+  title,
+  question,
+  chart,
+  table,
+  footer
+}: {
+  id: string
+  title: string
+  question: string
+  chart: ReactNode
+  table: ReactNode
+  footer?: ReactNode
+}) {
+  const [view, setView] = useState<View>('chart')
+  return (
+    <Card role="region" aria-labelledby={`${id}-heading`} data-testid={`card-${id}`}>
+      <CardHeader className="flex flex-wrap items-start justify-between gap-2">
+        <div>
+          <h3 id={`${id}-heading`} className="text-sm font-semibold">
+            {title}
+          </h3>
+          <p className="text-xs text-muted-foreground">{question}</p>
+        </div>
+        <SegmentedControl<View>
+          aria-label={`${title}: chart or table`}
+          value={view}
+          onChange={setView}
+          options={[
+            { value: 'chart', label: 'Chart' },
+            { value: 'table', label: 'Table' }
+          ]}
+        />
+      </CardHeader>
+      <CardBody className="space-y-2">
+        {view === 'chart' ? chart : table}
+        {footer && <div className="text-xs text-muted-foreground">{footer}</div>}
+      </CardBody>
+    </Card>
+  )
+}
+
+function DataTable({ head, rows }: { head: string[]; rows: ReactNode[][] }) {
+  return (
+    <div className="overflow-x-auto">
+      <table className="w-full text-sm" style={{ fontVariantNumeric: 'tabular-nums' }}>
+        <thead>
+          <tr className="border-b border-border text-left text-xs text-muted-foreground">
+            {head.map(cell => (
+              <th key={cell} scope="col" className="py-1 pr-3 font-normal">
+                {cell}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((cells, index) => (
+            <tr key={index} className="border-b border-border last:border-0">
+              {cells.map((cell, column) =>
+                column === 0 ? (
+                  <th key={column} scope="row" className="py-1 pr-3 text-left font-normal">
+                    {cell}
+                  </th>
+                ) : (
+                  <td key={column} className="py-1 pr-3">
+                    {cell}
+                  </td>
+                )
+              )}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  )
+}
+
+function describe(row: ArmRow): string {
+  return [row.model, row.effort && `${row.effort} effort`, row.adapter].filter(Boolean).join(' · ')
+}
+
+function QualityCard({ rows, label }: { rows: ArmRow[]; label: string }) {
+  return (
+    <ChartCard
+      id="quality"
+      title={label}
+      question="How often each arm's change passed, with its 95% interval."
+      chart={
+        <IntervalChart
+          ariaLabel={`${label} per arm`}
+          rows={rows.map(row => ({
+            key: row.arm,
+            label: row.arm,
+            value: row.rate,
+            low: row.low,
+            high: row.high,
+            slot: row.slot,
+            hollow: row.smallSample,
+            annotation: `${pct(row.rate)}  ${row.successes}/${row.trials}`,
+            tooltip: (
+              <>
+                <strong>{row.arm}</strong> — {pct(row.rate)} ({row.successes} of {row.trials})
+                <br />
+                95% interval {pct(row.low)}–{pct(row.high)}
+                <br />
+                {describe(row)}
+              </>
+            )
+          }))}
+        />
+      }
+      table={
+        <DataTable
+          head={['Arm', 'Rate', 'Passed', '95% interval', 'Model']}
+          rows={rows.map(row => [
+            row.arm,
+            pct(row.rate),
+            `${row.successes}/${row.trials}`,
+            `${pct(row.low)}–${pct(row.high)}`,
+            describe(row)
+          ])}
+        />
+      }
+      footer={
+        rows.some(row => row.smallSample)
+          ? 'A hollow dot rests on fewer than 20 cases: its interval is wide.'
+          : undefined
+      }
+    />
+  )
+}
+
+/** Why no difference is called, when the report allows no ranking on these pairs. */
+const DESCRIPTIVE_NOTE =
+  'Descriptive only: the report allows no ranking here (a grading issue, pending trials, fewer than 20 cases, or no hidden tests), so no difference is called.'
+
+function VersusCard({
+  report,
+  rows,
+  baseline,
+  label
+}: {
+  report: BenchmarkReport
+  rows: ArmRow[]
+  baseline: string
+  label: string
+}) {
+  const versus = versusBaseline(report, baseline)
+  const slotOf = new Map(rows.map(row => [row.arm, row.slot]))
+  const reach = Math.max(
+    0.1,
+    ...versus.flatMap(row => [Math.abs(row.low ?? row.mean), Math.abs(row.high ?? row.mean)])
+  )
+  const edge = Math.ceil(reach * 10) / 10
+  const ranked = versus.some(row => row.rankingEligible)
+  return (
+    <ChartCard
+      id="versus"
+      title={`Against ${baseline}`}
+      question={`Each arm's ${label.toLowerCase()} minus ${baseline}'s, case by case, with its interval.`}
+      chart={
+        versus.length === 0 ? (
+          <p className="text-sm text-muted-foreground">
+            No other arm shares cases with {baseline}.
+          </p>
+        ) : (
+          <IntervalChart
+            ariaLabel={`Difference from ${baseline}`}
+            domain={[-edge, edge]}
+            format={value => signedPoints(value)}
+            rows={versus.map(row => ({
+              key: row.arm,
+              label: row.arm,
+              value: row.mean,
+              low: row.low,
+              high: row.high,
+              slot: slotOf.get(row.arm) ?? null,
+              hollow: !row.distinguishable,
+              annotation: `${signedPoints(row.mean)}${row.distinguishable ? ' ✱' : ''}`,
+              tooltip: (
+                <>
+                  <strong>{row.arm}</strong> vs {baseline}: {signedPoints(row.mean)}
+                  <br />
+                  Only {row.arm} passed {row.armOnly}; only {baseline} passed {row.baselineOnly} (of{' '}
+                  {row.cases} cases)
+                  <br />
+                  {!row.rankingEligible
+                    ? 'Descriptive only: not eligible for ranking'
+                    : row.distinguishable
+                      ? 'Distinguishable at 95% (adjusted)'
+                      : 'Not distinguishable at 95%'}
+                </>
+              )
+            }))}
+          />
+        )
+      }
+      table={
+        <DataTable
+          head={[
+            'Arm',
+            'Difference',
+            'Interval',
+            `Only arm / only ${baseline}`,
+            'Adjusted p',
+            'Called'
+          ]}
+          rows={versus.map(row => [
+            row.arm,
+            signedPoints(row.mean),
+            `${signedPoints(row.low)} to ${signedPoints(row.high)}`,
+            `${row.armOnly} / ${row.baselineOnly}`,
+            row.adjustedP === null ? '—' : row.adjustedP.toFixed(3),
+            !row.rankingEligible ? 'descriptive only' : row.distinguishable ? 'yes' : 'no'
+          ])}
+        />
+      }
+      footer={
+        ranked
+          ? '✱ distinguishable from the baseline at 95%, adjusted for the comparisons made. A hollow dot is not, or may not be ranked.'
+          : DESCRIPTIVE_NOTE
+      }
+    />
+  )
+}
+
+function CostCard({ rows, label }: { rows: ArmRow[]; label: string }) {
+  const best = frontier(rows)
+  const priced = rows.filter(row => row.costPerSuccess !== null && row.rate !== null)
+  return (
+    <ChartCard
+      id="cost"
+      title="Cost against quality"
+      question="What each success costs, against how often it succeeds. Up and to the left is better."
+      chart={
+        priced.length === 0 ? (
+          <p className="text-sm text-muted-foreground">No arm reported its cost.</p>
+        ) : (
+          <ScatterChart
+            ariaLabel="Cost per success against pass rate"
+            xTitle="cost per success"
+            yTitle={label.toLowerCase()}
+            formatX={value => `$${value.toFixed(2)}`}
+            points={priced.map(row => ({
+              key: row.arm,
+              label: row.arm,
+              x: row.costPerSuccess!,
+              y: row.rate!,
+              slot: row.slot,
+              frontier: best.has(row.arm),
+              tooltip: (
+                <>
+                  <strong>{row.arm}</strong>: {usd(row.costPerSuccess)} per success, {pct(row.rate)}
+                  <br />
+                  {best.has(row.arm)
+                    ? 'On the frontier: nothing beats it on both.'
+                    : 'Another arm is cheaper and at least as good.'}
+                </>
+              )
+            }))}
+          />
+        )
+      }
+      table={
+        <DataTable
+          head={['Arm', 'Cost per success', 'Own step per job', label, 'Frontier']}
+          rows={rows.map(row => [
+            row.arm,
+            usd(row.costPerSuccess),
+            stepCostText(row),
+            pct(row.rate),
+            best.has(row.arm) ? 'yes' : ''
+          ])}
+        />
+      }
+      footer="The line joins the arms nothing else beats on both cost and quality. Cost per success is the whole job (judge included) over its successes."
+    />
+  )
+}
+
+/** The arm's own step cost per job, or how many jobs reported it when not all did. */
+function stepCostText(row: ArmRow): string {
+  if (row.stepCost !== null) return usd(row.stepCost)
+  const coverage = row.stepCostCoverage
+  return coverage ? `— (${coverage.costed} of ${coverage.jobs} priced)` : '—'
+}
+
+function TimeCard({ rows }: { rows: ArmRow[] }) {
+  return (
+    <ChartCard
+      id="time"
+      title="Time per task"
+      question="How long a job took: the dot is the median, the bar runs to the slowest 10%."
+      chart={
+        <RangeChart
+          ariaLabel="Job time, median to 90th percentile"
+          format={duration}
+          unit={60_000}
+          rows={rows.map(row => ({
+            key: row.arm,
+            label: row.arm,
+            from: row.p50,
+            to: row.p90,
+            slot: row.slot,
+            annotation: `${duration(row.p50)} · ${duration(row.p90)}`,
+            tooltip: (
+              <>
+                <strong>{row.arm}</strong>: median {duration(row.p50)}, 90th percentile{' '}
+                {duration(row.p90)}
+              </>
+            )
+          }))}
+        />
+      }
+      table={
+        <DataTable
+          head={['Arm', 'Median', '90th percentile', 'Effort']}
+          rows={rows.map(row => [row.arm, duration(row.p50), duration(row.p90), row.effort ?? '—'])}
+        />
+      }
+    />
+  )
+}
+
+function ToolsCard({ rows }: { rows: ArmRow[] }) {
+  return (
+    <ChartCard
+      id="tools"
+      title="Tool-use reliability"
+      question="The share of tool calls that errored, in the arm's own step."
+      chart={
+        <BarChart
+          ariaLabel="Tool error rate per arm"
+          format={value => pct(value, value < 0.1 ? 1 : 0)}
+          rows={rows.map(row => ({
+            key: row.arm,
+            label: row.arm,
+            value: row.toolErrorRate,
+            slot: row.slot,
+            annotation: `${pct(row.toolErrorRate, 1)}  ${row.toolErrors}/${row.toolCalls}`,
+            tooltip: (
+              <>
+                <strong>{row.arm}</strong>: {row.toolErrors} of {row.toolCalls} tool calls errored
+              </>
+            )
+          }))}
+        />
+      }
+      table={
+        <DataTable
+          head={['Arm', 'Error rate', 'Errors', 'Calls']}
+          rows={rows.map(row => [
+            row.arm,
+            pct(row.toolErrorRate, 1),
+            row.toolErrors.toLocaleString(),
+            row.toolCalls.toLocaleString()
+          ])}
+        />
+      }
+      footer="Lower is better. An error is a call the tool rejected or that failed, not a failing test."
+    />
+  )
+}
+
+function InputSizeCard({ report, label }: { report: BenchmarkReport; label: string }) {
+  const matrix = inputSizeMatrix(report)
+  if (matrix.columns.length === 0) return null
+  return (
+    <Card role="region" aria-labelledby="size-heading" data-testid="card-size">
+      <CardHeader>
+        <h3 id="size-heading" className="text-sm font-semibold">
+          Long context
+        </h3>
+        <p className="text-xs text-muted-foreground">
+          {label} by how many input tokens the arm's own step read.
+        </p>
+      </CardHeader>
+      <CardBody>
+        <Heatmap
+          matrix={matrix}
+          columnLabels={matrix.columns.map(column => `${column} tokens`)}
+          ariaLabel={`${label} by input size`}
+        />
+      </CardBody>
+    </Card>
+  )
+}
+
+function TierCard({ report, label }: { report: BenchmarkReport; label: string }) {
+  const view = tierView(report)
+  if (!view) return null
+  return (
+    <Card role="region" aria-labelledby="tier-heading" data-testid="card-tiers">
+      <CardHeader>
+        <h3 id="tier-heading" className="text-sm font-semibold">
+          By difficulty
+        </h3>
+        <p className="text-xs text-muted-foreground">
+          {label} by the tier the software factory assessed each task at, and which arm each tier
+          could route to.
+        </p>
+      </CardHeader>
+      <CardBody className="space-y-3">
+        <Heatmap
+          matrix={view}
+          columnLabels={view.columns.map((tier, index) => `${tier} (${view.cases[index]})`)}
+          ariaLabel={`${label} by difficulty tier`}
+        />
+        <ul className="space-y-1 text-sm" data-testid="tier-recommendations">
+          {view.recommendations.map(({ tier, recommendation }) => (
+            <li key={tier}>
+              <span className="font-medium capitalize">{tier}</span>:{' '}
+              {recommendation?.arm ? (
+                <>
+                  route to <strong>{recommendation.arm}</strong>
+                  {recommendation.model ? ` (${recommendation.model})` : ''} —{' '}
+                </>
+              ) : null}
+              <span className="text-muted-foreground">
+                {recommendation ? basisText(recommendation) : 'one arm only'}
+              </span>
+            </li>
+          ))}
+        </ul>
+      </CardBody>
+    </Card>
+  )
+}
+
+const STATUSES: CellStatus[] = ['pass', 'fail', 'tie', 'error', 'pending', 'excluded']
+
+function CasesCard({ report }: { report: BenchmarkReport }) {
+  const rows = caseRows(report)
+  const shown = STATUSES.filter(status =>
+    rows.some(row => row.cells.some(cell => cell.status === status))
+  )
+  const partial = rows.some(row => row.cells.some(cell => isPartial(cell)))
+  let lastTier: string | null | undefined
+  return (
+    <Card role="region" aria-labelledby="cases-heading" data-testid="card-cases">
+      <CardHeader className="space-y-2">
+        <div>
+          <h3 id="cases-heading" className="text-sm font-semibold">
+            Case by case
+          </h3>
+          <p className="text-xs text-muted-foreground">
+            Every case and arm. With repeated trials, the cell shows how many passed.
+          </p>
+        </div>
+        <StatusLegend statuses={shown} />
+        {partial && (
+          <p className="text-xs text-muted-foreground">
+            * Not every trial of that cell was graded: the count is of the graded ones.
+          </p>
+        )}
+      </CardHeader>
+      <CardBody>
+        <div className="max-h-[32rem] overflow-auto">
+          <table className="text-xs" aria-label="Results by case and arm">
+            <thead className="sticky top-0 bg-surface">
+              <tr>
+                <th scope="col" className="pr-3 text-left font-normal text-muted-foreground">
+                  Case
+                </th>
+                {report.arms.map(arm => (
+                  <th
+                    key={arm}
+                    scope="col"
+                    className="px-1 pb-1 text-center font-normal text-muted-foreground"
+                  >
+                    {arm}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {rows.flatMap(row => {
+                const out: ReactNode[] = []
+                if (row.tier !== lastTier && rows.some(r => r.tier)) {
+                  lastTier = row.tier
+                  out.push(
+                    <tr key={`tier-${row.tier ?? 'none'}`}>
+                      <th
+                        colSpan={report.arms.length + 1}
+                        scope="colgroup"
+                        className="pt-2 text-left text-[11px] font-semibold uppercase tracking-wide text-muted-foreground"
+                      >
+                        {row.tier ?? 'No tier'}
+                      </th>
+                    </tr>
+                  )
+                }
+                out.push(
+                  <tr key={row.caseId}>
+                    <th scope="row" className="whitespace-nowrap pr-3 text-left font-normal">
+                      {row.caseId}
+                    </th>
+                    {row.cells.map(cell => (
+                      <td key={cell.arm} className="px-1 py-0.5 text-center">
+                        <span title={`${row.caseId} · ${cell.arm}: ${cellTitle(cell)}`}>
+                          <StatusSwatch
+                            status={cell.status}
+                            label={cell.label}
+                            partial={isPartial(cell)}
+                          />
+                          <span className="sr-only">{cellTitle(cell)}</span>
+                        </span>
+                      </td>
+                    ))}
+                  </tr>
+                )
+                return out
+              })}
+            </tbody>
+          </table>
+        </div>
+      </CardBody>
+    </Card>
+  )
+}
+
+function isPartial(cell: CellView): boolean {
+  return cell.total > 1 && cell.graded < cell.total && cell.status !== 'pending'
+}
+
+function cellTitle(cell: CellView): string {
+  const names: Record<CellStatus, string> = {
+    pass: 'passed',
+    fail: 'failed',
+    tie: 'trials tied',
+    error: 'not graded',
+    pending: 'pending',
+    excluded: 'excluded',
+    missing: 'no job'
+  }
+  const name = names[cell.status]
+  if (cell.total <= 1) return name
+  const counted = cell.label ? `, ${cell.label} passed` : ''
+  return `${name}${counted} (${cell.graded} of ${cell.total} trials graded)`
+}

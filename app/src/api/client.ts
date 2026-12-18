@@ -9,6 +9,8 @@
 import { http } from './http'
 import { getNdjson, streamNdjson, type StreamOptions } from './stream'
 import type {
+  BenchmarkReport,
+  BenchmarkRunList,
   EvalStreamEvent,
   EvaluationDetail,
   EvaluationListParams,
@@ -311,6 +313,24 @@ const guardrails = {
 
 /* -------------------------------------------------------------------------- */
 
+/* -------------------------------------------------------------------------- */
+/* Agent-job benchmarks                                                       */
+/* -------------------------------------------------------------------------- */
+
+const benchmarks = {
+  /** `GET /agent-jobs/benchmarks` -> the runs with jobs finished in the window (30 days). */
+  list: (options: CallOptions = {}): Promise<BenchmarkRunList> =>
+    http.get<BenchmarkRunList>('/agent-jobs/benchmarks', { signal: options.signal }),
+
+  /** `GET /agent-jobs/benchmarks/{run_id}` -> the run's paired report. */
+  get: (runId: string, options: CallOptions = {}): Promise<BenchmarkReport> =>
+    http.get<BenchmarkReport>(`/agent-jobs/benchmarks/${encode(runId)}`, {
+      signal: options.signal
+    })
+}
+
+/* -------------------------------------------------------------------------- */
+
 /** `GET /health` — never raises server-side. */
 const health = (options: CallOptions = {}): Promise<HealthResponse> =>
   http.get<HealthResponse>('/health', { signal: options.signal })
@@ -322,7 +342,8 @@ export const api = {
   mcpServers,
   runs,
   evaluations,
-  guardrails
+  guardrails,
+  benchmarks
 }
 
 export type Api = typeof api

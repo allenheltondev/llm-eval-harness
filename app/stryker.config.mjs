@@ -37,7 +37,10 @@ export default {
     'src/stores/runConfigStore.ts',
     'src/stores/runStore.ts',
     'src/stores/modelStore.ts',
-    'src/stores/settingsStore.ts'
+    'src/stores/settingsStore.ts',
+    'src/stores/benchmarkStore.ts',
+    // The Benchmarks tab's pure view-model: every number its charts draw.
+    'src/features/benchmarks/benchmarkView.ts'
   ],
 
   ignorePatterns: ['node_modules', 'dist', 'coverage', 'reports', '.stryker-tmp'],

@@ -1,7 +1,7 @@
 /**
  * Public surface of the store layer.
  *
- * Eight independent slices, each a plain zustand store:
+ * Nine independent slices, each a plain zustand store:
  *
  *   runConfigStore   workbench form state (persisted)
  *   runStore         the active run: stream, tools, metrics
@@ -11,6 +11,7 @@
  *   guardrailStore   guardrail list, details, versions, CRUD
  *   mcpServerStore   saved MCP servers, CRUD, connection tests
  *   settingsStore    UI preferences (persisted)
+ *   benchmarkStore   Updraft benchmark runs + the open run's report
  *
  * Stores never import React and never import each other's hooks for reading —
  * the only cross-store traffic is an action calling another store's
@@ -133,3 +134,12 @@ export {
   type SettingsActions,
   type SettingsStore
 } from './settingsStore'
+
+export {
+  useBenchmarkStore,
+  selectBaseline,
+  INITIAL_BENCHMARK_STATE,
+  type BenchmarkStateData,
+  type BenchmarkActions,
+  type BenchmarkStore
+} from './benchmarkStore'

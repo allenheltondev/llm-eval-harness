@@ -1151,3 +1151,150 @@ export interface GuardrailVersionCreateRequest {
   /** 1 – 200 chars. */
   description?: string | null
 }
+
+/* -------------------------------------------------------------------------- */
+/* Agent-job benchmarks (Updraft benchmark runs, `GET /agent-jobs/benchmarks`) */
+/* -------------------------------------------------------------------------- */
+
+/** One benchmark run among the jobs finished in a window. */
+export interface BenchmarkRunSummary {
+  run_id: string
+  arms: string[]
+  case_count: number
+  trials: number
+  jobs: number
+  first_finished_at: string | null
+  last_finished_at: string | null
+}
+
+export interface BenchmarkRunList {
+  items: BenchmarkRunSummary[]
+  window: { since: string; until: string }
+  truncated: boolean
+}
+
+/** A rate with its 95% Wilson interval; `rate` is `null` with no trials. */
+export interface BenchmarkRate {
+  rate: number | null
+  interval: [number, number] | null
+  successes: number
+  trials: number
+}
+
+export interface BenchmarkInputBucket {
+  bucket: string
+  jobs: number
+  success_rate: BenchmarkRate | null
+  hidden_test_pass_rate: BenchmarkRate | null
+}
+
+/** One arm over the run (or a tier's cases): rates, cost, speed and what ran it. */
+export interface BenchmarkArmSummary {
+  headline?: 'hidden_test_pass_rate' | 'success_rate'
+  success_rate: BenchmarkRate | null
+  hidden_test_pass_rate: BenchmarkRate | null
+  acceptance_met_rate?: BenchmarkRate | null
+  cost_per_success: number | null
+  cost_coverage?: { costed: number; decided: number }
+  mean_cost_usd?: number | null
+  mean_step_cost_usd?: number | null
+  /** How many decided jobs reported their own step's cost (`mean_step_cost_usd` is over those). */
+  step_cost_coverage?: { costed: number; jobs: number }
+  decided: number
+  pending: number
+  small_sample: boolean
+  model?: string | null
+  model_family?: string | null
+  adapter?: string | null
+  effort?: string | null
+  agent?: string | null
+  tool_error_rate?: { rate: number | null; tool_errors: number; tool_calls: number; jobs: number }
+  mean_input_tokens?: number | null
+  mean_output_tokens?: number | null
+  mean_cached_input_tokens?: number | null
+  duration_ms_p50?: number | null
+  duration_ms_p90?: number | null
+  input_size?: { buckets: BenchmarkInputBucket[]; unreported: number }
+}
+
+export interface BenchmarkPair {
+  a: string
+  b: string
+  metric: 'success' | 'hidden_tests' | string
+  a_only: number
+  b_only: number
+  both: number
+  neither: number
+  cases: number
+  mcnemar_p: number | null
+  adjusted_p?: number | null
+  distinguishable?: boolean
+  small_sample: boolean
+  ranking_eligible?: boolean
+  /** rate(a) - rate(b) per case, averaged, with a bootstrap 95% interval. */
+  pass_rate_difference: { mean: number; interval: [number, number] | null; cases: number } | null
+}
+
+export interface BenchmarkTrialResult {
+  outcome: 'success' | 'failure' | 'pending' | 'excluded' | string
+  hidden_tests?: { status: string; passed?: number; failed?: number; total?: number } | null
+  /**
+   * The hidden-test result as the report counts it (status, fingerprint and counts
+   * checked); `null` when ungraded. Absent from servers that predate it.
+   */
+  hidden_test_passed?: boolean | null
+  cost_usd?: number | null
+  duration_ms?: number | null
+  job_id?: string | null
+  trial?: number
+}
+
+export interface BenchmarkCellResult extends BenchmarkTrialResult {
+  trials?: BenchmarkTrialResult[]
+  passes?: number
+  decided?: number
+  pass_rate?: number | null
+}
+
+export interface BenchmarkCase {
+  case_id: string
+  tier?: string | null
+  results: Record<string, BenchmarkCellResult>
+}
+
+export interface BenchmarkTierRecommendation {
+  metric: string
+  margin?: number
+  best: string | null
+  arm: string | null
+  candidates: string[]
+  basis: string
+  issues?: string[]
+  shortfall_bounds?: Record<string, number>
+  cost_usd?: number | null
+  model?: string | null
+}
+
+export interface BenchmarkTier {
+  cases: number
+  arms: Record<string, BenchmarkArmSummary>
+  recommendation: BenchmarkTierRecommendation | null
+}
+
+export interface BenchmarkReport {
+  run_id: string
+  primary_metric: 'hidden_test_pass_rate' | 'success_rate'
+  grading_issues?: string[]
+  ranking_eligible?: boolean
+  arms: string[]
+  trials: number
+  cases: BenchmarkCase[]
+  summary: Record<string, BenchmarkArmSummary>
+  families?: Record<string, BenchmarkArmSummary & { arms: string[] }>
+  /** Present on servers that record each job's difficulty tier. */
+  tiers?: Record<string, BenchmarkTier>
+  pairs: BenchmarkPair[]
+  pending: number
+  complete: boolean
+  warnings: string[]
+}
