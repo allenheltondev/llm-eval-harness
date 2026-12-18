@@ -1349,7 +1349,7 @@ async def _patch_jobs(
     return found
 
 
-def _load_dataset(path: Path) -> dict[str, Any]:
+def _load_dataset(path: Path, *, reviewed: bool = True) -> dict[str, Any]:
     from nimbus.agentjobs import calibration
 
     try:
@@ -1359,7 +1359,7 @@ def _load_dataset(path: Path) -> dict[str, Any]:
             f"{path}: {getattr(exc, 'strerror', None) or 'not valid YAML or JSON'}"
         ) from None
     try:
-        return calibration.parse_dataset(spec)
+        return calibration.parse_dataset(spec, reviewed=reviewed)
     except calibration.CalibrationError as exc:
         raise AppError(f"{path}: {exc}") from None
 
@@ -1392,7 +1392,8 @@ async def _blind(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     """The review packet for the dataset's patches, with nothing that names a model (#95)."""
     from nimbus.agentjobs import calibration
 
-    dataset = _load_dataset(args.dataset)
+    # Before anyone has reviewed it: a patch needs no review to be in the packet.
+    dataset = _load_dataset(args.dataset, reviewed=False)
     async with report_api(args, err) as api:
         jobs = await _patch_jobs(api, dataset, err)
     packet = calibration.blind_packet(dataset, jobs, seed=args.seed)

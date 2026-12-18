@@ -17,6 +17,11 @@ from tests.test_cli_bench import cli, world  # noqa: F401  (the fixture)
 
 FIXTURE = Path(__file__).parent / "fixtures" / "calibration" / "fixture-v1.yaml"
 RUBRIC = {"implementation": 4, "tests": 4, "security": 4, "conventions": 4}
+JUDGE = {"agent": "judge", "model": "gpt-5-codex"}
+
+
+def dataset(patches: list[dict[str, Any]], **extra: Any) -> dict[str, Any]:
+    return {"version": "v", "judge": JUDGE, "rubric_version": 1, "patches": patches, **extra}
 
 
 def fixture() -> dict[str, Any]:
@@ -27,7 +32,11 @@ def patch(i: int, human: bool, judge: bool, split: str = "heldout", **extra: Any
     return {
         "id": f"p{i}",
         "split": split,
-        "automated": {"ready": judge, "rubric": RUBRIC if judge else {**RUBRIC, "tests": 1}},
+        "automated": {
+            "ready": judge,
+            "rubric": RUBRIC if judge else {**RUBRIC, "tests": 1},
+            "judge": JUDGE,
+        },
         "human": [{"reviewer": "r1", "ready": human, "rubric": RUBRIC}],
         **extra,
     }
@@ -42,8 +51,12 @@ def test_the_fixture_report_is_reproducible():
     report = cal.calibration_report(cal.parse_dataset(fixture()), {})
     assert report["version"] == "cal-fixture-v1"
     assert report["dataset_hash"] == (
-        "763a6ad7a7526ec72cfc9ce60c88623c6b972edecabed58ac9a57aba4d74a2aa"
+        "201b7f774561826e19a7b02e5885f4cae777a3e3a675942fc9242a9a536b25d6"
     )
+    assert report["evidence_hash"] == (
+        "6b345eadf807d22e1da41b2655f933139f7df5cc2cdd4bdf8b8364e4f758c225"
+    )
+    assert report["other_judge"] == [] and report["unshown_judge"] == []
     assert (report["patches"], report["compared"], report["human_ties"]) == (40, 36, 4)
     assert report["reviewers"]["reviewers"] == ["r1", "r2"]
     assert report["reviewers"]["patches"] == 14
@@ -76,6 +89,8 @@ def test_the_fixture_report_is_reproducible():
         {"implementation": 1 / 3, "tests": 1 / 3, "security": 1 / 6, "conventions": 1 / 6}
     )
     assert tuned["heldout"]["cohens_kappa"] == 1.0
+    assert tuned["calibration_coverage"] == {"scored": 20, "excluded": 0}
+    assert tuned["heldout_coverage"] == {"scored": 16, "excluded": 0}
 
     assert report["verdict"] == "advisory"
     assert report["reasons"] == [
@@ -88,7 +103,9 @@ def test_the_fixture_report_is_reproducible():
 def test_the_fixture_renders():
     report = cal.calibration_report(cal.parse_dataset(fixture()), {})
     lines = render.calibration_report_lines(report)
-    assert lines[0] == "calibration cal-fixture-v1 (763a6ad7a752): judge gpt-5-codex, rubric v1"
+    assert lines[0] == (
+        "calibration cal-fixture-v1 (evidence 6b345eadf807): judge gpt-5-codex, rubric v1"
+    )
     assert lines[1] == "36 of 40 patches compared; 4 tied among reviewers"
     assert lines[2].startswith("reviewers r1 and r2 on 14 patches: kappa 0.32 [")
     assert any(line.startswith("calibration: 20 patches, agreement 0.90") for line in lines)
@@ -104,7 +121,7 @@ def test_the_fixture_renders():
 
 def test_enough_held_out_agreement_is_credible():
     patches = [patch(i, i % 2 == 0, i % 2 == 0) for i in range(40)]
-    report = cal.calibration_report(cal.parse_dataset({"version": "v", "patches": patches}), {})
+    report = cal.calibration_report(cal.parse_dataset(dataset(patches)), {})
     assert report["verdict"] == "credible" and report["reasons"] == []
     assert report["splits"]["calibration"]["patches"] == 0
     assert report["tuned"] is None
@@ -115,7 +132,7 @@ def test_enough_held_out_agreement_is_credible():
 def test_too_many_false_approvals_keep_it_advisory():
     patches = [patch(i, i % 2 == 0, i % 2 == 0) for i in range(40)]
     patches += [patch(100 + i, False, True) for i in range(8)]
-    report = cal.calibration_report(cal.parse_dataset({"version": "v", "patches": patches}), {})
+    report = cal.calibration_report(cal.parse_dataset(dataset(patches)), {})
     assert report["verdict"] == "advisory"
     assert any("false-approval" in reason for reason in report["reasons"])
 
@@ -124,8 +141,8 @@ def test_tuning_never_sees_the_held_out_split():
     base = [patch(i, i % 2 == 0, i % 2 == 0, split="calibration") for i in range(10)]
     held = [patch(100 + i, True, True) for i in range(5)]
     flipped = [{**p, "human": [{**p["human"][0], "ready": False}]} for p in held]
-    one = cal.calibration_report(cal.parse_dataset({"version": "v", "patches": base + held}), {})
-    two = cal.calibration_report(cal.parse_dataset({"version": "v", "patches": base + flipped}), {})
+    one = cal.calibration_report(cal.parse_dataset(dataset(base + held)), {})
+    two = cal.calibration_report(cal.parse_dataset(dataset(base + flipped)), {})
     assert one["tuned"]["weights"] == two["tuned"]["weights"]
     assert one["tuned"]["threshold"] == two["tuned"]["threshold"]
     assert one["tuned"]["heldout"]["agreement"] == 1.0
@@ -169,6 +186,8 @@ def test_the_two_rater_form_still_works():
 
 def test_every_problem_in_a_dataset_is_reported_at_once():
     spec = {
+        "judge": {"agent": "judge"},
+        "rubric_version": 2,
         "patches": [
             {"id": "a", "split": "train", "human": []},
             {"id": "a", "split": "heldout", "automated": {"ready": "yes"}, "human": [{}]},
@@ -183,13 +202,15 @@ def test_every_problem_in_a_dataset_is_reported_at_once():
                 ],
             },
             "nope",
-        ]
+        ],
     }
     with pytest.raises(cal.CalibrationError) as raised:
         cal.parse_dataset(spec)
     message = str(raised.value)
     for expected in (
         "version:",
+        "judge: {agent, model}",
+        "rubric_version: the rubric those calls used",
         "patches[0].split",
         "patches[0]: give `job`",
         "patches[0].human: a nonempty list",
@@ -216,8 +237,8 @@ def test_the_hash_names_exactly_what_was_measured():
     assert cal.parse_dataset(changed)["dataset_hash"] != one
 
 
-def test_automated_calls_are_read_from_the_stored_job():
-    graded = job(
+def _judged(verdict: str = "ready-to-merge", **extra: Any) -> dict[str, Any]:
+    return job(
         "case",
         "a",
         quality={
@@ -227,33 +248,140 @@ def test_automated_calls_are_read_from_the_stored_job():
             "acceptance": {"met": 5, "total": 5},
             "rubric": RUBRIC,
         },
-        loop={"verdict": "ready-to-merge", "reviews": 1},
+        loop={"verdict": verdict, "reviews": 1},
+        **extra,
     )
-    assert cal.automated_from_job(graded) == {
+
+
+def _builder_steps(stored: dict[str, Any]) -> list[dict[str, Any]]:
+    return [step for step in stored.get("steps") or [] if step.get("kind") != "review"]
+
+
+def _with_judge_step(stored: dict[str, Any], outcome: str = "succeeded") -> dict[str, Any]:
+    step = {"kind": "review", "agent": "judge", "model": "gpt-5-codex", "outcome": outcome}
+    return {**stored, "steps": [*_builder_steps(stored), step]}
+
+
+def test_only_a_completed_judge_review_is_an_automated_call():
+    judged = _with_judge_step(_judged())
+    assert cal.automated_from_job(judged) == {
         "ready": True,
         "rubric": {k: float(v) for k, v in RUBRIC.items()},
+        "judge": JUDGE,
     }
-    assert cal.automated_from_job(job("case", "a", ok=True)) is None
-    spec = {
-        "version": "v",
-        "patches": [
-            {
-                "id": "p1",
-                "split": "heldout",
-                "job": "s#1",
-                "human": [{"reviewer": "r", "ready": True}],
-            },
-            {
-                "id": "p2",
-                "split": "heldout",
-                "job": "s#2",
-                "human": [{"reviewer": "r", "ready": True}],
-            },
-        ],
+    assert cal.automated_from_job(_with_judge_step(_judged("changes-requested")))["ready"] is False
+    # No judge: the job's own readiness (decided by its outcome here) is no judge's call.
+    assert cal.automated_from_job({**_judged(), "steps": _builder_steps(_judged())}) is None
+    assert cal.automated_from_job(job("case", "a", ok=False)) is None
+    # A judge whose run failed made no call.
+    assert cal.automated_from_job(_with_judge_step(_judged(), outcome="failed")) is None
+
+
+def test_calls_from_another_judge_or_none_shown_keep_it_advisory():
+    patches = [patch(i, i % 2 == 0, i % 2 == 0) for i in range(40)]
+    other = {**JUDGE, "model": "claude-x"}
+    patches[0] = {**patches[0], "automated": {**patches[0]["automated"], "judge": other}}
+    patches[1] = {**patches[1], "automated": {**patches[1]["automated"], "judge": None}}
+    report = cal.calibration_report(cal.parse_dataset(dataset(patches)), {})
+    assert report["other_judge"] == ["p0"] and report["unshown_judge"] == ["p1"]
+    assert report["compared"] == 39  # the other judge's call is left out
+    assert report["verdict"] == "advisory"
+    assert any("came from another judge than gpt-5-codex" in r for r in report["reasons"])
+    assert any("do not show which judge made them" in r for r in report["reasons"])
+    lines = render.calibration_report_lines(report)
+    assert "1 automated call(s) from another judge, left out: p0" in lines
+    assert "1 automated call(s) with no judge shown: p1" in lines
+    # Read from stored jobs, the same, by patch id.
+    review = [{"reviewer": "r", "ready": True}]
+    spec = dataset(
+        [
+            {"id": "a", "split": "heldout", "job": "s#1", "human": review},
+            {"id": "b", "split": "heldout", "job": "s#2", "human": review},
+        ]
+    )
+    stored = {
+        "a": {"ready": True, "rubric": None, "judge": JUDGE},
+        "b": {"ready": True, "rubric": None, "judge": other},
     }
-    report = cal.calibration_report(cal.parse_dataset(spec), {"p1": cal.automated_from_job(graded)})
-    assert report["compared"] == 1 and report["without_automated_call"] == 1
-    assert report["reviewers"] is None
+    found = cal.calibration_report(cal.parse_dataset(spec), stored)
+    assert (found["compared"], found["other_judge"]) == (1, ["b"])
+    missing = cal.calibration_report(cal.parse_dataset(spec), {"a": stored["a"]})
+    assert missing["without_automated_call"] == 1 and missing["reviewers"] is None
+
+
+def test_one_job_is_one_patch():
+    review = [{"reviewer": "r", "ready": True}]
+    spec = dataset(
+        [
+            {"id": "a", "split": "calibration", "job": "s#1", "human": review},
+            {"id": "b", "split": "heldout", "job": "s#1", "human": review},
+        ]
+    )
+    with pytest.raises(cal.CalibrationError, match="job 's#1' is already another patch"):
+        cal.parse_dataset(spec)
+
+
+def test_a_stored_job_that_changes_changes_the_evidence_hash():
+    review = [{"reviewer": "r", "ready": True}]
+    parsed = cal.parse_dataset(
+        dataset([{"id": "a", "split": "heldout", "job": "s#1", "human": review}])
+    )
+    one = cal.calibration_report(parsed, {"a": {"ready": True, "rubric": None, "judge": JUDGE}})
+    two = cal.calibration_report(parsed, {"a": {"ready": False, "rubric": None, "judge": JUDGE}})
+    assert one["dataset_hash"] == two["dataset_hash"]
+    assert one["evidence_hash"] != two["evidence_hash"]
+
+
+def test_every_tuning_candidate_is_scored_on_the_same_patches():
+    # The judge's rubric misses `security` on exactly the patches it gets wrong: no
+    # weighting may win by dropping them, so none of them is scored by any candidate.
+    calibration = []
+    for i in range(12):
+        right = i % 3 != 0
+        human = i % 2 == 0
+        rubric = dict(RUBRIC) if human else {**RUBRIC, "tests": 0}
+        if not right:
+            rubric.pop("security")
+        auto = {"ready": human if right else not human, "rubric": rubric, "judge": JUDGE}
+        calibration.append(
+            {
+                "id": f"c{i}",
+                "split": "calibration",
+                "automated": auto,
+                "human": [{"reviewer": "r", "ready": human}],
+            }
+        )
+    partial = {"ready": True, "rubric": {"tests": 4}, "judge": JUDGE}
+    held = [{**patch(100 + i, True, True), "automated": partial} for i in range(3)]
+    report = cal.calibration_report(cal.parse_dataset(dataset(calibration + held)), {})
+    tuned = report["tuned"]
+    assert tuned["calibration_coverage"] == {"scored": 8, "excluded": 4}
+    assert tuned["heldout_coverage"] == {"scored": 0, "excluded": 3}
+    assert tuned["heldout"]["patches"] == 0
+    lines = render.calibration_report_lines(report)
+    assert "  4 calibration patch(es) without a complete rubric not scored" in lines
+    assert "  3 heldout patch(es) without a complete rubric not scored" in lines
+    complete = [r for r in calibration if "security" in r["automated"]["rubric"]]
+    rows = [
+        {"human": {"ready": r["human"][0]["ready"]}, "automated": r["automated"]} for r in complete
+    ]
+    assert tuned["calibration_kappa"] == cal.kappa(
+        cal._rule_pairs(rows, tuned["weights"], tuned["threshold"])
+    )
+
+
+def test_a_packet_needs_no_reviews_yet():
+    spec = dataset(
+        [
+            {"id": "a", "split": "heldout", "job": "s#1"},
+            {"id": "b", "split": "heldout", "job": "s#2", "human": []},
+        ]
+    )
+    with pytest.raises(cal.CalibrationError, match="a nonempty list of reviews"):
+        cal.parse_dataset(spec)
+    waiting = cal.parse_dataset(spec, reviewed=False)
+    assert [p["human"] for p in waiting["patches"]] == [[], []]
+    assert len(cal.blind_packet(waiting, {})) == 2
 
 
 def test_the_review_packet_names_no_model_and_is_shuffled_reproducibly():
@@ -304,9 +432,8 @@ def test_calibrate_prints_the_report(world, tmp_path):  # noqa: F811
 
 
 def test_calibrate_reads_automated_calls_from_stored_jobs(world, tmp_path, monkeypatch):  # noqa: F811
-    spec = {
-        "version": "v",
-        "patches": [
+    spec = dataset(
+        [
             {
                 "id": "p1",
                 "split": "heldout",
@@ -319,8 +446,8 @@ def test_calibrate_reads_automated_calls_from_stored_jobs(world, tmp_path, monke
                 "job": "s#2",
                 "human": [{"reviewer": "r", "ready": True}],
             },
-        ],
-    }
+        ]
+    )
     path = tmp_path / "cal.yaml"
     path.write_text(yaml.safe_dump(spec), encoding="utf-8")
     asked = []
@@ -330,7 +457,9 @@ def test_calibrate_reads_automated_calls_from_stored_jobs(world, tmp_path, monke
         return {"p1": {"quality": {}}, "p2": {"quality": {}}}
 
     monkeypatch.setattr(bench, "_patch_jobs", jobs)
-    monkeypatch.setattr(cal, "automated_from_job", lambda job: {"ready": True, "rubric": None})
+    monkeypatch.setattr(
+        cal, "automated_from_job", lambda job: {"ready": True, "rubric": None, "judge": JUDGE}
+    )
     report = json.loads(cli("bench", "calibrate", str(path), "--json").out)
     assert asked == [["s#1", "s#2"]]
     assert report["splits"]["heldout"]["false_approvals"] == 1
@@ -343,6 +472,19 @@ def test_a_bad_dataset_is_a_usage_problem(world, tmp_path):  # noqa: F811
     assert result.code != 0 and "patches: a nonempty list" in result.err
     missing = cli("bench", "calibrate", str(tmp_path / "none.yaml"))
     assert missing.code != 0
+
+
+def test_blind_works_before_any_review(world, tmp_path, monkeypatch):  # noqa: F811
+    async def jobs(api, dataset_, err):
+        return {"a": {"repository": "acme/sandbox", "issue": 3}}
+
+    monkeypatch.setattr(bench, "_patch_jobs", jobs)
+    path = tmp_path / "waiting.yaml"
+    waiting = dataset([{"id": "a", "split": "heldout", "job": "s#1"}])
+    path.write_text(yaml.safe_dump(waiting), encoding="utf-8")
+    printed = json.loads(cli("bench", "blind", str(path)).out)
+    assert printed["patches"][0]["repository"] == "acme/sandbox"
+    assert cli("bench", "calibrate", str(path)).code != 0
 
 
 def test_blind_writes_the_packet(world, tmp_path, monkeypatch):  # noqa: F811

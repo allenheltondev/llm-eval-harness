@@ -14,6 +14,9 @@ patches:
       tests: 4
       security: 3
       conventions: 3
+    judge:
+      agent: judge
+      model: gpt-5-codex
   human:
   - reviewer: r1
     ready: true
@@ -32,6 +35,9 @@ patches:
       tests: 1
       security: 1
       conventions: 2
+    judge:
+      agent: judge
+      model: gpt-5-codex
   human:
   - reviewer: r1
     ready: false
@@ -50,6 +56,9 @@ patches:
       tests: 3
       security: 3
       conventions: 4
+    judge:
+      agent: judge
+      model: gpt-5-codex
   human:
   - reviewer: r1
     ready: true
@@ -71,6 +80,9 @@ patches:
       tests: 4
       security: 3
       conventions: 3
+    judge:
+      agent: judge
+      model: gpt-5-codex
   human:
   - reviewer: r1
     ready: true
@@ -89,6 +101,9 @@ patches:
       tests: 3
       security: 3
       conventions: 4
+    judge:
+      agent: judge
+      model: gpt-5-codex
   human:
   - reviewer: r1
     ready: true
@@ -107,6 +122,9 @@ patches:
       tests: 2
       security: 1
       conventions: 1
+    judge:
+      agent: judge
+      model: gpt-5-codex
   human:
   - reviewer: r1
     ready: false
@@ -128,6 +146,9 @@ patches:
       tests: 4
       security: 4
       conventions: 3
+    judge:
+      agent: judge
+      model: gpt-5-codex
   human:
   - reviewer: r1
     ready: true
@@ -146,6 +167,9 @@ patches:
       tests: 4
       security: 3
       conventions: 3
+    judge:
+      agent: judge
+      model: gpt-5-codex
   human:
   - reviewer: r1
     ready: true
@@ -164,6 +188,9 @@ patches:
       tests: 4
       security: 4
       conventions: 3
+    judge:
+      agent: judge
+      model: gpt-5-codex
   human:
   - reviewer: r1
     ready: true
@@ -185,6 +212,9 @@ patches:
       tests: 4
       security: 4
       conventions: 4
+    judge:
+      agent: judge
+      model: gpt-5-codex
   human:
   - reviewer: r1
     ready: true
@@ -203,6 +233,9 @@ patches:
       tests: 4
       security: 2
       conventions: 3
+    judge:
+      agent: judge
+      model: gpt-5-codex
   human:
   - reviewer: r1
     ready: true
@@ -221,6 +254,9 @@ patches:
       tests: 3
       security: 2
       conventions: 4
+    judge:
+      agent: judge
+      model: gpt-5-codex
   human:
   - reviewer: r1
     ready: true
@@ -242,6 +278,9 @@ patches:
       tests: 2
       security: 1
       conventions: 3
+    judge:
+      agent: judge
+      model: gpt-5-codex
   human:
   - reviewer: r1
     ready: false
@@ -260,6 +299,9 @@ patches:
       tests: 3
       security: 2
       conventions: 4
+    judge:
+      agent: judge
+      model: gpt-5-codex
   human:
   - reviewer: r1
     ready: true
@@ -278,6 +320,9 @@ patches:
       tests: 4
       security: 3
       conventions: 3
+    judge:
+      agent: judge
+      model: gpt-5-codex
   human:
   - reviewer: r1
     ready: true
@@ -299,6 +344,9 @@ patches:
       tests: 2
       security: 1
       conventions: 1
+    judge:
+      agent: judge
+      model: gpt-5-codex
   human:
   - reviewer: r1
     ready: false
@@ -317,6 +365,9 @@ patches:
       tests: 1
       security: 1
       conventions: 2
+    judge:
+      agent: judge
+      model: gpt-5-codex
   human:
   - reviewer: r1
     ready: false
@@ -335,6 +386,9 @@ patches:
       tests: 3
       security: 2
       conventions: 3
+    judge:
+      agent: judge
+      model: gpt-5-codex
   human:
   - reviewer: r1
     ready: true
@@ -356,6 +410,9 @@ patches:
       tests: 3
       security: 3
       conventions: 4
+    judge:
+      agent: judge
+      model: gpt-5-codex
   human:
   - reviewer: r1
     ready: true
@@ -374,6 +431,9 @@ patches:
       tests: 2
       security: 2
       conventions: 3
+    judge:
+      agent: judge
+      model: gpt-5-codex
   human:
   - reviewer: r1
     ready: false
@@ -392,6 +452,9 @@ patches:
       tests: 3
       security: 4
       conventions: 3
+    judge:
+      agent: judge
+      model: gpt-5-codex
   human:
   - reviewer: r1
     ready: true
@@ -413,6 +476,9 @@ patches:
       tests: 3
       security: 3
       conventions: 2
+    judge:
+      agent: judge
+      model: gpt-5-codex
   human:
   - reviewer: r1
     ready: false
@@ -431,6 +497,9 @@ patches:
       tests: 1
       security: 2
       conventions: 3
+    judge:
+      agent: judge
+      model: gpt-5-codex
   human:
   - reviewer: r1
     ready: false
@@ -449,6 +518,9 @@ patches:
       tests: 2
       security: 2
       conventions: 2
+    judge:
+      agent: judge
+      model: gpt-5-codex
   human:
   - reviewer: r1
     ready: false
@@ -470,6 +542,9 @@ patches:
       tests: 2
       security: 1
       conventions: 1
+    judge:
+      agent: judge
+      model: gpt-5-codex
   human:
   - reviewer: r1
     ready: false
@@ -488,6 +563,9 @@ patches:
       tests: 4
       security: 4
       conventions: 3
+    judge:
+      agent: judge
+      model: gpt-5-codex
   human:
   - reviewer: r1
     ready: true
@@ -506,6 +584,9 @@ patches:
       tests: 2
       security: 1
       conventions: 2
+    judge:
+      agent: judge
+      model: gpt-5-codex
   human:
   - reviewer: r1
     ready: false
@@ -527,6 +608,9 @@ patches:
       tests: 3
       security: 3
       conventions: 3
+    judge:
+      agent: judge
+      model: gpt-5-codex
   human:
   - reviewer: r1
     ready: true
@@ -545,6 +629,9 @@ patches:
       tests: 4
       security: 3
       conventions: 3
+    judge:
+      agent: judge
+      model: gpt-5-codex
   human:
   - reviewer: r1
     ready: true
@@ -563,6 +650,9 @@ patches:
       tests: 1
       security: 3
       conventions: 3
+    judge:
+      agent: judge
+      model: gpt-5-codex
   human:
   - reviewer: r1
     ready: false
@@ -584,6 +674,9 @@ patches:
       tests: 3
       security: 4
       conventions: 3
+    judge:
+      agent: judge
+      model: gpt-5-codex
   human:
   - reviewer: r1
     ready: true
@@ -602,6 +695,9 @@ patches:
       tests: 3
       security: 2
       conventions: 2
+    judge:
+      agent: judge
+      model: gpt-5-codex
   human:
   - reviewer: r1
     ready: false
@@ -620,6 +716,9 @@ patches:
       tests: 1
       security: 3
       conventions: 1
+    judge:
+      agent: judge
+      model: gpt-5-codex
   human:
   - reviewer: r1
     ready: false
@@ -641,6 +740,9 @@ patches:
       tests: 3
       security: 2
       conventions: 4
+    judge:
+      agent: judge
+      model: gpt-5-codex
   human:
   - reviewer: r1
     ready: true
@@ -659,6 +761,9 @@ patches:
       tests: 3
       security: 1
       conventions: 1
+    judge:
+      agent: judge
+      model: gpt-5-codex
   human:
   - reviewer: r1
     ready: false
@@ -677,6 +782,9 @@ patches:
       tests: 4
       security: 3
       conventions: 3
+    judge:
+      agent: judge
+      model: gpt-5-codex
   human:
   - reviewer: r1
     ready: true
@@ -698,6 +806,9 @@ patches:
       tests: 3
       security: 3
       conventions: 2
+    judge:
+      agent: judge
+      model: gpt-5-codex
   human:
   - reviewer: r1
     ready: false
@@ -716,6 +827,9 @@ patches:
       tests: 3
       security: 1
       conventions: 2
+    judge:
+      agent: judge
+      model: gpt-5-codex
   human:
   - reviewer: r1
     ready: false
@@ -734,6 +848,9 @@ patches:
       tests: 4
       security: 3
       conventions: 3
+    judge:
+      agent: judge
+      model: gpt-5-codex
   human:
   - reviewer: r1
     ready: true
@@ -755,6 +872,9 @@ patches:
       tests: 2
       security: 0
       conventions: 2
+    judge:
+      agent: judge
+      model: gpt-5-codex
   human:
   - reviewer: r1
     ready: true

@@ -556,8 +556,8 @@ borderline cases.
 
 ```yaml
 version: cal-2026-12-v1                      # the dataset's own version, required
-judge: { agent: judge, model: gpt-5-codex }  # what made the automated calls
-rubric_version: 1
+judge: { agent: judge, model: gpt-5-codex }  # required: the judge every call must come from
+rubric_version: 1                            # required: only 1 (benchmark rubric v1) for now
 patches:
   - id: p01                                  # a blind id: never the arm or the model
     split: calibration                       # or heldout: nothing is tuned on these
@@ -568,9 +568,16 @@ patches:
 ```
 
 Instead of `job`, a patch may give its automated calls itself:
-`automated: { ready: true, rubric: {...} }`.
+`automated: { ready: true, rubric: {...}, judge: { agent, model } }`.
 
-`nimbus bench blind FILE [--out PACKET] [--seed N]` writes what reviewers see. For each patch,
+Only a judge's completed review counts as its call. A job with no judge, or whose review
+failed, has none, however the job's own readiness went: a failed run, failing hidden tests
+or failed verification aren't the judge's call. A call from another judge than the one named
+is left out, and a call that doesn't show its judge counts but keeps the verdict advisory.
+Each patch must be a different job.
+
+`nimbus bench blind FILE [--out PACKET] [--seed N]` writes what reviewers see. It works before
+any patch has a review. For each patch,
 that is its blind id, repository, issue and pull request, with blank fields to fill in. It never
 includes the arm, agent, model, judge or any automated score. Patches are in a seeded random
 order, not the dataset's.
@@ -587,10 +594,14 @@ People's call on a patch is their majority; a tie is left out and counted. When 
 share patches, their own kappa is reported too.
 
 It then tunes the rubric weights and readiness threshold on the **calibration split only** and
-scores that rule on the held-out patches. The verdict is `credible` only on held-out evidence:
+scores that rule on the held-out patches. Every candidate is scored on the same patches, those
+whose rubric has all four dimensions, so no weighting wins by leaving hard patches out. How
+many were left out is reported. The verdict is `credible` only on held-out evidence:
 at least 30 patches, kappa's lower bound at least 0.6, and the false-approval rate's upper bound
 at most 0.2. Otherwise it is `advisory`, with each reason. Every report names the dataset's
-version and a hash of its content, the judge and the rubric version.
+version, the judge and the rubric version. `dataset_hash` covers the file and `evidence_hash`
+also covers every automated call measured, so a stored job that changes later gives another
+hash.
 `tests/fixtures/calibration/fixture-v1.yaml` is a synthetic regression fixture with every
 number pinned in `tests/test_calibration.py`.
 

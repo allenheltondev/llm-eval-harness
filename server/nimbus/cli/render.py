@@ -620,7 +620,7 @@ def calibration_report_lines(report: dict[str, Any]) -> list[str]:
     """A judge calibration (``nimbus bench calibrate``) for a human (#95)."""
     judge = report.get("judge") or {}
     lines = [
-        f"calibration {report.get('version')} ({str(report.get('dataset_hash'))[:12]}): "
+        f"calibration {report.get('version')} (evidence {str(report.get('evidence_hash'))[:12]}): "
         f"judge {judge.get('model') or judge.get('agent') or 'unknown'}, "
         f"rubric v{report.get('rubric_version')}",
         f"{report.get('compared')} of {report.get('patches')} patches compared"
@@ -631,6 +631,12 @@ def calibration_report_lines(report: dict[str, Any]) -> list[str]:
             else ""
         ),
     ]
+    for key, what in (
+        ("other_judge", "from another judge, left out"),
+        ("unshown_judge", "with no judge shown"),
+    ):
+        if report.get(key):
+            lines.append(f"{len(report[key])} automated call(s) {what}: {', '.join(report[key])}")
     reviewers = report.get("reviewers")
     if reviewers:
         lines.append(
@@ -664,6 +670,10 @@ def calibration_report_lines(report: dict[str, Any]) -> list[str]:
             f"(kappa {_number(tuned.get('calibration_kappa'))}); on held-out kappa "
             f"{_number(held.get('cohens_kappa'))}{_interval(held.get('kappa_interval'))}"
         )
+        for split in ("calibration", "heldout"):
+            left = (tuned.get(f"{split}_coverage") or {}).get("excluded")
+            if left:
+                lines.append(f"  {left} {split} patch(es) without a complete rubric not scored")
     lines.append(f"verdict: {report.get('verdict')}")
     lines += [f"  {reason}" for reason in report.get("reasons") or []]
     return lines

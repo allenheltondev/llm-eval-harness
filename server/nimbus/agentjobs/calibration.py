@@ -21,6 +21,17 @@ saw the patch and the issue but not the model, the arm or any automated score (s
         human:
           - {reviewer: r1, ready: false, rubric: {implementation: 2, ...}, evidence: "..."}
 
+**Provenance.** The dataset names the judge (agent and model) and the rubric version its
+calls came from, and every automated call must show it came from that judge: a call
+read from a stored job carries the job's judge step, and a call given in the file may
+name its judge. A call from another judge is left out and keeps the verdict
+``advisory``; so does one whose judge is not shown. Only a *completed judge review* is a
+judge's call: the job's composite readiness (which a failed run, failing hidden tests
+or failed verification also decide) is not. Each patch is a distinct job: a job named
+twice, in one split or both, is refused. The report's ``evidence_hash`` covers the
+dataset and every automated call it measured, so a stored job that changes later gives
+another hash.
+
 **Human consensus**: a patch is ready when most of its reviewers said so (a tie is
 left out and counted); its rubric is the reviewers' mean per dimension. Reviewers'
 agreement with each other is reported when two of them reviewed common patches.
@@ -34,8 +45,11 @@ mean absolute error.
 
 **Tuning** happens on the calibration split only: the rubric weights and readiness
 threshold that best agree with people there (Cohen's kappa; a coarse grid, the
-current weights winning ties). The tuned rule is then scored on the held-out split,
-which nothing was tuned on, beside the judge's own calls.
+current weights winning ties). Every candidate is scored on the same patches -- those
+whose automated rubric has every dimension -- so no weighting wins by leaving hard
+patches out; how many were left out is reported. The tuned rule is then scored on the
+held-out split's complete patches, which nothing was tuned on, beside the judge's own
+calls.
 
 **Credible** only on held-out evidence: at least :data:`MIN_HELDOUT` patches, kappa's
 lower bound at least :data:`MIN_KAPPA_LOWER`, and the false-approval rate's upper
@@ -186,20 +200,49 @@ def _rubric(raw: Any, where: str, problems: list[str]) -> dict[str, float] | Non
     return out
 
 
-def parse_dataset(spec: Any) -> dict[str, Any]:
-    """Check a calibration dataset, collecting every problem before giving up."""
+def _judge(raw: Any) -> dict[str, str] | None:
+    if (
+        isinstance(raw, dict)
+        and isinstance(raw.get("agent"), str)
+        and raw["agent"]
+        and isinstance(raw.get("model"), str)
+        and raw["model"]
+    ):
+        return {"agent": raw["agent"], "model": raw["model"]}
+    return None
+
+
+#: The rubric versions this module can measure: the benchmark rubric v1 (DIMENSIONS).
+RUBRIC_VERSIONS = (1,)
+
+
+def parse_dataset(spec: Any, *, reviewed: bool = True) -> dict[str, Any]:
+    """Check a calibration dataset, collecting every problem before giving up.
+
+    ``reviewed=False`` checks a dataset still waiting for its reviews (for a blind
+    packet): a patch may have none yet.
+    """
     if not isinstance(spec, dict):
         raise CalibrationError("expected a mapping at the top level")
     problems: list[str] = []
     version = spec.get("version")
     if not isinstance(version, str) or not version.strip():
         problems.append("version: the dataset's own version, e.g. cal-2026-12-v1")
+    judge = _judge(spec.get("judge"))
+    if judge is None:
+        problems.append("judge: {agent, model}: the judge the automated calls must come from")
+    rubric_version = spec.get("rubric_version")
+    if type(rubric_version) is not int or rubric_version not in RUBRIC_VERSIONS:
+        problems.append(
+            "rubric_version: the rubric those calls used; only 1 (benchmark rubric v1) is supported"
+        )
     patches_in = spec.get("patches")
     if not isinstance(patches_in, list) or not patches_in:
         problems.append("patches: a nonempty list")
         patches_in = []
     patches: list[dict[str, Any]] = []
     seen: set[str] = set()
+    jobs_seen: set[str] = set()
     for index, raw in enumerate(patches_in):
         where = f"patches[{index}]"
         if not isinstance(raw, dict):
@@ -226,12 +269,20 @@ def parse_dataset(spec: Any) -> dict[str, Any]:
                     "rubric": _rubric(
                         automated.get("rubric"), f"{where}.automated.rubric", problems
                     ),
+                    "judge": _judge(automated.get("judge")),
                 }
         job = raw.get("job")
         if automated is None and not (isinstance(job, str) and job):
             problems.append(f"{where}: give `job` (a stored job id) or `automated`")
+        if isinstance(job, str) and job:
+            # One job is one patch: named twice, it would count twice, or in both splits.
+            if job in jobs_seen:
+                problems.append(f"{where}.job: job {job!r} is already another patch")
+            jobs_seen.add(job)
         human_in = raw.get("human")
-        if not isinstance(human_in, list) or not human_in:
+        if human_in is None and not reviewed:
+            human_in = []
+        if not isinstance(human_in, list) or (reviewed and not human_in):
             problems.append(f"{where}.human: a nonempty list of reviews")
             human_in = []
         human = []
@@ -261,8 +312,8 @@ def parse_dataset(spec: Any) -> dict[str, Any]:
         raise CalibrationError("; ".join(problems))
     return {
         "version": version,
-        "judge": spec.get("judge"),
-        "rubric_version": spec.get("rubric_version", 1),
+        "judge": judge,
+        "rubric_version": rubric_version,
         "patches": patches,
         # What exactly was measured: the dataset as given, canonically.
         "dataset_hash": hashlib.sha256(
@@ -300,17 +351,25 @@ def blind_packet(
 
 
 def automated_from_job(job: Mapping[str, Any]) -> dict[str, Any] | None:
-    """A stored job's automated calls: whether the rubric made it merge-ready, and its
-    rubric. ``None`` when the judge reached no readiness call on it."""
-    from nimbus.agentjobs.benchmark import case_result
+    """A stored job's judge call: whether its completed review found the patch ready to
+    merge, its rubric, and the judge who made it. ``None`` without a completed review --
+    no judge, or a judge whose run failed -- however the job's composite readiness went:
+    a failed run, failing hidden tests or failed verification are not a judge's call."""
+    from nimbus.agentjobs.benchmark import _judge_failed, _judge_step, case_result
 
     result = case_result(job)
-    if result["merge_ready"] is None:
+    step = _judge_step(job)
+    verdict = result["judge_verdict"]
+    # The review step's own outcome, whatever the job's: a failed review made no call.
+    if step is None or result["judge_failed"] or _judge_failed(job):
+        return None
+    if verdict not in ("ready-to-merge", "changes-requested"):
         return None
     rubric = (job.get("quality") or {}).get("rubric") or None
     return {
-        "ready": result["merge_ready"],
+        "ready": verdict == "ready-to-merge",
         "rubric": {k: float(v) for k, v in rubric.items() if k in DIMENSIONS} if rubric else None,
+        "judge": _judge({"agent": step.get("agent"), "model": step.get("model")}),
     }
 
 
@@ -368,21 +427,23 @@ def _dimension_bias(rows: list[tuple[dict[str, float], dict[str, float]]]) -> di
     return out
 
 
-def _score(rubric: Mapping[str, float], weights: Mapping[str, float]) -> float | None:
-    if not all(name in rubric for name in weights if weights[name]):
-        return None
-    return sum(weights[name] * rubric.get(name, 0.0) / 4 for name in weights)
+def complete(row: Mapping[str, Any]) -> bool:
+    """Whether a patch's automated rubric scores every dimension: only those are scored
+    by a tuned rule, and every candidate rule is scored on the same ones."""
+    return set(DIMENSIONS) <= set(row["automated"].get("rubric") or {})
 
 
 def _rule_pairs(
     rows: list[dict[str, Any]], weights: Mapping[str, float], threshold: float
 ) -> list[tuple[bool, bool]]:
-    pairs = []
-    for row in rows:
-        score = _score(row["automated"]["rubric"] or {}, weights)
-        if score is not None:
-            pairs.append((row["human"]["ready"], score >= threshold))
-    return pairs
+    """``rows`` must all be :func:`complete`: the cohort never depends on the weights."""
+    return [
+        (
+            row["human"]["ready"],
+            sum(weights[n] * row["automated"]["rubric"][n] / 4 for n in DIMENSIONS) >= threshold,
+        )
+        for row in rows
+    ]
 
 
 def _weight_grid() -> Iterable[dict[str, float]]:
@@ -399,8 +460,9 @@ def _weight_grid() -> Iterable[dict[str, float]]:
 
 def tune(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
     """The rubric weights and threshold that agree best with people on ``rows`` (the
-    calibration split only), by Cohen's kappa; the v1 weights at 0.75 win any tie."""
-    scored = [r for r in rows if r["automated"]["rubric"]]
+    calibration split only), by Cohen's kappa; the v1 weights at 0.75 win any tie. Every
+    candidate is scored on the same patches: those with a complete rubric."""
+    scored = [r for r in rows if complete(r)]
     if len(scored) < 2:
         return None
     total = sum(RUBRIC_V1_WEIGHTS.values())
@@ -413,7 +475,12 @@ def tune(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
             best = (found, weights, threshold)
     if best is None:
         return None
-    return {"weights": best[1], "threshold": best[2], "calibration_kappa": best[0]}
+    return {
+        "weights": best[1],
+        "threshold": best[2],
+        "calibration_kappa": best[0],
+        "calibration_coverage": {"scored": len(scored), "excluded": len(rows) - len(scored)},
+    }
 
 
 def calibration_report(dataset: Mapping[str, Any], automated: Mapping[str, Any]) -> dict[str, Any]:
@@ -421,10 +488,21 @@ def calibration_report(dataset: Mapping[str, Any], automated: Mapping[str, Any])
     (each patch's own ``automated``, else ``automated[id]``, e.g. from its stored job)."""
     rows: list[dict[str, Any]] = []
     tied = missing = 0
+    other_judge: list[str] = []
+    unshown_judge: list[str] = []
+    evidence: dict[str, Any] = {}
     for patch in dataset["patches"]:
         auto = patch["automated"] or automated.get(patch["id"])
         if auto is None:
             missing += 1
+            continue
+        evidence[patch["id"]] = auto
+        judge = auto.get("judge")
+        if judge is None:
+            unshown_judge.append(patch["id"])
+        elif judge != dataset["judge"]:
+            # Another judge's call measures that judge, not the one named.
+            other_judge.append(patch["id"])
             continue
         human = consensus(patch["human"])
         if human["ready"] is None:
@@ -448,13 +526,35 @@ def calibration_report(dataset: Mapping[str, Any], automated: Mapping[str, Any])
     tuned = tune([r for r in rows if r["split"] == "calibration"])
     if tuned is not None:
         heldout = [r for r in rows if r["split"] == "heldout"]
+        scored = [r for r in heldout if complete(r)]
         tuned["heldout"] = binary_agreement(
-            _rule_pairs(heldout, tuned["weights"], tuned["threshold"])
+            _rule_pairs(scored, tuned["weights"], tuned["threshold"])
         )
+        tuned["heldout_coverage"] = {"scored": len(scored), "excluded": len(heldout) - len(scored)}
     verdict, reasons = credibility(splits["heldout"])
+    if other_judge:
+        reasons.append(
+            f"{len(other_judge)} automated call(s) came from another judge than "
+            f"{dataset['judge']['model']} and were left out"
+        )
+    if unshown_judge:
+        reasons.append(f"{len(unshown_judge)} automated call(s) do not show which judge made them")
+    if reasons:
+        verdict = "advisory"
     return {
         "version": dataset["version"],
         "dataset_hash": dataset["dataset_hash"],
+        # The dataset and every automated call measured: a stored job that changes
+        # later gives another hash.
+        "evidence_hash": hashlib.sha256(
+            json.dumps(
+                {"dataset": dataset["dataset_hash"], "automated": evidence},
+                sort_keys=True,
+                default=str,
+            ).encode()
+        ).hexdigest(),
+        "other_judge": sorted(other_judge),
+        "unshown_judge": sorted(unshown_judge),
         "judge": dataset.get("judge"),
         "rubric_version": dataset.get("rubric_version"),
         "patches": len(dataset["patches"]),
