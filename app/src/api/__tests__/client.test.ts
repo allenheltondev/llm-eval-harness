@@ -582,3 +582,33 @@ describe('api.benchmarks', () => {
     expect(report.run_id).toBe('pilot/1')
   })
 })
+
+describe('api.suites', () => {
+  it('lists, reads, saves, lists runs of and launches suite versions', async () => {
+    const spy = mockFetch(
+      jsonResponse({ items: [] }),
+      jsonResponse({ suite_id: 'core', revision: 2, cases: [] }),
+      jsonResponse({ suite_id: 'core', revision: 3, cases: [], created: true }),
+      jsonResponse({ hash: 'sha256:x', items: [] }),
+      jsonResponse({ run_id: 'run-a', warnings: [] })
+    )
+
+    await api.suites.list()
+    await api.suites.get('core/x', 'latest')
+    const saved = await api.suites.save({ suite_id: 'core', bench: 'pilot' })
+    await api.suites.runs('core', 2)
+    const run = await api.suites.launch('core', 2, { workflow: 'build', arms: { a: 'flash' } })
+
+    expect(urlsOf(spy)).toEqual([
+      `${BASE}/suites`,
+      `${BASE}/suites/core%2Fx/revisions/latest`,
+      `${BASE}/suites`,
+      `${BASE}/suites/core/revisions/2/runs`,
+      `${BASE}/suites/core/revisions/2/launch`
+    ])
+    expect(methodsOf(spy)).toEqual(['GET', 'GET', 'POST', 'GET', 'POST'])
+    expect(bodyOf(spy, 4)).toEqual({ workflow: 'build', arms: { a: 'flash' } })
+    expect(saved.created).toBe(true)
+    expect(run.run_id).toBe('run-a')
+  })
+})

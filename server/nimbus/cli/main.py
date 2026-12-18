@@ -39,7 +39,7 @@ from typing import TextIO
 import yaml
 from pydantic import ValidationError
 
-from nimbus.cli import bench, commands, mcp_commands, remote
+from nimbus.cli import bench, bench_suite, commands, mcp_commands, remote
 from nimbus.cli.commands import EXIT_CANCELLED, EXIT_FAILED
 from nimbus.config import Settings
 from nimbus.errors import AppError
@@ -516,6 +516,7 @@ def build_parser() -> argparse.ArgumentParser:
     bench_runs.add_argument("--since", help="only runs finishing after this ISO time")
     bench_runs.add_argument("--until", help="only runs finishing before this ISO time")
     bench_runs.add_argument("--stack", help=stack_help)
+    bench_suite.add_parser(bench_actions, output)
 
     compare = subparsers.add_parser(
         "compare",

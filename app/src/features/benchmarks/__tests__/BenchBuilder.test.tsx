@@ -224,6 +224,68 @@ describe('NewBenchForm', () => {
 })
 
 describe('BenchEditor', () => {
+  it('says nothing of drift for a launched run whose every task was verified', async () => {
+    render(
+      <BenchEditor
+        bench={stored({
+          suite: { suite_id: 'core', revision: 1, hash: 'sha256:s' },
+          task_unverified: {}
+        })}
+      />
+    )
+    const notice = await screen.findByTestId('bench-frozen')
+    expect(notice).toHaveTextContent('Launched from suite core@1')
+    expect(notice).not.toHaveTextContent('unverified')
+    expect(notice).not.toHaveTextContent('changed since capture')
+  })
+
+  it('adds nothing to a run launched from a suite version: its plan is frozen', async () => {
+    render(
+      <BenchEditor
+        bench={stored({
+          arms: { flash: 'flash' },
+          cases: [{ id: 'issue-41', issue: 41, hidden_tests: null, tags: [] }],
+          suite: { suite_id: 'core', revision: 2, hash: 'sha256:s' },
+          manifest: {
+            format: 'nimbus.experiment/v1',
+            run_id: 'pilot',
+            suite: { suite_id: 'core', revision: 2, hash: 'sha256:s' },
+            workflow: 'build',
+            config_version: 12,
+            rubric_version: 1,
+            judge: null,
+            arms: { flash: { name: 'flash' } },
+            plan: { cases: ['issue-41'], arms: ['flash'], trials: 1, cells: 1 },
+            hash: `sha256:${'9'.repeat(64)}`
+          },
+          issue_drift: [
+            {
+              case: 'issue-41',
+              issue: 41,
+              captured_title: 'Okra upload',
+              title: 'Okra upload v2',
+              body_changed: false,
+              fingerprint: 'sha256:n'
+            }
+          ],
+          task_unverified: { 'issue-41': 'body not shown', 'issue-2': 'not listed' }
+        })}
+      />
+    )
+    expect(await screen.findByTestId('bench-frozen')).toHaveTextContent(
+      'Launched from suite core@2 with manifest 999999999999'
+    )
+    expect(screen.getByTestId('bench-frozen')).toHaveTextContent(
+      'changed since capture (issue-41), so it compares with no other run'
+    )
+    expect(screen.getByTestId('bench-frozen')).toHaveTextContent(
+      'Task text unverified for 2 case(s) (issue-2, issue-41): descriptive only.'
+    )
+    await waitFor(() => expect(benches.catalog).toHaveBeenCalled())
+    expect(screen.queryByTestId('add-arm')).toBeNull()
+    expect(screen.queryByLabelText('Issue')).toBeNull()
+  })
+
   it('adds an arm named after its agent and effort unless given a name', async () => {
     benches.addArm.mockResolvedValue(stored({ arms: { 'flash-high': 'flash' } }))
     render(<BenchEditor bench={stored()} />)

@@ -274,6 +274,90 @@ case and trial dispatched (pending until each job finishes), from any device. It
 the bench's creation. `GET /agent-jobs/benchmarks` lists stored benches too, including those
 with no finished jobs yet.
 
+### Suite versions and repeatable experiments
+
+A bench is one run: its cases, arms and dispatched cells together. A **suite version**
+separates what is measured from the run that measures it (#96). It is a content-hashed,
+immutable snapshot of a set of cases, stored as `SUITE#<suite id>` / `REV#<revision>` in the
+shared table, and any number of runs are launched from it.
+
+What a version holds, all covered by its `hash`:
+- the repository;
+- per case, the issue with a fingerprint of its title as the catalog showed it, the pinned
+  base commit every arm starts from, the hidden tests (ref, pinned SHA, paths, command,
+  `expectedTotal`), and the reference validation evidence. A validation is kept only when it
+  finished at exactly that base and hidden-test commit;
+- each case's tags and difficulty (`easy`, `medium` or `hard`).
+
+A case without a pinned base cannot be in a suite: validate or pin it first. Cases are kept
+in id order, so the same cases give the same hash wherever they came from.
+
+**Versions never change.** Each one is written once, conditionally on its key not existing.
+- `POST /suites {suite_id, bench}` snapshots a stored bench's cases. With Updraft connected,
+  it reads issue titles from the catalog.
+- `POST /suites {suite_id, from: {suite_id, revision}}` clones a version under another id
+  (same hash), or revises it under the same id. `difficulty`, `tags` (maps by case id) and
+  `drop` (case ids) change cases on the way.
+- `POST /suites {suite_id, document}` imports an exported version. A document that carries
+  its `hash` must still match it, so an edited export is refused rather than taken as the
+  original. Remove `hash` to import the edit as a new revision.
+- Any change makes the suite's next revision, with `parent` naming the one it came from.
+  Saving content identical to the latest revision returns that revision (`created: false`).
+  A suite stays on one repository.
+- `GET /suites`, `GET /suites/{id}` and `GET /suites/{id}/revisions/{n|latest}` read them.
+  The last is the export document.
+
+**Launching** (`POST /suites/{id}/revisions/{n|latest}/launch {workflow, arms: {name:
+agent}, judge?, trials?, actor?, run_id?}`) creates a bench with the version's cases, frozen
+from the start, and an experiment `manifest`. The manifest records:
+- the suite version, repository, workflow, actor and config version;
+- the judge and every arm, with the agent, adapter, model and effort the catalog showed at
+  launch;
+- the rubric version and the trial plan (cases × arms × trials), with a digest of what each
+  case is dispatched with (issue, base commit, hidden tests), so a case changed under the same
+  id fails the check.
+
+Its `hash` covers all of it. Arms and cases cannot be added to such a bench (`409`), and
+every dispatch checks the bench still matches its manifest, before the preflight's plan
+check (#97), so resuming a run
+(`POST /benches/{run_id}/dispatch` again) sends exactly what was planned.
+
+**Changed issues.** Updraft gives an arm the live issue, so an issue edited since its case
+was captured is another task under the same number. Each case keeps a fingerprint of its
+issue: the title, plus a digest of the body when the catalog shows it (`body` or
+`bodySha256`).
+- A launch on a changed issue is refused (`409`, `detail.issue_drift`).
+- Every dispatch of a launched run checks again, so a resume is refused too.
+- `accept_issue_drift: true` (CLI `--accept-issue-drift`, or the app's checkbox at launch)
+  runs it anyway, and records the drift on the run (`issue_drift`). Such a run never compares
+  with another.
+- To measure on the new text, make a new suite revision instead.
+
+A case's task is **verified** only when both the title and the body digest match the
+captured ones. A missing digest never counts as a match. A case is **unverified** when:
+- the catalog does not list the issue (for example, the list is truncated);
+- the catalog does not show the body (today's catalog lists only number and title);
+- the case captured no body.
+
+Unverified tasks don't block a launch or a dispatch. Each launch and dispatch records them on
+the run (`task_unverified`, by case id with the reason), and once recorded they stay. Such a
+run is descriptive only: it compares with no other run ("task text unverified for N
+case(s)"). The CLI prints the cases, and the app shows them on the run.
+
+**Comparing runs.** Two runs compare only when their suite hash and their *grading identity*
+match, every task of both was verified, and neither ran a changed issue. The grading identity is the suite hash, workflow, judge (agent, adapter, model, effort)
+and rubric version. The arms may differ, which is the point when comparing model releases, and
+so may the config version that brought them. A run not launched from a suite version is
+descriptive only and never compares.
+- `GET /suites/compare?run=A&run=B` says whether runs compare and, if not, why.
+- `GET /suites/{id}/revisions/{n}/runs` lists the runs of a version's cases, under any suite
+  id, each with its grading identity.
+
+In the app, the **Suites** panel on the Benchmarks tab does all of this: snapshot the open
+bench, import, open a version, export it, clone or revise it, launch a run, and see whether
+its runs compare. From the terminal, use `nimbus bench suite` (see
+[the CLI](cli.md#nimbus-bench-suite)).
+
 ### The preflight
 
 Before a bench is dispatched, the app's **Run** (and `nimbus bench run`, see the
