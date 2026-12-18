@@ -1351,6 +1351,39 @@ export interface BenchCase {
   issue: number
   hidden_tests: BenchHiddenTests | null
   tags: string[]
+  /** The last validation of its hidden tests (software-factory-cli #236), when there was one. */
+  validation?: BenchValidation
+}
+
+/** One run of a case's hidden tests in a validation: its status and counts. */
+export interface BenchValidationRun {
+  status: 'passed' | 'failed' | 'error' | 'not-run'
+  passed?: number
+  failed?: number
+  total?: number
+}
+
+export type BenchValidationStatus =
+  | 'valid'
+  | 'passes_on_base'
+  | 'fails_on_reference'
+  | 'count_mismatch'
+  | 'error'
+
+/**
+ * A case's hidden tests run with no agent at `base` (they must fail) and at `reference` (they
+ * must pass every expected test). `base` and `reference` are the names asked for until Updraft
+ * says which commits they were.
+ */
+export interface BenchValidation {
+  id: string
+  state: 'pending' | 'finished'
+  base: string | null
+  reference: string | null
+  checked_at: string
+  result?:
+    | { status: BenchValidationStatus; base: BenchValidationRun; reference: BenchValidationRun }
+    | { status: 'error'; reason: string }
 }
 
 /** A benchmark stored on the stack, and how far dispatching it got. */

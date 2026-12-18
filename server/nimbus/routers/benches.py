@@ -21,6 +21,8 @@ from nimbus.agentjobs.benches import (
     new_bench,
     progress,
     run_bench,
+    validation_body,
+    with_validation,
 )
 from nimbus.config import Settings, get_settings
 from nimbus.errors import AppError, BadRequestError
@@ -122,3 +124,39 @@ def dispatch_bench(
     if pass_id is not None and (not isinstance(pass_id, str) or not ID.fullmatch(pass_id)):
         raise BadRequestError("pass must be an id (letters, digits, '_', '.', '-')")
     return run_bench(store.require(run_id), store, updraft, pass_id=pass_id)
+
+
+@router.post("/benches/{run_id}/cases/{case_id}/validate")
+def validate_case(
+    run_id: str,
+    case_id: str,
+    spec: dict[str, Any] = Body(...),
+    store: BenchStore = Depends(get_bench_store),
+    updraft: UpdraftClient = Depends(get_updraft),
+) -> dict[str, Any]:
+    """Ask Updraft to run a case's hidden tests at ``base`` (they must fail) and at
+    ``reference`` (they must pass every expected test), with no agent; kept on the case."""
+    bench = store.require(run_id)
+    body = validation_body(bench, case_id, spec.get("base"), spec.get("reference"))
+    answer = updraft.validate(body)
+    changed = with_validation(bench, case_id, answer, body)
+    return _view(store.save(changed, expected_version=bench["version"]), store)
+
+
+@router.post("/benches/{run_id}/cases/{case_id}/validation/refresh")
+def refresh_validation(
+    run_id: str,
+    case_id: str,
+    store: BenchStore = Depends(get_bench_store),
+    updraft: UpdraftClient = Depends(get_updraft),
+) -> dict[str, Any]:
+    """Read a case's validation from Updraft again, and keep what it says now."""
+    bench = store.require(run_id)
+    case = next((c for c in bench["cases"] if c["id"] == case_id), None)
+    validation = (case or {}).get("validation")
+    if not validation:
+        raise BadRequestError("That case has not been validated")
+    if validation.get("state") == "finished":
+        return _view(bench, store)
+    changed = with_validation(bench, case_id, updraft.validation(validation["id"]))
+    return _view(store.save(changed, expected_version=bench["version"]), store)

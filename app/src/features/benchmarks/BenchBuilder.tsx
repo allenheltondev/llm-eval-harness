@@ -8,8 +8,23 @@
  */
 
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
-import { Alert, Button, Card, CardBody, CardHeader, Input, Select } from '@readysetcloud/ui'
-import type { BenchmarkCatalog, CatalogAgent, StoredBench } from '../../api'
+import {
+  Alert,
+  Button,
+  Card,
+  CardBody,
+  CardHeader,
+  Input,
+  Select,
+  StatusBadge
+} from '@readysetcloud/ui'
+import type {
+  BenchCase,
+  BenchmarkCatalog,
+  BenchValidation,
+  CatalogAgent,
+  StoredBench
+} from '../../api'
 import { useBenchmarkStore } from '../../stores'
 
 /** Where hidden tests usually live and how they run, offered as a starting point. */
@@ -325,8 +340,16 @@ function CasesSection({
   catalog: BenchmarkCatalog | null
 }) {
   const addCase = useBenchmarkStore(state => state.addCase)
+  const refreshValidations = useBenchmarkStore(state => state.refreshValidations)
   const saving = useBenchmarkStore(state => state.saving)
   const used = new Set(bench.cases.map(c => c.issue))
+  const validating = bench.cases.some(c => c.validation?.state === 'pending')
+  // A validation takes minutes: look again now and then while one runs.
+  useEffect(() => {
+    if (!validating) return
+    const timer = setInterval(() => void refreshValidations(), VALIDATION_POLL_MS)
+    return () => clearInterval(timer)
+  }, [validating, refreshValidations])
   const issues = (catalog?.issues ?? []).filter(issue => !used.has(issue.number))
   const [issue, setIssue] = useState('')
   const [caseId, setCaseId] = useState('')
@@ -372,9 +395,9 @@ function CasesSection({
         Cases ({bench.cases.length})
       </h4>
       {bench.cases.length > 0 && (
-        <ul className="max-h-40 space-y-1 overflow-auto text-sm" data-testid="bench-cases">
+        <ul className="max-h-80 space-y-2 overflow-auto text-sm" data-testid="bench-cases">
           {bench.cases.map(c => (
-            <li key={c.id}>
+            <li key={c.id} data-testid={`bench-case-${c.id}`}>
               <span className="font-medium">{c.id}</span>{' '}
               <span className="text-muted-foreground">
                 — #{c.issue}
@@ -384,6 +407,7 @@ function CasesSection({
                 {c.hidden_tests?.expectedTotal ? ` (${c.hidden_tests.expectedTotal} tests)` : ''}
                 {c.tags.length > 0 ? ` · ${c.tags.join(', ')}` : ''}
               </span>
+              {c.hidden_tests?.expectedTotal ? <CaseValidation benchCase={c} /> : null}
             </li>
           ))}
         </ul>
@@ -475,6 +499,129 @@ function CasesSection({
         </form>
       )}
     </section>
+  )
+}
+
+/** How often a pending validation is read again. */
+export const VALIDATION_POLL_MS = 15_000
+
+const shortRef = (ref: string | null) => (ref && /^[0-9a-f]{40}$/.test(ref) ? ref.slice(0, 7) : ref)
+
+/** What a case's validation says, in words, and the tone to show it in. */
+export function validationText(
+  validation: BenchValidation,
+  expectedTotal: number
+): { tone: 'success' | 'warning' | 'error' | 'neutral'; text: string } {
+  if (validation.state === 'pending') return { tone: 'neutral', text: 'Validating…' }
+  const result = validation.result
+  if (!result) return { tone: 'error', text: 'Finished with no result' }
+  if (!('reference' in result)) return { tone: 'error', text: `Could not run (${result.reason})` }
+  const ref = result.reference
+  switch (result.status) {
+    case 'valid':
+      return {
+        tone: 'success',
+        text: `Valid at base ${shortRef(validation.base)}: fails there, passes all ${expectedTotal} on the reference`
+      }
+    case 'passes_on_base':
+      return { tone: 'error', text: 'Passes on the base already, so it grades nothing' }
+    case 'fails_on_reference':
+      return {
+        tone: 'error',
+        text: `Fails on the reference${ref.total !== undefined ? ` (${ref.passed ?? 0} of ${ref.total} passed)` : ''}`
+      }
+    case 'count_mismatch':
+      return {
+        tone: 'warning',
+        text: `The reference ran ${ref.total} tests, not the expected ${expectedTotal}`
+      }
+    default:
+      return { tone: 'error', text: 'Could not run the hidden tests; see the job log' }
+  }
+}
+
+/** A case's validation: its last result, and a form to run one. */
+function CaseValidation({ benchCase }: { benchCase: BenchCase }) {
+  const validateCase = useBenchmarkStore(state => state.validateCase)
+  const saving = useBenchmarkStore(state => state.saving)
+  const validation = benchCase.validation
+  const [open, setOpen] = useState(false)
+  const [base, setBase] = useState(
+    validation?.base && !/^[0-9a-f]{40}$/.test(validation.base) ? validation.base : 'main'
+  )
+  const [reference, setReference] = useState('')
+  const said = validation
+    ? validationText(validation, benchCase.hidden_tests!.expectedTotal!)
+    : null
+
+  async function submit(event: FormEvent) {
+    event.preventDefault()
+    if (await validateCase(benchCase.id, base.trim(), reference.trim())) setOpen(false)
+  }
+
+  return (
+    <div className="mt-1 space-y-1 pl-3" data-testid={`validation-${benchCase.id}`}>
+      <div className="flex flex-wrap items-center gap-2">
+        {said && (
+          <StatusBadge tone={said.tone} data-testid={`validation-status-${benchCase.id}`}>
+            {said.text}
+          </StatusBadge>
+        )}
+        {validation && (
+          <span className="text-xs text-muted-foreground">
+            base {shortRef(validation.base)} · reference {shortRef(validation.reference)}
+          </span>
+        )}
+        {validation?.state !== 'pending' && !open && (
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => setOpen(true)}
+            data-testid={`validate-open-${benchCase.id}`}
+          >
+            {validation ? 'Validate again' : 'Validate'}
+          </Button>
+        )}
+      </div>
+      {validation?.state === 'finished' && validation.result?.status === 'valid' && (
+        <p
+          className="text-xs text-muted-foreground"
+          data-testid={`validation-scope-${benchCase.id}`}
+        >
+          This holds for base {shortRef(validation.base)} only. Arms start from the default branch
+          as it is when they run, so validate again if it has moved.
+        </p>
+      )}
+      {open && (
+        <form className="flex flex-wrap items-end gap-2" onSubmit={submit}>
+          <Input
+            label="Base"
+            value={base}
+            onChange={event => setBase(event.target.value)}
+            hint="Where an arm starts; the tests must fail here"
+          />
+          <Input
+            label="Reference"
+            value={reference}
+            onChange={event => setReference(event.target.value)}
+            placeholder="solution/issue-17"
+            hint="A known-good solution; they must pass here"
+          />
+          <Button
+            type="submit"
+            size="sm"
+            loading={saving}
+            disabled={!base.trim() || !reference.trim()}
+            data-testid={`validate-run-${benchCase.id}`}
+          >
+            Run validation
+          </Button>
+          <Button type="button" variant="ghost" size="sm" onClick={() => setOpen(false)}>
+            Cancel
+          </Button>
+        </form>
+      )}
+    </div>
   )
 }
 

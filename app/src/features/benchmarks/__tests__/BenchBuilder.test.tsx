@@ -2,7 +2,7 @@
 
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import type { BenchmarkCatalog, StoredBench } from '../../../api'
+import type { BenchmarkCatalog, BenchValidation, StoredBench } from '../../../api'
 
 const benches = {
   catalog: vi.fn(),
@@ -10,7 +10,9 @@ const benches = {
   create: vi.fn(),
   addArm: vi.fn(),
   addCase: vi.fn(),
-  dispatch: vi.fn()
+  dispatch: vi.fn(),
+  validateCase: vi.fn(),
+  refreshValidation: vi.fn()
 }
 const benchmarks = { list: vi.fn(), get: vi.fn() }
 
@@ -27,6 +29,8 @@ const {
   parseTags,
   refusalText,
   slug,
+  validationText,
+  VALIDATION_POLL_MS,
   DEFAULT_HIDDEN_COMMAND,
   DEFAULT_HIDDEN_PATHS
 } = await import('../BenchBuilder')
@@ -143,6 +147,18 @@ describe('NewBenchForm', () => {
       trials: 3,
       judge: 'judge'
     })
+  })
+
+  it('creates on another workflow when one is picked', async () => {
+    const two = catalog()
+    two.workflows.push({ ...two.workflows[0], id: 'fix' })
+    benches.catalog.mockResolvedValue(two)
+    benches.create.mockResolvedValueOnce(stored())
+    render(<NewBenchForm onCreated={vi.fn()} onCancel={vi.fn()} />)
+    fireEvent.change(await screen.findByLabelText('Workflow'), { target: { value: 'fix' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Create' }))
+    await waitFor(() => expect(benches.create).toHaveBeenCalled())
+    expect(benches.create.mock.calls[0][0].workflow).toBe('fix')
   })
 
   it('sends no run id or judge when none is given, and shows a refusal', async () => {
@@ -266,6 +282,20 @@ describe('BenchEditor', () => {
     // The form is cleared for the next case.
     await waitFor(() => expect(screen.getByLabelText('Hidden tests')).toHaveValue(''))
     expect(screen.getByLabelText('Tags')).toHaveValue('')
+  })
+
+  it('adds the issue picked, with the test command given', async () => {
+    benches.addCase.mockResolvedValue(stored())
+    render(<BenchEditor bench={stored()} />)
+    fireEvent.change(await screen.findByLabelText('Issue'), { target: { value: '42' } })
+    fireEvent.change(screen.getByLabelText('Hidden tests'), {
+      target: { value: 'refs/updraft/hidden/okra' }
+    })
+    fireEvent.change(screen.getByLabelText('Test command'), { target: { value: 'npm test' } })
+    fireEvent.click(screen.getByTestId('add-case'))
+    await waitFor(() => expect(benches.addCase).toHaveBeenCalled())
+    const [, spec] = benches.addCase.mock.calls[0]
+    expect(spec).toMatchObject({ id: 'issue-42', issue: 42, hidden_tests: { command: 'npm test' } })
   })
 
   it('adds a case with no hidden tests under the id given', async () => {
@@ -398,5 +428,154 @@ describe('BenchEditor', () => {
     const refused = await screen.findByTestId('bench-refused')
     expect(within(refused).getAllByRole('listitem')).toHaveLength(10)
     expect(refused).toHaveTextContent('…and 2 more.')
+  })
+})
+
+describe('validating a case', () => {
+  const hidden = {
+    ref: 'refs/updraft/hidden/okra',
+    sha: 'b'.repeat(40),
+    paths: ['tests/'],
+    command: 'x',
+    expectedTotal: 8
+  }
+  const pending = {
+    id: 'val_AAAAAAAAAAAAAAAA',
+    state: 'pending' as const,
+    base: 'main',
+    reference: 'fix',
+    checked_at: 't'
+  }
+  const finished = (result: unknown): BenchValidation => ({
+    ...pending,
+    state: 'finished',
+    base: 'd'.repeat(40),
+    result: result as BenchValidation['result']
+  })
+
+  it('says what each result means', () => {
+    const run = (status: 'passed' | 'failed' | 'error', passed?: number, total?: number) => ({
+      status,
+      ...(total === undefined ? {} : { passed, failed: total - (passed ?? 0), total })
+    })
+    const said = (result: unknown) => validationText(finished(result), 8)
+    expect(validationText(pending, 8)).toEqual({ tone: 'neutral', text: 'Validating…' })
+    expect(said({ status: 'valid', base: run('failed'), reference: run('passed', 8, 8) })).toEqual({
+      tone: 'success',
+      text: 'Valid at base ddddddd: fails there, passes all 8 on the reference'
+    })
+    expect(
+      said({ status: 'passes_on_base', base: run('passed', 8, 8), reference: run('passed', 8, 8) })
+        .text
+    ).toBe('Passes on the base already, so it grades nothing')
+    expect(
+      said({ status: 'fails_on_reference', base: run('failed'), reference: run('failed', 6, 8) })
+        .text
+    ).toBe('Fails on the reference (6 of 8 passed)')
+    expect(
+      said({ status: 'fails_on_reference', base: run('failed'), reference: run('failed') }).text
+    ).toBe('Fails on the reference')
+    expect(
+      said({ status: 'count_mismatch', base: run('failed'), reference: run('error', 7, 7) })
+    ).toEqual({
+      tone: 'warning',
+      text: 'The reference ran 7 tests, not the expected 8'
+    })
+    expect(said({ status: 'error', base: run('error'), reference: run('error') }).tone).toBe(
+      'error'
+    )
+    expect(said({ status: 'error', reason: 'runner_error' }).text).toBe(
+      'Could not run (runner_error)'
+    )
+    expect(said(undefined).text).toBe('Finished with no result')
+  })
+
+  it('validates only cases with counted hidden tests, at the base and reference given', async () => {
+    benches.validateCase.mockResolvedValue(stored())
+    const bench = stored({
+      cases: [
+        { id: 'okra', issue: 41, hidden_tests: hidden, tags: [] },
+        { id: 'plain', issue: 42, hidden_tests: null, tags: [] }
+      ]
+    })
+    render(<BenchEditor bench={bench} />)
+    expect(screen.queryByTestId('validate-open-plain')).not.toBeInTheDocument()
+    fireEvent.click(await screen.findByTestId('validate-open-okra'))
+    const run = screen.getByTestId('validate-run-okra')
+    expect(run).toBeDisabled()
+    expect(screen.getByLabelText('Base')).toHaveValue('main')
+    fireEvent.change(screen.getByLabelText('Base'), { target: { value: ' develop ' } })
+    fireEvent.change(screen.getByLabelText('Reference'), { target: { value: 'solution/okra' } })
+    fireEvent.click(run)
+    await waitFor(() =>
+      expect(benches.validateCase).toHaveBeenCalledWith('pilot', 'okra', {
+        base: 'develop',
+        reference: 'solution/okra'
+      })
+    )
+    await waitFor(() => expect(screen.queryByTestId('validate-run-okra')).not.toBeInTheDocument())
+
+    // Cancel closes the form without asking.
+    fireEvent.click(screen.getByTestId('validate-open-okra'))
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    expect(screen.queryByTestId('validate-run-okra')).not.toBeInTheDocument()
+    expect(benches.validateCase).toHaveBeenCalledTimes(1)
+  })
+
+  it('shows the last result, short commits, and no button while one runs', async () => {
+    const result = {
+      status: 'valid' as const,
+      base: { status: 'failed' as const },
+      reference: { status: 'passed' as const, passed: 8, failed: 0, total: 8 }
+    }
+    const { rerender } = render(
+      <BenchEditor
+        bench={stored({
+          cases: [
+            { id: 'okra', issue: 41, hidden_tests: hidden, tags: [], validation: finished(result) }
+          ]
+        })}
+      />
+    )
+    expect(await screen.findByTestId('validation-status-okra')).toHaveTextContent(
+      'Valid at base ddddddd'
+    )
+    // Valid for that base only: the arms start from wherever the default branch is then.
+    expect(screen.getByTestId('validation-scope-okra')).toHaveTextContent(
+      'holds for base ddddddd only'
+    )
+    expect(screen.getByTestId('validation-okra')).toHaveTextContent('base ddddddd · reference fix')
+    expect(screen.getByTestId('validate-open-okra')).toHaveTextContent('Validate again')
+    rerender(
+      <BenchEditor
+        bench={stored({
+          cases: [{ id: 'okra', issue: 41, hidden_tests: hidden, tags: [], validation: pending }]
+        })}
+      />
+    )
+    expect(screen.getByTestId('validation-status-okra')).toHaveTextContent('Validating…')
+    expect(screen.queryByTestId('validation-scope-okra')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('validate-open-okra')).not.toBeInTheDocument()
+  })
+
+  it('reads a pending validation again on a timer, and stops once none is pending', async () => {
+    vi.useFakeTimers()
+    try {
+      const running = stored({
+        cases: [{ id: 'okra', issue: 41, hidden_tests: hidden, tags: [], validation: pending }]
+      })
+      useBenchmarkStore.setState({ bench: running })
+      benches.refreshValidation.mockResolvedValue(running)
+      const { rerender } = render(<BenchEditor bench={running} />)
+      await vi.advanceTimersByTimeAsync(VALIDATION_POLL_MS)
+      expect(benches.refreshValidation).toHaveBeenCalledWith('pilot', 'okra')
+      const done = stored({ cases: [{ id: 'okra', issue: 41, hidden_tests: hidden, tags: [] }] })
+      rerender(<BenchEditor bench={done} />)
+      benches.refreshValidation.mockClear()
+      await vi.advanceTimersByTimeAsync(VALIDATION_POLL_MS * 2)
+      expect(benches.refreshValidation).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

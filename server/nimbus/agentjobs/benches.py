@@ -89,6 +89,13 @@ class UpdraftError(AppError):
     code = "updraft_error"
 
 
+class UpdraftRefusedError(AppError):
+    """Updraft understood the request and refused it; ``detail`` says why (its disposition)."""
+
+    status_code = 409
+    code = "updraft_refused"
+
+
 def bench_key(run_id: str) -> str:
     return f"{BENCH_PARTITION}#{run_id}"
 
@@ -448,6 +455,48 @@ class UpdraftClient:
             )
         return body
 
+    def _call(
+        self, method: str, path: str, body: Mapping[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """One signed call that must answer JSON: a 4xx is Updraft's refusal, anything else
+        not 2xx (or no answer) is an upstream error."""
+        url = f"{self._base}{path}"
+        payload = json.dumps(body).encode() if body is not None else None
+        try:
+            response = self._http.request(
+                method,
+                url,
+                content=payload,
+                headers=self._signed(method, url, payload),
+                timeout=DISPATCH_ATTEMPT_SECONDS,
+            )
+        except httpx.HTTPError as exc:
+            raise UpdraftError(f"Updraft could not be reached: {exc}") from exc
+        try:
+            answer = response.json()
+        except ValueError:
+            answer = {}
+        answer = answer if isinstance(answer, dict) else {}
+        if 400 <= response.status_code < 500:
+            disposition = answer.get("disposition")
+            raise UpdraftRefusedError(
+                VALIDATION_REFUSALS.get(disposition, f"Updraft refused it ({disposition})"),
+                detail={"status": response.status_code, "disposition": disposition},
+            )
+        if not 200 <= response.status_code < 300:
+            raise UpdraftError(
+                "Updraft did not answer",
+                detail={"status": response.status_code, "disposition": answer.get("disposition")},
+            )
+        return answer
+
+    def validate(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        """Start (or find) the validation of a case: software-factory-cli #236."""
+        return self._call("POST", "/api/benchmark/validations", body)
+
+    def validation(self, validation_id: str) -> dict[str, Any]:
+        return self._call("GET", f"/api/benchmark/validations/{validation_id}")
+
     def dispatch(self, body: Mapping[str, Any], *, deadline: float | None = None) -> dict[str, Any]:
         """One cell; a throttle, a 5xx or no answer is retried, as ``nimbus bench run`` does,
         but never past ``deadline`` (on :attr:`clock`): an attempt is cut short there and
@@ -497,6 +546,81 @@ def _role_credentials() -> Any:
     if credentials is None:
         raise UpdraftUnavailableError("This server has no AWS credentials to sign Updraft calls")
     return credentials.get_frozen_credentials()
+
+
+# What Updraft's validation refusals mean, for the person who pressed Validate.
+VALIDATION_REFUSALS = {
+    "commit_not_found": "The base or reference isn't a branch, tag or commit in the repository",
+    "base_is_reference": "The base and the reference are the same commit",
+    "hidden_tests_need_private_repo": "Hidden tests need a private benchmark repository",
+    "benchmark_workflow_not_found": "The bench's workflow is no longer a benchmark workflow",
+    "invalid_validation": "Updraft could not read that validation request",
+    "validation_not_found": "Updraft has no such validation",
+    "throttled": "Updraft is at capacity; try again in a minute",
+    "validation_retries_exhausted": "Validation failed to run 10 times; check the job logs",
+}
+
+VALIDATION_ID = re.compile(r"^val_[A-Za-z0-9_-]{16}$")
+
+
+def _case(bench: Mapping[str, Any], case_id: str) -> dict[str, Any]:
+    case = next((c for c in bench["cases"] if c["id"] == case_id), None)
+    if case is None:
+        raise NotFoundError("That case is not in the benchmark", detail={"case": case_id})
+    return case
+
+
+def validation_body(
+    bench: Mapping[str, Any], case_id: str, base: Any, reference: Any
+) -> dict[str, Any]:
+    """What Updraft validates a case with: its pinned hidden tests at two commits."""
+    case = _case(bench, case_id)
+    hidden = case.get("hidden_tests")
+    if not hidden or not hidden.get("expectedTotal"):
+        raise BadRequestError(
+            "Only a case with hidden tests and an expected test count can be validated"
+        )
+    for name, value in (("base", base), ("reference", reference)):
+        if not isinstance(value, str) or not value.strip() or len(value) > 200:
+            raise BadRequestError(f"{name} must be a branch, tag or commit")
+    return {
+        "repository": bench["repository"],
+        "issue": case["issue"],
+        "workflow": bench["workflow"],
+        "actor": bench["actor"],
+        "hiddenTests": hidden,
+        "base": base.strip(),
+        "reference": reference.strip(),
+        # Pressing Validate is asking for a run: one that could not run before runs again.
+        # A pending validation, or one with a real result, is answered as it is.
+        "retry": True,
+    }
+
+
+def with_validation(
+    bench: dict[str, Any],
+    case_id: str,
+    answer: Mapping[str, Any],
+    requested: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """The bench with Updraft's answer about a case's validation kept on the case: the commits
+    it resolved once it says them, else the names asked for."""
+    validation_id = answer.get("validationId")
+    if not isinstance(validation_id, str) or not VALIDATION_ID.fullmatch(validation_id):
+        raise UpdraftError("Updraft did not name the validation", detail=dict(answer))
+    kept: dict[str, Any] = {
+        "id": validation_id,
+        "state": "finished" if answer.get("state") == "finished" else "pending",
+        "base": answer.get("base") or (requested or {}).get("base"),
+        "reference": answer.get("reference") or (requested or {}).get("reference"),
+        "checked_at": _now(),
+    }
+    if kept["state"] == "finished" and isinstance(answer.get("result"), dict):
+        kept["result"] = answer["result"]
+    cases = [
+        {**case, "validation": kept} if case["id"] == case_id else case for case in bench["cases"]
+    ]
+    return {**bench, "cases": cases}
 
 
 def dispatched(result: Mapping[str, Any]) -> bool:

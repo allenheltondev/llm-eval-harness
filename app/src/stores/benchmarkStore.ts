@@ -74,6 +74,13 @@ export interface BenchmarkActions {
   createBench(spec: BenchCreate): Promise<string | null>
   addArm(name: string, agent: string): Promise<boolean>
   addCase(spec: BenchCaseCreate): Promise<boolean>
+  /** Run a case's hidden tests at `base` and `reference`, with no agent. */
+  validateCase(caseId: string, base: string, reference: string): Promise<boolean>
+  /**
+   * Read the pending validations of the open bench again. Quiet: a failure leaves the bench as
+   * it was and shows no error, as it runs on a timer.
+   */
+  refreshValidations(): Promise<void>
   /**
    * Send every cell not yet dispatched, a batch at a time. Resolves `true` only when every
    * cell was tried; `false` on an error or when it stopped early (`unfinished`).
@@ -115,6 +122,8 @@ function newPass(): string {
 }
 
 let reportRequest: AbortController | null = null
+/** A read of pending validations is out (`refreshValidations`). */
+let polling = false
 
 export const useBenchmarkStore = create<BenchmarkStore>()((set, get) => {
   /** The open run's stored bench; a run not built in the app has none. */
@@ -243,6 +252,37 @@ export const useBenchmarkStore = create<BenchmarkStore>()((set, get) => {
       const runId = get().runId
       if (!runId) return false
       return edit(runId, () => api.benches.addCase(runId, spec))
+    },
+
+    async validateCase(caseId, base, reference) {
+      const runId = get().runId
+      if (!runId) return false
+      return edit(runId, () => api.benches.validateCase(runId, caseId, { base, reference }))
+    },
+
+    async refreshValidations() {
+      // One read at a time: a timer tick while one is out does nothing.
+      if (polling) return
+      const runId = get().runId
+      const pending = (get().bench?.cases ?? []).filter(c => c.validation?.state === 'pending')
+      if (!runId) return
+      polling = true
+      try {
+        for (const c of pending) {
+          try {
+            const bench = await api.benches.refreshValidation(runId, c.id)
+            const current = get().bench
+            if (get().runId !== runId) return
+            // An append or validation answered while this was out is newer: keep it.
+            if (current && bench.version < current.version) continue
+            set({ bench })
+          } catch {
+            // Tried again on the next tick.
+          }
+        }
+      } finally {
+        polling = false
+      }
     },
 
     async dispatch() {

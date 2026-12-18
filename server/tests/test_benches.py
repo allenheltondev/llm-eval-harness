@@ -34,6 +34,7 @@ from tests.fake_table import FakeTable
 from tests.test_agentjobs_benchmark import bench_detail
 
 SHA = "a" * 40
+VAL = "val_AAAAAAAAAAAAAAAA"
 BASE = "https://api.example/prod"
 
 
@@ -318,9 +319,19 @@ class FakeUpdraft:
         self.requests: list[httpx.Request] = []
         self.answers: list[httpx.Response] = []
         self.catalog = catalog()
+        # GET /api/benchmark/validations/{id}: what Updraft says of the validation now.
+        self.validation: dict[str, Any] = {"status": 200, "state": "pending"}
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
+        if request.url.path.startswith("/prod/api/benchmark/validations"):
+            if self.answers:
+                return self.answers.pop(0)
+            if request.method == "POST":
+                return httpx.Response(
+                    202, json={"status": 202, "disposition": "launched", "validationId": VAL}
+                )
+            return httpx.Response(200, json={"validationId": VAL, **self.validation})
         if request.method == "GET":
             return httpx.Response(200, json=self.catalog)
         if self.answers:
@@ -726,3 +737,154 @@ async def test_without_updraft_the_build_routes_say_so(table):
         response = await ac.get("/api/v1/benchmark-catalog")
     assert response.status_code == 400
     assert response.json()["error"]["code"] == "updraft_unavailable"
+
+
+# --------------------------------------------------------------------------- #
+# Validating a case (software-factory-cli #236)
+# --------------------------------------------------------------------------- #
+
+
+async def _bench_with_case(client, hidden: dict[str, Any] | None = None) -> None:
+    await client.post("/api/v1/benches", json={"run_id": "pilot", "workflow": "build"})
+    await client.post(
+        "/api/v1/benches/pilot/cases",
+        json={"id": "retry", "issue": 17, "hidden_tests": hidden or {**HIDDEN, "expectedTotal": 8}},
+    )
+
+
+async def test_a_case_is_validated_through_updraft_and_its_result_kept(client, updraft):
+    await _bench_with_case(client)
+    asked = await client.post(
+        "/api/v1/benches/pilot/cases/retry/validate",
+        json={"base": " main ", "reference": "solution/retry"},
+    )
+    assert asked.status_code == 200
+    validation = asked.json()["cases"][0]["validation"]
+    assert validation == {
+        "id": VAL,
+        "state": "pending",
+        "base": "main",
+        "reference": "solution/retry",
+        "checked_at": validation["checked_at"],
+    }
+    sent = json.loads(updraft.requests[-1].content)
+    assert sent == {
+        "repository": "acme/sandbox",
+        "issue": 17,
+        "workflow": "build",
+        "actor": "allen",
+        "hiddenTests": {**HIDDEN, "sha": SHA, "expectedTotal": 8},
+        "base": "main",
+        "reference": "solution/retry",
+        "retry": True,
+    }
+    assert updraft.requests[-1].headers["authorization"].startswith("AWS4-HMAC-SHA256")
+
+    # Still running: kept pending, the resolved commits now known.
+    updraft.validation = {"state": "pending", "base": "b" * 40, "reference": "c" * 40}
+    pending = (await client.post("/api/v1/benches/pilot/cases/retry/validation/refresh")).json()
+    assert pending["cases"][0]["validation"]["base"] == "b" * 40
+    assert str(updraft.requests[-1].url).endswith(f"/api/benchmark/validations/{VAL}")
+
+    result = {"status": "valid", "base": {"status": "failed"}, "reference": {"status": "passed"}}
+    updraft.validation = {
+        "state": "finished",
+        "base": "b" * 40,
+        "reference": "c" * 40,
+        "result": result,
+    }
+    done = (await client.post("/api/v1/benches/pilot/cases/retry/validation/refresh")).json()
+    assert done["cases"][0]["validation"]["state"] == "finished"
+    assert done["cases"][0]["validation"]["result"] == result
+
+    # Finished is final: Updraft is not asked again.
+    calls = len(updraft.requests)
+    again = (await client.post("/api/v1/benches/pilot/cases/retry/validation/refresh")).json()
+    assert again["cases"][0]["validation"]["result"] == result and len(updraft.requests) == calls
+
+    # Adding the case again (its tags) keeps its validation.
+    retagged = await client.post(
+        "/api/v1/benches/pilot/cases",
+        json={
+            "id": "retry",
+            "issue": 17,
+            "hidden_tests": {**HIDDEN, "expectedTotal": 8},
+            "tags": ["x"],
+        },
+    )
+    assert retagged.json()["cases"][0]["validation"]["result"] == result
+
+
+async def test_only_a_case_with_counted_hidden_tests_is_validated(client, updraft):
+    uncounted = {k: v for k, v in HIDDEN.items() if k != "expectedTotal"}
+    await _bench_with_case(client, uncounted)
+    await client.post("/api/v1/benches/pilot/cases", json={"id": "plain", "issue": 17})
+    for case in ("retry", "plain"):
+        refused = await client.post(
+            f"/api/v1/benches/pilot/cases/{case}/validate",
+            json={"base": "main", "reference": "fix"},
+        )
+        assert refused.status_code == 400
+        assert "expected test count" in refused.json()["error"]["message"]
+    missing = await client.post(
+        "/api/v1/benches/pilot/cases/nope/validate", json={"base": "main", "reference": "fix"}
+    )
+    assert missing.status_code == 404
+    not_yet = await client.post("/api/v1/benches/pilot/cases/retry/validation/refresh")
+    assert not_yet.status_code == 400
+    assert not [r for r in updraft.requests if "validations" in r.url.path]
+
+
+@pytest.mark.parametrize("body", [{"base": "", "reference": "fix"}, {"base": "main"}])
+async def test_a_validation_needs_two_refs(client, body):
+    await _bench_with_case(client)
+    assert (
+        await client.post("/api/v1/benches/pilot/cases/retry/validate", json=body)
+    ).status_code == 400
+
+
+async def test_updraft_refusing_a_validation_says_why_and_changes_nothing(client, updraft):
+    await _bench_with_case(client)
+    updraft.answers = [httpx.Response(404, json={"disposition": "commit_not_found"})]
+    refused = await client.post(
+        "/api/v1/benches/pilot/cases/retry/validate", json={"base": "main", "reference": "gone"}
+    )
+    assert refused.status_code == 409
+    error = refused.json()["error"]
+    assert error["code"] == "updraft_refused"
+    assert "isn't a branch, tag or commit" in error["message"]
+    assert error["detail"] == {"status": 404, "disposition": "commit_not_found"}
+
+    updraft.answers = [httpx.Response(418, json={"disposition": "teapot"})]
+    odd = await client.post(
+        "/api/v1/benches/pilot/cases/retry/validate", json={"base": "main", "reference": "fix"}
+    )
+    assert "Updraft refused it (teapot)" in odd.json()["error"]["message"]
+
+    updraft.answers = [httpx.Response(503, json={})]
+    down = await client.post(
+        "/api/v1/benches/pilot/cases/retry/validate", json={"base": "main", "reference": "fix"}
+    )
+    assert down.status_code == 502
+
+    updraft.answers = [httpx.Response(202, json={"validationId": "not-one"})]
+    unnamed = await client.post(
+        "/api/v1/benches/pilot/cases/retry/validate", json={"base": "main", "reference": "fix"}
+    )
+    assert unnamed.status_code == 502
+    bench = (await client.get("/api/v1/benches/pilot")).json()
+    assert "validation" not in bench["cases"][0]
+
+
+def test_an_unreachable_updraft_is_an_upstream_error():
+    def boom(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("down")
+
+    client = UpdraftClient(
+        BASE,
+        "us-east-1",
+        credentials=lambda: Credentials("A", "S"),
+        http=httpx.Client(transport=httpx.MockTransport(boom)),
+    )
+    with pytest.raises(bench_mod.UpdraftError, match="could not be reached"):
+        client.validation(VAL)

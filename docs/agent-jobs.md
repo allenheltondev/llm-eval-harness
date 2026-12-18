@@ -248,6 +248,15 @@ the agents that can be an arm or the judge, the open `updraft:benchmark` issues,
   returns how many remain; the app calls it until none do. A cell Updraft refused (for
   example, an issue without the label) is recorded and tried again on the next dispatch.
   One Updraft already took is never sent again.
+- `POST /benches/{run_id}/cases/{case_id}/validate` `{base, reference}` checks a case's hidden
+  tests before agents are spent on it (software-factory-cli #236). Updraft runs them with no
+  agent, in the grading sandbox: at `base` (where an arm starts) they must fail, and at
+  `reference` (a known-good solution) they must pass with exactly `expectedTotal` tests. Only
+  a case with hidden tests and `expectedTotal` can be validated. The validation is kept on the
+  case. `POST .../validation/refresh` reads it from Updraft again until it finishes, and the
+  app does that every 15 seconds while one runs. The result is `valid`, `passes_on_base`,
+  `fails_on_reference`, `count_mismatch` or `error`. The stack's role needs
+  `execute-api:Invoke` on Updraft's validation routes, which the template grants.
 
 `GET /agent-jobs/benchmarks/{run_id}` reads the stored bench, so its report lists every arm,
 case and trial dispatched (pending until each job finishes), from any device. It also adds

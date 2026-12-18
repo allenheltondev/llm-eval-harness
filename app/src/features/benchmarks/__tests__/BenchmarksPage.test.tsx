@@ -298,10 +298,31 @@ describe('building in the app', () => {
     expect(screen.queryByTestId('new-bench')).not.toBeInTheDocument()
   })
 
-  it('offers a new benchmark when there are no runs at all', async () => {
+  it('offers a new benchmark when there are no runs at all, and closes it on Cancel', async () => {
     listMock.mockResolvedValueOnce(listing())
+    benches.catalog.mockResolvedValue({
+      repository: 'acme/sandbox',
+      private: true,
+      configVersion: 3,
+      workflows: [{ id: 'build', builders: [], judges: [], actors: ['allen'] }],
+      issues: [],
+      issuesTruncated: false,
+      hiddenRefs: [],
+      hiddenRefsTruncated: false
+    })
     render(<BenchmarksPage runId={null} onSelectRun={vi.fn()} />)
     fireEvent.click(await screen.findByTestId('new-bench-open'))
+    expect(await screen.findByTestId('new-bench')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    expect(screen.queryByTestId('new-bench')).not.toBeInTheDocument()
+  })
+
+  it('offers a new benchmark beside an open run', async () => {
+    listMock.mockResolvedValue(listing('pilot'))
+    getMock.mockResolvedValue(report())
+    render(<BenchmarksPage runId="pilot" onSelectRun={vi.fn()} />)
+    await screen.findByTestId('card-cases')
+    fireEvent.click(screen.getByTestId('new-bench-open'))
     expect(await screen.findByTestId('new-bench')).toBeInTheDocument()
   })
 

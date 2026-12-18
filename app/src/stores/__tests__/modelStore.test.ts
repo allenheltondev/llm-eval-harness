@@ -245,13 +245,10 @@ describe('groupModelsBySource', () => {
     expect(ollamaGroup?.label).toBe('Ollama (local)')
   })
 
-  it('reads a source missing from an older server\'s providers block as unconfigured', () => {
+  it("reads a source missing from an older server's providers block as unconfigured", () => {
     const olderProviders: Partial<ModelProviders> = { ...modelProviders }
     delete olderProviders.mistral
-    const { groups, unavailable } = groupModelsBySource(
-      models,
-      olderProviders as ModelProviders
-    )
+    const { groups, unavailable } = groupModelsBySource(models, olderProviders as ModelProviders)
 
     expect(groups.some(g => g.source === 'mistral')).toBe(false)
     expect(unavailable).toContainEqual({ source: 'mistral', label: 'Mistral' })
