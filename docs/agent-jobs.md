@@ -525,9 +525,13 @@ unpinned stays that way, as a job whose answer was lost may have started it. Eve
 A validation counts only for the case's pinned base and hidden-test commit. Validating a
 pinned case always runs at its base.
 
-Updraft echoes the planned commit on the job (`benchmark.baseSha`) and reports the commit its
-workspace actually started from (`benchmark.startingSha`). The report compares them to the
-case's base: the stored bench's, else what the jobs were dispatched with.
+Updraft echoes the planned commit on the job (`benchmarkBase.sha`), reports the commit its
+workspace actually started from (`quality.startingSha`), and gives its own verdict
+(`benchmarkBase.status`: `verified`, `incomparable` or `legacy_unpinned`). Events from before
+software-factory-cli #240 sent `benchmark.baseSha` and `benchmark.startingSha`; those are still
+read. The report compares them to the case's base: the stored bench's, else what the jobs were
+dispatched with. Where Updraft gave a verdict on that pin, it decides: `verified` matches and
+`incomparable` mismatches.
 - A job that started elsewhere is `excluded` as `base_mismatch`.
 - A job that does not say where it started is `excluded` as `base_unverified`. A job from an
   Updraft that predates #239 is one of these.

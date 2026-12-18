@@ -427,7 +427,7 @@ reuses it, so a branch that moved in between cannot move the experiment. A resum
 names a different commit is refused, exit 2. A base that resolves to nothing is an error, exit
 2, and nothing is dispatched.
 
-Each job reports the commit it actually started from (`benchmark.startingSha`). The report
+Each job reports the commit it actually started from (`quality.startingSha`, with Updraft's verdict in `benchmarkBase.status`). The report
 checks it against the case's base: a job that started elsewhere, or did not say, is excluded
 (`base_mismatch`, `base_unverified`), and the run gets no quality ranking or tier
 recommendation. A run from before bases were pinned is descriptive only. `report` adds a
