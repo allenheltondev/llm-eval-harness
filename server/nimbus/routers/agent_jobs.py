@@ -221,6 +221,7 @@ def get_benchmark_report(
         arms=list(bench["arms"]) if described else arm,
         cases=[c["id"] for c in bench["cases"]] if described else case,
         trials=bench["trials"] if described else trials,
+        bases={c["id"]: c.get("base_sha") for c in bench["cases"]} if bench is not None else None,
     )
     if bench is not None:
         report["stored"] = True

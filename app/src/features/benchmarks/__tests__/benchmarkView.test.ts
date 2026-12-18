@@ -16,6 +16,8 @@ import {
   pct,
   signedPoints,
   tagMatrix,
+  baseLabel,
+  shortSha,
   tierView,
   ticks,
   usd,
@@ -516,5 +518,28 @@ describe('tagMatrix', () => {
   it('is null without tags', () => {
     expect(tagMatrix(report())).toBeNull()
     expect(tagMatrix(report({ tags: {} }))).toBeNull()
+  })
+})
+
+describe('baseLabel (#94)', () => {
+  const a = 'a'.repeat(40)
+  it('names a pinned case by its short commit, and flags the others', () => {
+    expect(baseLabel(null)).toBeNull()
+    expect(baseLabel({ planned: a, observed: [a], status: 'pinned' })).toEqual({
+      text: 'aaaaaaa',
+      tone: 'muted',
+      title: `Every arm and trial started from ${a}`
+    })
+    expect(baseLabel({ planned: null, observed: [], status: 'unpinned' })).toMatchObject({
+      text: 'unpinned',
+      tone: 'warning'
+    })
+    const off = baseLabel({ planned: a, observed: [a, 'b'.repeat(40)], status: 'mismatch' })
+    expect(off).toMatchObject({ text: 'base mismatch', tone: 'error' })
+    expect(off!.title).toContain('jobs started from aaaaaaa, bbbbbbb')
+    expect(baseLabel({ planned: a, observed: [], status: 'mismatch' })!.title).toContain(
+      'not reported'
+    )
+    expect(shortSha(null)).toBe('—')
   })
 })

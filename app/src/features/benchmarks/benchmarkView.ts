@@ -10,6 +10,7 @@
 
 import type {
   BenchmarkArmSummary,
+  BenchmarkCaseBase,
   BenchmarkCellResult,
   BenchmarkPair,
   BenchmarkRate,
@@ -325,6 +326,8 @@ export interface CellView {
   status: CellStatus
   /** With repeated trials: graded trials that passed, of those graded (`3/4`). */
   label: string | null
+  /** Why a single excluded trial was left out (`base_mismatch`, ...). */
+  reason?: string | null
   /** Trials graded on the headline, and trials run. */
   graded: number
   total: number
@@ -366,9 +369,13 @@ export function cellStatus(cell: BenchmarkCellResult | undefined, headline: Head
   }
   if (trials.length === 1) {
     const only = votes[0]
+    const status = only === null ? unvoted(trials[0]) : only ? 'pass' : 'fail'
     return {
-      status: only === null ? unvoted(trials[0]) : only ? 'pass' : 'fail',
+      status,
       label: null,
+      ...(status === 'excluded' && trials[0].excluded_reason
+        ? { reason: trials[0].excluded_reason }
+        : {}),
       ...view
     }
   }
@@ -385,6 +392,7 @@ export function cellStatus(cell: BenchmarkCellResult | undefined, headline: Head
 export interface CaseRow {
   caseId: string
   tier: string | null
+  base: BenchmarkCaseBase | null
   cells: ({ arm: string } & CellView)[]
 }
 
@@ -400,8 +408,51 @@ export function caseRows(report: BenchmarkReport): CaseRow[] {
     .map(row => ({
       caseId: row.case_id,
       tier: row.tier ?? null,
+      base: row.base ?? null,
       cells: report.arms.map(arm => ({ arm, ...cellStatus(row.results[arm], headline) }))
     }))
+}
+
+/** A commit as people read it: its first 7 characters. */
+export const shortSha = (sha: string | null | undefined): string => (sha ? sha.slice(0, 7) : '—')
+
+/** What a case's starting commit says beside its id, and how loudly. */
+export function baseLabel(base: BenchmarkCaseBase | null): {
+  text: string
+  tone: 'muted' | 'error' | 'warning'
+  title: string
+} | null {
+  if (!base) return null
+  if (base.status === 'unpinned') {
+    return {
+      text: 'unpinned',
+      tone: 'warning',
+      title: 'No pinned starting commit (a legacy case): its results are descriptive only'
+    }
+  }
+  if (base.status === 'mismatch') {
+    const seen = base.observed.map(shortSha).join(', ') || 'not reported'
+    return {
+      text: 'base mismatch',
+      tone: 'error',
+      title: `Planned ${shortSha(base.planned)}; jobs started from ${seen}. Jobs that started elsewhere are excluded.`
+    }
+  }
+  return {
+    text: shortSha(base.planned),
+    tone: 'muted',
+    title: `Every arm and trial started from ${base.planned}`
+  }
+}
+
+/** Why the report excluded a trial, in words. */
+export const EXCLUDED_REASONS: Record<string, string> = {
+  base_mismatch: 'started from another commit than its case',
+  base_unverified: 'did not report the commit it started from',
+  judge_failed: "the judge's run failed",
+  not_attributable: 'the failure was not the agent’s',
+  unresolved_outcome: 'its outcome is not known',
+  tied_trials: 'its trials tied'
 }
 
 /* -------------------------------------------------------------------------- */

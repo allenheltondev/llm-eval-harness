@@ -119,10 +119,13 @@ class TestSuiteKeys:
         with pytest.raises(bench.BenchSuiteError, match=r"cases\[0\]\.reference"):
             bench.parse_suite(spec)
 
-    def test_only_a_case_with_hidden_tests_has_them(self):
+    def test_only_a_case_with_hidden_tests_has_a_reference(self):
         spec = copy.deepcopy(SUITE)
+        # Any case starts from a base (#239); only hidden tests are checked on a reference.
         spec["cases"][1]["base"] = "main"
-        with pytest.raises(bench.BenchSuiteError, match=r"cases\[1\]\.base"):
+        bench.parse_suite(spec)
+        spec["cases"][1]["reference"] = "solution"
+        with pytest.raises(bench.BenchSuiteError, match=r"cases\[1\]\.reference"):
             bench.parse_suite(spec)
 
 
@@ -340,16 +343,26 @@ class TestRunWarning:
 
         monkeypatch.setattr(bench_validate, "resolve_ref", counted)
         assert "never validated" not in cli("bench", "run", "--suite", path, "--no-wait").err
-        assert sorted(calls) == ["main", "solution"]
+        # Each base once, to pin where the arms start (the case without one: the default
+        # branch); the validation then checks against that pinned base, not a new lookup.
+        assert sorted(calls) == ["HEAD", "main", "solution"]
 
-        monkeypatch.setattr(bench_validate, "resolve_ref", lambda repository, ref: None)
+        def no_solution(repository: str, ref: str) -> str | None:
+            return None if ref == "solution" else real(repository, ref)
+
+        monkeypatch.setattr(bench_validate, "resolve_ref", no_solution)
         assert "never validated" in cli("bench", "run", "--suite", path, "--no-wait").err
 
     def test_refs_given_as_commits_need_no_lookup(self, world, repo, suite_file, monkeypatch):
         path = suite_file(base=repo.base, reference=repo.solution)
         assert cli("bench", "validate", "--suite", path).code == 0
 
+        real = bench_validate.resolve_ref
+
         def never(repository: str, ref: str) -> str | None:
+            # Only the case without a base is looked up: it starts from the default branch.
+            if ref == "HEAD":
+                return real(repository, ref)
             raise AssertionError(f"looked up {ref}")
 
         monkeypatch.setattr(bench_validate, "resolve_ref", never)

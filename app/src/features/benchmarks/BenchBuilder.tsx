@@ -358,6 +358,8 @@ function CasesSection({
   const [command, setCommand] = useState(DEFAULT_HIDDEN_COMMAND)
   const [expected, setExpected] = useState('')
   const [tags, setTags] = useState('')
+  const [baseSha, setBaseSha] = useState('')
+  const baseOk = baseSha === '' || FULL_SHA.test(baseSha.trim())
   const chosen = issues.find(i => String(i.number) === issue) ?? issues[0]
   const suggested = chosen ? `issue-${chosen.number}` : ''
 
@@ -375,7 +377,8 @@ function CasesSection({
             ...(expected ? { expectedTotal: Number(expected) } : {})
           }
         : null,
-      tags: parseTags(tags)
+      tags: parseTags(tags),
+      ...(baseSha.trim() ? { base_sha: baseSha.trim() } : {})
     })
     if (added) {
       setCaseId('')
@@ -383,6 +386,7 @@ function CasesSection({
       setRef('')
       setExpected('')
       setTags('')
+      setBaseSha('')
     }
   }
 
@@ -407,6 +411,7 @@ function CasesSection({
                 {c.hidden_tests?.expectedTotal ? ` (${c.hidden_tests.expectedTotal} tests)` : ''}
                 {c.tags.length > 0 ? ` · ${c.tags.join(', ')}` : ''}
               </span>
+              <CaseStart benchCase={c} />
               {c.hidden_tests?.expectedTotal ? <CaseValidation benchCase={c} /> : null}
             </li>
           ))}
@@ -484,6 +489,15 @@ function CasesSection({
             </>
           )}
           <Input
+            label="Base commit"
+            placeholder="Optional: a full 40-character SHA"
+            hint="Where every arm starts. Leave it empty to pin it when the case validates."
+            value={baseSha}
+            onChange={event => setBaseSha(event.target.value)}
+            error={baseOk ? undefined : 'A full commit SHA: 40 hex characters'}
+            data-testid="add-case-base"
+          />
+          <Input
             label="Tags"
             placeholder="payments, long-context"
             hint="Group cases in the report: domain, size, anything you want a rate for"
@@ -492,7 +506,13 @@ function CasesSection({
             data-testid="add-case-tags"
           />
           <div className="flex items-end">
-            <Button type="submit" variant="secondary" loading={saving} data-testid="add-case">
+            <Button
+              type="submit"
+              variant="secondary"
+              loading={saving}
+              disabled={!baseOk}
+              data-testid="add-case"
+            >
               Add case
             </Button>
           </div>
@@ -546,13 +566,21 @@ function CaseValidation({ benchCase }: { benchCase: BenchCase }) {
   const saving = useBenchmarkStore(state => state.saving)
   const validation = benchCase.validation
   const [open, setOpen] = useState(false)
+  const pinned = benchCase.base_sha ?? null
   const [base, setBase] = useState(
-    validation?.base && !/^[0-9a-f]{40}$/.test(validation.base) ? validation.base : 'main'
+    pinned ?? (validation?.base && !FULL_SHA.test(validation.base) ? validation.base : 'main')
   )
+  // A validation holds only for the base and the hidden suite it ran.
+  const applies =
+    !validation ||
+    ((!pinned || validation.base === pinned) &&
+      (!validation.hidden_sha || validation.hidden_sha === benchCase.hidden_tests?.sha))
   const [reference, setReference] = useState('')
-  const said = validation
-    ? validationText(validation, benchCase.hidden_tests!.expectedTotal!)
-    : null
+  const said = !validation
+    ? null
+    : applies
+      ? validationText(validation, benchCase.hidden_tests!.expectedTotal!)
+      : ({ tone: 'warning', text: 'For another base or suite: validate again' } as const)
 
   async function submit(event: FormEvent) {
     event.preventDefault()
@@ -583,22 +611,30 @@ function CaseValidation({ benchCase }: { benchCase: BenchCase }) {
           </Button>
         )}
       </div>
-      {validation?.state === 'finished' && validation.result?.status === 'valid' && (
-        <p
-          className="text-xs text-muted-foreground"
-          data-testid={`validation-scope-${benchCase.id}`}
-        >
-          This holds for base {shortRef(validation.base)} only. Arms start from the default branch
-          as it is when they run, so validate again if it has moved.
-        </p>
-      )}
+      {validation?.state === 'finished' &&
+        validation.result?.status === 'valid' &&
+        applies &&
+        !pinned && (
+          <p
+            className="text-xs text-muted-foreground"
+            data-testid={`validation-scope-${benchCase.id}`}
+          >
+            Valid at base {shortRef(validation.base)}, but this case was dispatched before it was
+            pinned, so its arms may have started elsewhere. Its results are descriptive only.
+          </p>
+        )}
       {open && (
         <form className="flex flex-wrap items-end gap-2" onSubmit={submit}>
           <Input
             label="Base"
             value={base}
             onChange={event => setBase(event.target.value)}
-            hint="Where an arm starts; the tests must fail here"
+            disabled={pinned !== null}
+            hint={
+              pinned
+                ? 'The commit this case is pinned to: every arm starts here'
+                : 'Where every arm will start; the tests must fail here'
+            }
           />
           <Input
             label="Reference"
@@ -622,6 +658,24 @@ function CaseValidation({ benchCase }: { benchCase: BenchCase }) {
         </form>
       )}
     </div>
+  )
+}
+
+const FULL_SHA = /^[0-9a-f]{40}$/
+
+/** Where the case's arms start: its pinned commit, or why its results are descriptive. */
+function CaseStart({ benchCase }: { benchCase: BenchCase }) {
+  return (
+    <p
+      className={`pl-3 text-xs ${benchCase.base_sha ? 'text-muted-foreground' : 'text-warning-600'}`}
+      data-testid={`case-start-${benchCase.id}`}
+    >
+      {benchCase.base_sha
+        ? `Every arm starts from ${benchCase.base_sha.slice(0, 7)}`
+        : benchCase.hidden_tests?.expectedTotal
+          ? 'Not pinned yet: a valid validation pins it to the base it ran on'
+          : 'Not pinned: its results are descriptive only'}
+    </p>
   )
 }
 

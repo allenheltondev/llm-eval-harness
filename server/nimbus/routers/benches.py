@@ -18,11 +18,12 @@ from nimbus.agentjobs.benches import (
     UpdraftUnavailableError,
     add_arm,
     add_case,
+    freeze_cases,
     new_bench,
     progress,
     run_bench,
+    save_validation,
     validation_body,
-    with_validation,
 )
 from nimbus.config import Settings, get_settings
 from nimbus.errors import AppError, BadRequestError
@@ -123,7 +124,9 @@ def dispatch_bench(
     pass_id = (spec or {}).get("pass")
     if pass_id is not None and (not isinstance(pass_id, str) or not ID.fullmatch(pass_id)):
         raise BadRequestError("pass must be an id (letters, digits, '_', '.', '-')")
-    return run_bench(store.require(run_id), store, updraft, pass_id=pass_id)
+    # Frozen first, so no case's start can change once any attempt to start it is made.
+    bench = freeze_cases(store.require(run_id), store)
+    return run_bench(bench, store, updraft, pass_id=pass_id)
 
 
 @router.post("/benches/{run_id}/cases/{case_id}/validate")
@@ -139,8 +142,12 @@ def validate_case(
     bench = store.require(run_id)
     body = validation_body(bench, case_id, spec.get("base"), spec.get("reference"))
     answer = updraft.validate(body)
-    changed = with_validation(bench, case_id, answer, body)
-    return _view(store.save(changed, expected_version=bench["version"]), store)
+    # Updraft may answer with a finished result at once (the same suite and commits were
+    # validated before): it pins the case just as a refresh would.
+    prior = next((c.get("validation") or {} for c in bench["cases"] if c["id"] == case_id), {})
+    return _view(
+        save_validation(store, run_id, case_id, answer, body, prior=prior.get("id")), store
+    )
 
 
 @router.post("/benches/{run_id}/cases/{case_id}/validation/refresh")
@@ -158,5 +165,7 @@ def refresh_validation(
         raise BadRequestError("That case has not been validated")
     if validation.get("state") == "finished":
         return _view(bench, store)
-    changed = with_validation(bench, case_id, updraft.validation(validation["id"]))
-    return _view(store.save(changed, expected_version=bench["version"]), store)
+    answer = updraft.validation(validation["id"])
+    return _view(
+        save_validation(store, run_id, case_id, answer, refreshing=validation["id"]), store
+    )

@@ -264,6 +264,33 @@ case and trial dispatched (pending until each job finishes), from any device. It
 the bench's creation. `GET /agent-jobs/benchmarks` lists stored benches too, including those
 with no finished jobs yet.
 
+### The starting commit
+
+Every arm and trial of a case must start from the same commit, or they did not get the same
+work (software-factory-cli #239). A case is pinned to a **base** commit: `nimbus bench run`
+resolves each case's `base` (the default branch when it names none) once and records it with
+the run. In the app, give a case a full SHA when you add it, or let a `valid` validation pin it
+to the base it ran on, whether Updraft answers at once or after a refresh. That happens only
+before the case is *frozen*: the first dispatch of a bench freezes every case in it
+(`frozen_cases`) before any job is sent, in a save conditional on the bench's version. A pin
+saved first is what the dispatch sends; a freeze saved first stops the pin. A case frozen
+unpinned stays that way, as a job whose answer was lost may have started it. Every dispatch of a pinned case sends it as `baseSha`.
+A validation counts only for the case's pinned base and hidden-test commit. Validating a
+pinned case always runs at its base.
+
+Updraft echoes the planned commit on the job (`benchmark.baseSha`) and reports the commit its
+workspace actually started from (`benchmark.startingSha`). The report compares them to the
+case's base: the stored bench's, else what the jobs were dispatched with.
+- A job that started elsewhere is `excluded` as `base_mismatch`.
+- A job that does not say where it started is `excluded` as `base_unverified`. A job from an
+  Updraft that predates #239 is one of these.
+- Either one blocks the quality ranking and every tier's recommendation, with a warning.
+- A case with no pinned base (a legacy run) is shown, but the report is descriptive only.
+
+Each case in the report has `base: {planned, observed, status}`. `status` is `pinned`,
+`mismatch` or `unpinned`, and `observed` lists the commits its jobs started from. Each trial
+has `base_check` (`match`, `mismatch`, `unverified` or `unpinned`) and `starting_sha`.
+
 ### The judge
 
 Benchmark dispatch turns review off, so without hidden tests a benchmark "success" only means
