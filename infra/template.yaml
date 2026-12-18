@@ -692,6 +692,8 @@ Resources:
                 Resource:
                   - !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${UpdraftApiId}/${UpdraftApiStage}/GET/api/benchmark/catalog
                   - !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${UpdraftApiId}/${UpdraftApiStage}/POST/api/benchmark/jobs
+                  - !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${UpdraftApiId}/${UpdraftApiStage}/POST/api/benchmark/validations
+                  - !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${UpdraftApiId}/${UpdraftApiStage}/GET/api/benchmark/validations/*
               - !Ref AWS::NoValue
             # Dispatching an evaluation to the cloud lane.
             - !If

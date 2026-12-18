@@ -363,6 +363,25 @@ const benches = {
   addCase: (runId: string, body: BenchCaseCreate, options: CallOptions = {}): Promise<StoredBench> =>
     http.post<StoredBench>(`/benches/${encode(runId)}/cases`, body, { signal: options.signal }),
 
+  /** `POST /benches/{run_id}/cases/{case_id}/validate` -> the bench, the case's validation started. */
+  validateCase: (
+    runId: string,
+    caseId: string,
+    body: { base: string; reference: string },
+    options: CallOptions = {}
+  ): Promise<StoredBench> =>
+    http.post<StoredBench>(`/benches/${encode(runId)}/cases/${encode(caseId)}/validate`, body, {
+      signal: options.signal
+    }),
+
+  /** `POST /benches/{run_id}/cases/{case_id}/validation/refresh` -> the bench, as Updraft says now. */
+  refreshValidation: (runId: string, caseId: string, options: CallOptions = {}): Promise<StoredBench> =>
+    http.post<StoredBench>(
+      `/benches/${encode(runId)}/cases/${encode(caseId)}/validation/refresh`,
+      undefined,
+      { signal: options.signal }
+    ),
+
   /**
    * `POST /benches/{run_id}/dispatch` -> one batch of cells sent. Call again with the same
    * `pass` while `remaining`: a pass tries each cell once.

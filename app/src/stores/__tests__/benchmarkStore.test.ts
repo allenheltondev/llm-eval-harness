@@ -11,7 +11,9 @@ const benches = {
   create: vi.fn(),
   addArm: vi.fn(),
   addCase: vi.fn(),
-  dispatch: vi.fn()
+  dispatch: vi.fn(),
+  validateCase: vi.fn(),
+  refreshValidation: vi.fn()
 }
 
 vi.mock('../../api', async importOriginal => {
@@ -495,5 +497,73 @@ describe('a stored bench', () => {
     expect(await pending).toBe(true)
     expect(useBenchmarkStore.getState().refused).toEqual([])
     expect(useBenchmarkStore.getState().saving).toBe(false)
+  })
+  it('validates a case of the open bench, and keeps the bench it returns', async () => {
+    await openStored()
+    benches.validateCase.mockResolvedValueOnce(stored({ version: 4 }))
+    expect(await useBenchmarkStore.getState().validateCase('c', 'main', 'fix')).toBe(true)
+    expect(benches.validateCase).toHaveBeenCalledWith('pilot', 'c', {
+      base: 'main',
+      reference: 'fix'
+    })
+    expect(useBenchmarkStore.getState().bench?.version).toBe(4)
+
+    benches.validateCase.mockRejectedValueOnce(
+      new ApiError('no such commit', { code: 'updraft_refused', status: 409 })
+    )
+    expect(await useBenchmarkStore.getState().validateCase('c', 'main', 'gone')).toBe(false)
+    expect(useBenchmarkStore.getState().editError?.message).toBe('no such commit')
+  })
+
+  it('reads only pending validations again, quietly, and not into another run', async () => {
+    const validation = {
+      id: 'val_AAAAAAAAAAAAAAAA',
+      state: 'pending' as const,
+      base: 'main',
+      reference: 'fix',
+      checked_at: 't'
+    }
+    const hidden = null
+    await openStored(
+      stored({
+        cases: [
+          { id: 'a', issue: 1, hidden_tests: hidden, tags: [], validation },
+          {
+            id: 'b',
+            issue: 2,
+            hidden_tests: hidden,
+            tags: [],
+            validation: { ...validation, state: 'finished' }
+          },
+          { id: 'c', issue: 3, hidden_tests: hidden, tags: [] }
+        ]
+      })
+    )
+    benches.refreshValidation.mockResolvedValueOnce(stored({ version: 9 }))
+    await useBenchmarkStore.getState().refreshValidations()
+    expect(benches.refreshValidation.mock.calls).toEqual([['pilot', 'a']])
+    expect(useBenchmarkStore.getState().bench?.version).toBe(9)
+
+    // A failure changes nothing and shows nothing.
+    useBenchmarkStore.setState({
+      bench: stored({ cases: [{ id: 'a', issue: 1, hidden_tests: hidden, tags: [], validation }] })
+    })
+    benches.refreshValidation.mockRejectedValueOnce(new ApiError('down', { code: 'updraft_error' }))
+    await useBenchmarkStore.getState().refreshValidations()
+    expect(useBenchmarkStore.getState().editError).toBeNull()
+
+    // An answer for a run the reader left is dropped.
+    let answer: (bench: unknown) => void = () => {}
+    benches.refreshValidation.mockReturnValueOnce(new Promise(resolve => (answer = resolve)))
+    const pending = useBenchmarkStore.getState().refreshValidations()
+    useBenchmarkStore.setState({ runId: 'other' })
+    answer(stored({ version: 99 }))
+    await pending
+    expect(useBenchmarkStore.getState().bench?.version).not.toBe(99)
+
+    useBenchmarkStore.setState({ runId: null })
+    benches.refreshValidation.mockClear()
+    await useBenchmarkStore.getState().refreshValidations()
+    expect(benches.refreshValidation).not.toHaveBeenCalled()
   })
 })
