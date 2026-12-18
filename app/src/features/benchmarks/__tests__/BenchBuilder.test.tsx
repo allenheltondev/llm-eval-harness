@@ -11,6 +11,7 @@ const benches = {
   addArm: vi.fn(),
   addCase: vi.fn(),
   dispatch: vi.fn(),
+  preflight: vi.fn(),
   validateCase: vi.fn(),
   refreshValidation: vi.fn()
 }
@@ -22,6 +23,7 @@ vi.mock('../../../api', async importOriginal => {
 })
 
 const { ApiError } = await import('../../../api')
+const { preflight } = await import('./fixtures')
 const {
   BenchEditor,
   NewBenchForm,
@@ -29,6 +31,7 @@ const {
   parseTags,
   refusalText,
   slug,
+  usd,
   validationText,
   VALIDATION_POLL_MS,
   DEFAULT_HIDDEN_COMMAND,
@@ -221,6 +224,68 @@ describe('NewBenchForm', () => {
 })
 
 describe('BenchEditor', () => {
+  it('says nothing of drift for a launched run whose every task was verified', async () => {
+    render(
+      <BenchEditor
+        bench={stored({
+          suite: { suite_id: 'core', revision: 1, hash: 'sha256:s' },
+          task_unverified: {}
+        })}
+      />
+    )
+    const notice = await screen.findByTestId('bench-frozen')
+    expect(notice).toHaveTextContent('Launched from suite core@1')
+    expect(notice).not.toHaveTextContent('unverified')
+    expect(notice).not.toHaveTextContent('changed since capture')
+  })
+
+  it('adds nothing to a run launched from a suite version: its plan is frozen', async () => {
+    render(
+      <BenchEditor
+        bench={stored({
+          arms: { flash: 'flash' },
+          cases: [{ id: 'issue-41', issue: 41, hidden_tests: null, tags: [] }],
+          suite: { suite_id: 'core', revision: 2, hash: 'sha256:s' },
+          manifest: {
+            format: 'nimbus.experiment/v1',
+            run_id: 'pilot',
+            suite: { suite_id: 'core', revision: 2, hash: 'sha256:s' },
+            workflow: 'build',
+            config_version: 12,
+            rubric_version: 1,
+            judge: null,
+            arms: { flash: { name: 'flash' } },
+            plan: { cases: ['issue-41'], arms: ['flash'], trials: 1, cells: 1 },
+            hash: `sha256:${'9'.repeat(64)}`
+          },
+          issue_drift: [
+            {
+              case: 'issue-41',
+              issue: 41,
+              captured_title: 'Okra upload',
+              title: 'Okra upload v2',
+              body_changed: false,
+              fingerprint: 'sha256:n'
+            }
+          ],
+          task_unverified: { 'issue-41': 'body not shown', 'issue-2': 'not listed' }
+        })}
+      />
+    )
+    expect(await screen.findByTestId('bench-frozen')).toHaveTextContent(
+      'Launched from suite core@2 with manifest 999999999999'
+    )
+    expect(screen.getByTestId('bench-frozen')).toHaveTextContent(
+      'changed since capture (issue-41), so it compares with no other run'
+    )
+    expect(screen.getByTestId('bench-frozen')).toHaveTextContent(
+      'Task text unverified for 2 case(s) (issue-2, issue-41): descriptive only.'
+    )
+    await waitFor(() => expect(benches.catalog).toHaveBeenCalled())
+    expect(screen.queryByTestId('add-arm')).toBeNull()
+    expect(screen.queryByLabelText('Issue')).toBeNull()
+  })
+
   it('adds an arm named after its agent and effort unless given a name', async () => {
     benches.addArm.mockResolvedValue(stored({ arms: { 'flash-high': 'flash' } }))
     render(<BenchEditor bench={stored()} />)
@@ -386,18 +451,148 @@ describe('BenchEditor', () => {
     )
     const run = screen.getByTestId('bench-run')
     expect(run).toHaveTextContent('Run 2 new jobs')
+    benches.preflight.mockResolvedValueOnce(preflight())
     fireEvent.click(run)
+    // The preflight first: nothing is sent until it is confirmed.
+    fireEvent.click(await screen.findByTestId('preflight-dispatch'))
 
     expect(await screen.findByTestId('bench-refused')).toHaveTextContent(
       'okra × flash: the issue is closed or not labeled'
     )
-    expect(benches.dispatch).toHaveBeenCalledWith('pilot', expect.any(String))
+    expect(benches.dispatch).toHaveBeenCalledWith('pilot', expect.any(String), {
+      plan: 'plan-1',
+      acknowledge: null
+    })
+    expect(screen.queryByTestId('bench-preflight')).not.toBeInTheDocument()
 
     rerender(
       <BenchEditor bench={{ ...ready, progress: { dispatched: 2, refused: 0, unsent: 0 } }} />
     )
     expect(screen.getByTestId('bench-run')).toHaveTextContent('Nothing new to run')
     expect(screen.getByTestId('bench-run')).toBeDisabled()
+  })
+
+  describe('the preflight', () => {
+    const ready = () =>
+      stored({
+        arms: { flash: 'flash' },
+        cases: [{ id: 'okra', issue: 41, hidden_tests: null, tags: [] }],
+        progress: { dispatched: 0, refused: 0, unsent: 2 }
+      })
+
+    async function open(answer = preflight()) {
+      benches.preflight.mockResolvedValueOnce(answer)
+      render(<BenchEditor bench={ready()} />)
+      fireEvent.click(await screen.findByTestId('bench-run'))
+      return screen.findByTestId('bench-preflight')
+    }
+
+    it('shows the cells, validation, config and estimates before anything is sent', async () => {
+      const panel = await open()
+      expect(within(panel).getByTestId('preflight-summary')).toHaveTextContent(
+        '2 of 2 jobs to send · 2 cases × 1 arm'
+      )
+      expect(panel).toHaveTextContent('Validation: 1 of 1 cases with hidden tests valid')
+      expect(panel).toHaveTextContent('Config: pinned 12, Updraft on 12 · judge available')
+      const row = within(panel).getByTestId('preflight-arm-flash')
+      expect(row).toHaveTextContent('flash available')
+      expect(row).toHaveTextContent('$3.00 ($2.00–$4.00)')
+      expect(row).toHaveTextContent('4 of 5 costed jobs')
+      expect(row).toHaveTextContent('10 min / 15 min')
+      expect(within(panel).getByTestId('preflight-total')).toHaveTextContent(
+        'Estimated total: $3.00 (95%: $2.00–$4.00) · from the last 90 days of stored jobs'
+      )
+      expect(screen.getByTestId('bench-run')).toBeDisabled()
+      expect(benches.dispatch).not.toHaveBeenCalled()
+    })
+
+    it('needs its warnings confirmed and sends their acknowledgement', async () => {
+      benches.dispatch.mockResolvedValue({
+        run_id: 'pilot',
+        sent: [],
+        refused: [],
+        remaining: 0,
+        total: 2
+      })
+      benches.get.mockResolvedValue(ready())
+      const panel = await open(
+        preflight({
+          warnings: [{ code: 'small_sample', message: '2 case(s): too few', subjects: [] }],
+          acknowledge: 'abc123',
+          sample: { cases: 2, arms: 1, trials: 3, trials_per_arm: 6 },
+          cells: { ...preflight().cells, dispatched: 1, total: 2, to_send: 1 },
+          availability: {
+            config_version: { pinned: null, active: null },
+            arms: {},
+            judge: null
+          }
+        })
+      )
+      expect(panel).toHaveTextContent('1 of 2 jobs to send (1 already dispatched)')
+      expect(panel).toHaveTextContent('× 3 trials')
+      expect(panel).toHaveTextContent('Config: pinned active, Updraft on unknown')
+      expect(within(panel).getByTestId('preflight-arm-flash')).toHaveTextContent('unknown')
+      expect(within(panel).getByTestId('preflight-warnings')).toHaveTextContent('too few')
+      const send = within(panel).getByTestId('preflight-dispatch')
+      expect(send).toBeDisabled()
+      fireEvent.click(within(panel).getByTestId('preflight-confirm'))
+      expect(send).toBeEnabled()
+      fireEvent.click(send)
+      await waitFor(() =>
+        expect(benches.dispatch).toHaveBeenCalledWith('pilot', expect.any(String), {
+          plan: 'plan-1',
+          acknowledge: 'abc123'
+        })
+      )
+    })
+
+    it('cannot be dispatched with a blocker, and says what the cost does not know', async () => {
+      const base = preflight()
+      const panel = await open(
+        preflight({
+          ready: false,
+          blockers: [{ code: 'agent_missing', message: 'flash is gone', subjects: ['flash'] }],
+          warnings: [{ code: 'unknown_cost', message: 'no cost history', subjects: ['flash'] }],
+          acknowledge: 'x',
+          availability: { ...base.availability, arms: { flash: 'missing' }, judge: null },
+          estimates: {
+            ...base.estimates,
+            total: { cost_usd: null, known_cost_usd: 0, unknown_arms: ['flash'], interval: null },
+            per_arm: {
+              flash: {
+                ...base.estimates.per_arm.flash,
+                cost_usd: null,
+                interval: null,
+                duration_ms_p50: null,
+                duration_ms_p90: null
+              }
+            }
+          }
+        })
+      )
+      expect(within(panel).getByTestId('preflight-blockers')).toHaveTextContent('flash is gone')
+      expect(within(panel).queryByTestId('preflight-confirm')).not.toBeInTheDocument()
+      expect(within(panel).getByTestId('preflight-dispatch')).toBeDisabled()
+      expect(within(panel).getByTestId('preflight-arm-flash')).toHaveTextContent('unknown')
+      expect(within(panel).getByTestId('preflight-arm-flash')).toHaveTextContent('– / –')
+      expect(within(panel).getByTestId('preflight-total')).toHaveTextContent(
+        'Total not known: $0.00 estimated, no cost history for flash'
+      )
+      expect(panel).not.toHaveTextContent('judge')
+    })
+
+    it('can be cancelled without sending anything', async () => {
+      const panel = await open(preflight({ cells: { ...preflight().cells, to_send: 1, total: 1 } }))
+      expect(within(panel).getByTestId('preflight-dispatch')).toHaveTextContent('Dispatch 1 job')
+      fireEvent.click(within(panel).getByTestId('preflight-cancel'))
+      expect(screen.queryByTestId('bench-preflight')).not.toBeInTheDocument()
+      expect(benches.dispatch).not.toHaveBeenCalled()
+    })
+
+    it('formats costs, and unknown ones as unknown', () => {
+      expect(usd(1.5)).toBe('$1.50')
+      expect(usd(null)).toBe('unknown')
+    })
   })
 
   it('says when a run stopped before trying every job', async () => {

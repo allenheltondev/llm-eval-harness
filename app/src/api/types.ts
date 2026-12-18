@@ -1556,6 +1556,14 @@ export interface StoredBench {
   updated_at: string
   version: number
   progress: { dispatched: number; refused: number; unsent: number }
+  /** The suite version a run was launched from (#96): its plan is frozen. */
+  suite?: SuiteRef
+  /** The frozen experiment plan of a run launched from a suite version. */
+  manifest?: ExperimentManifest
+  /** Issues changed since their cases were captured, run anyway: the run does not compare. */
+  issue_drift?: IssueDrift[]
+  /** Cases whose task text could not be verified (by case id, why): the run is descriptive only. */
+  task_unverified?: Record<string, string>
 }
 
 export interface BenchCreate {
@@ -1584,10 +1592,204 @@ export interface BenchCellResult {
   job_id?: string | null
 }
 
+/** One thing the preflight found: what it is, in words, and the cases or arms it is about. */
+export interface BenchPreflightIssue {
+  code: string
+  message: string
+  subjects: string[]
+}
+
+/** One arm's share of a preflight's estimate (`null` costs are unknown, never zero). */
+export interface BenchArmEstimate {
+  agent: string
+  cells: number
+  cost_usd: number | null
+  /** A 95% interval for the arm's cost; `null` from fewer than two costed jobs. */
+  interval: [number, number] | null
+  /** The stored jobs it rests on, and how many of them reported a cost. */
+  coverage: { jobs: number; costed: number }
+  source: 'benchmark' | 'all' | null
+  mean_cost_usd: number | null
+  job_ms: number | null
+  duration_ms_p50: number | null
+  duration_ms_p90: number | null
+}
+
+/** `POST /benches/{run_id}/preflight`: what a dispatch now would do. Reads only. */
+export interface BenchPreflight {
+  run_id: string
+  ready: boolean
+  cells: {
+    total: number
+    dispatched: number
+    refused: number
+    unsent: number
+    to_send: number
+    per_arm: Record<string, { agent: string; total: number; to_send: number }>
+  }
+  sample: { cases: number; arms: number; trials: number; trials_per_arm: number }
+  validation: { coverage: Record<string, number>; cases: Record<string, string> }
+  availability: {
+    config_version: { pinned: number | null; active: number | null }
+    arms: Record<string, 'available' | 'missing' | 'unknown'>
+    judge: 'available' | 'missing' | 'unknown' | null
+  }
+  estimates: {
+    total: {
+      cost_usd: number | null
+      known_cost_usd: number
+      unknown_arms: string[]
+      interval: [number, number] | null
+    }
+    per_arm: Record<string, BenchArmEstimate>
+    coverage: { cells: number; cells_estimated: number; jobs: number; costed: number }
+    job_ms: number | null
+    history_days: number
+  }
+  blockers: BenchPreflightIssue[]
+  warnings: BenchPreflightIssue[]
+  /** A fingerprint of the plan checked: a dispatch names it, and is refused once it changes. */
+  plan: string
+  /** What a dispatch names to confirm these warnings, for this plan; `null` when there are none. */
+  acknowledge: string | null
+}
+
+/** What a dispatch was cleared for: the preflight's plan, and its warnings confirmed. */
+export interface BenchClearance {
+  plan: string
+  acknowledge: string | null
+}
+
 export interface BenchDispatchResult {
   run_id: string
   sent: BenchCellResult[]
   refused: BenchCellResult[]
   remaining: number
   total: number
+}
+
+/* -------------------------------------------------------------------------- */
+/* Suite versions (#96)                                                        */
+/* -------------------------------------------------------------------------- */
+
+export type SuiteDifficulty = 'easy' | 'medium' | 'hard'
+
+/** A suite version, by id, revision and content hash. */
+export interface SuiteRef {
+  suite_id: string
+  revision: number
+  hash: string
+}
+
+/** One case of a suite version: everything that starts and grades it, pinned. */
+export interface SuiteCase {
+  id: string
+  issue: number
+  issue_title: string | null
+  issue_fingerprint: string
+  /** A digest of the issue's body, when the catalog showed it at capture. */
+  issue_body_sha256?: string | null
+  base_sha: string
+  hidden_tests: BenchHiddenTests | null
+  /** A finished validation at exactly this base and these hidden tests, when there was one. */
+  validation: {
+    id: string
+    base: string
+    reference: string | null
+    hidden_sha?: string
+    result: { status: string }
+    checked_at: string | null
+  } | null
+  tags: string[]
+  difficulty: SuiteDifficulty | null
+}
+
+/** An immutable suite version, as listed (no cases). */
+export interface SuiteSummary extends SuiteRef {
+  format: string
+  repository: string
+  parent: SuiteRef | null
+  source: 'bench' | 'import' | 'clone'
+  source_ref: string | null
+  description: string | null
+  created_at: string
+  case_count: number
+  /** How many revisions the suite has (the listing only). */
+  revisions?: number
+}
+
+/** A whole suite version: also its export document. */
+export interface SuiteVersion extends Omit<SuiteSummary, 'case_count' | 'revisions'> {
+  cases: SuiteCase[]
+  /** On a save: `false` when the content was already the latest revision. */
+  created?: boolean
+}
+
+/** `POST /suites`: exactly one of `bench`, `from` or `document`. */
+export interface SuiteSave {
+  suite_id: string
+  bench?: string
+  from?: { suite_id: string; revision?: number | 'latest' }
+  document?: unknown
+  difficulty?: Record<string, SuiteDifficulty>
+  tags?: Record<string, string[]>
+  drop?: string[]
+  description?: string
+}
+
+export interface SuiteLaunch extends BenchCreate {
+  arms: Record<string, string>
+  /** Launch even if an issue changed since its case was captured; the run then does not compare. */
+  accept_issue_drift?: boolean
+}
+
+/** A case whose issue is no longer the task its suite version captured. */
+export interface IssueDrift {
+  case: string
+  issue: number
+  captured_title: string | null
+  title: string | null
+  body_changed: boolean
+  fingerprint: string
+}
+
+export interface ExperimentManifest {
+  format: string
+  run_id: string
+  suite: SuiteRef
+  workflow: string
+  config_version: number
+  rubric_version: number
+  judge: Partial<CatalogAgent> | null
+  arms: Record<string, Partial<CatalogAgent>>
+  plan: { cases: string[]; arms: string[]; trials: number; cells: number }
+  hash: string
+}
+
+/** What grades a run: runs with the same one (and suite) compare. */
+export interface GradingIdentity {
+  suite_hash: string
+  workflow: string
+  judge: Partial<CatalogAgent> | null
+  rubric_version: number
+  hash: string
+}
+
+export interface SuiteRun {
+  run_id: string
+  created_at: string | null
+  suite: SuiteRef | null
+  manifest_hash: string | null
+  grading: GradingIdentity | null
+  arms: Record<string, Partial<CatalogAgent>>
+  config_version: number | null
+  trials: number | null
+  issue_drift: IssueDrift[]
+  task_unverified: Record<string, string>
+}
+
+export interface SuiteComparability {
+  comparable: boolean
+  reasons: string[]
+  runs: SuiteRun[]
 }

@@ -1,0 +1,174 @@
+"""``/suites``: immutable benchmark suite versions, and runs launched from them (#96).
+
+See :mod:`nimbus.agentjobs.suites` for what a version holds and why it never changes.
+A launched run is a bench (``/benches/{run_id}``): it is dispatched, resumed and
+reported as every bench is.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, Body, Depends, Query
+
+from nimbus.agentjobs.benches import BenchStore, UpdraftClient, progress
+from nimbus.agentjobs.suites import (
+    SuiteStore,
+    comparability,
+    from_bench,
+    launch_bench,
+    parse_document,
+    revise,
+    runs_of,
+    suite_id_ok,
+)
+from nimbus.config import Settings, get_settings
+from nimbus.errors import BadRequestError
+from nimbus.evals.ddb_reader import build_table
+from nimbus.routers.benches import BenchesUnavailableError, get_bench_store, get_updraft
+
+router = APIRouter(tags=["suites"])
+
+
+def get_suite_store(settings: Settings = Depends(get_settings)) -> SuiteStore:
+    if not settings.eval_table:
+        raise BenchesUnavailableError(
+            "Suites are stored in the deployed table; this server has none configured"
+        )
+    return SuiteStore(build_table(settings.eval_table, settings.aws_region))
+
+
+def get_optional_updraft(settings: Settings = Depends(get_settings)) -> UpdraftClient | None:
+    """Updraft, when this stack is connected to it: a snapshot reads issue titles there."""
+    if not settings.updraft_api_url:
+        return None
+    return get_updraft(settings)
+
+
+def _revision(value: str) -> int | None:
+    """A revision number, or ``None`` for ``latest``."""
+    if value == "latest":
+        return None
+    if not value.isdigit() or int(value) < 1:
+        raise BadRequestError("revision must be a number from 1, or latest")
+    return int(value)
+
+
+@router.get("/suites")
+def list_suites(store: SuiteStore = Depends(get_suite_store)) -> dict[str, Any]:
+    """Each suite's latest version (without its cases), most recently revised first."""
+    return {"items": store.list()}
+
+
+@router.get("/suites/compare")
+def compare_runs(
+    run: list[str] = Query(
+        default=[], description="A run id (repeat for each); at least two are compared."
+    ),
+    benches: BenchStore = Depends(get_bench_store),
+) -> dict[str, Any]:
+    """Whether stored runs can be compared: same suite hash and grading identity."""
+    if len(run) < 2:
+        raise BadRequestError("Name at least two runs to compare")
+    return comparability([benches.require(run_id) for run_id in dict.fromkeys(run)])
+
+
+@router.post("/suites", status_code=201)
+def save_suite(
+    spec: dict[str, Any] = Body(...),
+    store: SuiteStore = Depends(get_suite_store),
+    benches: BenchStore = Depends(get_bench_store),
+    updraft: UpdraftClient | None = Depends(get_optional_updraft),
+) -> dict[str, Any]:
+    """A new version of ``suite_id`` (its first, or its next revision) from exactly one of:
+    ``bench`` (a stored run's cases), ``from`` (``{suite_id, revision}``: a clone or a new
+    revision) or ``document`` (an exported version: import). ``difficulty``, ``tags`` and
+    ``drop`` change cases on the way. Content identical to the latest revision returns it
+    (``created`` false)."""
+    suite_id = suite_id_ok(spec.get("suite_id"))
+    sources = [key for key in ("bench", "from", "document") if spec.get(key) is not None]
+    if len(sources) != 1:
+        raise BadRequestError("Give exactly one of bench, from or document")
+    source = sources[0]
+    if source == "bench":
+        # The issue titles come from the catalog: without Updraft the fingerprint covers
+        # the issue number alone.
+        catalog = updraft.catalog() if updraft is not None else None
+        content = from_bench(benches.require(str(spec["bench"])), catalog)
+        kind, ref = "bench", str(spec["bench"])
+    elif source == "from":
+        origin = spec["from"] if isinstance(spec["from"], dict) else {}
+        version = store.require(
+            suite_id_ok(origin.get("suite_id")), _revision(str(origin.get("revision", "latest")))
+        )
+        content = {key: version[key] for key in ("format", "repository", "cases")}
+        kind, ref = "clone", f"{version['suite_id']}@{version['revision']}"
+    else:
+        content, kind, ref = parse_document(spec["document"]), "import", None
+    for key in ("difficulty", "tags"):
+        if spec.get(key) is not None and not isinstance(spec[key], dict):
+            raise BadRequestError(f"{key} must map case ids to values")
+    drop = spec.get("drop") or []
+    if not isinstance(drop, list):
+        raise BadRequestError("drop must be a list of case ids")
+    if spec.get("difficulty") or spec.get("tags") or drop:
+        content = revise(
+            content, difficulty=spec.get("difficulty"), tags=spec.get("tags"), drop=drop
+        )
+    version, created = store.save(
+        suite_id, content, source=kind, source_ref=ref, description=spec.get("description")
+    )
+    return {**version, "created": created}
+
+
+@router.get("/suites/{suite_id}")
+def get_suite(suite_id: str, store: SuiteStore = Depends(get_suite_store)) -> dict[str, Any]:
+    """Every revision of a suite (without cases), oldest first."""
+    revisions = store.revisions(suite_id)
+    if not revisions:
+        store.require(suite_id)
+    return {
+        "suite_id": suite_id,
+        "revisions": [
+            {**{k: v for k, v in r.items() if k != "cases"}, "case_count": len(r["cases"])}
+            for r in revisions
+        ],
+    }
+
+
+@router.get("/suites/{suite_id}/revisions/{revision}")
+def get_version(
+    suite_id: str, revision: str, store: SuiteStore = Depends(get_suite_store)
+) -> dict[str, Any]:
+    """One version, whole: this is the export document (``POST /suites`` imports it)."""
+    return store.require(suite_id, _revision(revision))
+
+
+@router.get("/suites/{suite_id}/revisions/{revision}/runs")
+def get_version_runs(
+    suite_id: str,
+    revision: str,
+    store: SuiteStore = Depends(get_suite_store),
+    benches: BenchStore = Depends(get_bench_store),
+) -> dict[str, Any]:
+    """The runs launched from this version's cases (under any suite id), with each one's
+    grading identity: runs with the same one compare."""
+    version = store.require(suite_id, _revision(revision))
+    return {"hash": version["hash"], "items": runs_of(benches, version["hash"])}
+
+
+@router.post("/suites/{suite_id}/revisions/{revision}/launch", status_code=201)
+def launch(
+    suite_id: str,
+    revision: str,
+    spec: dict[str, Any] = Body(...),
+    store: SuiteStore = Depends(get_suite_store),
+    benches: BenchStore = Depends(get_bench_store),
+    updraft: UpdraftClient = Depends(get_updraft),
+) -> dict[str, Any]:
+    """A new run of this version: a bench with its cases frozen and its experiment
+    manifest recorded. Dispatch it with ``POST /benches/{run_id}/dispatch``."""
+    version = store.require(suite_id, _revision(revision))
+    bench, warnings = launch_bench(version, spec, updraft.catalog())
+    created = benches.create(bench)
+    return {**created, "progress": progress(created, benches), "warnings": warnings}

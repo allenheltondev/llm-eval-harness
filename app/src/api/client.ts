@@ -10,13 +10,20 @@ import { http } from './http'
 import { getNdjson, streamNdjson, type StreamOptions } from './stream'
 import type {
   BenchCaseCreate,
+  BenchClearance,
   BenchCreate,
   BenchDispatchResult,
   BenchmarkCatalog,
   BenchmarkReport,
   BenchmarkRunList,
   ProductionComparison,
+  BenchPreflight,
   StoredBench,
+  SuiteLaunch,
+  SuiteRun,
+  SuiteSave,
+  SuiteSummary,
+  SuiteVersion,
   EvalStreamEvent,
   EvaluationDetail,
   EvaluationListParams,
@@ -392,14 +399,71 @@ const benches = {
       { signal: options.signal }
     ),
 
+  /** `POST /benches/{run_id}/preflight` -> what a dispatch now would do; writes nothing. */
+  preflight: (runId: string, options: CallOptions = {}): Promise<BenchPreflight> =>
+    http.post<BenchPreflight>(`/benches/${encode(runId)}/preflight`, undefined, {
+      signal: options.signal
+    }),
+
   /**
    * `POST /benches/{run_id}/dispatch` -> one batch of cells sent. Call again with the same
-   * `pass` while `remaining`: a pass tries each cell once.
+   * `pass` while `remaining`: a pass tries each cell once. A pass starts only if its preflight
+   * has no blocker and `acknowledge` names its warnings, and every call is refused once the
+   * bench is no longer the `plan` the preflight checked (409 `preflight_*` otherwise).
    */
-  dispatch: (runId: string, pass: string, options: CallOptions = {}): Promise<BenchDispatchResult> =>
+  dispatch: (
+    runId: string,
+    pass: string,
+    clearance: BenchClearance | null = null,
+    options: CallOptions = {}
+  ): Promise<BenchDispatchResult> =>
     http.post<BenchDispatchResult>(
       `/benches/${encode(runId)}/dispatch`,
-      { pass },
+      { pass, ...(clearance?.plan ? { plan: clearance.plan } : {}), ...(clearance?.acknowledge ? { acknowledge: clearance.acknowledge } : {}) },
+      { signal: options.signal }
+    )
+}
+
+/* -------------------------------------------------------------------------- */
+/* Suite versions: immutable, launched from (#96)                             */
+/* -------------------------------------------------------------------------- */
+
+const suites = {
+  /** `GET /suites` -> each suite's latest version, without cases. */
+  list: (options: CallOptions = {}): Promise<{ items: SuiteSummary[] }> =>
+    http.get<{ items: SuiteSummary[] }>('/suites', { signal: options.signal }),
+
+  /** `GET /suites/{id}/revisions/{rev}` -> one whole version (the export document). */
+  get: (suiteId: string, revision: number | 'latest', options: CallOptions = {}): Promise<SuiteVersion> =>
+    http.get<SuiteVersion>(`/suites/${encode(suiteId)}/revisions/${revision}`, {
+      signal: options.signal
+    }),
+
+  /** `POST /suites` -> 201, the new revision (or the latest, `created: false`, when unchanged). */
+  save: (body: SuiteSave, options: CallOptions = {}): Promise<SuiteVersion> =>
+    http.post<SuiteVersion>('/suites', body, { signal: options.signal }),
+
+  /** `GET /suites/{id}/revisions/{rev}/runs` -> the runs launched from its cases. */
+  runs: (
+    suiteId: string,
+    revision: number,
+    options: CallOptions = {}
+  ): Promise<{ hash: string; items: SuiteRun[] }> =>
+    http.get<{ hash: string; items: SuiteRun[] }>(
+      `/suites/${encode(suiteId)}/revisions/${revision}/runs`,
+      { signal: options.signal }
+    ),
+
+  /** `POST /suites/{id}/revisions/{rev}/launch` -> 201, the new run (a bench, plan frozen). */
+  launch: (
+    suiteId: string,
+    revision: number,
+    body: SuiteLaunch,
+    options: CallOptions = {}
+  ): Promise<StoredBench & { warnings: string[] }> =>
+    http.post<StoredBench & { warnings: string[] }>(
+      `/suites/${encode(suiteId)}/revisions/${revision}/launch`,
+      body,
       { signal: options.signal }
     )
 }
@@ -419,7 +483,8 @@ export const api = {
   evaluations,
   guardrails,
   benchmarks,
-  benches
+  benches,
+  suites
 }
 
 export type Api = typeof api

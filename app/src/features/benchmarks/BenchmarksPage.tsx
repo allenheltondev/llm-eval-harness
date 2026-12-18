@@ -27,6 +27,7 @@ import type { BenchmarkCaseBase, BenchmarkReport } from '../../api'
 import { selectBaseline, useBenchmarkStore } from '../../stores'
 import { BenchEditor, NewBenchForm } from './BenchBuilder'
 import ProductionCard from './ProductionCard'
+import { SuitesPanel } from './SuitesPanel'
 import {
   armRows,
   baseLabel,
@@ -84,9 +85,14 @@ export default function BenchmarksPage({ runId, onSelectRun }: BenchmarksPagePro
   }, [current, openRun])
 
   const [creating, setCreating] = useState(false)
+  const bench = useBenchmarkStore(state => state.bench)
 
   return (
     <div className="bench-viz space-y-4" data-testid="benchmarks-page">
+      <SuitesPanel
+        bench={bench && bench.run_id === current ? bench : null}
+        onLaunched={onSelectRun}
+      />
       {creating && (
         <NewBenchForm
           onCreated={id => {

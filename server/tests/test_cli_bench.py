@@ -21,7 +21,7 @@ import yaml
 from botocore.credentials import Credentials
 from fastapi import FastAPI
 
-from nimbus.cli import bench, bench_validate, remote, render
+from nimbus.cli import bench, bench_preflight, bench_validate, remote, render
 from nimbus.cli.main import main
 from nimbus.errors import AppError
 
@@ -150,6 +150,11 @@ class World:
         #: What a case's base resolves to (bench.pin_bases): the default branch by default.
         self.bases: dict[str, str] = {"HEAD": HEAD_SHA}
         self.base_calls: list[str] = []
+        #: Updraft's catalog (``None``: 404) and the stack's cost history (``None``: 404),
+        #: read by the preflight (#97).
+        self.catalog: dict[str, Any] | None = None
+        self.history: dict[str, Any] | None = None
+        self.preflight_reads: list[httpx.Request] = []
 
     def resolve_ref(self, repository: str, ref: str) -> str | None:
         self.base_calls.append(ref)
@@ -160,6 +165,12 @@ class World:
         return self.refs.get(ref)
 
     def handle(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith(("/api/benchmark/catalog", "/benchmark-cost-history")):
+            self.preflight_reads.append(request)
+            answer = self.catalog if request.url.path.endswith("catalog") else self.history
+            if answer is None:
+                return httpx.Response(404, json={"error": {"message": "not found"}})
+            return httpx.Response(200, json=answer)
         if request.url.host == "updraft.example.com":
             body = json.loads(request.content)
             self.dispatched.append((body, request.headers))
@@ -201,6 +212,8 @@ def world(tmp_path, monkeypatch) -> World:
     monkeypatch.setattr(bench_validate, "resolve_ref", world.resolve_ref)
     monkeypatch.setattr(bench, "DISPATCH_RETRY_SECONDS", (0.0, 0.0))
     monkeypatch.setattr(bench, "POLL_INITIAL_SECONDS", 0.0)
+    # The person at the terminal confirms the preflight's warnings (#97).
+    monkeypatch.setattr(bench_preflight, "confirm", lambda question, err: True)
     # A clock that moves a minute every time it is read, so waiting is instant
     # and the timeout is reached in a known number of polls.
     now = {"t": 0.0}

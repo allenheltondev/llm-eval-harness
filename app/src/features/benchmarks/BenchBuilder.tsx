@@ -21,6 +21,7 @@ import {
 import type {
   BenchCase,
   BenchmarkCatalog,
+  BenchPreflight,
   BenchValidation,
   CatalogAgent,
   StoredBench
@@ -230,6 +231,8 @@ export function NewBenchForm({
 export function BenchEditor({ bench }: { bench: StoredBench }) {
   const { catalog, problem } = useCatalog()
   const workflow = catalog?.workflows.find(w => w.id === bench.workflow) ?? null
+  // A run launched from a suite version has its plan frozen: nothing can be added (#96).
+  const frozen = Boolean(bench.suite)
   return (
     <Card data-testid="bench-editor">
       <CardHeader>
@@ -244,9 +247,30 @@ export function BenchEditor({ bench }: { bench: StoredBench }) {
       <CardBody className="space-y-4">
         {problem}
         <EditError />
+        {bench.suite && (
+          <Alert variant="info" data-testid="bench-frozen">
+            Launched from suite {bench.suite.suite_id}@{bench.suite.revision} with manifest{' '}
+            <code>{bench.manifest?.hash.replace(/^sha256:/, '').slice(0, 12)}</code>: its plan is
+            frozen, so arms and cases cannot be added. Run resumes whatever was not dispatched.
+            {bench.issue_drift?.length
+              ? ` It ran issues that changed since capture (${bench.issue_drift.map(d => d.case).join(', ')}), so it compares with no other run.`
+              : ''}
+            {Object.keys(bench.task_unverified ?? {}).length
+              ? ` Task text unverified for ${Object.keys(bench.task_unverified ?? {}).length} case(s) (${Object.keys(
+                  bench.task_unverified ?? {}
+                )
+                  .sort()
+                  .join(', ')}): descriptive only.`
+              : ''}
+          </Alert>
+        )}
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-          <ArmsSection bench={bench} builders={workflow?.builders ?? []} ready={Boolean(catalog)} />
-          <CasesSection bench={bench} catalog={catalog} />
+          <ArmsSection
+            bench={bench}
+            builders={workflow?.builders ?? []}
+            ready={Boolean(catalog) && !frozen}
+          />
+          <CasesSection bench={bench} catalog={frozen ? null : catalog} />
         </div>
         <RunSection bench={bench} />
       </CardBody>
@@ -679,8 +703,164 @@ function CaseStart({ benchCase }: { benchCase: BenchCase }) {
   )
 }
 
-function RunSection({ bench }: { bench: StoredBench }) {
+/** A cost in dollars, or what is not known about it. */
+export function usd(value: number | null): string {
+  return value === null ? 'unknown' : `$${value.toFixed(2)}`
+}
+
+function minutes(ms: number | null): string {
+  return ms === null ? '–' : `${Math.round(ms / 60000)} min`
+}
+
+const AVAILABILITY_TONE = { available: 'success', missing: 'error', unknown: 'neutral' } as const
+
+/**
+ * What a dispatch now would send, what it rests on and what it may cost: confirmed before
+ * anything is sent. Blockers stop it; warnings must be confirmed.
+ */
+function PreflightPanel({ preflight }: { preflight: BenchPreflight }) {
   const dispatch = useBenchmarkStore(state => state.dispatch)
+  const dismiss = useBenchmarkStore(state => state.dismissPreflight)
+  const saving = useBenchmarkStore(state => state.saving)
+  const [confirmed, setConfirmed] = useState(false)
+  const { cells, sample, validation, availability, estimates, blockers, warnings } = preflight
+  const hidden = Object.entries(validation.coverage)
+    .filter(([status]) => status !== 'no_hidden_tests')
+    .reduce((sum, [, n]) => sum + n, 0)
+  const version = availability.config_version
+  const total = estimates.total
+  const blocked = blockers.length > 0
+  const canSend = !blocked && cells.to_send > 0 && (warnings.length === 0 || confirmed) && !saving
+  return (
+    <div className="space-y-2 rounded border border-border p-3" data-testid="bench-preflight">
+      <p className="text-sm font-medium">Before dispatching</p>
+      <ul className="space-y-0.5 text-sm" data-testid="preflight-summary">
+        <li>
+          {cells.to_send} of {cells.total} {cells.total === 1 ? 'job' : 'jobs'} to send
+          {cells.dispatched > 0 && ` (${cells.dispatched} already dispatched)`} · {sample.cases}{' '}
+          {sample.cases === 1 ? 'case' : 'cases'} × {sample.arms}{' '}
+          {sample.arms === 1 ? 'arm' : 'arms'}
+          {sample.trials > 1 && ` × ${sample.trials} trials`}
+        </li>
+        <li>
+          Validation: {validation.coverage.valid ?? 0} of {hidden} cases with hidden tests valid
+        </li>
+        <li>
+          Config: pinned {version.pinned ?? 'active'}, Updraft on {version.active ?? 'unknown'}
+          {availability.judge && ` · judge ${availability.judge}`}
+        </li>
+      </ul>
+      <table className="w-full text-left text-sm" data-testid="preflight-estimates">
+        <thead className="text-xs text-muted-foreground">
+          <tr>
+            <th className="pr-3 font-normal">Arm</th>
+            <th className="pr-3 font-normal">Jobs</th>
+            <th className="pr-3 font-normal">Est. cost</th>
+            <th className="pr-3 font-normal">From</th>
+            <th className="font-normal">Time p50 / p90</th>
+          </tr>
+        </thead>
+        <tbody>
+          {Object.entries(estimates.per_arm).map(([arm, row]) => (
+            <tr key={arm} data-testid={`preflight-arm-${arm}`}>
+              <td className="pr-3">
+                {arm}{' '}
+                <StatusBadge tone={AVAILABILITY_TONE[availability.arms[arm] ?? 'unknown']}>
+                  {availability.arms[arm] ?? 'unknown'}
+                </StatusBadge>
+              </td>
+              <td className="pr-3">{row.cells}</td>
+              <td className="pr-3">
+                {usd(row.cost_usd)}
+                {row.interval && (
+                  <span className="text-xs text-muted-foreground">
+                    {' '}
+                    ({usd(row.interval[0])}–{usd(row.interval[1])})
+                  </span>
+                )}
+              </td>
+              <td className="pr-3 text-xs text-muted-foreground">
+                {row.coverage.costed} of {row.coverage.jobs} costed jobs
+              </td>
+              <td className="text-xs text-muted-foreground">
+                {minutes(row.duration_ms_p50)} / {minutes(row.duration_ms_p90)}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <p className="text-sm" data-testid="preflight-total">
+        {total.cost_usd !== null ? (
+          <>
+            Estimated total: <span className="font-medium">{usd(total.cost_usd)}</span>
+            {total.interval && ` (95%: ${usd(total.interval[0])}–${usd(total.interval[1])})`}
+          </>
+        ) : (
+          <>
+            Total not known: {usd(total.known_cost_usd)} estimated, no cost history for{' '}
+            {total.unknown_arms.join(', ')}
+          </>
+        )}
+        <span className="text-xs text-muted-foreground">
+          {' '}
+          · from the last {estimates.history_days} days of stored jobs
+        </span>
+      </p>
+      {blocked && (
+        <Alert variant="error" data-testid="preflight-blockers">
+          <p className="font-medium">Nothing can be dispatched until these are fixed:</p>
+          <ul className="mt-1 list-disc space-y-0.5 pl-5 text-sm">
+            {blockers.map(issue => (
+              <li key={issue.code}>{issue.message}</li>
+            ))}
+          </ul>
+        </Alert>
+      )}
+      {warnings.length > 0 && (
+        <Alert variant="info" data-testid="preflight-warnings">
+          <ul className="list-disc space-y-0.5 pl-5 text-sm">
+            {warnings.map(issue => (
+              <li key={issue.code}>{issue.message}</li>
+            ))}
+          </ul>
+          {!blocked && (
+            <label className="mt-2 flex items-center gap-2 text-sm">
+              <input
+                type="checkbox"
+                className="h-4 w-4 rounded border-border text-primary-600"
+                checked={confirmed}
+                onChange={event => setConfirmed(event.target.checked)}
+                data-testid="preflight-confirm"
+              />
+              I’ve read these warnings and want to dispatch anyway
+            </label>
+          )}
+        </Alert>
+      )}
+      <div className="flex gap-2">
+        <Button
+          size="sm"
+          loading={saving}
+          disabled={!canSend}
+          onClick={() =>
+            void dispatch({ plan: preflight.plan, acknowledge: preflight.acknowledge })
+          }
+          data-testid="preflight-dispatch"
+        >
+          Dispatch {cells.to_send} {cells.to_send === 1 ? 'job' : 'jobs'}
+        </Button>
+        <Button variant="ghost" size="sm" onClick={dismiss} data-testid="preflight-cancel">
+          Cancel
+        </Button>
+      </div>
+    </div>
+  )
+}
+
+function RunSection({ bench }: { bench: StoredBench }) {
+  const checkPreflight = useBenchmarkStore(state => state.checkPreflight)
+  const preflight = useBenchmarkStore(state => state.preflight)
+  const preflightLoading = useBenchmarkStore(state => state.preflightLoading)
   const saving = useBenchmarkStore(state => state.saving)
   const refused = useBenchmarkStore(state => state.refused)
   const unfinished = useBenchmarkStore(state => state.unfinished)
@@ -701,9 +881,9 @@ function RunSection({ bench }: { bench: StoredBench }) {
           · <span className="font-medium">{unsent}</span> not sent yet
         </p>
         <Button
-          onClick={() => void dispatch()}
-          loading={saving}
-          disabled={!ready || toSend === 0}
+          onClick={() => void checkPreflight()}
+          loading={saving || preflightLoading}
+          disabled={!ready || toSend === 0 || preflight !== null}
           data-testid="bench-run"
         >
           {toSend === 0
@@ -713,6 +893,12 @@ function RunSection({ bench }: { bench: StoredBench }) {
       </div>
       {!ready && (
         <p className="text-xs text-muted-foreground">Add at least one arm and one case to run.</p>
+      )}
+      {preflight && preflight.run_id === bench.run_id && (
+        <PreflightPanel
+          key={`${preflight.plan}/${preflight.acknowledge ?? ''}`}
+          preflight={preflight}
+        />
       )}
       {unfinished > 0 && (
         <Alert variant="info" data-testid="bench-unfinished">

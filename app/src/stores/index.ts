@@ -13,6 +13,7 @@
  *   settingsStore    UI preferences (persisted)
  *   benchmarkStore   Updraft benchmark runs + the open run's report
  *   productionStore  the open run's tier routes beside production outcomes
+ *   suiteStore       immutable benchmark suite versions + runs launched from them
  *
  * Stores never import React and never import each other's hooks for reading —
  * the only cross-store traffic is an action calling another store's
@@ -152,3 +153,11 @@ export {
   type ProductionActions,
   type ProductionStore
 } from './productionStore'
+
+export {
+  useSuiteStore,
+  INITIAL_SUITE_STATE,
+  type SuiteStateData,
+  type SuiteActions,
+  type SuiteStore
+} from './suiteStore'

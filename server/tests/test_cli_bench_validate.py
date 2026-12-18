@@ -18,7 +18,7 @@ import pytest
 import yaml
 from botocore.credentials import Credentials
 
-from nimbus.cli import bench, bench_validate, remote
+from nimbus.cli import bench, bench_preflight, bench_validate, remote
 from tests.test_cli_bench import STACK, SUITE, World, cli
 
 HIDDEN_REF = "refs/updraft/hidden/add-retry-backoff"
@@ -280,7 +280,27 @@ class TestRunWarning:
         monkeypatch.setattr(remote, "transport", httpx.MockTransport(world.handle))
         monkeypatch.setattr(bench, "aws_credentials", lambda: Credentials("AKIDEXAMPLE", "secret"))
         monkeypatch.setattr(bench, "ls_remote", world.ls_remote)
+        monkeypatch.setattr(bench_preflight, "confirm", lambda question, err: True)
         return world
+
+    def test_tests_that_pass_at_the_pinned_base_block_the_run_even_with_yes(
+        self, world, repo, suite_file
+    ):
+        path = suite_file(base="solution", reference="solution")
+        assert cli("bench", "validate", "--suite", path).code == 1
+        result = cli("bench", "run", "--suite", path, "--run-id", "r1", "--no-wait", "--yes")
+        assert result.code == 2
+        assert "| blocker: Hidden tests already pass at the pinned base of " + CASE in result.err
+        assert world.dispatched == [] and bench.load_manifest("r1") is None
+        # The outcome holds only at that base: another one is merely unvalidated.
+        other = cli("bench", "run", "--suite", suite_file(reference="solution"), "--no-wait")
+        assert other.code == 0 and "blocker" not in other.err
+
+    def test_a_failed_validation_is_a_warning_not_unvalidated(self, world, repo, suite_file):
+        path = suite_file(reference="main")
+        assert cli("bench", "validate", "--suite", path).code == 1
+        result = cli("bench", "run", "--suite", path, "--preflight", "--json")
+        assert json.loads(result.out)["validation"]["cases"][CASE] == "failed"
 
     def test_run_warns_until_the_pinned_sha_is_validated(self, world, repo, suite_file):
         path = suite_file(reference="solution")

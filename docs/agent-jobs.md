@@ -245,10 +245,20 @@ the agents that can be an arm or the judge, the open `updraft:benchmark` issues,
   - an arm's agent, and a case's issue or hidden tests (ref, paths, command,
     `expectedTotal`), may not change, because the arms already run would no longer be
     comparable. Name a new arm or case instead.
-- `POST /benches/{run_id}/dispatch` sends up to 40 cells that have not been dispatched and
-  returns how many remain; the app calls it until none do. A cell Updraft refused (for
-  example, an issue without the label) is recorded and tried again on the next dispatch.
-  One Updraft already took is never sent again.
+- `POST /benches/{run_id}/preflight` says what a dispatch now would do, before anything is
+  sent (below). It writes nothing and dispatches nothing.
+- `POST /benches/{run_id}/dispatch` `{pass, plan, acknowledge}` sends up to 40 cells that have not
+  been dispatched and returns how many remain; the app calls it until none do. A cell Updraft
+  refused (for example, an issue without the label) is recorded and tried again on the next
+  dispatch. One Updraft already took is never sent again. The first call of a pass runs the
+  preflight again: a blocker is refused (`409 preflight_blocked`), and warnings are refused
+  (`409 preflight_unacknowledged`, with the current `acknowledge` in `detail`) unless
+  `acknowledge` names them as they are now. Later calls of the same pass go on. Every call
+  names the preflight's `plan`, a fingerprint of what would be sent (each arm and agent, each
+  case's issue, hidden tests and pinned base, trials, judge, config version), and is refused
+  (`409 preflight_plan_changed`) once the bench is another plan: an arm or case appended or a
+  base pinned after the preflight, seen before the freeze, on a freeze that lost a race and
+  read the bench again, or between batches. Then check the preflight again.
 - `POST /benches/{run_id}/cases/{case_id}/validate` `{base, reference}` checks a case's hidden
   tests before agents are spent on it (software-factory-cli #236). Updraft runs them with no
   agent, in the grading sandbox: at `base` (where an arm starts) they must fail, and at
@@ -264,6 +274,130 @@ case and trial dispatched (pending until each job finishes), from any device. It
 `progress` (dispatched, refused, unsent) and `tags`, the per-tag rates. Its window starts at
 the bench's creation. `GET /agent-jobs/benchmarks` lists stored benches too, including those
 with no finished jobs yet.
+
+### Suite versions and repeatable experiments
+
+A bench is one run: its cases, arms and dispatched cells together. A **suite version**
+separates what is measured from the run that measures it (#96). It is a content-hashed,
+immutable snapshot of a set of cases, stored as `SUITE#<suite id>` / `REV#<revision>` in the
+shared table, and any number of runs are launched from it.
+
+What a version holds, all covered by its `hash`:
+- the repository;
+- per case, the issue with a fingerprint of its title as the catalog showed it, the pinned
+  base commit every arm starts from, the hidden tests (ref, pinned SHA, paths, command,
+  `expectedTotal`), and the reference validation evidence. A validation is kept only when it
+  finished at exactly that base and hidden-test commit;
+- each case's tags and difficulty (`easy`, `medium` or `hard`).
+
+A case without a pinned base cannot be in a suite: validate or pin it first. Cases are kept
+in id order, so the same cases give the same hash wherever they came from.
+
+**Versions never change.** Each one is written once, conditionally on its key not existing.
+- `POST /suites {suite_id, bench}` snapshots a stored bench's cases. With Updraft connected,
+  it reads issue titles from the catalog.
+- `POST /suites {suite_id, from: {suite_id, revision}}` clones a version under another id
+  (same hash), or revises it under the same id. `difficulty`, `tags` (maps by case id) and
+  `drop` (case ids) change cases on the way.
+- `POST /suites {suite_id, document}` imports an exported version. A document that carries
+  its `hash` must still match it, so an edited export is refused rather than taken as the
+  original. Remove `hash` to import the edit as a new revision.
+- Any change makes the suite's next revision, with `parent` naming the one it came from.
+  Saving content identical to the latest revision returns that revision (`created: false`).
+  A suite stays on one repository.
+- `GET /suites`, `GET /suites/{id}` and `GET /suites/{id}/revisions/{n|latest}` read them.
+  The last is the export document.
+
+**Launching** (`POST /suites/{id}/revisions/{n|latest}/launch {workflow, arms: {name:
+agent}, judge?, trials?, actor?, run_id?}`) creates a bench with the version's cases, frozen
+from the start, and an experiment `manifest`. The manifest records:
+- the suite version, repository, workflow, actor and config version;
+- the judge and every arm, with the agent, adapter, model and effort the catalog showed at
+  launch;
+- the rubric version and the trial plan (cases × arms × trials), with a digest of what each
+  case is dispatched with (issue, base commit, hidden tests), so a case changed under the same
+  id fails the check.
+
+Its `hash` covers all of it. Arms and cases cannot be added to such a bench (`409`), and
+every dispatch checks the bench still matches its manifest, before the preflight's plan
+check (#97), so resuming a run
+(`POST /benches/{run_id}/dispatch` again) sends exactly what was planned.
+
+**Changed issues.** Updraft gives an arm the live issue, so an issue edited since its case
+was captured is another task under the same number. Each case keeps a fingerprint of its
+issue: the title, plus a digest of the body when the catalog shows it (`body` or
+`bodySha256`).
+- A launch on a changed issue is refused (`409`, `detail.issue_drift`).
+- Every dispatch of a launched run checks again, so a resume is refused too.
+- `accept_issue_drift: true` (CLI `--accept-issue-drift`, or the app's checkbox at launch)
+  runs it anyway, and records the drift on the run (`issue_drift`). Such a run never compares
+  with another.
+- To measure on the new text, make a new suite revision instead.
+
+A case's task is **verified** only when both the title and the body digest match the
+captured ones. A missing digest never counts as a match. A case is **unverified** when:
+- the catalog does not list the issue (for example, the list is truncated);
+- the catalog does not show the body (today's catalog lists only number and title);
+- the case captured no body.
+
+Unverified tasks don't block a launch or a dispatch. Each launch and dispatch records them on
+the run (`task_unverified`, by case id with the reason), and once recorded they stay. Such a
+run is descriptive only: it compares with no other run ("task text unverified for N
+case(s)"). The CLI prints the cases, and the app shows them on the run.
+
+**Comparing runs.** Two runs compare only when their suite hash and their *grading identity*
+match, every task of both was verified, and neither ran a changed issue. The grading identity is the suite hash, workflow, judge (agent, adapter, model, effort)
+and rubric version. The arms may differ, which is the point when comparing model releases, and
+so may the config version that brought them. A run not launched from a suite version is
+descriptive only and never compares.
+- `GET /suites/compare?run=A&run=B` says whether runs compare and, if not, why.
+- `GET /suites/{id}/revisions/{n}/runs` lists the runs of a version's cases, under any suite
+  id, each with its grading identity.
+
+In the app, the **Suites** panel on the Benchmarks tab does all of this: snapshot the open
+bench, import, open a version, export it, clone or revise it, launch a run, and see whether
+its runs compare. From the terminal, use `nimbus bench suite` (see
+[the CLI](cli.md#nimbus-bench-suite)).
+
+### The preflight
+
+Before a bench is dispatched, the app's **Run** (and `nimbus bench run`, see the
+[CLI](cli.md#the-preflight)) shows its preflight and asks for confirmation:
+
+- **cells**: the case × arm × trial cells, how many are dispatched already (a resumed bench)
+  and how many would be sent, per arm;
+- **sample**: cases, arms and trials. Fewer than 20 cases is a `small_sample` warning; with
+  fewer than 6, no exact McNemar test can call any difference between two arms significant;
+- **validation**: each case's validation status (`valid`, `unvalidated`, `pending`, `stale`
+  for another base or hidden suite than it will run, `failed`, `incompatible_base`,
+  `no_hidden_tests`) and how many cases each covers;
+- **availability**: the pinned config version against Updraft's active one, and whether each
+  arm's agent and the judge can still run on it. When the versions differ, the catalog cannot
+  vouch for the pinned one, so availability is `unknown` and that is a `config_changed`
+  warning;
+- **estimates**: each arm's and the total cost, and each arm's job time (p50, p90), from the
+  stored jobs of the last 90 days credited to the same agent (`implement` jobs, benchmark jobs
+  only when the agent has any). Cost is the whole job's `telemetry.costUsd`, the judge's
+  included. A job that reported no cost is missing, never zero: the mean is over the jobs
+  that did, `coverage` says how many that was (`partial_cost` warns when not all), and an arm
+  with none has no estimate (`unknown_cost`). The total is then `null`, with
+  `known_cost_usd` and `unknown_arms` instead. The 95% interval covers both the jobs' own
+  spread and the uncertainty of the mean; it needs two costed jobs.
+
+**Blockers** refuse the dispatch: no arms or cases, too many cells, a repository, workflow,
+agent or judge Updraft no longer has on the pinned config, the judge as an arm's agent, hidden
+tests without a pinned commit or on a public repository, and an **incompatible pinned base**:
+a finished validation, at the case's pinned base and hidden suite, whose tests already pass
+there (`passes_on_base`), so they would grade nothing.
+
+**Warnings** need confirming: `validation_unvalidated`, `validation_pending`,
+`validation_stale`, `validation_failed`, `unpinned_base`, `hidden_ref_moved` (the run still
+uses the pinned commit), `hidden_ref_gone`, `config_changed`, `catalog_unavailable`,
+`small_sample`, `unknown_cost`, `partial_cost`. Only cases with cells still to send raise
+them. Each issue has a `code`, a `message` and its `subjects` (cases or arms). `acknowledge`
+is a fingerprint of the warnings' codes and subjects: a new warning, or one about another case
+or arm, needs confirming again. `GET /benchmark-cost-history?agent=a&agent=b` serves the same
+per-agent history to the CLI.
 
 ### Calibrating the judge
 
