@@ -5,7 +5,8 @@ import type {
   BenchmarkCellResult,
   BenchmarkPair,
   BenchmarkRate,
-  BenchmarkReport
+  BenchmarkReport,
+  BenchPreflight
 } from '../../../api'
 
 export function rate(successes: number, trials: number): BenchmarkRate {
@@ -170,6 +171,56 @@ export function report(overrides: Partial<BenchmarkReport> = {}): BenchmarkRepor
     pending: 0,
     complete: true,
     warnings: ['Arms ran on different adapters.'],
+    ...overrides
+  }
+}
+
+/** A bench's preflight: one arm, one case, nothing in the way unless overridden. */
+export function preflight(overrides: Partial<BenchPreflight> = {}): BenchPreflight {
+  return {
+    run_id: 'pilot',
+    ready: true,
+    cells: {
+      total: 2,
+      dispatched: 0,
+      refused: 0,
+      unsent: 2,
+      to_send: 2,
+      per_arm: { flash: { agent: 'flash', total: 2, to_send: 2 } }
+    },
+    sample: { cases: 2, arms: 1, trials: 1, trials_per_arm: 2 },
+    validation: {
+      coverage: { valid: 1, unvalidated: 0, no_hidden_tests: 1 },
+      cases: { okra: 'valid', lineage: 'no_hidden_tests' }
+    },
+    availability: {
+      config_version: { pinned: 12, active: 12 },
+      arms: { flash: 'available' },
+      judge: 'available'
+    },
+    estimates: {
+      total: { cost_usd: 3, known_cost_usd: 3, unknown_arms: [], interval: [2, 4] },
+      per_arm: {
+        flash: {
+          agent: 'flash',
+          cells: 2,
+          cost_usd: 3,
+          interval: [2, 4],
+          coverage: { jobs: 5, costed: 4 },
+          source: 'benchmark',
+          mean_cost_usd: 1.5,
+          job_ms: 1_200_000,
+          duration_ms_p50: 600_000,
+          duration_ms_p90: 900_000
+        }
+      },
+      coverage: { cells: 2, cells_estimated: 2, jobs: 5, costed: 4 },
+      job_ms: 1_200_000,
+      history_days: 90
+    },
+    blockers: [],
+    warnings: [],
+    acknowledge: null,
     ...overrides
   }
 }

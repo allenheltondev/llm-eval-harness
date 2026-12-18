@@ -11,7 +11,9 @@
  * A run built in the app also has a stored *bench* (`GET /benches/{run}`): its arms,
  * cases and dispatch progress. `createBench`, `addArm`, `addCase` and `dispatch`
  * build and run one from Updraft's catalog (`loadCatalog`); each refreshes the bench
- * and the report, so what was appended shows as pending at once.
+ * and the report, so what was appended shows as pending at once. Before a dispatch,
+ * `checkPreflight` reads what it would send, its blockers and warnings, and its estimated
+ * cost (writing nothing); `dispatch` then names the warnings it confirms.
  */
 
 import { create } from 'zustand'
@@ -23,6 +25,7 @@ import type {
   BenchmarkCatalog,
   BenchmarkReport,
   BenchmarkRunSummary,
+  BenchPreflight,
   StoredBench
 } from '../api'
 import { isAborted, toStoreError, type StoreError } from './errors'
@@ -59,6 +62,9 @@ export interface BenchmarkStateData {
    * had no time left for any); 0 when it tried them all. Pressing Run again continues.
    */
   unfinished: number
+  /** The open bench's preflight, shown for confirming before a dispatch; `null` when closed. */
+  preflight: BenchPreflight | null
+  preflightLoading: boolean
 }
 
 export interface BenchmarkActions {
@@ -85,7 +91,11 @@ export interface BenchmarkActions {
    * Send every cell not yet dispatched, a batch at a time. Resolves `true` only when every
    * cell was tried; `false` on an error or when it stopped early (`unfinished`).
    */
-  dispatch(): Promise<boolean>
+  dispatch(acknowledge?: string | null): Promise<boolean>
+  /** Read the open bench's preflight (it dispatches nothing); `false` when it could not be read. */
+  checkPreflight(): Promise<boolean>
+  /** Close the preflight without dispatching. */
+  dismissPreflight(): void
   clearEditError(): void
   clear(): void
 }
@@ -110,7 +120,9 @@ export const INITIAL_BENCHMARK_STATE: BenchmarkStateData = {
   saving: false,
   editError: null,
   refused: [],
-  unfinished: 0
+  unfinished: 0,
+  preflight: null,
+  preflightLoading: false
 }
 
 /** Batches one `dispatch` sends at most before it stops (40 cells a batch). */
@@ -207,7 +219,15 @@ export const useBenchmarkStore = create<BenchmarkStore>()((set, get) => {
         return
       }
       // A different run's report would be wrong for a moment: drop it now.
-      set({ runId, report: null, bench: null, refused: [], unfinished: 0, editError: null })
+      set({
+        runId,
+        report: null,
+        bench: null,
+        refused: [],
+        unfinished: 0,
+        editError: null,
+        preflight: null
+      })
       await Promise.all([fetchReport(runId), fetchBench(runId)])
     },
 
@@ -285,10 +305,31 @@ export const useBenchmarkStore = create<BenchmarkStore>()((set, get) => {
       }
     },
 
-    async dispatch() {
+    async checkPreflight() {
+      const runId = get().runId
+      if (!runId) return false
+      set({ preflightLoading: true, editError: null })
+      try {
+        const preflight = await api.benches.preflight(runId)
+        if (get().runId === runId) set({ preflight, preflightLoading: false })
+        return true
+      } catch (error) {
+        if (get().runId === runId) {
+          set({ preflightLoading: false, preflight: null, editError: toStoreError(error) })
+        }
+        return false
+      }
+    },
+
+    dismissPreflight() {
+      set({ preflight: null })
+    },
+
+    async dispatch(acknowledge = null) {
       const runId = get().runId
       if (!runId) return false
       set({ saving: true, editError: null, refused: [], unfinished: 0 })
+      let recheck = false
       const pass = newPass()
       const refused: BenchCellResult[] = []
       // Results for this run only: the reader may move to another run while it sends.
@@ -297,20 +338,30 @@ export const useBenchmarkStore = create<BenchmarkStore>()((set, get) => {
       try {
         let left = 0
         for (let round = 0; round < MAX_DISPATCH_ROUNDS; round += 1) {
-          const result = await api.benches.dispatch(runId, pass)
+          const result = await api.benches.dispatch(runId, pass, acknowledge)
           refused.push(...result.refused)
           left = result.remaining
           // Done, or a call that tried nothing (the server ran out of time before a cell).
           if (left === 0 || result.sent.length + result.refused.length === 0) break
         }
-        settle({ refused, unfinished: left })
+        settle({ refused, unfinished: left, preflight: null })
         return left === 0
       } catch (error) {
-        settle({ refused, editError: toStoreError(error) })
+        const failed = toStoreError(error)
+        // The preflight changed since it was confirmed: show it as it is now.
+        recheck = failed.code.startsWith('preflight_')
+        settle(
+          recheck ? { refused, editError: failed } : { refused, editError: failed, preflight: null }
+        )
         return false
       } finally {
         if (get().runId === runId) {
           await Promise.all([fetchBench(runId), get().refresh(), get().loadRuns()])
+          if (recheck) {
+            const editError = get().editError
+            await get().checkPreflight()
+            if (get().runId === runId) set({ editError })
+          }
         }
       }
     },

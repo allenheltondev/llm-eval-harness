@@ -1456,6 +1456,66 @@ export interface BenchCellResult {
   job_id?: string | null
 }
 
+/** One thing the preflight found: what it is, in words, and the cases or arms it is about. */
+export interface BenchPreflightIssue {
+  code: string
+  message: string
+  subjects: string[]
+}
+
+/** One arm's share of a preflight's estimate (`null` costs are unknown, never zero). */
+export interface BenchArmEstimate {
+  agent: string
+  cells: number
+  cost_usd: number | null
+  /** A 95% interval for the arm's cost; `null` from fewer than two costed jobs. */
+  interval: [number, number] | null
+  /** The stored jobs it rests on, and how many of them reported a cost. */
+  coverage: { jobs: number; costed: number }
+  source: 'benchmark' | 'all' | null
+  mean_cost_usd: number | null
+  job_ms: number | null
+  duration_ms_p50: number | null
+  duration_ms_p90: number | null
+}
+
+/** `POST /benches/{run_id}/preflight`: what a dispatch now would do. Reads only. */
+export interface BenchPreflight {
+  run_id: string
+  ready: boolean
+  cells: {
+    total: number
+    dispatched: number
+    refused: number
+    unsent: number
+    to_send: number
+    per_arm: Record<string, { agent: string; total: number; to_send: number }>
+  }
+  sample: { cases: number; arms: number; trials: number; trials_per_arm: number }
+  validation: { coverage: Record<string, number>; cases: Record<string, string> }
+  availability: {
+    config_version: { pinned: number | null; active: number | null }
+    arms: Record<string, 'available' | 'missing' | 'unknown'>
+    judge: 'available' | 'missing' | 'unknown' | null
+  }
+  estimates: {
+    total: {
+      cost_usd: number | null
+      known_cost_usd: number
+      unknown_arms: string[]
+      interval: [number, number] | null
+    }
+    per_arm: Record<string, BenchArmEstimate>
+    coverage: { cells: number; cells_estimated: number; jobs: number; costed: number }
+    job_ms: number | null
+    history_days: number
+  }
+  blockers: BenchPreflightIssue[]
+  warnings: BenchPreflightIssue[]
+  /** What a dispatch names to confirm these warnings; `null` when there are none. */
+  acknowledge: string | null
+}
+
 export interface BenchDispatchResult {
   run_id: string
   sent: BenchCellResult[]

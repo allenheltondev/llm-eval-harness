@@ -379,9 +379,10 @@ def unvalidated_cases(suite: bench.Suite) -> list[str]:
     ]
 
 
-def run_warning(suite: bench.Suite, suite_path: Any) -> str | None:
-    """``bench run``'s one line about hidden tests never validated, or ``None``."""
-    cases = unvalidated_cases(suite)
+def run_warning(suite: bench.Suite, suite_path: Any, cases: list[str] | None = None) -> str | None:
+    """``bench run``'s one line about hidden tests never validated (``cases``, else looked
+    up), or ``None``."""
+    cases = unvalidated_cases(suite) if cases is None else cases
     if not cases:
         return None
     return (

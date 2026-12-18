@@ -1201,9 +1201,31 @@ async def _run(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     except BenchSuiteError as exc:
         _write(err, f"nimbus: --suite {args.suite}: {exc}\n")
         return EXIT_USAGE
-    from nimbus.cli import bench_validate
+    from nimbus.cli import bench_preflight, bench_validate
 
-    _write(err, await asyncio.to_thread(bench_validate.run_warning, suite, args.suite) or "")
+    unvalidated = await asyncio.to_thread(bench_validate.unvalidated_cases, suite)
+    _write(err, bench_validate.run_warning(suite, args.suite, unvalidated) or "")
+    # Nothing is dispatched or recorded until the preflight is clear (#97).
+    checked = await bench_preflight.run_preflight(suite, run_id, unvalidated, args)
+    for line in bench_preflight.preflight_lines(checked):
+        _write(err, line + "\n")
+    if args.preflight:
+        if args.json:
+            _write(out, render.dumps(checked) + "\n")
+        return EXIT_OK if checked["ready"] else EXIT_FAILED
+    if checked["blockers"]:
+        _write(err, "nimbus: not dispatched: the preflight found blockers\n")
+        return EXIT_USAGE
+    if checked["warnings"] and not (
+        args.yes
+        or bench_preflight.confirm(
+            f"| dispatch {checked['cells']['to_send']} job(s) despite "
+            f"{len(checked['warnings'])} warning(s)? [y/N] ",
+            err,
+        )
+    ):
+        _write(err, "nimbus: not dispatched: confirm the preflight's warnings, or pass --yes\n")
+        return EXIT_USAGE
     manifest = record_manifest(suite, run_id, args.stack, datetime.now(UTC))
     cells = await dispatch(suite, run_id, err)
     failed = [cell for cell in cells if not cell.dispatched]
