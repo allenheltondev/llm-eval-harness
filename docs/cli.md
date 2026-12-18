@@ -448,10 +448,12 @@ stored jobs it rests on, and job time; then any blockers and warnings.
 - Cost history comes from the signed-in stack (`GET /benchmark-cost-history`, or this
   machine's API with `--local`). Without stored jobs every arm's cost is unknown, a warning;
   a missing cost is never counted as zero.
-- Validation is this machine's `bench validate` record.
-- A `--run-id` resume counts the cells its record lists as already dispatched: Updraft answers
-  a repeat as a duplicate and runs nothing (a cell it refused before is tried, and paid for,
-  again).
+- Validation is this machine's `bench validate` record. Every outcome but `error` is also kept
+  by the exact base and hidden commit it ran on, so tests that already passed at a case's
+  pinned base (`passes_on_base`) are an incompatible base: a blocker, as in the app.
+- A `--run-id` resume counts as already dispatched only the cells the run's record says
+  Updraft took. A cell it refused, could not be reached for, or never attempted (an
+  interrupted run) is still to send, and in the estimate.
 
 A blocker stops the run, exit 2, even with `--yes`. Warnings need a `y` at the terminal, or
 `--yes`; without either (a script, CI) nothing is dispatched, exit 2. `--preflight` prints the

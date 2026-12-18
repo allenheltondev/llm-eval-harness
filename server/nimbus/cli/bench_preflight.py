@@ -6,9 +6,10 @@ refs (signed with the same credentials as the dispatch), this machine's validati
 records, and the stack's stored jobs (``GET /benchmark-cost-history``) for its cost.
 Blockers stop the run; warnings need ``--yes``, or a "yes" at the terminal.
 
-A resumed run counts the cells its manifest recorded as already dispatched: Updraft
-answers a repeat as a duplicate and runs nothing, though a cell it refused before is
-tried, and paid for, again.
+A resumed run counts as already dispatched only the cells its manifest records Updraft
+took (``dispatched``); a cell refused, unreachable or never attempted -- an interrupted run
+-- is still to send, and estimated. A known ``passes_on_base`` validation at the case's
+pinned base and hidden commit is an incompatible base, a blocker, as in the app.
 """
 
 from __future__ import annotations
@@ -21,7 +22,6 @@ from typing import Any, TextIO
 import httpx
 
 from nimbus.agentjobs import preflight as checks
-from nimbus.agentjobs.benches import cell_key
 from nimbus.cli import bench, remote
 from nimbus.errors import AppError
 
@@ -81,15 +81,14 @@ def as_bench(suite: bench.Suite, run_id: str) -> dict[str, Any]:
 
 
 def recorded_cells(suite: bench.Suite, run_id: str) -> dict[str, dict[str, Any]]:
-    """The cells an earlier invocation of this run recorded, as dispatched."""
+    """The cells an earlier invocation of this run saw Updraft take. Only those: the
+    manifest's grid is what was planned, and a manifest from before outcomes were recorded
+    counts nothing as sent."""
     earlier = bench.load_manifest(run_id) or {}
-    arms, cases = set(earlier.get("arms") or []), set(earlier.get("cases") or [])
-    trials: list[int | None] = [None] if suite.trials == 1 else list(range(1, suite.trials + 1))
     return {
-        cell_key(case, arm, trial): {"status": 200, "disposition": "recorded"}
-        for case in cases
-        for arm in arms
-        for trial in trials
+        key: {"status": 200, "disposition": "recorded"}
+        for key in earlier.get("dispatched") or []
+        if isinstance(key, str)
     }
 
 
@@ -97,14 +96,20 @@ async def run_preflight(
     suite: bench.Suite, run_id: str, unvalidated: list[str], args: argparse.Namespace
 ) -> dict[str, Any]:
     """The suite's preflight (call after its hidden tests and bases are pinned)."""
-    validation = {
-        case["id"]: checks.NO_HIDDEN_TESTS
-        if case.get("hidden_tests") is None
-        else checks.UNVALIDATED
-        if case["id"] in unvalidated
-        else checks.VALID
-        for case in suite.cases
-    }
+    from nimbus.cli import bench_validate
+
+    outcomes = bench_validate.base_outcomes(suite)
+    validation = {}
+    for case in suite.cases:
+        if case.get("hidden_tests") is None:
+            validation[case["id"]] = checks.NO_HIDDEN_TESTS
+        elif outcomes.get(case["id"]) == bench_validate.PASSES_ON_BASE:
+            validation[case["id"]] = checks.INCOMPATIBLE_BASE
+        elif case["id"] in unvalidated:
+            failed = outcomes.get(case["id"]) not in (None, bench_validate.OK)
+            validation[case["id"]] = checks.FAILED if failed else checks.UNVALIDATED
+        else:
+            validation[case["id"]] = checks.VALID
     return checks.preflight(
         as_bench(suite, run_id),
         recorded_cells(suite, run_id),

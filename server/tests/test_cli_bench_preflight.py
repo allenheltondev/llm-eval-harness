@@ -123,6 +123,39 @@ def test_a_clean_preflight_dispatches_without_asking(world, suite_file, monkeypa
     assert "| warning:" not in result.err
 
 
+def test_a_resume_counts_only_what_updraft_took(world, suite_file):
+    world.catalog = catalog()
+    world.history = {"agents": {"vibe-m5-flash": stats(1.0), "claude-opus": stats(3.0)}}
+    world.refuse[("fix-pagination", "flash")] = [(409, {"disposition": "nope"})] * 3
+    path = suite_file()
+    assert cli("bench", "run", "--suite", path, "--run-id", "r1", "--no-wait").code == 1
+    checked = json.loads(
+        cli("bench", "run", "--suite", path, "--run-id", "r1", "--preflight", "--json").out
+    )
+    # The refused cell is still to send, and costed; the three Updraft took are not.
+    assert checked["cells"]["dispatched"] == 3 and checked["cells"]["to_send"] == 1
+    assert checked["estimates"]["per_arm"]["flash"]["cells"] == 1
+    assert checked["estimates"]["total"]["cost_usd"] == pytest.approx(1.0)
+
+
+def test_an_interrupted_run_counts_nothing_as_sent(world, suite_file, monkeypatch):
+    world.catalog = catalog()
+    path = suite_file()
+
+    async def interrupted(*args: Any) -> list[Any]:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(bench, "dispatch", interrupted)
+    assert cli("bench", "run", "--suite", path, "--run-id", "r1", "--no-wait").code == 130
+    # The grid was recorded before dispatching; none of it counts as sent.
+    assert bench.load_manifest("r1")["dispatched"] == []
+    checked = json.loads(
+        cli("bench", "run", "--suite", path, "--run-id", "r1", "--preflight", "--json").out
+    )
+    assert checked["cells"]["dispatched"] == 0 and checked["cells"]["to_send"] == 4
+    assert "validation_unvalidated" in [w["code"] for w in checked["warnings"]]
+
+
 def test_a_resumed_run_counts_what_it_recorded_as_sent(world, suite_file):
     world.catalog = catalog()
     world.history = {"agents": {"vibe-m5-flash": stats(1.0), "claude-opus": stats(3.0)}}
