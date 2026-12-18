@@ -42,12 +42,17 @@ outcome -- the worst of the arm's job and the judge's -- at the job level, and
   changes or not, is a succeeded reviewer run, so the job is a ``success``
   exactly when the arm's own work was. The verdict is in ``judge_verdict``
   and the criteria in ``acceptance``, apart from the outcome.
-* A judge's *run* that fails fails the whole job. The review is only ever
-  queued once the arm's work succeeded and was published, so a job that is not
-  a success and whose review step did not succeed is the judge's failure, not
-  the arm's: ``excluded`` as ``judge_failed``, counted per arm, never a failure
-  and never in an acceptance rate. (Only an implement step that itself reports
-  a failed verification keeps the failure.)
+* A judge's *run* that fails fails the whole job, so the job's outcome no longer
+  says how the arm did. Only what the judge alone produces is lost with it:
+  ``acceptance``, ``findings`` and ``judge_verdict`` are not counted. What was
+  observed apart from the judge is kept -- the hidden tests' result, and the
+  job's cost, tokens, tool counts and duration -- and the arm's outcome is
+  decided from the arm's own step: a review is only queued once the arm
+  published a head, so a passed verification (``verificationPassed``) is a
+  ``success`` and a failed one a ``failure``. With neither reported the outcome
+  is not known: ``excluded`` as ``judge_failed``, out of the success rate and
+  the ``success`` pairs only. Each result says ``judge_failed``; each arm counts
+  them, and how many had no outcome (``judge_failed_undecided``).
 
 **Trials.** A run may repeat every case/arm (software-factory-cli #227:
 ``benchmark.trial``, 1-based; a job without one is trial 1). Each trial is its
@@ -243,16 +248,20 @@ STEP_SUCCEEDED = "succeeded"
 
 
 def _judge_failed(job: Mapping[str, Any]) -> bool:
-    """Whether a job that is not a success failed in its judge's run, not its arm's.
+    """Whether the judge's own run of a job did not succeed.
 
-    The review step says how the judge's own run went. One without an outcome
-    (an event from before steps carried them) says nothing, and the job keeps
-    the outcome it has.
+    The review step says how that run went. One without an outcome (an event
+    from before steps carried them) says nothing, and the job keeps the outcome
+    it has.
     """
     review = _judge_step(job)
-    if review is None or review.get("outcome") in (None, STEP_SUCCEEDED):
-        return False
-    return (primary_step(job) or {}).get("verification_passed") is not False
+    return review is not None and review.get("outcome") not in (None, STEP_SUCCEEDED)
+
+
+def _observed(result: Mapping[str, Any]) -> bool:
+    """Whether the arm's job ran to a result worth counting: its outcome is decided,
+    or only its judge failed and what the arm itself produced was still observed."""
+    return result["outcome"] in DECIDED or bool(result.get("judge_failed"))
 
 
 def _families_of(models: Iterable[Any]) -> set[str]:
@@ -264,9 +273,14 @@ def _judge(decided: list[Trial]) -> dict[str, Any]:
 
     ``agent``, ``adapter``, ``model`` and ``effort`` are the judge's, each
     ``None`` unless every judged job agrees; ``models`` lists every model that
-    judged. ``judged`` of ``decided`` jobs carried a review.
+    judged. ``judged`` of ``decided`` jobs carried a completed review; ``failed``
+    of them had a judge whose run failed, and so no verdict.
     """
-    reviews = [step for _, job in decided if (step := _judge_step(job)) is not None]
+    reviews = [
+        step
+        for r, job in decided
+        if not r["judge_failed"] and (step := _judge_step(job)) is not None
+    ]
     described: dict[str, Any] = {}
     for attribute in ("agent", "adapter", "model", "effort"):
         values = {step.get(attribute) for step in reviews}
@@ -280,6 +294,7 @@ def _judge(decided: list[Trial]) -> dict[str, Any]:
         if len(families) == 1 and all(step.get("model") for step in reviews)
         else None,
         "judged": len(reviews),
+        "failed": sum(1 for r, _ in decided if r["judge_failed"]),
         "decided": len(decided),
     }
 
@@ -302,6 +317,7 @@ def _pending() -> dict[str, Any]:
         "acceptance": None,
         "judge_model": None,
         "judge_verdict": None,
+        "judge_failed": False,
         "rounds": None,
         "merged": None,
         "cost_usd": None,
@@ -318,9 +334,13 @@ def case_result(job: Mapping[str, Any] | None) -> dict[str, Any]:
     quality = job.get("quality") or {}
     loop = job.get("loop") or {}
     judge = _judge_step(job)
-    # The judge's failure is not the arm's (see the module docstring).
+    # A failed judge run fails the whole job, so the job's outcome is not the arm's:
+    # the arm's own verification says how it did, or nothing does (module docstring).
     judge_failed = verdict != "success" and _judge_failed(job)
-    decided = decided and not judge_failed
+    if judge_failed:
+        verified = (primary_step(job) or {}).get("verification_passed")
+        decided = verified is not None
+        verdict = "success" if verified else "failure"
     return {
         "job_id": job.get("job_id"),
         # The id ``GET /agent-jobs/{id}`` serves the whole job under.
@@ -337,6 +357,8 @@ def case_result(job: Mapping[str, Any] | None) -> dict[str, Any]:
         "judge_model": (judge or {}).get("model"),
         # What the judge concluded, when its review completed. Never part of ``outcome``.
         "judge_verdict": loop.get("verdict") if judge is not None and not judge_failed else None,
+        # The judge's run failed: no acceptance, findings or verdict from this job.
+        "judge_failed": judge_failed,
         "rounds": loop.get("rounds"),
         "merged": loop.get("merged"),
         "cost_usd": (job.get("telemetry") or {}).get("cost_usd"),
@@ -433,7 +455,8 @@ def _input_size(decided: list[Trial]) -> dict[str, Any]:
                 "bucket": label,
                 "jobs": len(members),
                 "success_rate": _rate(
-                    sum(1 for r, _ in members if r["outcome"] == "success"), len(members)
+                    sum(1 for r, _ in members if r["outcome"] == "success"),
+                    sum(1 for r, _ in members if r["outcome"] in DECIDED),
                 ),
                 "hidden_test_pass_rate": _rate(
                     sum(hidden := [p for _, j in members if (p := _hidden_pass(j)) is not None]),
@@ -515,16 +538,21 @@ def _summarize(cells: list[Cell]) -> dict[str, Any]:
     results = [trial for cell in cells for trial in cell]
     decided = [(r, job) for r, job in results if job is not None and r["outcome"] != "excluded"]
     cases_decided = sum(1 for cell in cells if any(r["outcome"] in DECIDED for r, _ in cell))
+    # Decided, plus the jobs whose judge failed with the arm's outcome unknown: what
+    # was observed of them apart from the judge (hidden tests, usage, time) counts.
+    observed = [(r, job) for r, job in results if job is not None and _observed(r)]
     succeeded = sum(1 for r, _ in decided if r["outcome"] == "success")
-    hidden = [p for _, job in decided if (p := _hidden_pass(job)) is not None]
-    # Acceptance is a judge's verdict: without a review there was nobody to give it.
+    hidden = [p for _, job in observed if (p := _hidden_pass(job)) is not None]
+    # Acceptance is a judge's verdict: without a completed review nobody gave one.
     accepted = [
         m
-        for _, job in decided
-        if _judge_step(job) is not None and (m := _acceptance_met(job)) is not None
+        for r, job in decided
+        if _judge_step(job) is not None
+        and not r["judge_failed"]
+        and (m := _acceptance_met(job)) is not None
     ]
     rounds = [float(r["rounds"]) for r, _ in decided if r["rounds"] is not None]
-    durations = [r["duration_ms"] for r, _ in decided if r["duration_ms"] is not None]
+    durations = [r["duration_ms"] for r, _ in observed if r["duration_ms"] is not None]
     # Cost per success only when every decided job reported its cost: an arm
     # whose unpriced jobs are its failures would otherwise look cheap. Coverage
     # says how far off a null one is; pairs compare cost on a common case set.
@@ -546,13 +574,17 @@ def _summarize(cells: list[Cell]) -> dict[str, Any]:
         "median_duration_ms": statistics.median(durations) if durations else None,
         "decided": len(decided),
         "excluded": sum(1 for r, _ in results if r["outcome"] == "excluded"),
-        # Of those, the ones left out because the judge's run failed.
-        "judge_failed": sum(1 for r, _ in results if r["excluded_reason"] == "judge_failed"),
+        # Jobs whose judge's run failed: no acceptance from them, the rest counted. And
+        # those of them whose own outcome is not known (they are in ``excluded`` too).
+        "judge_failed": sum(1 for r, _ in results if r["judge_failed"]),
+        "judge_failed_undecided": sum(
+            1 for r, _ in results if r["excluded_reason"] == "judge_failed"
+        ),
         "completed": len(results) - pending,
         "pending": pending,
         # Cases, not trials: repeating three cases ten times is still three cases.
         "small_sample": cases_decided < MIN_SAMPLE,
-        **_profile(decided),
+        **_profile(observed),
         "judge": _judge(decided),
     }
 
@@ -596,12 +628,16 @@ def _paired_cost(a: str, b: str, cases: list[dict[str, Cell]]) -> dict[str, Any]
 
 
 def _passed(result: Mapping[str, Any], job: Mapping[str, Any] | None, metric: str) -> bool | None:
-    """Whether a case/arm passed on ``metric``; ``None`` when it was not decided."""
-    if job is None or result["outcome"] not in ("success", "failure"):
+    """Whether a case/arm passed on ``metric``; ``None`` when it was not decided.
+
+    Hidden tests are graded apart from the judge, so they count on a job whose
+    judge failed even when the arm's own outcome is not known.
+    """
+    if job is None:
         return None
     if metric == "hidden_tests":
-        return _hidden_pass(job)
-    return result["outcome"] == "success"
+        return _hidden_pass(job) if _observed(result) else None
+    return result["outcome"] == "success" if result["outcome"] in DECIDED else None
 
 
 def _votes(cell: Cell, metric: str) -> list[bool]:
@@ -798,12 +834,21 @@ def _warnings(
             )
     judge_failed = {arm: s["judge_failed"] for arm, s in summary.items() if s["judge_failed"]}
     if judge_failed:
+        undecided = sum(s["judge_failed_undecided"] for s in summary.values())
         warnings.append(
-            f"{sum(judge_failed.values())} result(s) left out because the judge's run failed ("
+            f"Acceptance is missing for {sum(judge_failed.values())} job(s) whose judge's run "
+            "failed ("
             + ", ".join(f"{arm}: {count}" for arm, count in judge_failed.items())
-            + "): that is not the arm's failure. Re-run them under a new trial or run id."
+            + "). Their hidden tests, cost and usage are counted, and their outcome is the "
+            "arm's own verification"
+            + (
+                f"; {undecided} reported none and are left out of the success rate only"
+                if undecided
+                else ""
+            )
+            + ". Re-run them under a new trial or run id to have them judged."
         )
-    excluded = sum(s["excluded"] - s["judge_failed"] for s in summary.values())
+    excluded = sum(s["excluded"] - s["judge_failed_undecided"] for s in summary.values())
     if excluded:
         warnings.append(
             f"{excluded} result(s) had an outcome that was not the agent's or was not known, "
@@ -855,9 +900,9 @@ def _judge_warnings(summary: Mapping[str, Mapping[str, Any]]) -> list[str]:
         return []
     warnings: list[str] = []
     unjudged = {
-        arm: judge["decided"] - judge["judged"]
+        arm: judge["decided"] - judge["judged"] - judge["failed"]
         for arm, judge in judges.items()
-        if judge["decided"] > judge["judged"]
+        if judge["decided"] > judge["judged"] + judge["failed"]
     }
     if unjudged:
         warnings.append(

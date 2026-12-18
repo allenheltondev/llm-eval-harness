@@ -227,7 +227,7 @@ after it. That review is the job's `review` step, with the judge's agent, adapte
 effort, and `quality.acceptance` and `quality.findings` come from it. The report treats a
 benchmark job's last `review` step as its judge.
 
-- Each result has `judge_model` and `judge_verdict`, and each arm's summary has `judge` (below).
+- Each result has `judge_model`, `judge_verdict` and `judge_failed`, and each arm's summary has `judge` (below).
 - `acceptance_met_rate` counts only judged jobs: acceptance with no review behind it is nobody's
   verdict.
 - The report warns when the judge's verdict isn't one independent one:
@@ -241,27 +241,39 @@ benchmark job's last `review` step as its judge.
 succeeded. Updraft reports the *event's* outcome at the job level, which is the worst of the
 arm's job and the judge's, so the report reads it like this:
 
-| What happened | `outcome` / `updraftOutcome` | Review step `outcome` | Result |
-|---|---|---|---|
-| Arm succeeded, review completed with **ready-to-merge** | `succeeded` / `succeeded` | `succeeded` | `success` |
-| Arm succeeded, review completed with **changes-requested** | `succeeded` / `succeeded` | `succeeded` | `success` |
-| Arm succeeded, **the judge's run failed** (crash, timeout, review not posted) | `failed` / `failed` (or `publish-failed`) | not `succeeded` | `excluded`, `excluded_reason: "judge_failed"` |
-| **Arm failed** | `failed` / `failed` | no review step | `failure` |
+| What happened | `outcome` / `updraftOutcome` | Review step `outcome` | Result | Acceptance, findings, verdict | Hidden tests, cost, usage, time |
+|---|---|---|---|---|---|
+| Arm succeeded, review completed with **ready-to-merge** | `succeeded` / `succeeded` | `succeeded` | `success` | counted | counted |
+| Arm succeeded, review completed with **changes-requested** | `succeeded` / `succeeded` | `succeeded` | `success` | counted | counted |
+| **Judge's run failed**, arm's `verificationPassed: true` | `failed` / `failed` (or `publish-failed`) | not `succeeded` | `success` | not counted | counted |
+| **Judge's run failed**, arm's `verificationPassed: false` | `failed` / `failed` | not `succeeded` | `failure` | not counted | counted |
+| **Judge's run failed**, no `verificationPassed` | `failed` / `failed` | not `succeeded` | `excluded`, `excluded_reason: "judge_failed"` | not counted | counted |
+| **Arm failed** | `failed` / `failed` | no review step | `failure` | none | counted |
 
 - A verdict never changes the outcome: a review that completes is a succeeded reviewer run
   whatever it concludes, and nothing acts on it (no revision, no merge). Read the verdict in
   the result's `judge_verdict` (`ready-to-merge` or `changes-requested`) and the criteria in
   `acceptance` and `findings`.
-- A failed judge run fails the whole job in Updraft. The review is only queued once the arm's
-  work succeeded and was published, so a job that isn't a success and whose review step didn't
-  succeed is the judge's failure. It is `excluded` as `judge_failed`: never the arm's failure,
-  never paired, never in an acceptance rate. Each arm's summary counts them in `judge_failed`
-  (they are also in `excluded`) and the report warns. To get those results, run them again
-  under a new trial or run id.
-  - The implement step's own `outcome` isn't used for this: for a job of one arm Updraft
-    reports the event's outcome there too, so it reads `failed` when only the judge did. The
-    one thing that keeps the failure with the arm is an implement step whose
-    `verificationPassed` is `false`.
+- A failed judge run (a crash, a timeout, a review that could not be posted) fails the whole
+  job in Updraft, so the job's outcome no longer says how the arm did. Only what the judge
+  alone produces is lost with it. The result has `judge_failed: true`, and:
+  - **Not counted:** `acceptance`, `findings` and `judge_verdict`. The job is in no acceptance
+    rate, and in the arm's `judge` it is under `failed`, not `judged`.
+  - **Counted as for any finished job:** its hidden tests, in `hidden_test_pass_rate` and the
+    `hidden_tests` pairs (they run apart from the judge), and its cost, tokens, tool counts
+    and duration. The whole job's cost and duration include what the failed judge run spent;
+    `mean_step_cost_usd` and the token and tool figures are the arm's step alone.
+  - **Success, from the arm's own step.** A review is only queued once the arm published a
+    head, so the implement step's `verificationPassed` decides it: `true` is a `success`,
+    `false` a `failure`. With none reported the outcome isn't known, and the result is
+    `excluded` as `judge_failed`: out of `success_rate`, cost per success and the `success`
+    pairs only.
+  - The implement step's own `outcome` isn't used: for a job of one arm Updraft reports the
+    event's outcome there too, so it reads `failed` when only the judge did.
+  - Each arm's summary has `judge_failed` (all such jobs) and `judge_failed_undecided` (those
+    with no outcome, which are also in `excluded`), and `judge` is
+    `{…, judged, failed, decided}`. The report warns with the count per arm. To get them
+    judged, run them again under a new trial or run id.
   - A review step with no `outcome` (an older event) says nothing, and the job keeps the
     outcome it has.
 
@@ -294,7 +306,7 @@ The response has these parts:
 - **`cases`:** one result per case and arm, with `outcome` (`success`, `failure`, `excluded` or
   `pending`), `excluded_reason`, the job's `job_id` and `id`, `hidden_tests`, `acceptance`,
   `rounds`, `merged`, `cost_usd` (the whole job), `duration_ms`, `judge_model` (the model
-  whose review `acceptance` is; `null` unjudged) and `judge_verdict`.
+  whose review `acceptance` is; `null` unjudged), `judge_verdict` and `judge_failed`.
   - Each result also has `trials` (one such result per trial, each with its `trial` number),
     `passes` (trials that succeeded), `decided` (trials that succeeded or failed) and `pass_rate`
     (`passes / decided`, `null` with none decided).
@@ -303,14 +315,14 @@ The response has these parts:
     trials: `excluded` when none was decided, or with `excluded_reason: "tied_trials"` when they
     split evenly. The per-job fields (`job_id`, `cost_usd`, …) are `null`: read them in `trials`.
   - Outcomes follow `compare`'s rules exactly. A `not_attributable` or `unresolved_outcome` job is
-    `excluded` under that reason and is never counted either way. So is a job whose judge's run
-    failed (`judge_failed`, see [The judge](#the-judge)).
+    `excluded` under that reason and is never counted either way. A job whose judge's run failed
+    keeps the arm's own outcome where that is known (see [The judge](#the-judge)).
   - A job that was retried (`retried_as`) is replaced by its retry. Until the retry finishes, the
     case/arm is `pending`.
 - **`summary`, per arm:** `success_rate`, `hidden_test_pass_rate` and `acceptance_met_rate`. Each
   is `{rate, interval, successes, trials}` with a 95% Wilson interval, or `null` with no data. The
   summary also has `mean_rounds`, `cost_per_success`, `cost_coverage`, `median_duration_ms`, and
-  the counts `decided`, `excluded`, `judge_failed`, `completed` and `pending` (of trials). An arm with fewer than
+  the counts `decided`, `excluded`, `judge_failed`, `judge_failed_undecided`, `completed` and `pending` (of trials). An arm with fewer than
   20 cases that have a decided trial is flagged `small_sample`.
   - `cost_per_success` is `null` unless every decided job reported its cost, so an arm whose
     unpriced jobs are its failures can't look cheap. `cost_coverage` is `{costed, decided}`.
@@ -341,8 +353,9 @@ The response has these parts:
     `unreported` counts decided jobs that sent no input tokens. Input tokens are the step's
     total across its turns, so this is a proxy for how much context the work needed, not the
     size of one prompt.
-  - **`judge`:** `{agent, adapter, model, effort, models, model_family, judged, decided}`: who
-    reviewed the arm's decided jobs. `judged` of `decided` jobs carry a review. The four identity
+  - **`judge`:** `{agent, adapter, model, effort, models, model_family, judged, failed,
+    decided}`: who reviewed the arm's decided jobs. `judged` of `decided` jobs carry a completed
+    review, and `failed` had a judge whose run failed. The four identity
     fields and `model_family` are `null` unless every review agrees; `models` lists every model
     that judged.
 - **`families`, per model family:** the same summary, over every arm whose `model_family` it is,

@@ -389,8 +389,8 @@ review; with a judge, the arm table says who judged each arm and how many of its
 (see [The judge](agent-jobs.md#the-judge)). The judge is recorded with the run, and a resume
 that changes, adds or drops it is refused, exit 2 (Updraft would answer `409` for each arm
 already dispatched). A judge's verdict never changes an arm's outcome, and a job whose judge's
-run failed is left out as `judge_failed` rather than counted against the arm: run those again
-under a new run id. If the run named a judge and no decided job
+run failed loses only its acceptance: its hidden tests, cost and usage still count, and its
+outcome is the arm's own verification. Run those again under a new run id to have them judged. If the run named a judge and no decided job
 carries a review, `run` and `report` add a warning of their own: Updraft's dispatch may not
 support `judge` yet.
 
