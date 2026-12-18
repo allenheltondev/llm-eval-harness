@@ -149,7 +149,8 @@ export function report(overrides: Partial<BenchmarkReport> = {}): BenchmarkRepor
           arm: 'baseline',
           candidates: ['baseline'],
           basis: 'best_too_few_cases',
-          model: 'model-x'
+          model: 'model-x',
+          advisory: true
         }
       },
       routine: {

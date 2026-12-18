@@ -529,6 +529,55 @@ dispatched, pending until it finishes, and its window starts at the first dispat
 record on this machine is still reported, from what has finished alone: it is marked
 `"observation_only": true`, never `complete`, with a warning on stderr. `--since` sets its window.
 
+### `nimbus bench calibrate` and `nimbus bench blind`
+
+A benchmark's judge decides which patches are merge-ready and scores them on the rubric. Until
+those calls are shown to agree with people reviewing the same patches, every quality ranking
+and routing recommendation built on them is advisory (see [Calibrating the
+judge](agent-jobs.md#calibrating-the-judge)). Measure it with a calibration dataset: 30–50
+representative patches, including hidden-test passes with poor engineering, failures and
+borderline cases.
+
+```yaml
+version: cal-2026-12-v1                      # the dataset's own version, required
+judge: { agent: judge, model: gpt-5-codex }  # what made the automated calls
+rubric_version: 1
+patches:
+  - id: p01                                  # a blind id: never the arm or the model
+    split: calibration                       # or heldout: nothing is tuned on these
+    job: updraft-prod#job_abc123             # the stored job its automated calls come from
+    human:
+      - { reviewer: r1, ready: false, rubric: { implementation: 2, tests: 3, security: 4, conventions: 3 }, evidence: "retry loop never backs off" }
+      - { reviewer: r2, ready: false }
+```
+
+Instead of `job`, a patch may give its automated calls itself:
+`automated: { ready: true, rubric: {...} }`.
+
+`nimbus bench blind FILE [--out PACKET] [--seed N]` writes what reviewers see. For each patch,
+that is its blind id, repository, issue and pull request, with blank fields to fill in. It never
+includes the arm, agent, model, judge or any automated score. Patches are in a seeded random
+order, not the dataset's.
+
+`nimbus bench calibrate FILE [--json]` reads each named job from the signed-in stack (or
+`--local`) and reports, on each split:
+- agreement with people, with a Wilson interval;
+- Cohen's kappa with a bootstrap 95% interval;
+- false approvals (judge ready, people not) and false rejections, with rates and intervals;
+- per rubric dimension, the judge's mean bias (0–4 scale) with an interval, and its mean
+  absolute error.
+
+People's call on a patch is their majority; a tie is left out and counted. When two reviewers
+share patches, their own kappa is reported too.
+
+It then tunes the rubric weights and readiness threshold on the **calibration split only** and
+scores that rule on the held-out patches. The verdict is `credible` only on held-out evidence:
+at least 30 patches, kappa's lower bound at least 0.6, and the false-approval rate's upper bound
+at most 0.2. Otherwise it is `advisory`, with each reason. Every report names the dataset's
+version and a hash of its content, the judge and the rubric version.
+`tests/fixtures/calibration/fixture-v1.yaml` is a synthetic regression fixture with every
+number pinned in `tests/test_calibration.py`.
+
 ## Running on a deployed stack
 
 Until you sign in, everything runs on this machine and is kept in its history.

@@ -1,0 +1,768 @@
+# A regression fixture for nimbus.agentjobs.calibration (#95): synthetic labels, not real reviews.
+version: cal-fixture-v1
+judge:
+  agent: judge
+  model: gpt-5-codex
+rubric_version: 1
+patches:
+- id: p01
+  split: calibration
+  automated:
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 4
+      security: 3
+      conventions: 3
+  human:
+  - reviewer: r1
+    ready: true
+    rubric:
+      implementation: 3
+      tests: 4
+      security: 3
+      conventions: 3
+    evidence: patch 1
+- id: p02
+  split: calibration
+  automated:
+    ready: false
+    rubric:
+      implementation: 2
+      tests: 1
+      security: 1
+      conventions: 2
+  human:
+  - reviewer: r1
+    ready: false
+    rubric:
+      implementation: 1
+      tests: 1
+      security: 1
+      conventions: 2
+    evidence: patch 2
+- id: p03
+  split: calibration
+  automated:
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 3
+      security: 3
+      conventions: 4
+  human:
+  - reviewer: r1
+    ready: true
+    rubric: &id001
+      implementation: 3
+      tests: 3
+      security: 3
+      conventions: 4
+    evidence: patch 3
+  - reviewer: r2
+    ready: true
+    rubric: *id001
+- id: p04
+  split: calibration
+  automated:
+    ready: true
+    rubric:
+      implementation: 3
+      tests: 4
+      security: 3
+      conventions: 3
+  human:
+  - reviewer: r1
+    ready: true
+    rubric:
+      implementation: 3
+      tests: 4
+      security: 3
+      conventions: 3
+    evidence: patch 4
+- id: p05
+  split: calibration
+  automated:
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 3
+      security: 3
+      conventions: 4
+  human:
+  - reviewer: r1
+    ready: true
+    rubric:
+      implementation: 3
+      tests: 3
+      security: 3
+      conventions: 4
+    evidence: patch 5
+- id: p06
+  split: calibration
+  automated:
+    ready: false
+    rubric:
+      implementation: 2
+      tests: 2
+      security: 1
+      conventions: 1
+  human:
+  - reviewer: r1
+    ready: false
+    rubric: &id002
+      implementation: 2
+      tests: 2
+      security: 2
+      conventions: 1
+    evidence: patch 6
+  - reviewer: r2
+    ready: false
+    rubric: *id002
+- id: p07
+  split: calibration
+  automated:
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 4
+      security: 4
+      conventions: 3
+  human:
+  - reviewer: r1
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 4
+      security: 4
+      conventions: 3
+    evidence: patch 7
+- id: p08
+  split: calibration
+  automated:
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 4
+      security: 3
+      conventions: 3
+  human:
+  - reviewer: r1
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 4
+      security: 3
+      conventions: 3
+    evidence: patch 8
+- id: p09
+  split: calibration
+  automated:
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 4
+      security: 4
+      conventions: 3
+  human:
+  - reviewer: r1
+    ready: true
+    rubric: &id003
+      implementation: 4
+      tests: 4
+      security: 4
+      conventions: 3
+    evidence: patch 9
+  - reviewer: r2
+    ready: true
+    rubric: *id003
+- id: p10
+  split: calibration
+  automated:
+    ready: false
+    rubric:
+      implementation: 4
+      tests: 4
+      security: 4
+      conventions: 4
+  human:
+  - reviewer: r1
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 4
+      security: 4
+      conventions: 4
+    evidence: patch 10
+- id: p11
+  split: calibration
+  automated:
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 4
+      security: 2
+      conventions: 3
+  human:
+  - reviewer: r1
+    ready: true
+    rubric:
+      implementation: 3
+      tests: 4
+      security: 3
+      conventions: 3
+    evidence: patch 11
+- id: p12
+  split: calibration
+  automated:
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 3
+      security: 2
+      conventions: 4
+  human:
+  - reviewer: r1
+    ready: true
+    rubric: &id004
+      implementation: 4
+      tests: 3
+      security: 3
+      conventions: 4
+    evidence: patch 12
+  - reviewer: r2
+    ready: true
+    rubric: *id004
+- id: p13
+  split: calibration
+  automated:
+    ready: true
+    rubric:
+      implementation: 3
+      tests: 2
+      security: 1
+      conventions: 3
+  human:
+  - reviewer: r1
+    ready: false
+    rubric:
+      implementation: 3
+      tests: 2
+      security: 2
+      conventions: 3
+    evidence: patch 13
+- id: p14
+  split: calibration
+  automated:
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 3
+      security: 2
+      conventions: 4
+  human:
+  - reviewer: r1
+    ready: true
+    rubric:
+      implementation: 3
+      tests: 3
+      security: 3
+      conventions: 4
+    evidence: patch 14
+- id: p15
+  split: calibration
+  automated:
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 4
+      security: 3
+      conventions: 3
+  human:
+  - reviewer: r1
+    ready: true
+    rubric: &id005
+      implementation: 4
+      tests: 4
+      security: 3
+      conventions: 3
+    evidence: patch 15
+  - reviewer: r2
+    ready: true
+    rubric: *id005
+- id: p16
+  split: calibration
+  automated:
+    ready: false
+    rubric:
+      implementation: 3
+      tests: 2
+      security: 1
+      conventions: 1
+  human:
+  - reviewer: r1
+    ready: false
+    rubric:
+      implementation: 2
+      tests: 2
+      security: 2
+      conventions: 1
+    evidence: patch 16
+- id: p17
+  split: calibration
+  automated:
+    ready: false
+    rubric:
+      implementation: 3
+      tests: 1
+      security: 1
+      conventions: 2
+  human:
+  - reviewer: r1
+    ready: false
+    rubric:
+      implementation: 2
+      tests: 1
+      security: 1
+      conventions: 2
+    evidence: patch 17
+- id: p18
+  split: calibration
+  automated:
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 3
+      security: 2
+      conventions: 3
+  human:
+  - reviewer: r1
+    ready: true
+    rubric: &id006
+      implementation: 4
+      tests: 3
+      security: 3
+      conventions: 3
+    evidence: patch 18
+  - reviewer: r2
+    ready: true
+    rubric: *id006
+- id: p19
+  split: calibration
+  automated:
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 3
+      security: 3
+      conventions: 4
+  human:
+  - reviewer: r1
+    ready: true
+    rubric:
+      implementation: 3
+      tests: 3
+      security: 4
+      conventions: 4
+    evidence: patch 19
+- id: p20
+  split: calibration
+  automated:
+    ready: false
+    rubric:
+      implementation: 4
+      tests: 2
+      security: 2
+      conventions: 3
+  human:
+  - reviewer: r1
+    ready: false
+    rubric:
+      implementation: 3
+      tests: 2
+      security: 2
+      conventions: 3
+    evidence: patch 20
+- id: p21
+  split: heldout
+  automated:
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 3
+      security: 4
+      conventions: 3
+  human:
+  - reviewer: r1
+    ready: true
+    rubric: &id007
+      implementation: 3
+      tests: 3
+      security: 4
+      conventions: 3
+    evidence: patch 21
+  - reviewer: r2
+    ready: true
+    rubric: *id007
+- id: p22
+  split: heldout
+  automated:
+    ready: false
+    rubric:
+      implementation: 3
+      tests: 3
+      security: 3
+      conventions: 2
+  human:
+  - reviewer: r1
+    ready: false
+    rubric:
+      implementation: 3
+      tests: 3
+      security: 3
+      conventions: 2
+    evidence: patch 22
+- id: p23
+  split: heldout
+  automated:
+    ready: false
+    rubric:
+      implementation: 2
+      tests: 1
+      security: 2
+      conventions: 3
+  human:
+  - reviewer: r1
+    ready: false
+    rubric:
+      implementation: 1
+      tests: 1
+      security: 2
+      conventions: 3
+    evidence: patch 23
+- id: p24
+  split: heldout
+  automated:
+    ready: false
+    rubric:
+      implementation: 1
+      tests: 2
+      security: 2
+      conventions: 2
+  human:
+  - reviewer: r1
+    ready: false
+    rubric: &id008
+      implementation: 1
+      tests: 2
+      security: 2
+      conventions: 2
+    evidence: patch 24
+  - reviewer: r2
+    ready: true
+    rubric: *id008
+- id: p25
+  split: heldout
+  automated:
+    ready: false
+    rubric:
+      implementation: 3
+      tests: 2
+      security: 1
+      conventions: 1
+  human:
+  - reviewer: r1
+    ready: false
+    rubric:
+      implementation: 2
+      tests: 2
+      security: 1
+      conventions: 1
+    evidence: patch 25
+- id: p26
+  split: heldout
+  automated:
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 4
+      security: 4
+      conventions: 3
+  human:
+  - reviewer: r1
+    ready: true
+    rubric:
+      implementation: 3
+      tests: 4
+      security: 4
+      conventions: 3
+    evidence: patch 26
+- id: p27
+  split: heldout
+  automated:
+    ready: false
+    rubric:
+      implementation: 2
+      tests: 2
+      security: 1
+      conventions: 2
+  human:
+  - reviewer: r1
+    ready: false
+    rubric: &id009
+      implementation: 1
+      tests: 2
+      security: 1
+      conventions: 2
+    evidence: patch 27
+  - reviewer: r2
+    ready: true
+    rubric: *id009
+- id: p28
+  split: heldout
+  automated:
+    ready: false
+    rubric:
+      implementation: 4
+      tests: 3
+      security: 3
+      conventions: 3
+  human:
+  - reviewer: r1
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 3
+      security: 3
+      conventions: 3
+    evidence: patch 28
+- id: p29
+  split: heldout
+  automated:
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 4
+      security: 3
+      conventions: 3
+  human:
+  - reviewer: r1
+    ready: true
+    rubric:
+      implementation: 3
+      tests: 4
+      security: 4
+      conventions: 3
+    evidence: patch 29
+- id: p30
+  split: heldout
+  automated:
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 1
+      security: 3
+      conventions: 3
+  human:
+  - reviewer: r1
+    ready: false
+    rubric: &id010
+      implementation: 3
+      tests: 1
+      security: 3
+      conventions: 3
+    evidence: patch 30
+  - reviewer: r2
+    ready: true
+    rubric: *id010
+- id: p31
+  split: heldout
+  automated:
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 3
+      security: 4
+      conventions: 3
+  human:
+  - reviewer: r1
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 3
+      security: 4
+      conventions: 3
+    evidence: patch 31
+- id: p32
+  split: heldout
+  automated:
+    ready: false
+    rubric:
+      implementation: 1
+      tests: 3
+      security: 2
+      conventions: 2
+  human:
+  - reviewer: r1
+    ready: false
+    rubric:
+      implementation: 1
+      tests: 3
+      security: 2
+      conventions: 2
+    evidence: patch 32
+- id: p33
+  split: heldout
+  automated:
+    ready: false
+    rubric:
+      implementation: 4
+      tests: 1
+      security: 3
+      conventions: 1
+  human:
+  - reviewer: r1
+    ready: false
+    rubric: &id011
+      implementation: 3
+      tests: 1
+      security: 3
+      conventions: 1
+    evidence: patch 33
+  - reviewer: r2
+    ready: false
+    rubric: *id011
+- id: p34
+  split: heldout
+  automated:
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 3
+      security: 2
+      conventions: 4
+  human:
+  - reviewer: r1
+    ready: true
+    rubric:
+      implementation: 3
+      tests: 3
+      security: 3
+      conventions: 4
+    evidence: patch 34
+- id: p35
+  split: heldout
+  automated:
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 3
+      security: 1
+      conventions: 1
+  human:
+  - reviewer: r1
+    ready: false
+    rubric:
+      implementation: 3
+      tests: 3
+      security: 2
+      conventions: 1
+    evidence: patch 35
+- id: p36
+  split: heldout
+  automated:
+    ready: true
+    rubric:
+      implementation: 3
+      tests: 4
+      security: 3
+      conventions: 3
+  human:
+  - reviewer: r1
+    ready: true
+    rubric: &id012
+      implementation: 3
+      tests: 4
+      security: 3
+      conventions: 3
+    evidence: patch 36
+  - reviewer: r2
+    ready: true
+    rubric: *id012
+- id: p37
+  split: heldout
+  automated:
+    ready: false
+    rubric:
+      implementation: 3
+      tests: 3
+      security: 3
+      conventions: 2
+  human:
+  - reviewer: r1
+    ready: false
+    rubric:
+      implementation: 2
+      tests: 3
+      security: 3
+      conventions: 2
+    evidence: patch 37
+- id: p38
+  split: heldout
+  automated:
+    ready: false
+    rubric:
+      implementation: 3
+      tests: 3
+      security: 1
+      conventions: 2
+  human:
+  - reviewer: r1
+    ready: false
+    rubric:
+      implementation: 2
+      tests: 3
+      security: 1
+      conventions: 2
+    evidence: patch 38
+- id: p39
+  split: heldout
+  automated:
+    ready: true
+    rubric:
+      implementation: 3
+      tests: 4
+      security: 3
+      conventions: 3
+  human:
+  - reviewer: r1
+    ready: true
+    rubric: &id013
+      implementation: 3
+      tests: 4
+      security: 3
+      conventions: 3
+    evidence: patch 39
+  - reviewer: r2
+    ready: true
+    rubric: *id013
+- id: p40
+  split: heldout
+  automated:
+    ready: true
+    rubric:
+      implementation: 3
+      tests: 2
+      security: 0
+      conventions: 2
+  human:
+  - reviewer: r1
+    ready: true
+    rubric: &id014
+      implementation: 3
+      tests: 2
+      security: 1
+      conventions: 2
+  - reviewer: r2
+    ready: false
+    rubric: *id014

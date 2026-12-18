@@ -110,6 +110,8 @@ describe('BenchmarksPage', () => {
     expect(screen.getByTestId('tier-recommendations')).toHaveTextContent(
       'routine: none: descriptive only'
     )
+    // Never applied until the judge is calibrated (#95).
+    expect(screen.getByTestId('tier-advisory')).toHaveTextContent('nimbus bench calibrate')
     // Every case/arm cell names its result for a screen reader.
     const cases = screen.getByTestId('card-cases')
     expect(within(cases).getAllByText('passed', { selector: '.sr-only' })).toHaveLength(3)
@@ -388,4 +390,22 @@ describe('building in the app', () => {
     expect(pageModule.count(3, 'arm')).toBe('3 arms')
     expect(pageModule.count(0, 'case')).toBe('0 cases')
   })
+})
+
+it('says nothing of calibration where no recommendation is advisory (an older server)', async () => {
+  listMock.mockResolvedValueOnce(listing('pilot'))
+  const base = report()
+  const tiers = Object.fromEntries(
+    Object.entries(base.tiers ?? {}).map(([tier, entry]) => [
+      tier,
+      {
+        ...entry,
+        recommendation: entry.recommendation && { ...entry.recommendation, advisory: undefined }
+      }
+    ])
+  )
+  getMock.mockResolvedValueOnce({ ...base, tiers })
+  render(<BenchmarksPage runId={null} onSelectRun={vi.fn()} />)
+  await screen.findByTestId('tier-recommendations')
+  expect(screen.queryByTestId('tier-advisory')).not.toBeInTheDocument()
 })

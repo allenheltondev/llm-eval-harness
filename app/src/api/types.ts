@@ -1274,6 +1274,8 @@ export interface BenchmarkTierRecommendation {
   basis: string
   issues?: string[]
   shortfall_bounds?: Record<string, number>
+  /** Never applied automatically until the judge is calibrated (#95). */
+  advisory?: boolean
   cost_usd?: number | null
   model?: string | null
 }
