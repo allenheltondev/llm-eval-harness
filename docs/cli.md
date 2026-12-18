@@ -610,6 +610,39 @@ hash.
 `tests/fixtures/calibration/fixture-v1.yaml` is a synthetic regression fixture with every
 number pinned in `tests/test_calibration.py`.
 
+### `nimbus bench suite`
+
+Immutable suite versions on the stack, and runs launched from them (see [Suite versions and
+repeatable experiments](agent-jobs.md#suite-versions-and-repeatable-experiments)). Each
+command goes to the signed-in stack, or this machine's API with `--local`. `REF` is
+`SUITE_ID` (the latest revision) or `SUITE_ID@REVISION`.
+
+```sh
+nimbus bench suite snapshot pilot --suite-id core --difficulty retry=hard   # core@1
+nimbus bench suite list
+nimbus bench suite show core@1
+nimbus bench suite clone core@1 --to core --tags docs=docs,api --drop flaky  # core@2
+nimbus bench suite clone core --to core-copy                                 # same hash
+nimbus bench suite export core@1 --out core-1.json
+nimbus bench suite import core-1.json --suite-id core-import
+nimbus bench suite launch core@2 --workflow build --judge judge \
+  --arm flash=flash --arm baseline=sonnet --trials 3 --run-id release-12
+nimbus bench suite dispatch release-12        # resume: send what was not dispatched
+nimbus bench suite compare release-11 release-12
+```
+
+- `snapshot` saves a stored bench's pinned cases as a new version.
+- `clone` copies a version under another id, or, with `--to` the same id, makes the suite's
+  next revision.
+- Saving cases identical to the latest revision changes nothing and says so.
+- `import` refuses an export edited after it was made. Remove its `hash` to import the edit
+  as a new revision.
+- `launch` creates the run with its experiment manifest frozen, then dispatches every cell
+  once. `--no-dispatch` leaves dispatching to a later `dispatch`. It exits 1 when Updraft
+  refused a cell or some were left; run `dispatch` again to retry them.
+- `compare` exits 0 only when every run was launched from a suite version with the same suite
+  hash and grading identity, and says why not otherwise.
+
 ## Running on a deployed stack
 
 Until you sign in, everything runs on this machine and is kept in its history.

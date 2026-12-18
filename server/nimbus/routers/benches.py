@@ -25,6 +25,7 @@ from nimbus.agentjobs.benches import (
     save_validation,
     validation_body,
 )
+from nimbus.agentjobs.suites import check_manifest, ensure_open
 from nimbus.config import Settings, get_settings
 from nimbus.errors import AppError, BadRequestError
 from nimbus.evals.ddb_reader import build_table
@@ -93,6 +94,7 @@ def post_arm(
 ) -> dict[str, Any]:
     """Add an arm. It runs every case already there on the next dispatch."""
     bench = store.require(run_id)
+    ensure_open(bench)
     changed = add_arm(bench, spec.get("name"), spec.get("agent"), updraft.catalog())
     if changed is bench:
         return _view(bench, store)
@@ -108,6 +110,7 @@ def post_case(
 ) -> dict[str, Any]:
     """Add a case (every arm runs it on the next dispatch), or change a case's tags."""
     bench = store.require(run_id)
+    ensure_open(bench)
     changed = add_case(bench, spec, updraft.catalog())
     return _view(store.save(changed, expected_version=bench["version"]), store)
 
@@ -125,7 +128,10 @@ def dispatch_bench(
     if pass_id is not None and (not isinstance(pass_id, str) or not ID.fullmatch(pass_id)):
         raise BadRequestError("pass must be an id (letters, digits, '_', '.', '-')")
     # Frozen first, so no case's start can change once any attempt to start it is made.
-    bench = freeze_cases(store.require(run_id), store)
+    bench = store.require(run_id)
+    # A run launched from a suite version sends exactly what its manifest planned.
+    check_manifest(bench)
+    bench = freeze_cases(bench, store)
     return run_bench(bench, store, updraft, pass_id=pass_id)
 
 

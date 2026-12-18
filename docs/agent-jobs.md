@@ -264,6 +264,66 @@ case and trial dispatched (pending until each job finishes), from any device. It
 the bench's creation. `GET /agent-jobs/benchmarks` lists stored benches too, including those
 with no finished jobs yet.
 
+### Suite versions and repeatable experiments
+
+A bench is one run: its cases, arms and dispatched cells together. A **suite version**
+separates what is measured from the run that measures it (#96). It is a content-hashed,
+immutable snapshot of a set of cases, stored as `SUITE#<suite id>` / `REV#<revision>` in the
+shared table, and any number of runs are launched from it.
+
+What a version holds, all covered by its `hash`:
+- the repository;
+- per case, the issue with a fingerprint of its title as the catalog showed it, the pinned
+  base commit every arm starts from, the hidden tests (ref, pinned SHA, paths, command,
+  `expectedTotal`), and the reference validation evidence. A validation is kept only when it
+  finished at exactly that base and hidden-test commit;
+- each case's tags and difficulty (`easy`, `medium` or `hard`).
+
+A case without a pinned base cannot be in a suite: validate or pin it first. Cases are kept
+in id order, so the same cases give the same hash wherever they came from.
+
+**Versions never change.** Each one is written once, conditionally on its key not existing.
+- `POST /suites {suite_id, bench}` snapshots a stored bench's cases. With Updraft connected,
+  it reads issue titles from the catalog.
+- `POST /suites {suite_id, from: {suite_id, revision}}` clones a version under another id
+  (same hash), or revises it under the same id. `difficulty`, `tags` (maps by case id) and
+  `drop` (case ids) change cases on the way.
+- `POST /suites {suite_id, document}` imports an exported version. A document that carries
+  its `hash` must still match it, so an edited export is refused rather than taken as the
+  original. Remove `hash` to import the edit as a new revision.
+- Any change makes the suite's next revision, with `parent` naming the one it came from.
+  Saving content identical to the latest revision returns that revision (`created: false`).
+  A suite stays on one repository.
+- `GET /suites`, `GET /suites/{id}` and `GET /suites/{id}/revisions/{n|latest}` read them.
+  The last is the export document.
+
+**Launching** (`POST /suites/{id}/revisions/{n|latest}/launch {workflow, arms: {name:
+agent}, judge?, trials?, actor?, run_id?}`) creates a bench with the version's cases, frozen
+from the start, and an experiment `manifest`. The manifest records:
+- the suite version, repository, workflow, actor and config version;
+- the judge and every arm, with the agent, adapter, model and effort the catalog showed at
+  launch;
+- the rubric version and the trial plan (cases × arms × trials).
+
+Its `hash` covers all of it. Arms and cases cannot be added to such a bench (`409`), and
+every dispatch checks the bench still matches its manifest, so resuming a run
+(`POST /benches/{run_id}/dispatch` again) sends exactly what was planned. A launch warns when
+an issue's title has changed since its case was captured.
+
+**Comparing runs.** Two runs compare only when their suite hash and their *grading identity*
+match. The grading identity is the suite hash, workflow, judge (agent, adapter, model, effort)
+and rubric version. The arms may differ, which is the point when comparing model releases, and
+so may the config version that brought them. A run not launched from a suite version is
+descriptive only and never compares.
+- `GET /suites/compare?run=A&run=B` says whether runs compare and, if not, why.
+- `GET /suites/{id}/revisions/{n}/runs` lists the runs of a version's cases, under any suite
+  id, each with its grading identity.
+
+In the app, the **Suites** panel on the Benchmarks tab does all of this: snapshot the open
+bench, import, open a version, export it, clone or revise it, launch a run, and see whether
+its runs compare. From the terminal, use `nimbus bench suite` (see
+[the CLI](cli.md#nimbus-bench-suite)).
+
 ### Calibrating the judge
 
 The judge's calls (merge-ready, rubric scores) are an automated opinion. Nimbus measures them

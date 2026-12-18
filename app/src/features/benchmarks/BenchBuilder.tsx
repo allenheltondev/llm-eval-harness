@@ -230,6 +230,8 @@ export function NewBenchForm({
 export function BenchEditor({ bench }: { bench: StoredBench }) {
   const { catalog, problem } = useCatalog()
   const workflow = catalog?.workflows.find(w => w.id === bench.workflow) ?? null
+  // A run launched from a suite version has its plan frozen: nothing can be added (#96).
+  const frozen = Boolean(bench.suite)
   return (
     <Card data-testid="bench-editor">
       <CardHeader>
@@ -244,9 +246,20 @@ export function BenchEditor({ bench }: { bench: StoredBench }) {
       <CardBody className="space-y-4">
         {problem}
         <EditError />
+        {bench.suite && (
+          <Alert variant="info" data-testid="bench-frozen">
+            Launched from suite {bench.suite.suite_id}@{bench.suite.revision} with manifest{' '}
+            <code>{bench.manifest?.hash.replace(/^sha256:/, '').slice(0, 12)}</code>: its plan is
+            frozen, so arms and cases cannot be added. Run resumes whatever was not dispatched.
+          </Alert>
+        )}
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-          <ArmsSection bench={bench} builders={workflow?.builders ?? []} ready={Boolean(catalog)} />
-          <CasesSection bench={bench} catalog={catalog} />
+          <ArmsSection
+            bench={bench}
+            builders={workflow?.builders ?? []}
+            ready={Boolean(catalog) && !frozen}
+          />
+          <CasesSection bench={bench} catalog={frozen ? null : catalog} />
         </div>
         <RunSection bench={bench} />
       </CardBody>

@@ -221,6 +221,36 @@ describe('NewBenchForm', () => {
 })
 
 describe('BenchEditor', () => {
+  it('adds nothing to a run launched from a suite version: its plan is frozen', async () => {
+    render(
+      <BenchEditor
+        bench={stored({
+          arms: { flash: 'flash' },
+          cases: [{ id: 'issue-41', issue: 41, hidden_tests: null, tags: [] }],
+          suite: { suite_id: 'core', revision: 2, hash: 'sha256:s' },
+          manifest: {
+            format: 'nimbus.experiment/v1',
+            run_id: 'pilot',
+            suite: { suite_id: 'core', revision: 2, hash: 'sha256:s' },
+            workflow: 'build',
+            config_version: 12,
+            rubric_version: 1,
+            judge: null,
+            arms: { flash: { name: 'flash' } },
+            plan: { cases: ['issue-41'], arms: ['flash'], trials: 1, cells: 1 },
+            hash: `sha256:${'9'.repeat(64)}`
+          }
+        })}
+      />
+    )
+    expect(await screen.findByTestId('bench-frozen')).toHaveTextContent(
+      'Launched from suite core@2 with manifest 999999999999'
+    )
+    await waitFor(() => expect(benches.catalog).toHaveBeenCalled())
+    expect(screen.queryByTestId('add-arm')).toBeNull()
+    expect(screen.queryByLabelText('Issue')).toBeNull()
+  })
+
   it('adds an arm named after its agent and effort unless given a name', async () => {
     benches.addArm.mockResolvedValue(stored({ arms: { 'flash-high': 'flash' } }))
     render(<BenchEditor bench={stored()} />)

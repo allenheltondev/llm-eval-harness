@@ -16,6 +16,11 @@ import type {
   BenchmarkReport,
   BenchmarkRunList,
   StoredBench,
+  SuiteLaunch,
+  SuiteRun,
+  SuiteSave,
+  SuiteSummary,
+  SuiteVersion,
   EvalStreamEvent,
   EvaluationDetail,
   EvaluationListParams,
@@ -395,6 +400,50 @@ const benches = {
 }
 
 /* -------------------------------------------------------------------------- */
+/* Suite versions: immutable, launched from (#96)                             */
+/* -------------------------------------------------------------------------- */
+
+const suites = {
+  /** `GET /suites` -> each suite's latest version, without cases. */
+  list: (options: CallOptions = {}): Promise<{ items: SuiteSummary[] }> =>
+    http.get<{ items: SuiteSummary[] }>('/suites', { signal: options.signal }),
+
+  /** `GET /suites/{id}/revisions/{rev}` -> one whole version (the export document). */
+  get: (suiteId: string, revision: number | 'latest', options: CallOptions = {}): Promise<SuiteVersion> =>
+    http.get<SuiteVersion>(`/suites/${encode(suiteId)}/revisions/${revision}`, {
+      signal: options.signal
+    }),
+
+  /** `POST /suites` -> 201, the new revision (or the latest, `created: false`, when unchanged). */
+  save: (body: SuiteSave, options: CallOptions = {}): Promise<SuiteVersion> =>
+    http.post<SuiteVersion>('/suites', body, { signal: options.signal }),
+
+  /** `GET /suites/{id}/revisions/{rev}/runs` -> the runs launched from its cases. */
+  runs: (
+    suiteId: string,
+    revision: number,
+    options: CallOptions = {}
+  ): Promise<{ hash: string; items: SuiteRun[] }> =>
+    http.get<{ hash: string; items: SuiteRun[] }>(
+      `/suites/${encode(suiteId)}/revisions/${revision}/runs`,
+      { signal: options.signal }
+    ),
+
+  /** `POST /suites/{id}/revisions/{rev}/launch` -> 201, the new run (a bench, plan frozen). */
+  launch: (
+    suiteId: string,
+    revision: number,
+    body: SuiteLaunch,
+    options: CallOptions = {}
+  ): Promise<StoredBench & { warnings: string[] }> =>
+    http.post<StoredBench & { warnings: string[] }>(
+      `/suites/${encode(suiteId)}/revisions/${revision}/launch`,
+      body,
+      { signal: options.signal }
+    )
+}
+
+/* -------------------------------------------------------------------------- */
 
 /** `GET /health` — never raises server-side. */
 const health = (options: CallOptions = {}): Promise<HealthResponse> =>
@@ -409,7 +458,8 @@ export const api = {
   evaluations,
   guardrails,
   benchmarks,
-  benches
+  benches,
+  suites
 }
 
 export type Api = typeof api

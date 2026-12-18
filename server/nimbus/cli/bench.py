@@ -1406,6 +1406,12 @@ async def _blind(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     return EXIT_OK
 
 
+async def _suite(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
+    from nimbus.cli import bench_suite
+
+    return await bench_suite.suite(args, out, err)
+
+
 _ACTIONS = {
     "init": _init,
     "run": _run,
@@ -1414,6 +1420,7 @@ _ACTIONS = {
     "validate": _validate,
     "calibrate": _calibrate,
     "blind": _blind,
+    "suite": _suite,
 }
 
 
