@@ -800,6 +800,22 @@ def test_the_cloud_lane_is_preferred_when_the_server_has_it():
     )
 
 
+async def test_get_repeats_a_list_parameter_once_per_item():
+    # GET /evaluations/compare reads ``ids`` as a repeated parameter; a list
+    # must not be sent as its Python repr.
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        api = remote.RemoteApi(http, remote.Login(url=URL))
+        await api.get("/evaluations/compare", {"ids": ["a", "b"], "baseline": "b", "x": None})
+
+    assert seen[0].url.params.multi_items() == [("ids", "a"), ("ids", "b"), ("baseline", "b")]
+
+
 # --------------------------------------------------------------------------- #
 # The event stream, reconnecting
 # --------------------------------------------------------------------------- #

@@ -534,9 +534,13 @@ class RemoteApi:
         return await discover(self._http, self.login.url)
 
     async def get(self, path: str, params: dict[str, Any] | None = None) -> Any:
-        """``GET`` an API path; ``None``-valued parameters are left out."""
+        """``GET`` an API path; ``None``-valued parameters are left out.
+
+        A list or tuple value is sent as the parameter repeated once per item
+        (``ids=a&ids=b``), which is how the API reads list parameters.
+        """
         given = {key: value for key, value in (params or {}).items() if value is not None}
-        query = urlencode(given)
+        query = urlencode(given, doseq=True)
         return await self._json("GET", f"{path}?{query}" if query else path)
 
     async def post(self, path: str, body: Any = None) -> Any:
