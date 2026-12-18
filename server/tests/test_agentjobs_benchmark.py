@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -1390,3 +1391,277 @@ def test_equally_filtered_suites_never_rank(pin):
     assert any("expectedTotal" in issue for issue in report["grading_issues"])
     assert report["summary"]["a"]["quality_score"] is None
     assert not pair(report, "hidden_tests")["ranking_eligible"]
+
+
+# --------------------------------------------------------------------------- #
+# Difficulty tiers
+# --------------------------------------------------------------------------- #
+
+
+def tiered(
+    case: str,
+    arm: str,
+    tier: str | None,
+    *,
+    ok: bool,
+    cost: float | None,
+    hidden: bool = True,
+) -> dict[str, Any]:
+    """A benchmark job graded by a pinned hidden suite, at an assessed tier.
+
+    ``cost`` is the arm's own (implement) step's; ``None`` leaves it unreported.
+    """
+    routing: dict[str, Any] = {"source": "fixed", "pool": "benchmark"}
+    if tier:
+        routing |= {"assessedTier": tier, "assessedBy": "heuristic"}
+    usage = {"costUsd": cost} if cost is not None else {}
+    steps = [
+        {
+            "kind": "implement",
+            "agent": arm,
+            "adapter": "claude",
+            "model": f"m-{arm}",
+            "usage": usage,
+        },
+        {"kind": "review", "agent": "judge", "adapter": "codex", "model": "judge-x"},
+    ]
+    extra: dict[str, Any] = {}
+    if hidden:
+        extra["quality"] = {
+            "caseFingerprint": "a" * 64,
+            "hiddenTests": {
+                "status": "passed" if ok else "failed",
+                "expectedTotal": 10,
+                "total": 10,
+                "passed": 10 if ok else 9,
+                "failed": 0 if ok else 1,
+            },
+        }
+    return job(
+        case,
+        arm,
+        ok=ok,
+        routing=routing,
+        steps=steps,
+        telemetry={"costUsd": (cost or 0) + 0.05},
+        **extra,
+    )
+
+
+def tier_run(n: int = 20, **kwargs: Any) -> list[dict[str, Any]]:
+    """``routine`` cases both arms pass; ``complex`` ones only the dear arm does.
+
+    ``cheap``'s own step costs 0.10 a job and ``dear``'s 1.00.
+    """
+    jobs = []
+    for i in range(n):
+        jobs += [
+            tiered(f"r{i}", "cheap", "routine", ok=True, cost=0.1, **kwargs),
+            tiered(f"r{i}", "dear", "routine", ok=True, cost=1.0, **kwargs),
+            tiered(f"x{i}", "cheap", "complex", ok=i % 4 == 0, cost=0.1, **kwargs),
+            tiered(f"x{i}", "dear", "complex", ok=True, cost=1.0, **kwargs),
+        ]
+    return jobs
+
+
+def recommendation(jobs, tier, **kwargs):
+    return bench.benchmark_report(jobs, "run-1", **kwargs)["tiers"][tier]["recommendation"]
+
+
+def test_the_assessed_tier_is_stored():
+    stored = JobFinished.model_validate(
+        detail(routing={"source": "fixed", "assessedTier": "complex", "assessedBy": "label"})
+    ).stored()
+    assert stored["routing"]["assessed_tier"] == "complex"
+    assert stored["routing"]["assessed_by"] == "label"
+
+
+def test_each_case_takes_its_jobs_tier_and_each_tier_reports_its_arms():
+    report = bench.benchmark_report(tier_run(), "run-1")
+
+    tiers = {case["case_id"]: case["tier"] for case in report["cases"]}
+    assert tiers["r0"] == "routine" and tiers["x0"] == "complex"
+    assert list(report["tiers"]) == ["routine", "complex"]
+    routine, complex_ = report["tiers"]["routine"], report["tiers"]["complex"]
+    assert routine["cases"] == complex_["cases"] == 20
+    assert routine["arms"]["cheap"]["hidden_test_pass_rate"]["rate"] == 1.0
+    assert complex_["arms"]["cheap"]["hidden_test_pass_rate"]["rate"] == 0.25
+    assert complex_["arms"]["dear"]["hidden_test_pass_rate"]["rate"] == 1.0
+    # The whole-run summary is unchanged by the breakdown.
+    assert report["summary"]["cheap"]["success_rate"]["trials"] == 40
+
+
+def test_a_tier_routes_to_the_cheapest_noninferior_arm():
+    # Two arms: both ordered pairs, so .025 one-sided; 0 of 72 is the least under 5 points.
+    routine = recommendation(tier_run(n=72), "routine", arms=["dear", "cheap"])
+    assert routine["best"] == "dear"  # tied rates: the first listed
+    assert routine["arm"] == "cheap"
+    assert routine["basis"] == "cheapest_noninferior"
+    assert routine["candidates"] == ["dear", "cheap"]
+    assert routine["cost_usd"] == pytest.approx(0.1)  # its own step, not the job
+    assert routine["model"] == "m-cheap"
+    assert routine["shortfall_bounds"]["cheap"] <= bench.NONINFERIORITY_MARGIN
+    assert routine["issues"] == []
+
+    complex_ = recommendation(tier_run(n=72), "complex")
+    assert complex_["best"] == "dear"
+    assert complex_["arm"] == "dear"
+    assert complex_["basis"] == "best_none_noninferior"
+    assert complex_["candidates"] == ["dear"]
+
+
+def test_twenty_identical_cases_cannot_certify_a_five_point_margin():
+    # Never failing where the best passed, in 20 cases, still leaves a 10% shortfall
+    # 12% likely (.9 ** 20): the exact bound is far from zero (16.8 points at .025).
+    routine = recommendation(tier_run(), "routine", arms=["dear", "cheap"])
+    assert routine["arm"] == "dear"
+    assert routine["basis"] == "best_none_noninferior"
+    assert routine["shortfall_bounds"]["cheap"] == pytest.approx(0.1684, abs=1e-4)
+    # 71 cases are one too few.
+    short = recommendation(tier_run(n=71), "routine", arms=["dear", "cheap"])
+    assert short["basis"] == "best_none_noninferior"
+
+
+def test_repeated_trials_take_hoeffding_even_when_every_shortfall_is_whole():
+    jobs = []
+    for i in range(72):
+        for trial in (1, 2):
+            for arm, cost in (("dear", 1.0), ("cheap", 0.1)):
+                item = tiered(f"r{i}", arm, "routine", ok=True, cost=cost)
+                item["benchmark"]["trial"] = trial
+                item["job_id"] += f"-t{trial}"
+                jobs.append(item)
+    routine = recommendation(jobs, "routine", arms=["dear", "cheap"], trials=2)
+    # All shortfalls are 0, but two trials a case could split: no exact binomial bound.
+    assert routine["shortfall_bounds"]["cheap"] == pytest.approx((math.log(40) / 144) ** 0.5)
+    assert routine["basis"] == "best_none_noninferior"
+
+
+@pytest.mark.parametrize(
+    ("successes", "n", "alpha", "bound"),
+    [
+        (0, 20, 0.05, 0.13911),
+        (0, 59, 0.05, 0.04951),
+        (0, 58, 0.05, 0.05034),
+        (4, 20, 0.05, 0.40103),
+    ],
+)
+def test_the_binomial_upper_bound_is_clopper_pearson(successes, n, alpha, bound):
+    assert bench.binomial_upper_bound(successes, n, alpha) == pytest.approx(bound, abs=1e-4)
+    assert bench.binomial_upper_bound(n, n, alpha) == 1.0
+
+
+def test_split_trials_take_the_hoeffding_bound():
+    def cell(*passes):
+        return [({"outcome": "success"}, tiered("c", "x", None, ok=ok, cost=1)) for ok in passes]
+
+    rows = [{"best": cell(True, True), "arm": cell(True, False)}] + [
+        {"best": cell(True, True), "arm": cell(True, True)} for _ in range(99)
+    ]
+    found = bench.shortfall_bound("best", "arm", "hidden_tests", rows, 0.05)
+    assert found is not None
+    bound, n = found
+    assert n == 100
+    assert bound == pytest.approx(0.005 + (math.log(20) / 200) ** 0.5)
+    # The arm's own better cases are not netted off.
+    rows[1] = {"best": cell(False, False), "arm": cell(True, True)}
+    assert bench.shortfall_bound("best", "arm", "hidden_tests", rows, 0.05)[0] == bound
+
+
+def test_an_arm_twenty_points_worse_never_routes_however_cheap():
+    # 20 cases, 4 the best alone passes: exact McNemar p = .125, so equality is
+    # not rejected -- but that is no evidence the loss is acceptable.
+    jobs = []
+    for i in range(20):
+        jobs += [
+            tiered(f"r{i}", "dear", "routine", ok=True, cost=1.0),
+            tiered(f"r{i}", "cheap", "routine", ok=i >= 4, cost=0.01),
+        ]
+    routine = recommendation(jobs, "routine")
+    assert bench.mcnemar_exact(4, 0) == pytest.approx(0.125)
+    assert routine["arm"] == "dear"
+    assert routine["basis"] == "best_none_noninferior"
+    assert routine["shortfall_bounds"]["cheap"] > bench.NONINFERIORITY_MARGIN
+
+
+def test_too_few_cases_in_a_tier_never_route_a_cheaper_arm():
+    routine = recommendation(tier_run(n=5), "routine", arms=["dear", "cheap"])
+    assert routine["arm"] == routine["best"] == "dear"
+    assert routine["basis"] == "best_too_few_cases"
+    assert routine["candidates"] == ["dear"]
+
+
+def test_a_partly_priced_arm_is_not_priced_on_the_steps_that_reported():
+    jobs = tier_run(n=72)
+    # The cheap arm reports its step cost on one routine job of 72.
+    for item in jobs:
+        if item["benchmark"]["arm"] == "cheap" and item["benchmark"]["case_id"] != "r0":
+            item["steps"][0]["usage"] = {}
+    routine = recommendation(jobs, "routine", arms=["dear", "cheap"])
+    assert routine["candidates"] == ["dear", "cheap"]
+    assert routine["arm"] == "dear"
+    assert routine["basis"] == "best_unpriced"
+    assert (
+        bench._step_cost([[({"outcome": "success"}, jobs[0])], [({"outcome": "success"}, jobs[4])]])
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    "spoil",
+    [
+        "no_hidden_tests",
+        "unpinned_suite",
+        "mixed_judges",
+        "pending",
+        "duplicate",
+    ],
+)
+def test_a_tier_without_grading_integrity_is_descriptive_only(spoil):
+    jobs = tier_run(hidden=spoil != "no_hidden_tests")
+    trials = None
+    if spoil == "unpinned_suite":
+        jobs[0]["quality"]["hidden_tests"].pop("expected_total")
+    elif spoil == "mixed_judges":
+        jobs[0]["steps"][1]["model"] = "another-judge"
+    elif spoil == "pending":
+        trials = 2  # a second trial of every case was never dispatched
+    elif spoil == "duplicate":
+        twin = dict(jobs[0], job_id="twin")
+        jobs.append(twin)
+
+    routine = recommendation(jobs, "routine", trials=trials)
+    assert routine["basis"] == "descriptive_only"
+    assert routine["arm"] is None
+    assert routine["issues"]
+    # The rates are still reported.
+    report = bench.benchmark_report(jobs, "run-1", trials=trials)
+    assert report["tiers"]["routine"]["arms"]["cheap"]["success_rate"]["trials"] == 20
+
+
+def test_cases_without_a_tier_are_in_none_and_warned_of():
+    jobs = [
+        tiered("a", "cheap", None, ok=True, cost=0.1),
+        tiered("a", "dear", None, ok=True, cost=1),
+    ]
+    report = bench.benchmark_report(jobs, "run-1")
+    assert report["tiers"] == {}
+    assert report["cases"][0]["tier"] is None
+    assert any("difficulty tier" in w for w in report["warnings"])
+
+    jobs.append(tiered("b", "cheap", "routine", ok=True, cost=0.1))
+    report = bench.benchmark_report(jobs, "run-1")
+    assert any("1 case(s) have no difficulty tier" in w for w in report["warnings"])
+
+
+def test_jobs_of_one_case_that_disagree_take_the_most_common_tier_and_are_warned_of():
+    jobs = [
+        tiered("a", "cheap", "routine", ok=True, cost=0.1),
+        tiered("a", "dear", "complex", ok=True, cost=1),
+        tiered("a", "mid", "complex", ok=True, cost=0.5),
+    ]
+    report = bench.benchmark_report(jobs, "run-1")
+    assert report["cases"][0]["tier"] == "complex"
+    assert any("different tiers" in w for w in report["warnings"])
+    # Of two as common, the harder.
+    assert bench.case_tier({"p": [({}, jobs[0])], "q": [({}, jobs[1])]}) == ("complex", True)
