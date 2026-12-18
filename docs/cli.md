@@ -354,6 +354,7 @@ arms:
 cases:
   - id: add-retry-backoff
     issue: 14
+    tags: [domain-payments, long-context]   # optional; the report prints a table per tag
     hidden_tests: { ref: refs/updraft/hidden/add-retry-backoff, paths: [tests/hidden/], command: "npm test -- tests/hidden" }
   - id: fix-pagination
     issue: 15
@@ -377,6 +378,11 @@ cases × arms × trials past that is refused with the rest, before anything is d
 report then counts trials in each arm's rates and compares arms by each case's majority outcome
 and by the mean per-case difference in pass rate (see [Trials](agent-jobs.md#trials)). The
 number of trials is recorded with the run, and a resume that changes it is refused, exit 2.
+
+A case's `tags` (up to 16, each in the id pattern) group cases in the report: domain, size,
+whatever you want a rate for. They are recorded with the run on this machine and never sent to
+Updraft. They don't change how a case is graded, so a resume may change them; the latest file
+wins.
 
 Updraft runs a case's hidden tests at one commit, and that commit is part of each arm's identity,
 so every arm of a case must get the same one. Without `sha`, `run` resolves each `ref` once with
@@ -456,7 +462,20 @@ resumes. `--stack` filters on Updraft's stack. Per-arm cost per success is shown
 job was costed (otherwise how many were, e.g. `- (1/10 costed)`); each pair also shows both arms'
 cost per success over the cases both costed.
 
-Before dispatching, `run` records the run's arms, cases, trials, stack, start time and hidden-test SHAs in
+Under the arm table the report prints, where the stack's report has them:
+
+- what ran each arm (model, model family, adapter, effort) and what its own step used: tool
+  errors over tool calls, mean input/output/cached tokens, mean cost per job, p50 and p90 time;
+- the same, rolled up by model family;
+- success and hidden-test rate by input size (`<50k`, `50-200k`, `>200k` input tokens), for the
+  sizes an arm has jobs in;
+- success and hidden-test rate per tag and arm. This table is worked out here, from the
+  report's case results and the run's recorded tags, and added to the JSON as `tags`:
+  `{<tag>: {cases, arms: {<arm>: {success_rate, hidden_test_pass_rate}}}}`, each rate in the
+  report's own `{rate, interval, successes, trials}` shape. A run read without its record has
+  no tags.
+
+Before dispatching, `run` records the run's arms, cases, tags, trials, stack, start time and hidden-test SHAs in
 `$XDG_DATA_HOME/nimbus/benchmarks/<run-id>.json` (default `~/.local/share/nimbus/...`), beside
 the history. `bench report` and a resumed `run` read it, so the report holds every arm and case
 dispatched, pending until it finishes, and its window starts at the first dispatch. A run with no

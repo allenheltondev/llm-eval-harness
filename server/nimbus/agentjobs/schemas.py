@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, StringConstraints
 
 #: The EventBridge envelope's ``source`` and ``detail-type`` this stack consumes.
 EVENT_SOURCE = "updraft.cloud"
@@ -56,6 +56,15 @@ class Usage(_Lenient):
 
     input_tokens: int | None = Field(default=None, ge=0, alias="inputTokens")
     output_tokens: int | None = Field(default=None, ge=0, alias="outputTokens")
+    #: Input tokens served from the provider's prompt cache. Updraft's event does
+    #: not carry this yet; either name it uses internally is read when it does.
+    cached_input_tokens: int | None = Field(
+        default=None,
+        ge=0,
+        validation_alias=AliasChoices(
+            "cachedInputTokens", "cacheReadTokens", "cached_input_tokens"
+        ),
+    )
     cost_usd: float | None = Field(default=None, ge=0, alias="costUsd")
     tool_calls: int | None = Field(default=None, ge=0, alias="toolCalls")
     tool_errors: int | None = Field(default=None, ge=0, alias="toolErrors")

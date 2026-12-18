@@ -475,12 +475,98 @@ def _pair_difference(pair: dict[str, Any]) -> str:
     return text
 
 
+def _bench_tool_errors(entry: dict[str, Any]) -> str:
+    tools = entry.get("tool_error_rate")
+    if not isinstance(tools, dict) or not isinstance(tools.get("rate"), int | float):
+        return "-"
+    return f"{tools.get('tool_errors', 0)}/{tools.get('tool_calls', 0)} {tools['rate']:.1%}"
+
+
+def _bench_tokens(entry: dict[str, Any]) -> str:
+    """Mean input/output/cached tokens of the credited step, ``-`` where unreported."""
+    means = [
+        entry.get(key)
+        for key in ("mean_input_tokens", "mean_output_tokens", "mean_cached_input_tokens")
+    ]
+    return "/".join(f"{mean:,.0f}" if isinstance(mean, int | float) else "-" for mean in means)
+
+
+def _bench_usage(entry: dict[str, Any]) -> list[str]:
+    cost = entry.get("mean_cost_usd")
+    return [
+        _bench_tool_errors(entry),
+        _bench_tokens(entry),
+        usd(cost) if isinstance(cost, int | float) else "-",
+        *(
+            _duration(int(value)) if isinstance(value, int | float) else "-"
+            for value in (entry.get("duration_ms_p50"), entry.get("duration_ms_p90"))
+        ),
+    ]
+
+
+_IDENTITY = ("model", "model_family", "adapter", "effort")
+_USAGE_HEADERS = ["TOOL ERRORS", "TOKENS IN/OUT/CACHED", "COST/JOB", "P50", "P90"]
+
+
+def _bench_profile_lines(report: dict[str, Any], arms: list[str], hidden: bool) -> list[str]:
+    """What ran each arm and what it used; the same by model family; then success by
+    input size and by case tag. Each table only where the report carries it."""
+    summary = report.get("summary") or {}
+    lines: list[str] = []
+    described = [arm for arm in arms if "model_family" in (summary.get(arm) or {})]
+    if described:
+        rows = [
+            [
+                arm,
+                *(str(summary[arm].get(key) or "-") for key in _IDENTITY),
+                *_bench_usage(summary[arm]),
+            ]
+            for arm in described
+        ]
+        headers = ["ARM", "MODEL", "FAMILY", "ADAPTER", "EFFORT", *_USAGE_HEADERS]
+        lines += table(rows, headers).splitlines()
+    families = report.get("families")
+    if isinstance(families, dict) and families:
+        rows = []
+        for family, entry in families.items():
+            cells = [str(family), ",".join(entry.get("arms") or [])]
+            cells += [_bench_rate(entry.get("success_rate"))]
+            cells += [_bench_rate(entry.get("hidden_test_pass_rate"))] if hidden else []
+            rows.append(cells + _bench_usage(entry))
+        headers = ["FAMILY", "ARMS", "SUCCESS", *(["HIDDEN TESTS"] if hidden else [])]
+        lines += table(rows, headers + _USAGE_HEADERS).splitlines()
+    graded = ["SUCCESS", *(["HIDDEN TESTS"] if hidden else [])]
+
+    def rates(entry: dict[str, Any]) -> list[str]:
+        return [_bench_rate(entry.get("success_rate"))] + (
+            [_bench_rate(entry.get("hidden_test_pass_rate"))] if hidden else []
+        )
+
+    rows = [
+        [arm, str(bucket.get("bucket")), str(bucket.get("jobs")), *rates(bucket)]
+        for arm in described
+        for bucket in (summary[arm].get("input_size") or {}).get("buckets") or []
+        if bucket.get("jobs")
+    ]
+    lines += table(rows, ["ARM", "INPUT TOKENS", "JOBS", *graded]).splitlines()
+    tags = report.get("tags")
+    rows = [
+        [str(tag), str(arm), str(entry.get("cases", "-")), *rates(result)]
+        for tag, entry in (tags.items() if isinstance(tags, dict) else [])
+        for arm, result in (entry.get("arms") or {}).items()
+    ]
+    lines += table(rows, ["TAG", "ARM", "CASES", *graded]).splitlines()
+    return lines
+
+
 def benchmark_report_lines(report: dict[str, Any]) -> list[str]:
     """A paired benchmark report (``GET /agent-jobs/benchmarks/{run_id}``) for a human.
 
     One row per arm -- the headline quality rate next to the success rate -- then
-    each pair of arms on the cases both decided (by each case's majority outcome
-    when the run repeats its cases), then the report's warnings.
+    what ran each arm and what it used, the same by model family, success by input
+    size and by case tag (each where the report has it), each pair of arms on the
+    cases both decided (by each case's majority outcome when the run repeats its
+    cases), then the report's warnings.
     """
     summary = report.get("summary") or {}
     arms = list(report.get("arms") or summary)
@@ -512,6 +598,7 @@ def benchmark_report_lines(report: dict[str, Any]) -> list[str]:
     if isinstance(trials, int) and trials > 1:
         lines.append(f"{trials} trials of each case and arm; DONE and the rates count trials")
     lines += table(rows, headers).splitlines()
+    lines += _bench_profile_lines(report, arms, hidden)
     for pair in report.get("pairs") or []:
         a, b = pair.get("a"), pair.get("b")
         p = pair.get("mcnemar_p")

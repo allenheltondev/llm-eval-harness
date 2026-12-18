@@ -34,6 +34,9 @@ arms:
 cases:
   - id: add-retry-backoff
     issue: 14
+    # Optional. Group cases for the report, which prints success and hidden-test
+    # rates per tag and arm. Tags are not sent to Updraft.
+    tags: [domain-payments, long-context]
     # Optional. Tests the agent never sees, run against its final head: the
     # strongest quality signal. `ref` holds the files, `paths` are overlaid from
     # it, then `command` runs. `sha` pins the commit; without it the ref is
@@ -49,6 +52,7 @@ cases:
     # reference: refs/updraft/reference/add-retry-backoff
   - id: fix-pagination
     issue: 15
+    tags: [domain-catalog]
 
 # Optional. How long `bench run` waits for every job to finish. Default 180.
 timeout_minutes: 180

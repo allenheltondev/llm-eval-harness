@@ -68,7 +68,7 @@ _TOP_KEYS = {
 _REQUIRED = ("updraft", "repository", "workflow", "actor", "arms", "cases")
 _UPDRAFT_KEYS = {"url", "region"}
 _ARM_KEYS = {"agent"}
-_CASE_KEYS = {"id", "issue", "hidden_tests", "base", "reference"}
+_CASE_KEYS = {"id", "issue", "hidden_tests", "tags", "base", "reference"}
 #: ``base`` and ``reference``: a branch, tag, full ref or commit SHA, read only by
 #: ``bench validate`` (never sent to Updraft).
 _COMMITTISH = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._/-]{0,239}")
@@ -91,6 +91,8 @@ MAX_CASES = 500
 #: cells one run holds (the report's own cap: what one trial of the largest grid is).
 MAX_TRIALS = 10
 MAX_CELLS = MAX_ARMS * MAX_CASES
+#: The most tags one case carries.
+MAX_CASE_TAGS = 16
 MAX_HIDDEN_PATH_LENGTH = 256
 MAX_HIDDEN_COMMAND_LENGTH = 1000
 
@@ -327,6 +329,20 @@ def parse_suite(spec: Any) -> Suite:
                     entry["hidden_tests"] = _hidden_tests(
                         case["hidden_tests"], f"{where}.hidden_tests", problems
                     )
+                if "tags" in case:
+                    tags = case["tags"]
+                    if (
+                        not isinstance(tags, list)
+                        or len(tags) > MAX_CASE_TAGS
+                        or len(set(map(str, tags))) != len(tags)
+                        or not all(isinstance(tag, str) and ID.match(tag) for tag in tags)
+                    ):
+                        problems.append(
+                            f"{where}.tags: expected a list of at most {MAX_CASE_TAGS} distinct "
+                            "tags, each 1-64 letters, digits, '_', '.', '-'"
+                        )
+                    else:
+                        entry["tags"] = list(tags)
                 for key in ("base", "reference"):
                     if key not in case:
                         continue
@@ -806,6 +822,12 @@ def record_manifest(suite: Suite, run_id: str, stack: str | None, now: datetime)
             **(earlier.get("case_specs") or {}),
             **{case["id"]: case_spec(case) for case in suite.cases},
         },
+        # For the report's per-tag table only: tags never reach Updraft and do not
+        # grade a case, so a resumed run may change them (the latest file wins).
+        "case_tags": {
+            **(earlier.get("case_tags") or {}),
+            **{case["id"]: list(case.get("tags") or []) for case in suite.cases},
+        },
         "hidden_tests": {
             **(earlier.get("hidden_tests") or {}),
             **{
@@ -919,8 +941,83 @@ async def wait_for_report(
         interval = min(interval * 1.5, POLL_MAX_SECONDS)
 
 
-def _present(args: argparse.Namespace, report: dict[str, Any], out: TextIO, err: TextIO) -> None:
-    """The report: JSON on stdout, the human table on stderr (as `compare` does)."""
+def _graded(successes: int, trials: int) -> dict[str, Any] | None:
+    """A rate in the report's own shape, or ``None`` with nothing to count."""
+    from nimbus.agentjobs.compare import wilson
+
+    interval = wilson(successes, trials)
+    if interval is None:
+        return None
+    return {
+        "rate": successes / trials,
+        "interval": list(interval),
+        "successes": successes,
+        "trials": trials,
+    }
+
+
+def tag_summary(report: Mapping[str, Any], case_tags: Any) -> dict[str, Any]:
+    """Each tag's success and hidden-test rate per arm, from the report's case results.
+
+    Counted as the report counts an arm: every decided trial of every case carrying
+    the tag, and hidden tests by the same statuses. A report from before cells listed
+    their trials is read as one trial per cell.
+    """
+    from nimbus.agentjobs.benchmark import HIDDEN_TEST_PASSES
+
+    if not isinstance(case_tags, dict):
+        return {}
+    arms = list(report.get("arms") or [])
+    tags: dict[str, dict[str, Any]] = {}
+    for case in report.get("cases") or []:
+        for tag in case_tags.get(case.get("case_id")) or []:
+            entry = tags.setdefault(
+                str(tag), {"cases": 0, "counts": {arm: [0, 0, 0, 0] for arm in arms}}
+            )
+            entry["cases"] += 1
+            for arm in arms:
+                result = (case.get("results") or {}).get(arm) or {}
+                listed = result.get("trials")
+                counts = entry["counts"][arm]
+                for trial in listed if isinstance(listed, list) else [result]:
+                    if trial.get("outcome") not in ("success", "failure"):
+                        continue
+                    counts[0] += trial["outcome"] == "success"
+                    counts[1] += 1
+                    passed = HIDDEN_TEST_PASSES.get((trial.get("hidden_tests") or {}).get("status"))
+                    if passed is not None:
+                        counts[2] += passed
+                        counts[3] += 1
+    return {
+        tag: {
+            "cases": entry["cases"],
+            "arms": {
+                arm: {
+                    "success_rate": _graded(counts[0], counts[1]),
+                    "hidden_test_pass_rate": _graded(counts[2], counts[3]),
+                }
+                for arm, counts in entry["counts"].items()
+            },
+        }
+        for tag, entry in sorted(tags.items())
+    }
+
+
+def _present(
+    args: argparse.Namespace,
+    report: dict[str, Any],
+    out: TextIO,
+    err: TextIO,
+    case_tags: Any = None,
+) -> None:
+    """The report: JSON on stdout, the human table on stderr (as `compare` does).
+
+    ``tags`` is added here, not by the server: which case has which tag is in the
+    run's manifest on this machine.
+    """
+    tags = tag_summary(report, case_tags)
+    if tags:
+        report["tags"] = tags
     if args.json:
         _write(out, json.dumps({"type": "benchmark_report", **report}, default=str) + "\n")
         return
@@ -1015,7 +1112,7 @@ async def _run(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
             trials=manifest["trials"],
         )
     if report is not None:
-        _present(args, report, out, err)
+        _present(args, report, out, err, manifest["case_tags"])
     elif args.json:
         _write(out, json.dumps({"run_id": run_id, "dispatch": dispatch_summary}) + "\n")
     for cell in failed:
@@ -1058,7 +1155,7 @@ async def _report(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     if manifest is None:
         report["complete"] = False
         _write(err, f"| warning: {OBSERVATION_ONLY_WARNING}\n")
-    _present(args, report, out, err)
+    _present(args, report, out, err, recorded.get("case_tags"))
     return EXIT_OK
 
 

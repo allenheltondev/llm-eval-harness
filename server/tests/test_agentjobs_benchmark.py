@@ -613,6 +613,193 @@ def test_trials_count_toward_the_cell_cap_before_the_grid_is_built():
     assert bench.benchmark_report([], "run-1", arms=arms[:8], cases=cases, trials=2)["trials"] == 2
 
 
+# --------------------------------------------------------------------------- #
+# What ran each arm, and what it used (#81)
+# --------------------------------------------------------------------------- #
+
+
+def ran(
+    case: str,
+    arm: str,
+    model: str,
+    adapter: str,
+    *,
+    usage: dict[str, Any] | None = None,
+    effort: str | None = "high",
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """A job whose credited step ran ``model`` on ``adapter`` and used ``usage``."""
+    step = {"kind": "implement", "agent": arm, "adapter": adapter, "model": model}
+    step |= {"effort": effort} if effort else {}
+    step |= {"usage": usage} if usage is not None else {}
+    return job(case, arm, steps=[step], **kwargs)
+
+
+def test_cached_input_tokens_are_ingested_under_either_name():
+    for name in ("cachedInputTokens", "cacheReadTokens"):
+        event = bench_detail("c1", "a", steps=[{"kind": "implement", "usage": {name: 7}}])
+        stored = JobFinished.model_validate(event).stored()
+        assert stored["steps"][0]["usage"] == {"cached_input_tokens": 7}
+    assert "cached_input_tokens" not in JobFinished.model_validate(detail()).stored()["telemetry"]
+
+
+def test_each_arm_names_what_ran_it_and_its_model_family():
+    jobs = [
+        ran("c1", "flash", "mistral-medium-2508", "vibe"),
+        ran("c2", "flash", "mistral-medium-2508", "vibe"),
+        ran("c1", "baseline", "us.anthropic.claude-opus-4", "claude", effort=None),
+        ran("c2", "baseline", "claude-sonnet-4", "claude", effort=None),
+    ]
+    report = bench.benchmark_report(jobs, "run-1", arms=["flash", "baseline", "later"])
+    flash, baseline = report["summary"]["flash"], report["summary"]["baseline"]
+    assert {k: flash[k] for k in ("agent", "adapter", "model", "effort", "model_family")} == {
+        "agent": "flash",
+        "adapter": "vibe",
+        "model": "mistral-medium-2508",
+        "effort": "high",
+        "model_family": "mistral",
+    }
+    # Two models of one family: no single model, still one family.
+    assert baseline["model"] is None and baseline["model_family"] == "claude"
+    assert baseline["mixed"]["model"] == ["claude-sonnet-4", "us.anthropic.claude-opus-4"]
+    assert baseline["effort"] is None and baseline["unreported"] == {"effort": 2}
+    later = report["summary"]["later"]
+    assert later["model"] is None and later["model_family"] is None
+    assert any(
+        "different adapters (flash: vibe; baseline: claude)" in w and "harness" in w
+        for w in report["warnings"]
+    )
+
+
+def test_one_adapter_is_not_warned_about_and_a_silent_job_has_no_family():
+    jobs = [ran("c1", "a", "gpt-5", "codex"), ran("c1", "b", "gpt-5-mini", "codex")]
+    jobs.append(job("c2", "b", steps=[]))
+    report = bench.benchmark_report(jobs, "run-1")
+    assert not any("different adapters" in w for w in report["warnings"])
+    assert report["summary"]["a"]["model_family"] == "gpt"
+    # One of b's jobs named no model: it is not assumed to be its arm-mate's.
+    assert report["summary"]["b"]["model_family"] is None
+    assert set(report["families"]) == {"gpt", "unknown"}
+
+
+def test_tool_errors_tokens_cost_and_duration_percentiles():
+    def used(case, calls, errors, tokens, cost, ms, **kwargs):
+        usage = {
+            "toolCalls": calls,
+            "toolErrors": errors,
+            "inputTokens": tokens,
+            "outputTokens": 100,
+            "costUsd": cost / 2,
+        }
+        usage |= kwargs
+        telemetry = {"costUsd": cost, "durationMs": ms}
+        return ran("c" + case, "a", "model-a", "claude", usage=usage, telemetry=telemetry)
+
+    jobs = [
+        used("1", 40, 2, 1000, 1.0, 1000, cachedInputTokens=600),
+        used("2", 60, 8, 3000, 3.0, 2000),
+        ran(
+            "c3",
+            "a",
+            "model-a",
+            "claude",
+            usage={"toolCalls": 5},
+            telemetry={},
+            durationSeconds=None,
+        ),
+        # Not decided: none of its usage counts.
+        ran(
+            "c4",
+            "a",
+            "model-a",
+            "claude",
+            usage={"toolCalls": 1, "toolErrors": 1},
+            outcome="throttled",
+        ),
+    ]
+    for ms in (3000, 4000, 5000):
+        jobs.append(ran(f"d{ms}", "a", "model-a", "claude", telemetry={"durationMs": ms}))
+    a = bench.benchmark_report(jobs, "run-1")["summary"]["a"]
+    # c3 reported calls but no error count: it is in neither side of the rate.
+    assert a["tool_error_rate"] == {"rate": 0.1, "tool_errors": 10, "tool_calls": 100, "jobs": 2}
+    assert a["mean_input_tokens"] == pytest.approx(2000)
+    assert a["mean_output_tokens"] == pytest.approx(100)
+    assert a["mean_cached_input_tokens"] == pytest.approx(600)
+    assert a["mean_cost_usd"] == pytest.approx(2.0)  # the whole job
+    assert a["mean_step_cost_usd"] == pytest.approx(1.0)  # the credited step
+    assert a["duration_ms_p50"] == pytest.approx(3000)
+    assert a["duration_ms_p90"] == pytest.approx(4600)
+    assert a["median_duration_ms"] == pytest.approx(3000)
+
+
+def test_an_arm_that_reported_no_usage_has_nulls_not_zeros():
+    a = bench.benchmark_report([job("c1", "a", telemetry={}, durationSeconds=None)], "run-1")[
+        "summary"
+    ]["a"]
+    assert a["tool_error_rate"] == {"rate": None, "tool_errors": 0, "tool_calls": 0, "jobs": 0}
+    for key in ("mean_input_tokens", "mean_cached_input_tokens", "mean_cost_usd"):
+        assert a[key] is None
+    assert a["duration_ms_p50"] is None and a["duration_ms_p90"] is None
+    assert bench._percentile([7.0], 0.9) == 7.0
+
+
+def test_success_and_hidden_tests_by_input_size():
+    def sized(case, tokens, ok, status=None):
+        return ran(
+            case,
+            "a",
+            "model-a",
+            "claude",
+            usage=None if tokens is None else {"inputTokens": tokens},
+            ok=ok,
+            quality=hidden(status) if status else {},
+        )
+
+    jobs = [
+        sized("c1", 49_999, True, "passed"),
+        sized("c2", 50_000, True, "failed"),
+        sized("c3", 200_000, False, "not-run"),
+        sized("c4", 200_001, False),
+        sized("c5", 900_000, True, "passed"),
+        sized("c6", None, True),
+    ]
+    size = bench.benchmark_report(jobs, "run-1")["summary"]["a"]["input_size"]
+    assert size["unreported"] == 1
+    assert [b["bucket"] for b in size["buckets"]] == ["<50k", "50-200k", ">200k"]
+    small, middle, large = size["buckets"]
+    assert small["jobs"] == 1 and small["success_rate"]["rate"] == 1.0
+    assert (middle["jobs"], middle["success_rate"]["successes"]) == (2, 1)
+    assert (
+        middle["hidden_test_pass_rate"]["successes"],
+        middle["hidden_test_pass_rate"]["trials"],
+    ) == (0, 2)
+    assert (large["jobs"], large["success_rate"]["successes"]) == (2, 1)
+    assert large["hidden_test_pass_rate"]["trials"] == 1
+    empty = bench.benchmark_report([job("c1", "b", steps=[])], "run-1")["summary"]["b"]
+    assert [b["success_rate"] for b in empty["input_size"]["buckets"]] == [None] * 3
+
+
+def test_families_roll_arms_up_and_count_a_case_once():
+    jobs = []
+    for i in range(12):
+        jobs.append(ran(f"c{i}", "small", "mistral-small", "vibe", ok=i < 6))
+        jobs.append(ran(f"c{i}", "large", "mistral-large", "vibe", ok=True))
+        jobs.append(ran(f"c{i}", "opus", "claude-opus-4", "claude", ok=i < 9))
+    report = bench.benchmark_report(jobs, "run-1", arms=["small", "large", "opus", "later"])
+    families = report["families"]
+    assert list(families) == ["mistral", "claude", "unknown"]
+    mistral = families["mistral"]
+    assert mistral["arms"] == ["small", "large"]
+    assert (mistral["success_rate"]["successes"], mistral["success_rate"]["trials"]) == (18, 24)
+    assert mistral["model_family"] == "mistral" and mistral["model"] is None
+    assert mistral["adapter"] == "vibe"
+    # 24 jobs over 12 cases: still a small sample.
+    assert mistral["decided"] == 24 and mistral["small_sample"] is True
+    assert families["claude"]["success_rate"]["successes"] == 9
+    assert families["unknown"]["arms"] == ["later"] and families["unknown"]["pending"] == 12
+    assert families["claude"]["success_rate"] == report["summary"]["opus"]["success_rate"]
+
+
 def test_runs_list_their_trials():
     runs = bench.list_runs(trials_of("c1", "flash", [True, False, True]))
     assert runs[0]["trials"] == 3 and runs[0]["jobs"] == 3
