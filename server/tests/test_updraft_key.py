@@ -92,6 +92,28 @@ def test_auth_errors_are_the_keys_and_never_name_it():
     assert contract.auth_error(409, contract.JOBS_PATH) is None
 
 
+def test_updraft_242_error_bodies_map_to_key_errors():
+    """The bodies software-factory-cli #242 answers with."""
+    scope = contract.auth_error(
+        403,
+        contract.VALIDATIONS_PATH + "/v-1",
+        {"disposition": "scope_missing", "scope": "benchmark:validate"},
+    )
+    assert isinstance(scope, UpdraftScopeMissingError)
+    assert scope.detail == {"status": 403, "scope": "benchmark:validate"}
+    other = contract.auth_error(
+        403, contract.CATALOG_PATH, {"disposition": "installation_not_enabled"}
+    )
+    assert isinstance(other, UpdraftKeyRejectedError)
+    assert "benchmark installation" in other.message
+    assert isinstance(
+        contract.auth_error(401, contract.JOBS_PATH, {"disposition": "unauthorized"}),
+        UpdraftKeyRejectedError,
+    )
+    key = "updraft_bk_12345678_" + "a" * 16 + "_" + "b" * 64
+    assert contract.key_ok(key)
+
+
 # --------------------------------------------------------------------------- #
 # Settings
 # --------------------------------------------------------------------------- #

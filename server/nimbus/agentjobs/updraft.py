@@ -184,6 +184,15 @@ def headers(api_key: str, *, json_body: bool = False) -> dict[str, str]:
     return out
 
 
+#: Updraft's ``403`` for a valid key of an installation not enabled for benchmarks.
+WRONG_INSTALLATION = "installation_not_enabled"
+
+
+def _disposition(body: Any) -> str | None:
+    disposition = body.get("disposition") if isinstance(body, dict) else None
+    return str(disposition) if disposition else None
+
+
 def _names_scope(body: Any) -> bool:
     """Whether a ``403``'s body is the scope check's: it names no disposition (an
     authorizer's deny), or one about the key's scope. Any other disposition -- an actor
@@ -203,6 +212,12 @@ def auth_error(status: int, path: str, body: Any = None) -> AppError | None:
             "Updraft rejected the API key (missing, unknown or revoked): set a current "
             "key for this installation",
             detail={"status": 401},
+        )
+    if status == 403 and _disposition(body) == WRONG_INSTALLATION:
+        return UpdraftKeyRejectedError(
+            "Updraft's API key belongs to an installation that is not enabled for "
+            "benchmarks: issue a key from the benchmark installation",
+            detail={"status": 403, "disposition": WRONG_INSTALLATION},
         )
     if status == 403 and _names_scope(body):
         scope = scope_for(path)
