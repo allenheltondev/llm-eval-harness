@@ -92,11 +92,11 @@ The route is the tier's best arm on the headline metric unless a cheaper arm is
 *noninferior* to it: over at least ``MIN_SAMPLE`` paired cases, a conservative
 finite-sample one-sided upper bound (:func:`shortfall_bound`: exact binomial, or
 Hoeffding's with split trials) on how far its per-case pass rate falls below
-the best's is within ``NONINFERIORITY_MARGIN``, Bonferroni-adjusted over the arms
-compared with the best. Failing to tell two arms apart is not evidence a cheaper
+the best's is within ``NONINFERIORITY_MARGIN``, Bonferroni-adjusted over every
+ordered pair of arms (the best is chosen from the same data). Failing to tell two arms apart is not evidence a cheaper
 one is good enough, so a McNemar p-value plays no part, and neither does the
-bootstrap, which reads identical cases as certainty: with no shortfall at all,
-about 60 cases are needed to bound it within 5 points. Arms are priced by their own
+bootstrap, which reads identical cases as certainty: with two arms, one trial a
+case and no shortfall at all, 72 cases are needed to bound it within 5 points. Arms are priced by their own
 step's cost (not a judge's), and only when every decided job of every arm
 compared reported it.
 """
@@ -762,11 +762,14 @@ def shortfall_bound(
     per-case pass rate falls below ``best``'s, and the cases it rests on.
 
     Only the cases ``best`` did better on count against ``arm`` (its own better
-    cases are not netted off), so the bound is on the mean of values in [0, 1]:
-    with one trial a case they are 0 or 1 and the bound is the exact binomial one;
-    with trials split, Hoeffding's. Both hold for any sample size -- no resampling,
-    which reads twenty identical cases as certainty.
+    cases are not netted off), so the bound is on the mean of values in [0, 1].
+    The design picks the bound, not the values seen: when every case ran one
+    trial of each arm the values can only be 0 or 1 and the bound is the exact
+    binomial one; when any ran more, they can be fractional even if none here
+    is, and the bound is Hoeffding's. Both hold for any sample size -- no
+    resampling, which reads twenty identical cases as certainty.
     """
+    single = all(len(case[best]) == 1 and len(case[arm]) == 1 for case in rows)
     shortfalls = []
     for case in rows:
         if _waiting(case[best]) or _waiting(case[arm]):
@@ -777,7 +780,7 @@ def shortfall_bound(
     n = len(shortfalls)
     if not n:
         return None
-    if all(value in (0.0, 1.0) for value in shortfalls):
+    if single:
         return binomial_upper_bound(int(sum(shortfalls)), n, alpha), n
     return min(1.0, statistics.fmean(shortfalls) + math.sqrt(math.log(1 / alpha) / (2 * n))), n
 
@@ -825,14 +828,16 @@ def _recommend(
         return out | {"basis": "descriptive_only"}
     if best is None:
         return out
-    comparisons = len(rated) - 1
+    # The best arm is picked from these same data, so the bound must hold for
+    # whichever arm turns out best: adjust over every ordered pair of rated arms.
+    comparisons = len(rated) * (len(rated) - 1)
     candidates = [best]
     short = False
     bounds: dict[str, float] = {}
     for arm in rated:
         if arm == best:
             continue
-        found = shortfall_bound(best, arm, metric, rows, ALPHA / max(1, comparisons))
+        found = shortfall_bound(best, arm, metric, rows, ALPHA / comparisons)
         if found is None or found[1] < MIN_SAMPLE:
             short = True
             continue

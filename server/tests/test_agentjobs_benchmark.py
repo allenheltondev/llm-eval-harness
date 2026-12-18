@@ -1492,8 +1492,8 @@ def test_each_case_takes_its_jobs_tier_and_each_tier_reports_its_arms():
 
 
 def test_a_tier_routes_to_the_cheapest_noninferior_arm():
-    # No shortfall in 60 cases bounds it under 5 points (0 of 59 is the least).
-    routine = recommendation(tier_run(n=60), "routine", arms=["dear", "cheap"])
+    # Two arms: both ordered pairs, so .025 one-sided; 0 of 72 is the least under 5 points.
+    routine = recommendation(tier_run(n=72), "routine", arms=["dear", "cheap"])
     assert routine["best"] == "dear"  # tied rates: the first listed
     assert routine["arm"] == "cheap"
     assert routine["basis"] == "cheapest_noninferior"
@@ -1503,7 +1503,7 @@ def test_a_tier_routes_to_the_cheapest_noninferior_arm():
     assert routine["shortfall_bounds"]["cheap"] <= bench.NONINFERIORITY_MARGIN
     assert routine["issues"] == []
 
-    complex_ = recommendation(tier_run(n=60), "complex")
+    complex_ = recommendation(tier_run(n=72), "complex")
     assert complex_["best"] == "dear"
     assert complex_["arm"] == "dear"
     assert complex_["basis"] == "best_none_noninferior"
@@ -1512,11 +1512,29 @@ def test_a_tier_routes_to_the_cheapest_noninferior_arm():
 
 def test_twenty_identical_cases_cannot_certify_a_five_point_margin():
     # Never failing where the best passed, in 20 cases, still leaves a 10% shortfall
-    # 12% likely (.9 ** 20): the exact bound is about 13.9 points, not zero.
+    # 12% likely (.9 ** 20): the exact bound is far from zero (16.8 points at .025).
     routine = recommendation(tier_run(), "routine", arms=["dear", "cheap"])
     assert routine["arm"] == "dear"
     assert routine["basis"] == "best_none_noninferior"
-    assert routine["shortfall_bounds"]["cheap"] == pytest.approx(0.1391, abs=1e-4)
+    assert routine["shortfall_bounds"]["cheap"] == pytest.approx(0.1684, abs=1e-4)
+    # 71 cases are one too few.
+    short = recommendation(tier_run(n=71), "routine", arms=["dear", "cheap"])
+    assert short["basis"] == "best_none_noninferior"
+
+
+def test_repeated_trials_take_hoeffding_even_when_every_shortfall_is_whole():
+    jobs = []
+    for i in range(72):
+        for trial in (1, 2):
+            for arm, cost in (("dear", 1.0), ("cheap", 0.1)):
+                item = tiered(f"r{i}", arm, "routine", ok=True, cost=cost)
+                item["benchmark"]["trial"] = trial
+                item["job_id"] += f"-t{trial}"
+                jobs.append(item)
+    routine = recommendation(jobs, "routine", arms=["dear", "cheap"], trials=2)
+    # All shortfalls are 0, but two trials a case could split: no exact binomial bound.
+    assert routine["shortfall_bounds"]["cheap"] == pytest.approx((math.log(40) / 144) ** 0.5)
+    assert routine["basis"] == "best_none_noninferior"
 
 
 @pytest.mark.parametrize(
@@ -1574,8 +1592,8 @@ def test_too_few_cases_in_a_tier_never_route_a_cheaper_arm():
 
 
 def test_a_partly_priced_arm_is_not_priced_on_the_steps_that_reported():
-    jobs = tier_run(n=60)
-    # The cheap arm reports its step cost on one routine job of sixty.
+    jobs = tier_run(n=72)
+    # The cheap arm reports its step cost on one routine job of 72.
     for item in jobs:
         if item["benchmark"]["arm"] == "cheap" and item["benchmark"]["case_id"] != "r0":
             item["steps"][0]["usage"] = {}
