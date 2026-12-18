@@ -90,13 +90,14 @@ fingerprints, one judge, no excluded trials), with no trial pending and no
 duplicate or unlabelled job in the run. Otherwise the tier is descriptive only.
 The route is the tier's best arm on the headline metric unless a cheaper arm is
 *noninferior* to it: over at least ``MIN_SAMPLE`` paired cases, a conservative
-finite-sample one-sided upper bound (:func:`shortfall_bound`: exact binomial, or
-Hoeffding's with split trials) on how far its per-case pass rate falls below
-the best's is within ``NONINFERIORITY_MARGIN``, Bonferroni-adjusted over every
-ordered pair of arms (the best is chosen from the same data). Failing to tell two arms apart is not evidence a cheaper
-one is good enough, so a McNemar p-value plays no part, and neither does the
-bootstrap, which reads identical cases as certainty: with two arms, one trial a
-case and no shortfall at all, 72 cases are needed to bound it within 5 points. Arms are priced by their own
+finite-sample one-sided upper bound (:func:`shortfall_bound`: exact binomial with
+one trial a case, Hoeffding's with more) on how far its per-case pass rate falls
+below the best's is within ``NONINFERIORITY_MARGIN``, Bonferroni-adjusted over
+every ordered pair of arms (the best is chosen from the same data). Failing to
+tell two arms apart is not evidence a cheaper one is good enough, so a McNemar
+p-value plays no part, and neither does the bootstrap, which reads identical
+cases as certainty: with two arms, one trial a case and no shortfall at all, 72
+cases are needed to bound it within 5 points. Arms are priced by their own
 step's cost (not a judge's), and only when every decided job of every arm
 compared reported it.
 """
