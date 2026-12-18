@@ -149,6 +149,18 @@ describe('NewBenchForm', () => {
     })
   })
 
+  it('creates on another workflow when one is picked', async () => {
+    const two = catalog()
+    two.workflows.push({ ...two.workflows[0], id: 'fix' })
+    benches.catalog.mockResolvedValue(two)
+    benches.create.mockResolvedValueOnce(stored())
+    render(<NewBenchForm onCreated={vi.fn()} onCancel={vi.fn()} />)
+    fireEvent.change(await screen.findByLabelText('Workflow'), { target: { value: 'fix' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Create' }))
+    await waitFor(() => expect(benches.create).toHaveBeenCalled())
+    expect(benches.create.mock.calls[0][0].workflow).toBe('fix')
+  })
+
   it('sends no run id or judge when none is given, and shows a refusal', async () => {
     benches.create.mockRejectedValueOnce(new ApiError('taken', { code: 'conflict', status: 409 }))
     const onCreated = vi.fn()
@@ -270,6 +282,20 @@ describe('BenchEditor', () => {
     // The form is cleared for the next case.
     await waitFor(() => expect(screen.getByLabelText('Hidden tests')).toHaveValue(''))
     expect(screen.getByLabelText('Tags')).toHaveValue('')
+  })
+
+  it('adds the issue picked, with the test command given', async () => {
+    benches.addCase.mockResolvedValue(stored())
+    render(<BenchEditor bench={stored()} />)
+    fireEvent.change(await screen.findByLabelText('Issue'), { target: { value: '42' } })
+    fireEvent.change(screen.getByLabelText('Hidden tests'), {
+      target: { value: 'refs/updraft/hidden/okra' }
+    })
+    fireEvent.change(screen.getByLabelText('Test command'), { target: { value: 'npm test' } })
+    fireEvent.click(screen.getByTestId('add-case'))
+    await waitFor(() => expect(benches.addCase).toHaveBeenCalled())
+    const [, spec] = benches.addCase.mock.calls[0]
+    expect(spec).toMatchObject({ id: 'issue-42', issue: 42, hidden_tests: { command: 'npm test' } })
   })
 
   it('adds a case with no hidden tests under the id given', async () => {
@@ -436,7 +462,7 @@ describe('validating a case', () => {
     expect(validationText(pending, 8)).toEqual({ tone: 'neutral', text: 'Validating…' })
     expect(said({ status: 'valid', base: run('failed'), reference: run('passed', 8, 8) })).toEqual({
       tone: 'success',
-      text: 'Valid: fails on the base, passes all 8 on the reference'
+      text: 'Valid at base ddddddd: fails there, passes all 8 on the reference'
     })
     expect(
       said({ status: 'passes_on_base', base: run('passed', 8, 8), reference: run('passed', 8, 8) })
@@ -511,7 +537,13 @@ describe('validating a case', () => {
         })}
       />
     )
-    expect(await screen.findByTestId('validation-status-okra')).toHaveTextContent('Valid')
+    expect(await screen.findByTestId('validation-status-okra')).toHaveTextContent(
+      'Valid at base ddddddd'
+    )
+    // Valid for that base only: the arms start from wherever the default branch is then.
+    expect(screen.getByTestId('validation-scope-okra')).toHaveTextContent(
+      'holds for base ddddddd only'
+    )
     expect(screen.getByTestId('validation-okra')).toHaveTextContent('base ddddddd · reference fix')
     expect(screen.getByTestId('validate-open-okra')).toHaveTextContent('Validate again')
     rerender(
@@ -522,6 +554,7 @@ describe('validating a case', () => {
       />
     )
     expect(screen.getByTestId('validation-status-okra')).toHaveTextContent('Validating…')
+    expect(screen.queryByTestId('validation-scope-okra')).not.toBeInTheDocument()
     expect(screen.queryByTestId('validate-open-okra')).not.toBeInTheDocument()
   })
 

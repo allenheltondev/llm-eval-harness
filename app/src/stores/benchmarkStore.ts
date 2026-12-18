@@ -122,6 +122,8 @@ function newPass(): string {
 }
 
 let reportRequest: AbortController | null = null
+/** A read of pending validations is out (`refreshValidations`). */
+let polling = false
 
 export const useBenchmarkStore = create<BenchmarkStore>()((set, get) => {
   /** The open run's stored bench; a run not built in the app has none. */
@@ -259,17 +261,27 @@ export const useBenchmarkStore = create<BenchmarkStore>()((set, get) => {
     },
 
     async refreshValidations() {
+      // One read at a time: a timer tick while one is out does nothing.
+      if (polling) return
       const runId = get().runId
       const pending = (get().bench?.cases ?? []).filter(c => c.validation?.state === 'pending')
       if (!runId) return
-      for (const c of pending) {
-        try {
-          const bench = await api.benches.refreshValidation(runId, c.id)
-          if (get().runId !== runId) return
-          set({ bench })
-        } catch {
-          // Tried again on the next tick.
+      polling = true
+      try {
+        for (const c of pending) {
+          try {
+            const bench = await api.benches.refreshValidation(runId, c.id)
+            const current = get().bench
+            if (get().runId !== runId) return
+            // An append or validation answered while this was out is newer: keep it.
+            if (current && bench.version < current.version) continue
+            set({ bench })
+          } catch {
+            // Tried again on the next tick.
+          }
         }
+      } finally {
+        polling = false
       }
     },
 

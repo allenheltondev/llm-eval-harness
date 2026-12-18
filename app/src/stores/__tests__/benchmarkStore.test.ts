@@ -566,4 +566,41 @@ describe('a stored bench', () => {
     await useBenchmarkStore.getState().refreshValidations()
     expect(benches.refreshValidation).not.toHaveBeenCalled()
   })
+  it('keeps a newer bench over a poll that answers late, and polls one at a time', async () => {
+    const validation = {
+      id: 'val_AAAAAAAAAAAAAAAA',
+      state: 'pending' as const,
+      base: 'main',
+      reference: 'fix',
+      checked_at: 't'
+    }
+    await openStored(
+      stored({
+        version: 3,
+        cases: [{ id: 'a', issue: 1, hidden_tests: null, tags: [], validation }]
+      })
+    )
+    let answer: (bench: unknown) => void = () => {}
+    benches.refreshValidation.mockReturnValueOnce(new Promise(resolve => (answer = resolve)))
+    const first = useBenchmarkStore.getState().refreshValidations()
+    // A second tick while the first is out asks nothing.
+    await useBenchmarkStore.getState().refreshValidations()
+    expect(benches.refreshValidation).toHaveBeenCalledTimes(1)
+    // An append lands meanwhile, then the poll answers with the older bench.
+    benches.addArm.mockResolvedValueOnce(stored({ version: 5, arms: { b: 'deep' } }))
+    await useBenchmarkStore.getState().addArm('b', 'deep')
+    answer(stored({ version: 4 }))
+    await first
+    expect(useBenchmarkStore.getState().bench).toMatchObject({ version: 5, arms: { b: 'deep' } })
+    // Once it is done, the next tick polls again.
+    useBenchmarkStore.setState({
+      bench: stored({
+        version: 5,
+        cases: [{ id: 'a', issue: 1, hidden_tests: null, tags: [], validation }]
+      })
+    })
+    benches.refreshValidation.mockResolvedValueOnce(stored({ version: 6 }))
+    await useBenchmarkStore.getState().refreshValidations()
+    expect(useBenchmarkStore.getState().bench?.version).toBe(6)
+  })
 })

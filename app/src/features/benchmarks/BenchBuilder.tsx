@@ -505,6 +505,8 @@ function CasesSection({
 /** How often a pending validation is read again. */
 export const VALIDATION_POLL_MS = 15_000
 
+const shortRef = (ref: string | null) => (ref && /^[0-9a-f]{40}$/.test(ref) ? ref.slice(0, 7) : ref)
+
 /** What a case's validation says, in words, and the tone to show it in. */
 export function validationText(
   validation: BenchValidation,
@@ -519,7 +521,7 @@ export function validationText(
     case 'valid':
       return {
         tone: 'success',
-        text: `Valid: fails on the base, passes all ${expectedTotal} on the reference`
+        text: `Valid at base ${shortRef(validation.base)}: fails there, passes all ${expectedTotal} on the reference`
       }
     case 'passes_on_base':
       return { tone: 'error', text: 'Passes on the base already, so it grades nothing' }
@@ -537,8 +539,6 @@ export function validationText(
       return { tone: 'error', text: 'Could not run the hidden tests; see the job log' }
   }
 }
-
-const shortRef = (ref: string | null) => (ref && /^[0-9a-f]{40}$/.test(ref) ? ref.slice(0, 7) : ref)
 
 /** A case's validation: its last result, and a form to run one. */
 function CaseValidation({ benchCase }: { benchCase: BenchCase }) {
@@ -583,6 +583,15 @@ function CaseValidation({ benchCase }: { benchCase: BenchCase }) {
           </Button>
         )}
       </div>
+      {validation?.state === 'finished' && validation.result?.status === 'valid' && (
+        <p
+          className="text-xs text-muted-foreground"
+          data-testid={`validation-scope-${benchCase.id}`}
+        >
+          This holds for base {shortRef(validation.base)} only. Arms start from the default branch
+          as it is when they run, so validate again if it has moved.
+        </p>
+      )}
       {open && (
         <form className="flex flex-wrap items-end gap-2" onSubmit={submit}>
           <Input
