@@ -12,6 +12,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Query
 
+from nimbus.agentjobs.benches import BenchStore, progress, tag_summary
 from nimbus.agentjobs.benchmark import MAX_TRIALS, benchmark_report, list_runs
 from nimbus.agentjobs.compare import DEFAULT_KIND, GroupBy, compare_jobs
 from nimbus.agentjobs.store import AgentJobStore
@@ -45,6 +46,13 @@ def get_agent_job_store(settings: Settings = Depends(get_settings)) -> AgentJobS
         build_table(settings.eval_table, settings.aws_region),
         retention_days=settings.history_retention_days,
     )
+
+
+def get_optional_bench_store(settings: Settings = Depends(get_settings)) -> BenchStore | None:
+    """The stored benches (nimbus.agentjobs.benches), or ``None`` without a table."""
+    if not settings.eval_table:
+        return None
+    return BenchStore(build_table(settings.eval_table, settings.aws_region))
 
 
 def _require(store: AgentJobStore | None) -> AgentJobStore:
@@ -130,13 +138,35 @@ def list_benchmark_runs(
     until: datetime | None = None,
     stack: str | None = None,
     store: AgentJobStore | None = Depends(get_agent_job_store),
+    benches: BenchStore | None = Depends(get_optional_bench_store),
 ) -> dict[str, Any]:
-    """Benchmark runs with jobs finished in a window (default: the last 30 days)."""
+    """Benchmark runs with jobs finished in a window (default: the last 30 days), and
+    the benches built in the app, finished jobs or not."""
     store = _require(store)
     start, end = _window(since, until)
     jobs, truncated = store.between(start, end)
+    items = list_runs(jobs, stack=stack)
+    # Benches built in the app are runs too, before any of their jobs has finished.
+    known = {item["run_id"]: item for item in items}
+    for bench in benches.list() if benches is not None else []:
+        if bench["run_id"] in known:
+            known[bench["run_id"]]["stored"] = True
+            continue
+        items.append(
+            {
+                "run_id": bench["run_id"],
+                "arms": sorted(bench["arms"]),
+                "case_count": len(bench["cases"]),
+                "trials": bench["trials"],
+                "jobs": 0,
+                "first_finished_at": None,
+                "last_finished_at": None,
+                "created_at": bench["created_at"],
+                "stored": True,
+            }
+        )
     return {
-        "items": list_runs(jobs, stack=stack),
+        "items": items,
         "window": {"since": start.isoformat(), "until": end.isoformat()},
         "truncated": truncated,
     }
@@ -166,12 +196,36 @@ def get_benchmark_report(
         "each trial is reported pending until its job finishes.",
     ),
     store: AgentJobStore | None = Depends(get_agent_job_store),
+    benches: BenchStore | None = Depends(get_optional_bench_store),
 ) -> dict[str, Any]:
-    """A benchmark run's arms, compared case by case (jobs finished in the window)."""
+    """A benchmark run's arms, compared case by case (jobs finished in the window).
+
+    For a bench built in the app the stored bench says what was dispatched -- every
+    arm, case and trial, pending until its job finishes -- and its tags group the
+    cases (``tags``), unless the request names arms, cases or trials itself.
+    """
     store = _require(store)
+    bench = benches.get(run_id) if benches is not None else None
+    if bench is not None and since is None:
+        # From the bench's creation (a day of slack), however long ago, up to the longest window.
+        created = datetime.fromisoformat(bench["created_at"]) - timedelta(days=1)
+        latest_start = _aware(until or datetime.now(UTC)) - timedelta(days=MAX_WINDOW_DAYS)
+        since = max(created, latest_start)
     start, end = _window(since, until)
     jobs, truncated = store.between(start, end)
-    report = benchmark_report(jobs, run_id, stack=stack, arms=arm, cases=case, trials=trials)
+    described = bench is not None and not (arm or case or trials)
+    report = benchmark_report(
+        jobs,
+        run_id,
+        stack=stack,
+        arms=list(bench["arms"]) if described else arm,
+        cases=[c["id"] for c in bench["cases"]] if described else case,
+        trials=bench["trials"] if described else trials,
+    )
+    if bench is not None:
+        report["stored"] = True
+        report["progress"] = progress(bench, benches)
+        report["tags"] = tag_summary(report, {c["id"]: c.get("tags") or [] for c in bench["cases"]})
     # A run nothing has reported and nobody described is not one this server knows.
     if not report["cases"]:
         raise NotFoundError("Benchmark run not found in the window", detail={"run_id": run_id})

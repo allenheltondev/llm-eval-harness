@@ -66,6 +66,21 @@ Parameters:
       account (`make deploy-backend INGEST_AGENT_JOBS=true`). Needs the eval
       worker, whose zip the ingest function reuses.
 
+  UpdraftApiId:
+    Type: String
+    Default: ''
+    Description: >
+      The REST API id of the Updraft Cloud stack in this account (its UpdraftApi;
+      the host part of its ApiUrl output). Set, the server may call Updraft's
+      IAM-authenticated benchmark routes -- the catalog and dispatch -- so the
+      Benchmarks tab can build and run benchmarks (docs/agent-jobs.md). Empty:
+      the tab only reads results.
+
+  UpdraftApiStage:
+    Type: String
+    Default: prod
+    Description: The Updraft API's stage name (its ApiStageName).
+
   HistoryRetentionDays:
     Type: Number
     Default: 0
@@ -228,6 +243,10 @@ Conditions:
     - !Condition DeployServer
     - !Condition DeployEvalWorker
   UseDefaultAdapterLayer: !Equals [!Ref LambdaAdapterLayerArn, '']
+  # Building and running benchmarks from the app (the UpdraftApiId parameter).
+  ServerReachesUpdraft: !And
+    - !Condition DeployServer
+    - !Not [!Equals [!Ref UpdraftApiId, '']]
   # The Function URL's resource policy. See ServerFunctionUrlPublicPermission
   # for why this is ours to declare rather than SAM's to emit.
   ServerFunctionUrlIsPublic: !And
@@ -578,6 +597,11 @@ Resources:
           NIMBUS_LOCAL_EVALS: 'off'
           NIMBUS_EVAL_TABLE: !Ref EvalTable
           NIMBUS_HISTORY_RETENTION_DAYS: !Ref HistoryRetentionDays
+          # Updraft's benchmark routes (nimbus.agentjobs.benches), when connected.
+          NIMBUS_UPDRAFT_API_URL: !If
+            - ServerReachesUpdraft
+            - !Sub https://${UpdraftApiId}.execute-api.${AWS::Region}.${AWS::URLSuffix}/${UpdraftApiStage}
+            - !Ref AWS::NoValue
           # Per-user spend: counted in the shared table, capped when a limit is set.
           NIMBUS_SPEND_LIMIT_USD: !If [HasSpendLimit, !Ref SpendLimitUsd, !Ref 'AWS::NoValue']
           NIMBUS_SPEND_WINDOW: !Ref SpendWindow
@@ -659,6 +683,16 @@ Resources:
                 - ssm:GetParameter
                 - ssm:DeleteParameter
               Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/nimbus/${AWS::StackName}/mcp/*
+            # Updraft's benchmark catalog and dispatch, IAM-authenticated: this
+            # role is the caller Updraft checks (same account, BENCHMARK_ACCOUNT_ID).
+            - !If
+              - ServerReachesUpdraft
+              - Effect: Allow
+                Action: execute-api:Invoke
+                Resource:
+                  - !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${UpdraftApiId}/${UpdraftApiStage}/GET/api/benchmark/catalog
+                  - !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${UpdraftApiId}/${UpdraftApiStage}/POST/api/benchmark/jobs
+              - !Ref AWS::NoValue
             # Dispatching an evaluation to the cloud lane.
             - !If
               - ServerHasEvalWorker

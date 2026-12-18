@@ -246,6 +246,26 @@ export function inputSizeMatrix(report: BenchmarkReport): Matrix {
   }
 }
 
+/** Headline rate by tag (domain, size, anything a case was tagged with): arms by tags. */
+export function tagMatrix(report: BenchmarkReport): (Matrix & { cases: number[] }) | null {
+  const tags = report.tags
+  if (!tags) return null
+  const columns = Object.keys(tags).sort()
+  if (columns.length === 0) return null
+  const headline = headlineOf(report)
+  return {
+    columns,
+    cases: columns.map(tag => tags[tag].cases),
+    rows: report.arms.map(arm => ({
+      arm,
+      cells: columns.map(tag => {
+        const { rate, successes, trials } = rateParts(tags[tag].arms[arm]?.[headline])
+        return { rate, successes, trials }
+      })
+    }))
+  }
+}
+
 export interface TierView {
   columns: string[]
   cases: number[]

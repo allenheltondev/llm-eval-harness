@@ -218,6 +218,43 @@ A run with no job in the window answers `404`, unless `arm` and `case` describe 
 result is `pending`, so a runner can poll from the moment it dispatches. Poll until `complete` is
 `true`, which means no case/arm (and no trial of one) is `pending`.
 
+### Building benchmarks in the app
+
+A run can also be built in the Benchmarks tab instead of from a suite file. This needs
+`UpdraftApiId` set on the stack (`make deploy-backend UPDRAFT_API_ID=<id>`): the server then
+calls Updraft's IAM-authenticated benchmark routes with its own role. Updraft accepts
+callers in its own account, so the two stacks must share one.
+
+A **bench** is what `nimbus bench run` records on one machine, stored in the shared table
+instead (`BENCH#<run id>`):
+- its repository, workflow, actor, pinned config version, judge and trials;
+- its arms, each named with the Updraft agent it runs;
+- its cases, each with an issue, hidden tests pinned to a commit, and tags;
+- how dispatching each cell went (`CELL#...` items).
+
+The forms are filled from Updraft's catalog (`GET /benchmark-catalog`, which is
+software-factory-cli's `GET /api/benchmark/catalog`). It lists the benchmark workflows,
+the agents that can be an arm or the judge, the open `updraft:benchmark` issues, and the
+`refs/updraft/hidden/*` refs with their commits.
+
+- `POST /benches` creates one, pinning the active config version.
+- `POST /benches/{run_id}/arms` and `POST /benches/{run_id}/cases` append to it, under the
+  same rules as a resumed `nimbus bench run`:
+  - arms and cases may be added, and a case's tags changed;
+  - an arm's agent, and a case's issue or hidden tests (ref, paths, command,
+    `expectedTotal`), may not change, because the arms already run would no longer be
+    comparable. Name a new arm or case instead.
+- `POST /benches/{run_id}/dispatch` sends up to 40 cells that have not been dispatched and
+  returns how many remain; the app calls it until none do. A cell Updraft refused (for
+  example, an issue without the label) is recorded and tried again on the next dispatch.
+  One Updraft already took is never sent again.
+
+`GET /agent-jobs/benchmarks/{run_id}` reads the stored bench, so its report lists every arm,
+case and trial dispatched (pending until each job finishes), from any device. It also adds
+`progress` (dispatched, refused, unsent) and `tags`, the per-tag rates. Its window starts at
+the bench's creation. `GET /agent-jobs/benchmarks` lists stored benches too, including those
+with no finished jobs yet.
+
 ### The judge
 
 Benchmark dispatch turns review off, so without hidden tests a benchmark "success" only means

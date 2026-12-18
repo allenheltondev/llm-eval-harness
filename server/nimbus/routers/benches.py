@@ -1,0 +1,118 @@
+"""``/benches``: benchmarks built, appended to and run from the app.
+
+The report of a bench's results stays where every benchmark run's is,
+``GET /agent-jobs/benchmarks/{run_id}``; it reads the stored bench, so it knows
+every cell dispatched. See :mod:`nimbus.agentjobs.benches` for the rules.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, Body, Depends
+
+from nimbus.agentjobs.benches import (
+    BenchStore,
+    UpdraftClient,
+    UpdraftUnavailableError,
+    add_arm,
+    add_case,
+    new_bench,
+    progress,
+    run_bench,
+)
+from nimbus.config import Settings, get_settings
+from nimbus.errors import AppError
+from nimbus.evals.ddb_reader import build_table
+
+router = APIRouter(tags=["benches"])
+
+
+class BenchesUnavailableError(AppError):
+    status_code = 400
+    code = "agent_jobs_unavailable"
+
+
+def get_bench_store(settings: Settings = Depends(get_settings)) -> BenchStore:
+    if not settings.eval_table:
+        raise BenchesUnavailableError(
+            "Benchmarks are stored in the deployed table; this server has none configured"
+        )
+    return BenchStore(build_table(settings.eval_table, settings.aws_region))
+
+
+def get_updraft(settings: Settings = Depends(get_settings)) -> UpdraftClient:
+    if not settings.updraft_api_url:
+        raise UpdraftUnavailableError(
+            "This stack is not connected to Updraft (deploy it with UpdraftApiId)"
+        )
+    return UpdraftClient(settings.updraft_api_url, settings.aws_region)
+
+
+def _view(bench: dict[str, Any], store: BenchStore) -> dict[str, Any]:
+    return {**bench, "progress": progress(bench, store)}
+
+
+@router.get("/benchmark-catalog")
+def get_catalog(updraft: UpdraftClient = Depends(get_updraft)) -> dict[str, Any]:
+    """What Updraft can benchmark: workflows, agents, issues and hidden-test refs."""
+    return updraft.catalog()
+
+
+@router.get("/benches")
+def list_benches(store: BenchStore = Depends(get_bench_store)) -> dict[str, Any]:
+    """The benches stored on this stack, newest first."""
+    return {"items": store.list()}
+
+
+@router.post("/benches", status_code=201)
+def create_bench(
+    spec: dict[str, Any] = Body(...),
+    store: BenchStore = Depends(get_bench_store),
+    updraft: UpdraftClient = Depends(get_updraft),
+) -> dict[str, Any]:
+    """A new, empty bench on one of Updraft's benchmark workflows."""
+    return _view(store.create(new_bench(spec, updraft.catalog())), store)
+
+
+@router.get("/benches/{run_id}")
+def get_bench(run_id: str, store: BenchStore = Depends(get_bench_store)) -> dict[str, Any]:
+    return _view(store.require(run_id), store)
+
+
+@router.post("/benches/{run_id}/arms")
+def post_arm(
+    run_id: str,
+    spec: dict[str, Any] = Body(...),
+    store: BenchStore = Depends(get_bench_store),
+    updraft: UpdraftClient = Depends(get_updraft),
+) -> dict[str, Any]:
+    """Add an arm. It runs every case already there on the next dispatch."""
+    bench = store.require(run_id)
+    changed = add_arm(bench, spec.get("name"), spec.get("agent"), updraft.catalog())
+    if changed is bench:
+        return _view(bench, store)
+    return _view(store.save(changed, expected_version=bench["version"]), store)
+
+
+@router.post("/benches/{run_id}/cases")
+def post_case(
+    run_id: str,
+    spec: dict[str, Any] = Body(...),
+    store: BenchStore = Depends(get_bench_store),
+    updraft: UpdraftClient = Depends(get_updraft),
+) -> dict[str, Any]:
+    """Add a case (every arm runs it on the next dispatch), or change a case's tags."""
+    bench = store.require(run_id)
+    changed = add_case(bench, spec, updraft.catalog())
+    return _view(store.save(changed, expected_version=bench["version"]), store)
+
+
+@router.post("/benches/{run_id}/dispatch")
+def dispatch_bench(
+    run_id: str,
+    store: BenchStore = Depends(get_bench_store),
+    updraft: UpdraftClient = Depends(get_updraft),
+) -> dict[str, Any]:
+    """Send the cells not yet dispatched, a batch at a time (call again while ``remaining``)."""
+    return run_bench(store.require(run_id), store, updraft)

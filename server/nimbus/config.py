@@ -156,6 +156,10 @@ class Settings(BaseSettings):
     #: ``HistoryRetentionDays`` template parameter; SQLite history is never
     #: expired by the harness.
     history_retention_days: int = Field(default=0, ge=0)
+    #: Updraft Cloud's API (``https://{api}.execute-api.{region}.amazonaws.com/{stage}``),
+    #: whose IAM-authenticated benchmark routes the Benchmarks tab builds and runs
+    #: benchmarks through (nimbus.agentjobs.benches). ``None``: the tab only reads.
+    updraft_api_url: str | None = None
 
     # -- saved MCP servers (nimbus.mcp) ------------------------------------- #
     #: DynamoDB table holding saved MCP server definitions. Unset: they live in

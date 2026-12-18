@@ -1,18 +1,29 @@
 /** benchmarkStore: the run list, opening a run, stale responses, the baseline. */
 
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import type { BenchmarkReport, BenchmarkRunList } from '../../api'
+import type { BenchmarkReport, BenchmarkRunList, StoredBench } from '../../api'
 
 const listMock = vi.fn()
 const getMock = vi.fn()
+const benches = {
+  catalog: vi.fn(),
+  get: vi.fn(),
+  create: vi.fn(),
+  addArm: vi.fn(),
+  addCase: vi.fn(),
+  dispatch: vi.fn()
+}
 
 vi.mock('../../api', async importOriginal => {
   const actual = await importOriginal<typeof import('../../api')>()
-  return { ...actual, api: { ...actual.api, benchmarks: { list: listMock, get: getMock } } }
+  return {
+    ...actual,
+    api: { ...actual.api, benchmarks: { list: listMock, get: getMock }, benches }
+  }
 })
 
 const { ApiError } = await import('../../api')
-const { useBenchmarkStore, selectBaseline, INITIAL_BENCHMARK_STATE } =
+const { useBenchmarkStore, selectBaseline, INITIAL_BENCHMARK_STATE, MAX_DISPATCH_ROUNDS } =
   await import('../benchmarkStore')
 
 function report(runId: string, arms = ['baseline', 'flash']): BenchmarkReport {
@@ -60,6 +71,9 @@ function deferred<T>() {
 beforeEach(() => {
   listMock.mockReset()
   getMock.mockReset()
+  for (const mock of Object.values(benches)) mock.mockReset()
+  // A run not built in the app has no stored bench.
+  benches.get.mockRejectedValue(new ApiError('no bench', { code: 'not_found', status: 404 }))
   useBenchmarkStore.getState().clear()
 })
 
@@ -240,5 +254,169 @@ it('clear resets everything', async () => {
     runsLoaded: false,
     baseline: null,
     runId: null
+  })
+})
+
+/* -------------------------------------------------------------------------- */
+/* Building a bench                                                           */
+/* -------------------------------------------------------------------------- */
+
+function stored(overrides: Partial<StoredBench> = {}): StoredBench {
+  return {
+    run_id: 'pilot',
+    repository: 'acme/sandbox',
+    workflow: 'build',
+    actor: 'allen',
+    config_version: 7,
+    trials: 1,
+    judge: null,
+    arms: {},
+    cases: [],
+    created_at: 'c',
+    updated_at: 'u',
+    version: 0,
+    progress: { dispatched: 0, refused: 0, unsent: 0 },
+    ...overrides
+  }
+}
+
+async function openStored(bench = stored()) {
+  benches.get.mockReset().mockResolvedValue(bench)
+  getMock.mockResolvedValue(report('pilot'))
+  listMock.mockResolvedValue(listing('pilot'))
+  await useBenchmarkStore.getState().openRun('pilot')
+}
+
+describe('a stored bench', () => {
+  it('is fetched with the run, and is null for a run not built in the app', async () => {
+    await openStored(stored({ arms: { a: 'flash' } }))
+    expect(useBenchmarkStore.getState().bench?.arms).toEqual({ a: 'flash' })
+
+    getMock.mockResolvedValueOnce(report('other'))
+    benches.get.mockRejectedValueOnce(new ApiError('nope', { code: 'not_found', status: 404 }))
+    await useBenchmarkStore.getState().openRun('other')
+    expect(useBenchmarkStore.getState().bench).toBeNull()
+  })
+
+  it('loads the catalog, or says why it cannot', async () => {
+    benches.catalog.mockResolvedValueOnce({ repository: 'acme/sandbox' })
+    await useBenchmarkStore.getState().loadCatalog()
+    expect(useBenchmarkStore.getState().catalog).toEqual({ repository: 'acme/sandbox' })
+
+    benches.catalog.mockRejectedValueOnce(
+      new ApiError('not connected', { code: 'updraft_unavailable', status: 400 })
+    )
+    await useBenchmarkStore.getState().loadCatalog()
+    expect(useBenchmarkStore.getState().catalogError?.code).toBe('updraft_unavailable')
+    expect(useBenchmarkStore.getState().catalogLoading).toBe(false)
+  })
+
+  it('creates a bench and lists it, or keeps why it was refused', async () => {
+    benches.create.mockResolvedValueOnce(stored({ run_id: 'new-one' }))
+    listMock.mockResolvedValueOnce(listing('new-one'))
+    expect(await useBenchmarkStore.getState().createBench({ workflow: 'build' })).toBe('new-one')
+    expect(benches.create).toHaveBeenCalledWith({ workflow: 'build' })
+    expect(useBenchmarkStore.getState().runs.map(r => r.run_id)).toEqual(['new-one'])
+
+    benches.create.mockRejectedValueOnce(new ApiError('taken', { code: 'conflict', status: 409 }))
+    expect(await useBenchmarkStore.getState().createBench({ workflow: 'build' })).toBeNull()
+    expect(useBenchmarkStore.getState().editError).toEqual({ code: 'conflict', message: 'taken' })
+    expect(useBenchmarkStore.getState().saving).toBe(false)
+    useBenchmarkStore.getState().clearEditError()
+    expect(useBenchmarkStore.getState().editError).toBeNull()
+  })
+
+  it('appends an arm and a case to the open bench, and refreshes the report and runs', async () => {
+    await openStored()
+    getMock.mockClear()
+    listMock.mockClear()
+    benches.addArm.mockResolvedValueOnce(stored({ arms: { a: 'flash' }, version: 1 }))
+    expect(await useBenchmarkStore.getState().addArm('a', 'flash')).toBe(true)
+    expect(benches.addArm).toHaveBeenCalledWith('pilot', { name: 'a', agent: 'flash' })
+    expect(useBenchmarkStore.getState().bench?.version).toBe(1)
+    await vi.waitFor(() => expect(getMock).toHaveBeenCalled())
+    expect(listMock).toHaveBeenCalled()
+
+    const spec = { id: 'c', issue: 17, tags: ['ui'] }
+    benches.addCase.mockResolvedValueOnce(stored({ version: 2 }))
+    expect(await useBenchmarkStore.getState().addCase(spec)).toBe(true)
+    expect(benches.addCase).toHaveBeenCalledWith('pilot', spec)
+
+    benches.addArm.mockRejectedValueOnce(new ApiError('agent changed', { code: 'conflict' }))
+    expect(await useBenchmarkStore.getState().addArm('a', 'sonnet')).toBe(false)
+    expect(useBenchmarkStore.getState().editError?.message).toBe('agent changed')
+    expect(useBenchmarkStore.getState().bench?.version).toBe(2)
+  })
+
+  it('does nothing to append or dispatch with no run open', async () => {
+    expect(await useBenchmarkStore.getState().addArm('a', 'b')).toBe(false)
+    expect(await useBenchmarkStore.getState().addCase({ id: 'c', issue: 1 })).toBe(false)
+    expect(await useBenchmarkStore.getState().dispatch()).toBe(false)
+    expect(benches.addArm).not.toHaveBeenCalled()
+    expect(benches.dispatch).not.toHaveBeenCalled()
+  })
+
+  it('dispatches batch after batch until nothing remains, keeping every refusal', async () => {
+    await openStored()
+    const refusal = (caseId: string) => ({
+      case_id: caseId,
+      arm: 'a',
+      trial: null,
+      status: 409,
+      disposition: 'issue_needs_benchmark_label'
+    })
+    benches.dispatch
+      .mockResolvedValueOnce({
+        run_id: 'pilot',
+        sent: [],
+        refused: [refusal('c1')],
+        remaining: 40,
+        total: 81
+      })
+      .mockResolvedValueOnce({
+        run_id: 'pilot',
+        sent: [],
+        refused: [refusal('c2')],
+        remaining: 0,
+        total: 81
+      })
+    benches.get.mockResolvedValue(stored({ progress: { dispatched: 79, refused: 2, unsent: 0 } }))
+
+    expect(await useBenchmarkStore.getState().dispatch()).toBe(true)
+
+    expect(benches.dispatch).toHaveBeenCalledTimes(2)
+    const state = useBenchmarkStore.getState()
+    expect(state.refused.map(r => r.case_id)).toEqual(['c1', 'c2'])
+    expect(state.saving).toBe(false)
+    expect(state.bench?.progress.dispatched).toBe(79)
+  })
+
+  it('stops at the round limit, and keeps what was refused when a batch fails', async () => {
+    await openStored()
+    benches.dispatch.mockResolvedValue({
+      run_id: 'pilot',
+      sent: [],
+      refused: [],
+      remaining: 1,
+      total: 1
+    })
+    await useBenchmarkStore.getState().dispatch()
+    expect(benches.dispatch).toHaveBeenCalledTimes(MAX_DISPATCH_ROUNDS)
+
+    benches.dispatch.mockReset()
+    benches.dispatch
+      .mockResolvedValueOnce({
+        run_id: 'pilot',
+        sent: [],
+        refused: [
+          { case_id: 'c1', arm: 'a', trial: null, status: 403, disposition: 'actor_not_allowed' }
+        ],
+        remaining: 5,
+        total: 6
+      })
+      .mockRejectedValueOnce(new ApiError('down', { code: 'updraft_error', status: 502 }))
+    expect(await useBenchmarkStore.getState().dispatch()).toBe(false)
+    expect(useBenchmarkStore.getState().refused).toHaveLength(1)
+    expect(useBenchmarkStore.getState().editError?.code).toBe('updraft_error')
   })
 })

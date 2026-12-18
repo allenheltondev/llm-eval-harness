@@ -12,7 +12,9 @@ the same reason the production code shares
 :mod:`nimbus.store.ddb_items`: one table double, one set of item shapes.
 
 What it does *not* model: consistency, capacity, transactions, projections, or
-any condition/update expression -- the server-side code uses none of those.
+update expressions. Of condition expressions it evaluates the two the benches
+store writes with -- ``attribute_not_exists`` and an attribute ``=`` -- and raises
+the ``ConditionalCheckFailedException`` boto3 would.
 """
 
 from __future__ import annotations
@@ -37,6 +39,17 @@ def matches(condition: Any, item: dict[str, Any]) -> bool:
     if operator == "BETWEEN":
         return actual is not None and values[1] <= actual <= values[2]
     raise AssertionError(f"unsupported key operator {operator!r}")
+
+
+def _condition(condition: Any, item: dict[str, Any]) -> bool:
+    """Evaluate the ``Attr`` conditions a put may carry against the item it replaces."""
+    expression = condition.get_expression()
+    operator, values = expression["operator"], expression["values"]
+    if operator == "attribute_not_exists":
+        return values[0].name not in item
+    if operator == "=":
+        return item.get(values[0].name) == values[1]
+    raise AssertionError(f"unsupported condition operator {operator!r}")
 
 
 class FakeTable:
@@ -70,7 +83,20 @@ class FakeTable:
                 return {"Item": dict(item)}
         return {}
 
-    def put_item(self, Item: dict[str, Any]) -> dict[str, Any]:  # noqa: N803 - boto3 spelling
+    def put_item(  # noqa: N803 - boto3 spelling
+        self, Item: dict[str, Any], ConditionExpression: Any = None
+    ) -> dict[str, Any]:
+        if ConditionExpression is not None:
+            current = next(
+                (i for i in self.items if (i["pk"], i["sk"]) == (Item["pk"], Item["sk"])), {}
+            )
+            if not _condition(ConditionExpression, current):
+                from botocore.exceptions import ClientError
+
+                raise ClientError(
+                    {"Error": {"Code": "ConditionalCheckFailedException", "Message": "failed"}},
+                    "PutItem",
+                )
         self.add(Item)
         self.puts.append(dict(Item))
         return {}
@@ -78,9 +104,7 @@ class FakeTable:
     def delete_item(self, Key: dict[str, str]) -> dict[str, Any]:  # noqa: N803 - boto3 spelling
         self.deletes.append(dict(Key))
         self.items = [
-            item
-            for item in self.items
-            if (item["pk"], item["sk"]) != (Key["pk"], Key["sk"])
+            item for item in self.items if (item["pk"], item["sk"]) != (Key["pk"], Key["sk"])
         ]
         return {}
 
