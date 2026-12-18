@@ -89,11 +89,14 @@ checks (``grading_issues``: hidden tests on every job, pinned suites, case
 fingerprints, one judge, no excluded trials), with no trial pending and no
 duplicate or unlabelled job in the run. Otherwise the tier is descriptive only.
 The route is the tier's best arm on the headline metric unless a cheaper arm is
-*noninferior* to it: over at least ``MIN_SAMPLE`` paired cases, the
-one-sided upper confidence bound on (best - arm) per-case pass rate is within
-``NONINFERIORITY_MARGIN``, the bound Bonferroni-adjusted over the arms compared
-with the best. Failing to tell two arms apart is not evidence a cheaper one is
-good enough, so a McNemar p-value plays no part. Arms are priced by their own
+*noninferior* to it: over at least ``MIN_SAMPLE`` paired cases, a conservative
+finite-sample one-sided upper bound (:func:`shortfall_bound`: exact binomial, or
+Hoeffding's with split trials) on how far its per-case pass rate falls below
+the best's is within ``NONINFERIORITY_MARGIN``, Bonferroni-adjusted over the arms
+compared with the best. Failing to tell two arms apart is not evidence a cheaper
+one is good enough, so a McNemar p-value plays no part, and neither does the
+bootstrap, which reads identical cases as certainty: with no shortfall at all,
+about 60 cases are needed to bound it within 5 points. Arms are priced by their own
 step's cost (not a judge's), and only when every decided job of every arm
 compared reported it.
 """
@@ -239,13 +242,9 @@ def mcnemar_exact(a_only: int, b_only: int) -> float:
 
 
 def bootstrap_mean_interval(
-    values: list[float],
-    *,
-    level: float = 0.95,
-    resamples: int = BOOTSTRAP_RESAMPLES,
-    seed: int = BOOTSTRAP_SEED,
+    values: list[float], *, resamples: int = BOOTSTRAP_RESAMPLES, seed: int = BOOTSTRAP_SEED
 ) -> tuple[float, float] | None:
-    """A two-sided percentile-bootstrap interval (95% by default) for the mean of ``values``.
+    """A percentile-bootstrap 95% interval for the mean of ``values``.
 
     Deterministic: the generator is seeded, so the same values give the same
     interval. ``None`` with fewer than two values -- one case resampled is
@@ -256,8 +255,7 @@ def bootstrap_mean_interval(
         return None
     rng = random.Random(seed)
     means = sorted(statistics.fmean(rng.choices(values, k=n)) for _ in range(resamples))
-    tail = (1 - level) / 2
-    return means[math.floor(tail * resamples)], means[math.ceil((1 - tail) * resamples) - 1]
+    return means[math.floor(0.025 * resamples)], means[math.ceil(0.975 * resamples) - 1]
 
 
 def _benchmark(job: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -737,6 +735,53 @@ def case_tier(row: Mapping[str, Cell]) -> tuple[str | None, bool]:
     return max(seen, key=lambda tier: (seen[tier], TIERS.index(tier))), len(seen) > 1
 
 
+def binomial_upper_bound(successes: int, n: int, alpha: float) -> float:
+    """The exact (Clopper-Pearson) one-sided upper confidence bound, at ``1 - alpha``,
+    on a binomial rate seen ``successes`` times in ``n``: the ``p`` at which seeing so
+    few has probability ``alpha``. Zero of twenty at ``alpha = .05`` is about .139."""
+    if successes >= n:
+        return 1.0
+
+    def at_most(p: float) -> float:
+        return sum(math.comb(n, i) * p**i * (1 - p) ** (n - i) for i in range(successes + 1))
+
+    low, high = successes / n, 1.0
+    for _ in range(60):
+        middle = (low + high) / 2
+        if at_most(middle) > alpha:
+            low = middle
+        else:
+            high = middle
+    return high
+
+
+def shortfall_bound(
+    best: str, arm: str, metric: str, rows: list[dict[str, Cell]], alpha: float
+) -> tuple[float, int] | None:
+    """A conservative one-sided upper bound, at ``1 - alpha``, on how far ``arm``'s
+    per-case pass rate falls below ``best``'s, and the cases it rests on.
+
+    Only the cases ``best`` did better on count against ``arm`` (its own better
+    cases are not netted off), so the bound is on the mean of values in [0, 1]:
+    with one trial a case they are 0 or 1 and the bound is the exact binomial one;
+    with trials split, Hoeffding's. Both hold for any sample size -- no resampling,
+    which reads twenty identical cases as certainty.
+    """
+    shortfalls = []
+    for case in rows:
+        if _waiting(case[best]) or _waiting(case[arm]):
+            return None
+        vb, va = _votes(case[best], metric), _votes(case[arm], metric)
+        if vb and va:
+            shortfalls.append(max(0.0, sum(vb) / len(vb) - sum(va) / len(va)))
+    n = len(shortfalls)
+    if not n:
+        return None
+    if all(value in (0.0, 1.0) for value in shortfalls):
+        return binomial_upper_bound(int(sum(shortfalls)), n, alpha), n
+    return min(1.0, statistics.fmean(shortfalls) + math.sqrt(math.log(1 / alpha) / (2 * n))), n
+
+
 def _step_cost(cells: list[Cell]) -> float | None:
     """An arm's mean own-step cost over its decided jobs, or ``None`` unless every one
     of them reported it: a mean over the few that did would price the arm on them."""
@@ -781,20 +826,17 @@ def _recommend(
     if best is None:
         return out
     comparisons = len(rated) - 1
-    # One-sided at ALPHA / comparisons, read off a two-sided interval.
-    level = 1 - 2 * ALPHA / max(1, comparisons)
     candidates = [best]
     short = False
     bounds: dict[str, float] = {}
     for arm in rated:
         if arm == best:
             continue
-        pair = _pair(best, arm, metric, rows, level=level)
-        difference = (pair or {}).get("pass_rate_difference") or {}
-        if not pair or pair["cases"] < MIN_SAMPLE or not difference.get("interval"):
+        found = shortfall_bound(best, arm, metric, rows, ALPHA / max(1, comparisons))
+        if found is None or found[1] < MIN_SAMPLE:
             short = True
             continue
-        bounds[arm] = difference["interval"][1]
+        bounds[arm] = found[0]
         if bounds[arm] <= NONINFERIORITY_MARGIN:
             candidates.append(arm)
     costs = {arm: _step_cost([row[arm] for row in rows]) for arm in candidates}
@@ -915,8 +957,6 @@ def _pair(
     b: str,
     metric: str,
     cases: list[dict[str, Cell]],
-    *,
-    level: float = 0.95,
 ) -> dict[str, Any] | None:
     counts = {"a_only": 0, "b_only": 0, "both": 0, "neither": 0}
     ties = 0
@@ -942,7 +982,7 @@ def _pair(
     if metric != "success" and not differences:
         return None
     p = mcnemar_exact(counts["a_only"], counts["b_only"]) if paired else None
-    interval = bootstrap_mean_interval(differences, level=level)
+    interval = bootstrap_mean_interval(differences)
     return {
         "a": a,
         "b": b,

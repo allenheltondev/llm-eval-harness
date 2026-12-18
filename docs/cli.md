@@ -513,9 +513,11 @@ Under the arm table the report prints, where the stack's report has them:
   (hidden tests on every job, pinned suites, case fingerprints, one judge, nothing excluded),
   nothing is pending and the run has no duplicate or unlabelled jobs; otherwise it is
   `descriptive_only`, with the `issues` that stopped it. Then the route is the tier's best
-  arm, unless a cheaper arm is *noninferior*: over at least 20 paired cases, the one-sided
-  upper confidence bound on how far its per-case pass rate is below the best's is within 5
-  points (Bonferroni-adjusted over the arms compared). Arms are priced by their own step's
+  arm, unless a cheaper arm is *noninferior*: over at least 20 paired cases, a conservative
+  one-sided upper bound on how far its per-case pass rate is below the best's (exact binomial
+  over the cases the best did better on, or Hoeffding's when trials split; Bonferroni-adjusted
+  over the arms compared) is within 5 points. Even with no case worse, that takes about 60
+  cases in the tier (59 with two arms). Arms are priced by their own step's
   cost, and only when every decided job of every candidate reported it. In the JSON as
   `tiers` (`{<tier>: {cases, arms, recommendation}}`), and each case carries its `tier`.
 

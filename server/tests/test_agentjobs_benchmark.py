@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -1491,7 +1492,8 @@ def test_each_case_takes_its_jobs_tier_and_each_tier_reports_its_arms():
 
 
 def test_a_tier_routes_to_the_cheapest_noninferior_arm():
-    routine = recommendation(tier_run(), "routine", arms=["dear", "cheap"])
+    # No shortfall in 60 cases bounds it under 5 points (0 of 59 is the least).
+    routine = recommendation(tier_run(n=60), "routine", arms=["dear", "cheap"])
     assert routine["best"] == "dear"  # tied rates: the first listed
     assert routine["arm"] == "cheap"
     assert routine["basis"] == "cheapest_noninferior"
@@ -1501,11 +1503,51 @@ def test_a_tier_routes_to_the_cheapest_noninferior_arm():
     assert routine["shortfall_bounds"]["cheap"] <= bench.NONINFERIORITY_MARGIN
     assert routine["issues"] == []
 
-    complex_ = recommendation(tier_run(), "complex")
+    complex_ = recommendation(tier_run(n=60), "complex")
     assert complex_["best"] == "dear"
     assert complex_["arm"] == "dear"
     assert complex_["basis"] == "best_none_noninferior"
     assert complex_["candidates"] == ["dear"]
+
+
+def test_twenty_identical_cases_cannot_certify_a_five_point_margin():
+    # Never failing where the best passed, in 20 cases, still leaves a 10% shortfall
+    # 12% likely (.9 ** 20): the exact bound is about 13.9 points, not zero.
+    routine = recommendation(tier_run(), "routine", arms=["dear", "cheap"])
+    assert routine["arm"] == "dear"
+    assert routine["basis"] == "best_none_noninferior"
+    assert routine["shortfall_bounds"]["cheap"] == pytest.approx(0.1391, abs=1e-4)
+
+
+@pytest.mark.parametrize(
+    ("successes", "n", "alpha", "bound"),
+    [
+        (0, 20, 0.05, 0.13911),
+        (0, 59, 0.05, 0.04951),
+        (0, 58, 0.05, 0.05034),
+        (4, 20, 0.05, 0.40103),
+    ],
+)
+def test_the_binomial_upper_bound_is_clopper_pearson(successes, n, alpha, bound):
+    assert bench.binomial_upper_bound(successes, n, alpha) == pytest.approx(bound, abs=1e-4)
+    assert bench.binomial_upper_bound(n, n, alpha) == 1.0
+
+
+def test_split_trials_take_the_hoeffding_bound():
+    def cell(*passes):
+        return [({"outcome": "success"}, tiered("c", "x", None, ok=ok, cost=1)) for ok in passes]
+
+    rows = [{"best": cell(True, True), "arm": cell(True, False)}] + [
+        {"best": cell(True, True), "arm": cell(True, True)} for _ in range(99)
+    ]
+    found = bench.shortfall_bound("best", "arm", "hidden_tests", rows, 0.05)
+    assert found is not None
+    bound, n = found
+    assert n == 100
+    assert bound == pytest.approx(0.005 + (math.log(20) / 200) ** 0.5)
+    # The arm's own better cases are not netted off.
+    rows[1] = {"best": cell(False, False), "arm": cell(True, True)}
+    assert bench.shortfall_bound("best", "arm", "hidden_tests", rows, 0.05)[0] == bound
 
 
 def test_an_arm_twenty_points_worse_never_routes_however_cheap():
@@ -1532,8 +1574,8 @@ def test_too_few_cases_in_a_tier_never_route_a_cheaper_arm():
 
 
 def test_a_partly_priced_arm_is_not_priced_on_the_steps_that_reported():
-    jobs = tier_run()
-    # The cheap arm reports its step cost on one routine job of twenty.
+    jobs = tier_run(n=60)
+    # The cheap arm reports its step cost on one routine job of sixty.
     for item in jobs:
         if item["benchmark"]["arm"] == "cheap" and item["benchmark"]["case_id"] != "r0":
             item["steps"][0]["usage"] = {}
