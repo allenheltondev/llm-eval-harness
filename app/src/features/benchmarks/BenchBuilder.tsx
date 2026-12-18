@@ -482,6 +482,7 @@ function RunSection({ bench }: { bench: StoredBench }) {
   const dispatch = useBenchmarkStore(state => state.dispatch)
   const saving = useBenchmarkStore(state => state.saving)
   const refused = useBenchmarkStore(state => state.refused)
+  const unfinished = useBenchmarkStore(state => state.unfinished)
   const { dispatched, refused: refusedCount, unsent } = bench.progress
   const toSend = unsent + refusedCount
   const ready = Object.keys(bench.arms).length > 0 && bench.cases.length > 0
@@ -511,6 +512,12 @@ function RunSection({ bench }: { bench: StoredBench }) {
       </div>
       {!ready && (
         <p className="text-xs text-muted-foreground">Add at least one arm and one case to run.</p>
+      )}
+      {unfinished > 0 && (
+        <Alert variant="info" data-testid="bench-unfinished">
+          Stopped with {unfinished} {unfinished === 1 ? 'job' : 'jobs'} still to try. Run again to
+          continue: jobs already sent are not sent twice.
+        </Alert>
       )}
       {refused.length > 0 && (
         <Alert variant="error" data-testid="bench-refused">

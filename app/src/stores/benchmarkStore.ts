@@ -54,6 +54,11 @@ export interface BenchmarkStateData {
   editError: StoreError | null
   /** What the last dispatch could not send, and why. */
   refused: BenchCellResult[]
+  /**
+   * Jobs the last dispatch stopped before trying (it hit the round limit, or the server
+   * had no time left for any); 0 when it tried them all. Pressing Run again continues.
+   */
+  unfinished: number
 }
 
 export interface BenchmarkActions {
@@ -69,7 +74,10 @@ export interface BenchmarkActions {
   createBench(spec: BenchCreate): Promise<string | null>
   addArm(name: string, agent: string): Promise<boolean>
   addCase(spec: BenchCaseCreate): Promise<boolean>
-  /** Send every cell not yet dispatched, a batch at a time. */
+  /**
+   * Send every cell not yet dispatched, a batch at a time. Resolves `true` only when every
+   * cell was tried; `false` on an error or when it stopped early (`unfinished`).
+   */
   dispatch(): Promise<boolean>
   clearEditError(): void
   clear(): void
@@ -94,7 +102,8 @@ export const INITIAL_BENCHMARK_STATE: BenchmarkStateData = {
   bench: null,
   saving: false,
   editError: null,
-  refused: []
+  refused: [],
+  unfinished: 0
 }
 
 /** Batches one `dispatch` sends at most before it stops (40 cells a batch). */
@@ -189,7 +198,7 @@ export const useBenchmarkStore = create<BenchmarkStore>()((set, get) => {
         return
       }
       // A different run's report would be wrong for a moment: drop it now.
-      set({ runId, report: null, bench: null, refused: [], editError: null })
+      set({ runId, report: null, bench: null, refused: [], unfinished: 0, editError: null })
       await Promise.all([fetchReport(runId), fetchBench(runId)])
     },
 
@@ -239,21 +248,23 @@ export const useBenchmarkStore = create<BenchmarkStore>()((set, get) => {
     async dispatch() {
       const runId = get().runId
       if (!runId) return false
-      set({ saving: true, editError: null, refused: [] })
+      set({ saving: true, editError: null, refused: [], unfinished: 0 })
       const pass = newPass()
       const refused: BenchCellResult[] = []
       // Results for this run only: the reader may move to another run while it sends.
       const settle = (state: Partial<BenchmarkStateData>) =>
         set(get().runId === runId ? { saving: false, ...state } : { saving: false })
       try {
+        let left = 0
         for (let round = 0; round < MAX_DISPATCH_ROUNDS; round += 1) {
           const result = await api.benches.dispatch(runId, pass)
           refused.push(...result.refused)
+          left = result.remaining
           // Done, or a call that tried nothing (the server ran out of time before a cell).
-          if (result.remaining === 0 || result.sent.length + result.refused.length === 0) break
+          if (left === 0 || result.sent.length + result.refused.length === 0) break
         }
-        settle({ refused })
-        return true
+        settle({ refused, unfinished: left })
+        return left === 0
       } catch (error) {
         settle({ refused, editError: toStoreError(error) })
         return false

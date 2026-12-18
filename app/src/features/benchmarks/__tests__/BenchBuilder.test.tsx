@@ -370,6 +370,20 @@ describe('BenchEditor', () => {
     expect(screen.getByTestId('bench-run')).toBeDisabled()
   })
 
+  it('says when a run stopped before trying every job', async () => {
+    useBenchmarkStore.setState({ unfinished: 1 })
+    const { rerender } = render(<BenchEditor bench={stored()} />)
+    expect(await screen.findByTestId('bench-unfinished')).toHaveTextContent(
+      'Stopped with 1 job still to try'
+    )
+    useBenchmarkStore.setState({ unfinished: 7 })
+    rerender(<BenchEditor bench={stored()} />)
+    expect(screen.getByTestId('bench-unfinished')).toHaveTextContent('7 jobs')
+    useBenchmarkStore.setState({ unfinished: 0 })
+    rerender(<BenchEditor bench={stored()} />)
+    expect(screen.queryByTestId('bench-unfinished')).not.toBeInTheDocument()
+  })
+
   it('shows at most ten refusals and counts the rest', async () => {
     useBenchmarkStore.setState({
       refused: Array.from({ length: 12 }, (_, i) => ({

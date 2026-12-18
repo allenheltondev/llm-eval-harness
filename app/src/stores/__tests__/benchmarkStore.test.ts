@@ -406,8 +406,10 @@ describe('a stored bench', () => {
       remaining: 1,
       total: 1
     })
-    await useBenchmarkStore.getState().dispatch()
+    // A large bench sent slowly can outlast the limit: that is not success.
+    expect(await useBenchmarkStore.getState().dispatch()).toBe(false)
     expect(benches.dispatch).toHaveBeenCalledTimes(MAX_DISPATCH_ROUNDS)
+    expect(useBenchmarkStore.getState().unfinished).toBe(1)
 
     benches.dispatch.mockReset()
     benches.dispatch.mockResolvedValue({
@@ -417,8 +419,21 @@ describe('a stored bench', () => {
       remaining: 3,
       total: 3
     })
-    expect(await useBenchmarkStore.getState().dispatch()).toBe(true)
+    expect(await useBenchmarkStore.getState().dispatch()).toBe(false)
     expect(benches.dispatch).toHaveBeenCalledTimes(1)
+    expect(useBenchmarkStore.getState().unfinished).toBe(3)
+
+    // A run that finishes clears it.
+    benches.dispatch.mockReset()
+    benches.dispatch.mockResolvedValue({
+      run_id: 'pilot',
+      sent: [cell],
+      refused: [],
+      remaining: 0,
+      total: 3
+    })
+    expect(await useBenchmarkStore.getState().dispatch()).toBe(true)
+    expect(useBenchmarkStore.getState().unfinished).toBe(0)
   })
 
   it('keeps what was refused when a batch fails', async () => {
