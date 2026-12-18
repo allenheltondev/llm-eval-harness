@@ -819,6 +819,12 @@ function TierCard({ report, label }: { report: BenchmarkReport; label: string })
             </li>
           ))}
         </ul>
+        {view.recommendations.some(({ recommendation }) => recommendation?.advisory) && (
+          <p className="text-xs text-muted-foreground" data-testid="tier-advisory">
+            Advisory: nothing routes on these until the judge is calibrated against human review (
+            <code>nimbus bench calibrate</code>).
+          </p>
+        )}
       </CardBody>
     </Card>
   )

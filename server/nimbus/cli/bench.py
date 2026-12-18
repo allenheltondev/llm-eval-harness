@@ -1332,7 +1332,89 @@ async def _validate(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     return await bench_validate.validate(args, out, err)
 
 
-_ACTIONS = {"init": _init, "run": _run, "report": _report, "runs": _runs, "validate": _validate}
+async def _patch_jobs(
+    api: remote.RemoteApi, dataset: Mapping[str, Any], err: TextIO
+) -> dict[str, dict[str, Any]]:
+    """Each patch's stored job (by patch id), for the patches that name one."""
+    from urllib.parse import quote
+
+    found: dict[str, dict[str, Any]] = {}
+    for patch in dataset["patches"]:
+        if not patch.get("job"):
+            continue
+        try:
+            found[patch["id"]] = await api.get(f"/agent-jobs/{quote(patch['job'], safe='')}")
+        except remote.RemoteNotFoundError:
+            _write(err, f"| warning: {patch['id']}: no stored job {patch['job']!r}\n")
+    return found
+
+
+def _load_dataset(path: Path, *, reviewed: bool = True) -> dict[str, Any]:
+    from nimbus.agentjobs import calibration
+
+    try:
+        spec = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        raise AppError(
+            f"{path}: {getattr(exc, 'strerror', None) or 'not valid YAML or JSON'}"
+        ) from None
+    try:
+        return calibration.parse_dataset(spec, reviewed=reviewed)
+    except calibration.CalibrationError as exc:
+        raise AppError(f"{path}: {exc}") from None
+
+
+async def _calibrate(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
+    """How the benchmark judge's calls agree with people's on the dataset (#95)."""
+    from nimbus.agentjobs import calibration
+
+    dataset = _load_dataset(args.dataset)
+    automated: dict[str, Any] = {}
+    if any(p["automated"] is None for p in dataset["patches"]):
+        async with report_api(args, err) as api:
+            jobs = await _patch_jobs(api, dataset, err)
+        automated = {
+            patch_id: found
+            for patch_id, job in jobs.items()
+            if (found := calibration.automated_from_job(job)) is not None
+        }
+    report = calibration.calibration_report(dataset, automated)
+    if args.json:
+        _write(out, json.dumps({"type": "calibration_report", **report}, default=str) + "\n")
+    else:
+        for line in render.calibration_report_lines(report):
+            _write(err, line + "\n")
+        _write(out, render.dumps(report) + "\n")
+    return EXIT_OK
+
+
+async def _blind(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
+    """The review packet for the dataset's patches, with nothing that names a model (#95)."""
+    from nimbus.agentjobs import calibration
+
+    # Before anyone has reviewed it: a patch needs no review to be in the packet.
+    dataset = _load_dataset(args.dataset, reviewed=False)
+    async with report_api(args, err) as api:
+        jobs = await _patch_jobs(api, dataset, err)
+    packet = calibration.blind_packet(dataset, jobs, seed=args.seed)
+    text = json.dumps({"version": dataset["version"], "patches": packet}, indent=2) + "\n"
+    if args.out:
+        args.out.write_text(text, encoding="utf-8")
+        _write(err, f"| wrote {len(packet)} patch(es) for review to {args.out}\n")
+    else:
+        _write(out, text)
+    return EXIT_OK
+
+
+_ACTIONS = {
+    "init": _init,
+    "run": _run,
+    "report": _report,
+    "runs": _runs,
+    "validate": _validate,
+    "calibrate": _calibrate,
+    "blind": _blind,
+}
 
 
 async def bench(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO) -> int:

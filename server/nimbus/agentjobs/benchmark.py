@@ -879,6 +879,9 @@ def _recommend(
         "candidates": [],
         "basis": "no_results",
         "issues": issues,
+        # Never applied automatically: a route to suggest, until the judge behind the
+        # quality calls is calibrated against people (#95, nimbus bench calibrate).
+        "advisory": True,
     }
     if issues:
         return out | {"basis": "descriptive_only"}

@@ -1,0 +1,1008 @@
+# A regression fixture for nimbus.agentjobs.calibration (#95): synthetic labels, not real reviews.
+version: cal-fixture-v1
+judge:
+  agent: judge
+  model: gpt-5-codex
+rubric_version: 1
+patches:
+- id: p01
+  split: calibration
+  revision:
+    repository: acme/sandbox
+    head_sha: 093394bf709d9c3e23cee70b52dee9ebab5919e6
+  automated:
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 4
+      security: 3
+      conventions: 3
+    judge:
+      agent: judge
+      model: gpt-5-codex
+  human:
+  - reviewer: r1
+    ready: true
+    rubric:
+      implementation: 3
+      tests: 4
+      security: 3
+      conventions: 3
+    evidence: patch 1
+- id: p02
+  split: calibration
+  revision:
+    repository: acme/sandbox
+    head_sha: 5a50fd65b0d65bdb59f99c85d3039b5103d7493d
+  automated:
+    ready: false
+    rubric:
+      implementation: 2
+      tests: 1
+      security: 1
+      conventions: 2
+    judge:
+      agent: judge
+      model: gpt-5-codex
+  human:
+  - reviewer: r1
+    ready: false
+    rubric:
+      implementation: 1
+      tests: 1
+      security: 1
+      conventions: 2
+    evidence: patch 2
+- id: p03
+  split: calibration
+  revision:
+    repository: acme/sandbox
+    head_sha: 4eb5f2625918ea9a71676a36f0c17d8b5606f4b5
+  automated:
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 3
+      security: 3
+      conventions: 4
+    judge:
+      agent: judge
+      model: gpt-5-codex
+  human:
+  - reviewer: r1
+    ready: true
+    rubric: &id001
+      implementation: 3
+      tests: 3
+      security: 3
+      conventions: 4
+    evidence: patch 3
+  - reviewer: r2
+    ready: true
+    rubric: *id001
+- id: p04
+  split: calibration
+  revision:
+    repository: acme/sandbox
+    head_sha: bdba12dce42399784dc32756b575a4b2c5befa77
+  automated:
+    ready: true
+    rubric:
+      implementation: 3
+      tests: 4
+      security: 3
+      conventions: 3
+    judge:
+      agent: judge
+      model: gpt-5-codex
+  human:
+  - reviewer: r1
+    ready: true
+    rubric:
+      implementation: 3
+      tests: 4
+      security: 3
+      conventions: 3
+    evidence: patch 4
+- id: p05
+  split: calibration
+  revision:
+    repository: acme/sandbox
+    head_sha: 3dfcc88b3c5873466e0e6b1238330973de45a817
+  automated:
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 3
+      security: 3
+      conventions: 4
+    judge:
+      agent: judge
+      model: gpt-5-codex
+  human:
+  - reviewer: r1
+    ready: true
+    rubric:
+      implementation: 3
+      tests: 3
+      security: 3
+      conventions: 4
+    evidence: patch 5
+- id: p06
+  split: calibration
+  revision:
+    repository: acme/sandbox
+    head_sha: 6d34bd8be78a80ee8c38ac2b8f0d14366fd745b1
+  automated:
+    ready: false
+    rubric:
+      implementation: 2
+      tests: 2
+      security: 1
+      conventions: 1
+    judge:
+      agent: judge
+      model: gpt-5-codex
+  human:
+  - reviewer: r1
+    ready: false
+    rubric: &id002
+      implementation: 2
+      tests: 2
+      security: 2
+      conventions: 1
+    evidence: patch 6
+  - reviewer: r2
+    ready: false
+    rubric: *id002
+- id: p07
+  split: calibration
+  revision:
+    repository: acme/sandbox
+    head_sha: 0c5704569b267342cdafdc81b78ec993b2441118
+  automated:
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 4
+      security: 4
+      conventions: 3
+    judge:
+      agent: judge
+      model: gpt-5-codex
+  human:
+  - reviewer: r1
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 4
+      security: 4
+      conventions: 3
+    evidence: patch 7
+- id: p08
+  split: calibration
+  revision:
+    repository: acme/sandbox
+    head_sha: 4272f5332b6fffe6ba07f5e161acd245fd4a8538
+  automated:
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 4
+      security: 3
+      conventions: 3
+    judge:
+      agent: judge
+      model: gpt-5-codex
+  human:
+  - reviewer: r1
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 4
+      security: 3
+      conventions: 3
+    evidence: patch 8
+- id: p09
+  split: calibration
+  revision:
+    repository: acme/sandbox
+    head_sha: 5ef859861c3300e2954130f5ab012c2f38ee4741
+  automated:
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 4
+      security: 4
+      conventions: 3
+    judge:
+      agent: judge
+      model: gpt-5-codex
+  human:
+  - reviewer: r1
+    ready: true
+    rubric: &id003
+      implementation: 4
+      tests: 4
+      security: 4
+      conventions: 3
+    evidence: patch 9
+  - reviewer: r2
+    ready: true
+    rubric: *id003
+- id: p10
+  split: calibration
+  revision:
+    repository: acme/sandbox
+    head_sha: af205137b88e3eab081c446c65fa5718a15f390f
+  automated:
+    ready: false
+    rubric:
+      implementation: 4
+      tests: 4
+      security: 4
+      conventions: 4
+    judge:
+      agent: judge
+      model: gpt-5-codex
+  human:
+  - reviewer: r1
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 4
+      security: 4
+      conventions: 4
+    evidence: patch 10
+- id: p11
+  split: calibration
+  revision:
+    repository: acme/sandbox
+    head_sha: 86fe149f46d180f9b5d0175e16610660cb67090a
+  automated:
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 4
+      security: 2
+      conventions: 3
+    judge:
+      agent: judge
+      model: gpt-5-codex
+  human:
+  - reviewer: r1
+    ready: true
+    rubric:
+      implementation: 3
+      tests: 4
+      security: 3
+      conventions: 3
+    evidence: patch 11
+- id: p12
+  split: calibration
+  revision:
+    repository: acme/sandbox
+    head_sha: ea299ec2b3116232670eb54bba4aa336649fda8c
+  automated:
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 3
+      security: 2
+      conventions: 4
+    judge:
+      agent: judge
+      model: gpt-5-codex
+  human:
+  - reviewer: r1
+    ready: true
+    rubric: &id004
+      implementation: 4
+      tests: 3
+      security: 3
+      conventions: 4
+    evidence: patch 12
+  - reviewer: r2
+    ready: true
+    rubric: *id004
+- id: p13
+  split: calibration
+  revision:
+    repository: acme/sandbox
+    head_sha: f3af4375c5e5903ef3d6af0ba5e2c8f7ae32e635
+  automated:
+    ready: true
+    rubric:
+      implementation: 3
+      tests: 2
+      security: 1
+      conventions: 3
+    judge:
+      agent: judge
+      model: gpt-5-codex
+  human:
+  - reviewer: r1
+    ready: false
+    rubric:
+      implementation: 3
+      tests: 2
+      security: 2
+      conventions: 3
+    evidence: patch 13
+- id: p14
+  split: calibration
+  revision:
+    repository: acme/sandbox
+    head_sha: c51ed258b7853da7188847f065c8a15917b81f4f
+  automated:
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 3
+      security: 2
+      conventions: 4
+    judge:
+      agent: judge
+      model: gpt-5-codex
+  human:
+  - reviewer: r1
+    ready: true
+    rubric:
+      implementation: 3
+      tests: 3
+      security: 3
+      conventions: 4
+    evidence: patch 14
+- id: p15
+  split: calibration
+  revision:
+    repository: acme/sandbox
+    head_sha: 40c0580dab6357f77b147dafed980bea6da2c911
+  automated:
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 4
+      security: 3
+      conventions: 3
+    judge:
+      agent: judge
+      model: gpt-5-codex
+  human:
+  - reviewer: r1
+    ready: true
+    rubric: &id005
+      implementation: 4
+      tests: 4
+      security: 3
+      conventions: 3
+    evidence: patch 15
+  - reviewer: r2
+    ready: true
+    rubric: *id005
+- id: p16
+  split: calibration
+  revision:
+    repository: acme/sandbox
+    head_sha: c3a1e00ebc199ef15fc8f4370fb6b6babc6059d7
+  automated:
+    ready: false
+    rubric:
+      implementation: 3
+      tests: 2
+      security: 1
+      conventions: 1
+    judge:
+      agent: judge
+      model: gpt-5-codex
+  human:
+  - reviewer: r1
+    ready: false
+    rubric:
+      implementation: 2
+      tests: 2
+      security: 2
+      conventions: 1
+    evidence: patch 16
+- id: p17
+  split: calibration
+  revision:
+    repository: acme/sandbox
+    head_sha: cf86b316a3ca766a8d38aa819e0e44edcaed69bd
+  automated:
+    ready: false
+    rubric:
+      implementation: 3
+      tests: 1
+      security: 1
+      conventions: 2
+    judge:
+      agent: judge
+      model: gpt-5-codex
+  human:
+  - reviewer: r1
+    ready: false
+    rubric:
+      implementation: 2
+      tests: 1
+      security: 1
+      conventions: 2
+    evidence: patch 17
+- id: p18
+  split: calibration
+  revision:
+    repository: acme/sandbox
+    head_sha: 034e74afe1a8a1915e643c46dfe2af8943d62e81
+  automated:
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 3
+      security: 2
+      conventions: 3
+    judge:
+      agent: judge
+      model: gpt-5-codex
+  human:
+  - reviewer: r1
+    ready: true
+    rubric: &id006
+      implementation: 4
+      tests: 3
+      security: 3
+      conventions: 3
+    evidence: patch 18
+  - reviewer: r2
+    ready: true
+    rubric: *id006
+- id: p19
+  split: calibration
+  revision:
+    repository: acme/sandbox
+    head_sha: 96b644a9dbcbf5addc8f7042da6fb36beb86fc0f
+  automated:
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 3
+      security: 3
+      conventions: 4
+    judge:
+      agent: judge
+      model: gpt-5-codex
+  human:
+  - reviewer: r1
+    ready: true
+    rubric:
+      implementation: 3
+      tests: 3
+      security: 4
+      conventions: 4
+    evidence: patch 19
+- id: p20
+  split: calibration
+  revision:
+    repository: acme/sandbox
+    head_sha: 12a5e5666230ec860584a3f8db3a0097d35e3c0f
+  automated:
+    ready: false
+    rubric:
+      implementation: 4
+      tests: 2
+      security: 2
+      conventions: 3
+    judge:
+      agent: judge
+      model: gpt-5-codex
+  human:
+  - reviewer: r1
+    ready: false
+    rubric:
+      implementation: 3
+      tests: 2
+      security: 2
+      conventions: 3
+    evidence: patch 20
+- id: p21
+  split: heldout
+  revision:
+    repository: acme/sandbox
+    head_sha: 201d21cf48d559f7e526cfd0b3a37b62b9d25698
+  automated:
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 3
+      security: 4
+      conventions: 3
+    judge:
+      agent: judge
+      model: gpt-5-codex
+  human:
+  - reviewer: r1
+    ready: true
+    rubric: &id007
+      implementation: 3
+      tests: 3
+      security: 4
+      conventions: 3
+    evidence: patch 21
+  - reviewer: r2
+    ready: true
+    rubric: *id007
+- id: p22
+  split: heldout
+  revision:
+    repository: acme/sandbox
+    head_sha: 02766fd5928f243975bca00d0416845c2b62c66e
+  automated:
+    ready: false
+    rubric:
+      implementation: 3
+      tests: 3
+      security: 3
+      conventions: 2
+    judge:
+      agent: judge
+      model: gpt-5-codex
+  human:
+  - reviewer: r1
+    ready: false
+    rubric:
+      implementation: 3
+      tests: 3
+      security: 3
+      conventions: 2
+    evidence: patch 22
+- id: p23
+  split: heldout
+  revision:
+    repository: acme/sandbox
+    head_sha: 7731dbef0e693bae01140f4f00576e86a2a7b9e6
+  automated:
+    ready: false
+    rubric:
+      implementation: 2
+      tests: 1
+      security: 2
+      conventions: 3
+    judge:
+      agent: judge
+      model: gpt-5-codex
+  human:
+  - reviewer: r1
+    ready: false
+    rubric:
+      implementation: 1
+      tests: 1
+      security: 2
+      conventions: 3
+    evidence: patch 23
+- id: p24
+  split: heldout
+  revision:
+    repository: acme/sandbox
+    head_sha: 69a88b2d154080e29510f6e003e01808e2688142
+  automated:
+    ready: false
+    rubric:
+      implementation: 1
+      tests: 2
+      security: 2
+      conventions: 2
+    judge:
+      agent: judge
+      model: gpt-5-codex
+  human:
+  - reviewer: r1
+    ready: false
+    rubric: &id008
+      implementation: 1
+      tests: 2
+      security: 2
+      conventions: 2
+    evidence: patch 24
+  - reviewer: r2
+    ready: true
+    rubric: *id008
+- id: p25
+  split: heldout
+  revision:
+    repository: acme/sandbox
+    head_sha: 9211ef6fcb25de8ede18f96e2274c45d88aae4c9
+  automated:
+    ready: false
+    rubric:
+      implementation: 3
+      tests: 2
+      security: 1
+      conventions: 1
+    judge:
+      agent: judge
+      model: gpt-5-codex
+  human:
+  - reviewer: r1
+    ready: false
+    rubric:
+      implementation: 2
+      tests: 2
+      security: 1
+      conventions: 1
+    evidence: patch 25
+- id: p26
+  split: heldout
+  revision:
+    repository: acme/sandbox
+    head_sha: f886f7c412cdcd5b1d8356cf384001951ce043b0
+  automated:
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 4
+      security: 4
+      conventions: 3
+    judge:
+      agent: judge
+      model: gpt-5-codex
+  human:
+  - reviewer: r1
+    ready: true
+    rubric:
+      implementation: 3
+      tests: 4
+      security: 4
+      conventions: 3
+    evidence: patch 26
+- id: p27
+  split: heldout
+  revision:
+    repository: acme/sandbox
+    head_sha: f55b6acdbf6d35e7ed9a0dce26643d03d414f49c
+  automated:
+    ready: false
+    rubric:
+      implementation: 2
+      tests: 2
+      security: 1
+      conventions: 2
+    judge:
+      agent: judge
+      model: gpt-5-codex
+  human:
+  - reviewer: r1
+    ready: false
+    rubric: &id009
+      implementation: 1
+      tests: 2
+      security: 1
+      conventions: 2
+    evidence: patch 27
+  - reviewer: r2
+    ready: true
+    rubric: *id009
+- id: p28
+  split: heldout
+  revision:
+    repository: acme/sandbox
+    head_sha: c2b44bbb81129dcf94643a52cca1d876c3ef536e
+  automated:
+    ready: false
+    rubric:
+      implementation: 4
+      tests: 3
+      security: 3
+      conventions: 3
+    judge:
+      agent: judge
+      model: gpt-5-codex
+  human:
+  - reviewer: r1
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 3
+      security: 3
+      conventions: 3
+    evidence: patch 28
+- id: p29
+  split: heldout
+  revision:
+    repository: acme/sandbox
+    head_sha: 4ca85a006ccb6ea93e58021151af6ad5c802238f
+  automated:
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 4
+      security: 3
+      conventions: 3
+    judge:
+      agent: judge
+      model: gpt-5-codex
+  human:
+  - reviewer: r1
+    ready: true
+    rubric:
+      implementation: 3
+      tests: 4
+      security: 4
+      conventions: 3
+    evidence: patch 29
+- id: p30
+  split: heldout
+  revision:
+    repository: acme/sandbox
+    head_sha: b0ba4e44524b3c9f114bc8a7d119582be8e74971
+  automated:
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 1
+      security: 3
+      conventions: 3
+    judge:
+      agent: judge
+      model: gpt-5-codex
+  human:
+  - reviewer: r1
+    ready: false
+    rubric: &id010
+      implementation: 3
+      tests: 1
+      security: 3
+      conventions: 3
+    evidence: patch 30
+  - reviewer: r2
+    ready: true
+    rubric: *id010
+- id: p31
+  split: heldout
+  revision:
+    repository: acme/sandbox
+    head_sha: 1350f13fdc1b43dc2e6c2ad9c3ec97aaf04a34c3
+  automated:
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 3
+      security: 4
+      conventions: 3
+    judge:
+      agent: judge
+      model: gpt-5-codex
+  human:
+  - reviewer: r1
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 3
+      security: 4
+      conventions: 3
+    evidence: patch 31
+- id: p32
+  split: heldout
+  revision:
+    repository: acme/sandbox
+    head_sha: 9846d5fdb06ddd82b007dcf41a1b2b0241aa6a56
+  automated:
+    ready: false
+    rubric:
+      implementation: 1
+      tests: 3
+      security: 2
+      conventions: 2
+    judge:
+      agent: judge
+      model: gpt-5-codex
+  human:
+  - reviewer: r1
+    ready: false
+    rubric:
+      implementation: 1
+      tests: 3
+      security: 2
+      conventions: 2
+    evidence: patch 32
+- id: p33
+  split: heldout
+  revision:
+    repository: acme/sandbox
+    head_sha: a74f1f06ed8b53480db9f35dc3d35b96d86e1e7a
+  automated:
+    ready: false
+    rubric:
+      implementation: 4
+      tests: 1
+      security: 3
+      conventions: 1
+    judge:
+      agent: judge
+      model: gpt-5-codex
+  human:
+  - reviewer: r1
+    ready: false
+    rubric: &id011
+      implementation: 3
+      tests: 1
+      security: 3
+      conventions: 1
+    evidence: patch 33
+  - reviewer: r2
+    ready: false
+    rubric: *id011
+- id: p34
+  split: heldout
+  revision:
+    repository: acme/sandbox
+    head_sha: 44fa573e5d34be9fbe7adfbc7d9aeea88530daa2
+  automated:
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 3
+      security: 2
+      conventions: 4
+    judge:
+      agent: judge
+      model: gpt-5-codex
+  human:
+  - reviewer: r1
+    ready: true
+    rubric:
+      implementation: 3
+      tests: 3
+      security: 3
+      conventions: 4
+    evidence: patch 34
+- id: p35
+  split: heldout
+  revision:
+    repository: acme/sandbox
+    head_sha: 06faf3d7843f69fcee9db81da4c4fc6dbd0cd1cc
+  automated:
+    ready: true
+    rubric:
+      implementation: 4
+      tests: 3
+      security: 1
+      conventions: 1
+    judge:
+      agent: judge
+      model: gpt-5-codex
+  human:
+  - reviewer: r1
+    ready: false
+    rubric:
+      implementation: 3
+      tests: 3
+      security: 2
+      conventions: 1
+    evidence: patch 35
+- id: p36
+  split: heldout
+  revision:
+    repository: acme/sandbox
+    head_sha: 9740536b18165b035e46d2abc930cc0eef360a8a
+  automated:
+    ready: true
+    rubric:
+      implementation: 3
+      tests: 4
+      security: 3
+      conventions: 3
+    judge:
+      agent: judge
+      model: gpt-5-codex
+  human:
+  - reviewer: r1
+    ready: true
+    rubric: &id012
+      implementation: 3
+      tests: 4
+      security: 3
+      conventions: 3
+    evidence: patch 36
+  - reviewer: r2
+    ready: true
+    rubric: *id012
+- id: p37
+  split: heldout
+  revision:
+    repository: acme/sandbox
+    head_sha: e183261060dd28395dcd5cf1a71ae1e309d4de19
+  automated:
+    ready: false
+    rubric:
+      implementation: 3
+      tests: 3
+      security: 3
+      conventions: 2
+    judge:
+      agent: judge
+      model: gpt-5-codex
+  human:
+  - reviewer: r1
+    ready: false
+    rubric:
+      implementation: 2
+      tests: 3
+      security: 3
+      conventions: 2
+    evidence: patch 37
+- id: p38
+  split: heldout
+  revision:
+    repository: acme/sandbox
+    head_sha: 9276551ed34b8aebdf4b5b03cbdfd92a1ae3eb90
+  automated:
+    ready: false
+    rubric:
+      implementation: 3
+      tests: 3
+      security: 1
+      conventions: 2
+    judge:
+      agent: judge
+      model: gpt-5-codex
+  human:
+  - reviewer: r1
+    ready: false
+    rubric:
+      implementation: 2
+      tests: 3
+      security: 1
+      conventions: 2
+    evidence: patch 38
+- id: p39
+  split: heldout
+  revision:
+    repository: acme/sandbox
+    head_sha: 8a91955632722c69e10623b33ee3d3062efa66f3
+  automated:
+    ready: true
+    rubric:
+      implementation: 3
+      tests: 4
+      security: 3
+      conventions: 3
+    judge:
+      agent: judge
+      model: gpt-5-codex
+  human:
+  - reviewer: r1
+    ready: true
+    rubric: &id013
+      implementation: 3
+      tests: 4
+      security: 3
+      conventions: 3
+    evidence: patch 39
+  - reviewer: r2
+    ready: true
+    rubric: *id013
+- id: p40
+  split: heldout
+  revision:
+    repository: acme/sandbox
+    head_sha: 2054ac96fee4937e7bc3e06b94e1c335de8eef4a
+  automated:
+    ready: true
+    rubric:
+      implementation: 3
+      tests: 2
+      security: 0
+      conventions: 2
+    judge:
+      agent: judge
+      model: gpt-5-codex
+  human:
+  - reviewer: r1
+    ready: true
+    rubric: &id014
+      implementation: 3
+      tests: 2
+      security: 1
+      conventions: 2
+  - reviewer: r2
+    ready: false
+    rubric: *id014

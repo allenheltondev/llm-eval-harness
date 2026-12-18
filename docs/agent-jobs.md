@@ -264,6 +264,22 @@ case and trial dispatched (pending until each job finishes), from any device. It
 the bench's creation. `GET /agent-jobs/benchmarks` lists stored benches too, including those
 with no finished jobs yet.
 
+### Calibrating the judge
+
+The judge's calls (merge-ready, rubric scores) are an automated opinion. Nimbus measures them
+against people who reviewed the same patches blind (`nimbus bench blind`, `nimbus bench
+calibrate`; see [the CLI](cli.md#nimbus-bench-calibrate-and-nimbus-bench-blind)) and only
+calls them **credible** on held-out patches nothing was tuned on. Until then every tier
+recommendation carries `advisory: true`. Nothing routes on it, and the app and `report` say
+so.
+
+Limitations:
+- A calibration holds for the judge model, the rubric version and the kind of patches in its
+  dataset. A new judge, rubric or domain needs a new dataset version.
+- Tuned weights are fitted to a few dozen patches: use them only once the held-out split
+  agrees.
+- Human labels disagree too. Check the reviewers' own kappa before trusting either.
+
 ### The starting commit
 
 Every arm and trial of a case must start from the same commit, or they did not get the same

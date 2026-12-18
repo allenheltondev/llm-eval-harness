@@ -603,7 +603,81 @@ def _bench_tier_lines(report: dict[str, Any], rates: Any, graded: list[str]) -> 
             issues="; ".join(rec.get("issues") or []) or "grading issues",
         )
         model = f" ({rec['model']})" if rec.get("model") else ""
-        lines.append(f"route {tier} to {rec.get('arm') or '-'}{model}: {basis}")
+        advisory = " (advisory)" if rec.get("advisory") else ""
+        lines.append(f"route {tier} to {rec.get('arm') or '-'}{model}: {basis}{advisory}")
+    return lines
+
+
+def _interval(value: Any) -> str:
+    return f" [{value[0]:.2f}, {value[1]:.2f}]" if isinstance(value, list | tuple) else ""
+
+
+def _number(value: Any) -> str:
+    return f"{value:.2f}" if isinstance(value, int | float) else "-"
+
+
+def calibration_report_lines(report: dict[str, Any]) -> list[str]:
+    """A judge calibration (``nimbus bench calibrate``) for a human (#95)."""
+    judge = report.get("judge") or {}
+    lines = [
+        f"calibration {report.get('version')} (evidence {str(report.get('evidence_hash'))[:12]}): "
+        f"judge {judge.get('model') or judge.get('agent') or 'unknown'}, "
+        f"rubric v{report.get('rubric_version')}",
+        f"{report.get('compared')} of {report.get('patches')} patches compared"
+        + (f"; {report['human_ties']} tied among reviewers" if report.get("human_ties") else "")
+        + (
+            f"; {report['without_automated_call']} without an automated call"
+            if report.get("without_automated_call")
+            else ""
+        ),
+    ]
+    for key, what in (
+        ("other_judge", "from another judge, left out"),
+        ("unshown_judge", "with no judge shown"),
+        ("other_revision", "of another revision, left out"),
+        ("unverified_revision", "with the reviewed head unverified"),
+    ):
+        if report.get(key):
+            lines.append(f"{len(report[key])} automated call(s) {what}: {', '.join(report[key])}")
+    reviewers = report.get("reviewers")
+    if reviewers:
+        lines.append(
+            f"reviewers {' and '.join(reviewers['reviewers'])} on {reviewers['patches']} patches: "
+            f"kappa {_number(reviewers.get('cohens_kappa'))}"
+            f"{_interval(reviewers.get('kappa_interval'))}"
+        )
+    for name, split in (report.get("splits") or {}).items():
+        if not split.get("patches"):
+            lines.append(f"{name}: no patches")
+            continue
+        lines.append(
+            f"{name}: {split['patches']} patches, agreement {_number(split.get('agreement'))}"
+            f"{_interval(split.get('agreement_interval'))}, kappa "
+            f"{_number(split.get('cohens_kappa'))}{_interval(split.get('kappa_interval'))}, "
+            f"false approvals {split['false_approvals']} "
+            f"({_number(split.get('false_approval_rate'))}), false rejections "
+            f"{split['false_rejections']} ({_number(split.get('false_rejection_rate'))})"
+        )
+        for dimension, bias in (split.get("dimensions") or {}).items():
+            lines.append(
+                f"  {dimension}: bias {bias['bias']:+.2f}{_interval(bias.get('bias_interval'))}, "
+                f"mean absolute error {bias['mean_absolute_error']:.2f}"
+            )
+    tuned = report.get("tuned")
+    if tuned:
+        weights = ", ".join(f"{k} {v:.1f}" for k, v in tuned["weights"].items())
+        held = tuned.get("heldout") or {}
+        lines.append(
+            f"tuned on calibration: {weights}; ready at {tuned['threshold']:.2f} "
+            f"(kappa {_number(tuned.get('calibration_kappa'))}); on held-out kappa "
+            f"{_number(held.get('cohens_kappa'))}{_interval(held.get('kappa_interval'))}"
+        )
+        for split in ("calibration", "heldout"):
+            left = (tuned.get(f"{split}_coverage") or {}).get("excluded")
+            if left:
+                lines.append(f"  {left} {split} patch(es) without a complete rubric not scored")
+    lines.append(f"verdict: {report.get('verdict')}")
+    lines += [f"  {reason}" for reason in report.get("reasons") or []]
     return lines
 
 

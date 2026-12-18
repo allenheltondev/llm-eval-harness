@@ -482,6 +482,26 @@ def build_parser() -> argparse.ArgumentParser:
         "--since", help="read jobs finished after this ISO time (default: the last 30 days)"
     )
     bench_report.add_argument("--stack", help=stack_help)
+    bench_calibrate = bench_actions.add_parser(
+        "calibrate",
+        parents=[output],
+        help="measure the benchmark judge against human reviews of the same patches",
+    )
+    bench_calibrate.add_argument(
+        "dataset", type=Path, metavar="FILE", help="the calibration dataset (YAML or JSON)"
+    )
+    bench_blind = bench_actions.add_parser(
+        "blind",
+        parents=[output],
+        help="write a review packet for a calibration dataset, with no model or score in it",
+    )
+    bench_blind.add_argument(
+        "dataset", type=Path, metavar="FILE", help="the calibration dataset (YAML or JSON)"
+    )
+    bench_blind.add_argument("--out", type=Path, metavar="FILE", help="write it here")
+    bench_blind.add_argument(
+        "--seed", type=int, default=95, help="the order patches are shuffled into (default: 95)"
+    )
     bench_runs = bench_actions.add_parser(
         "runs", parents=[output], help="list recent benchmark runs"
     )
