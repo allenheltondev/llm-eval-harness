@@ -457,6 +457,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="how long to wait for the jobs (default: the file's timeout_minutes, else 180)",
     )
     bench_run.add_argument("--stack", help=stack_help)
+    bench_validate = bench_actions.add_parser(
+        "validate",
+        parents=[output],
+        help="check hidden tests locally: they must fail on base and pass on reference",
+    )
+    bench_validate.add_argument(
+        "--suite", type=Path, required=True, metavar="FILE", help="the benchmark file"
+    )
+    bench_validate.add_argument(
+        "--case", action="append", metavar="ID", help="only this case (repeatable)"
+    )
+    bench_validate.add_argument(
+        "--timeout-seconds",
+        type=float,
+        metavar="N",
+        help="the time limit of each run of a case's command (default: 600)",
+    )
     bench_report = bench_actions.add_parser(
         "report", parents=[output], help="print a benchmark run's paired report"
     )
@@ -731,6 +748,14 @@ def _prepare_suite(args: argparse.Namespace) -> None:
 
 def _prepare_bench(args: argparse.Namespace) -> None:
     """``bench run``: check the run id and the whole suite file before dispatching anything."""
+    if args.bench_command == "validate":
+        if args.timeout_seconds is not None and args.timeout_seconds <= 0:
+            raise UsageError("--timeout-seconds must be positive")
+        try:
+            args.bench_suite = bench.load_suite(args.suite)
+        except bench.BenchSuiteError as exc:
+            raise UsageError(f"--suite {args.suite}: {exc}") from None
+        return
     if args.bench_command != "run":
         return
     if args.run_id is not None and not bench.ID.match(args.run_id):
