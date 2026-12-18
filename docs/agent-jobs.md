@@ -314,7 +314,7 @@ every dispatch checks the bench still matches its manifest, so resuming a run
 **Changed issues.** Updraft gives an arm the live issue, so an issue edited since its case
 was captured is another task under the same number. Each case keeps a fingerprint of its
 issue: the title, plus a digest of the body when the catalog shows it (`body` or
-`bodySha256`). Without the body in the catalog, only the title can be checked.
+`bodySha256`).
 - A launch on a changed issue is refused (`409`, `detail.issue_drift`).
 - Every dispatch of a launched run checks again, so a resume is refused too.
 - `accept_issue_drift: true` (CLI `--accept-issue-drift`, or the app's checkbox at launch)
@@ -322,8 +322,19 @@ issue: the title, plus a digest of the body when the catalog shows it (`body` or
   with another.
 - To measure on the new text, make a new suite revision instead.
 
+A case's task is **verified** only when both the title and the body digest match the
+captured ones. A missing digest never counts as a match. A case is **unverified** when:
+- the catalog does not list the issue (for example, the list is truncated);
+- the catalog does not show the body (today's catalog lists only number and title);
+- the case captured no body.
+
+Unverified tasks don't block a launch or a dispatch. Each launch and dispatch records them on
+the run (`task_unverified`, by case id with the reason), and once recorded they stay. Such a
+run is descriptive only: it compares with no other run ("task text unverified for N
+case(s)"). The CLI prints the cases, and the app shows them on the run.
+
 **Comparing runs.** Two runs compare only when their suite hash and their *grading identity*
-match, and neither ran a changed issue. The grading identity is the suite hash, workflow, judge (agent, adapter, model, effort)
+match, every task of both was verified, and neither ran a changed issue. The grading identity is the suite hash, workflow, judge (agent, adapter, model, effort)
 and rubric version. The arms may differ, which is the point when comparing model releases, and
 so may the config version that brought them. A run not launched from a suite version is
 descriptive only and never compares.

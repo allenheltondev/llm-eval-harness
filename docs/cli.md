@@ -642,6 +642,9 @@ nimbus bench suite compare release-11 release-12
   refused a cell or some were left; run `dispatch` again to retry them.
 - `launch` and `dispatch` refuse a run whose issues changed since their cases were captured.
   `--accept-issue-drift` runs it anyway, recorded as not comparable.
+- `launch` and `dispatch` warn when they can't verify a case's task text (the catalog
+  doesn't show the issue body, or doesn't list the issue). The run then stays descriptive
+  only.
 - `compare` exits 0 only when every run was launched from a suite version with the same suite
   hash and grading identity, and says why not otherwise.
 

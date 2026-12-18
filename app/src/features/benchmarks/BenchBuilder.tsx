@@ -254,6 +254,13 @@ export function BenchEditor({ bench }: { bench: StoredBench }) {
             {bench.issue_drift?.length
               ? ` It ran issues that changed since capture (${bench.issue_drift.map(d => d.case).join(', ')}), so it compares with no other run.`
               : ''}
+            {Object.keys(bench.task_unverified ?? {}).length
+              ? ` Task text unverified for ${Object.keys(bench.task_unverified ?? {}).length} case(s) (${Object.keys(
+                  bench.task_unverified ?? {}
+                )
+                  .sort()
+                  .join(', ')}): descriptive only.`
+              : ''}
           </Alert>
         )}
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">

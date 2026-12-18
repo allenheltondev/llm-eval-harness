@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, TextIO
 from urllib.parse import quote
 
+from nimbus.agentjobs import suites
 from nimbus.cli import remote, render
 from nimbus.cli.bench import EXIT_FAILED, EXIT_OK, ID, _write, report_api
 from nimbus.errors import AppError
@@ -188,6 +189,7 @@ async def dispatch_all(
     pass_id = f"cli-{secrets.token_hex(4)}"
     sent, refused, total = 0, [], 0
     remaining = 0
+    unverified: dict[str, str] = {}
     for _ in range(MAX_DISPATCH_ROUNDS):
         batch = await api.post(
             f"/benches/{quote(run_id)}/dispatch",
@@ -200,10 +202,15 @@ async def dispatch_all(
         refused += batch.get("refused") or []
         total = batch.get("total", total)
         remaining = batch.get("remaining", 0)
+        unverified = batch.get("task_unverified") or unverified
         if not remaining:
             break
     _write(err, f"| {run_id}: {sent} cell(s) sent this pass of {total}")
     _write(err, (f"; {len(refused)} refused" if refused else "") + "\n")
+    if unverified:
+        _write(err, f"| warning: {suites.unverified_text(unverified)}\n")
+        for case_id, why in sorted(unverified.items()):
+            _write(err, f"|   {case_id}: {why}\n")
     for cell in refused:
         trial = f" #{cell['trial']}" if cell.get("trial") else ""
         _write(
@@ -211,7 +218,13 @@ async def dispatch_all(
             f"|   refused {cell['case_id']} x {cell['arm']}{trial}: "
             f"{cell.get('disposition') or cell.get('status')}\n",
         )
-    return {"run_id": run_id, "sent": sent, "refused": refused, "remaining": remaining}
+    return {
+        "run_id": run_id,
+        "sent": sent,
+        "refused": refused,
+        "remaining": remaining,
+        "task_unverified": unverified,
+    }
 
 
 async def _launch(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:

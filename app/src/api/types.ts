@@ -1434,6 +1434,8 @@ export interface StoredBench {
   manifest?: ExperimentManifest
   /** Issues changed since their cases were captured, run anyway: the run does not compare. */
   issue_drift?: IssueDrift[]
+  /** Cases whose task text could not be verified (by case id, why): the run is descriptive only. */
+  task_unverified?: Record<string, string>
 }
 
 export interface BenchCreate {
@@ -1587,6 +1589,7 @@ export interface SuiteRun {
   config_version: number | null
   trials: number | null
   issue_drift: IssueDrift[]
+  task_unverified: Record<string, string>
 }
 
 export interface SuiteComparability {

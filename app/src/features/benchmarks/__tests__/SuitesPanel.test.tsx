@@ -119,7 +119,8 @@ function run(runId: string, grading: string | null): SuiteRun {
     arms: { a: { name: 'flash', model: 'mistral-flash' }, b: { name: 'sonnet' } },
     config_version: 7,
     trials: 1,
-    issue_drift: []
+    issue_drift: [],
+    task_unverified: {}
   }
 }
 
@@ -311,15 +312,19 @@ describe('SuitesPanel', () => {
               fingerprint: 'sha256:n'
             }
           ]
-        }
+        },
+        { ...run('d', 'sha256:g1'), task_unverified: { retry: 'body not shown' } }
       ]
     })
     open()
     await openVersion()
     const verdict = await screen.findByTestId('suite-runs-comparable')
     expect(verdict).toHaveTextContent('2 grading identities')
-    expect(verdict).toHaveTextContent('1 ran changed issues and compare with none.')
+    expect(verdict).toHaveTextContent('2 ran changed or unverified task text: descriptive only')
     expect(screen.getByTestId('suite-runs')).toHaveTextContent('issue changed: not comparable')
+    expect(screen.getByTestId('suite-runs')).toHaveTextContent(
+      'task text unverified for 1 case(s): descriptive only'
+    )
   })
 
   it('says when a version cannot be opened', async () => {

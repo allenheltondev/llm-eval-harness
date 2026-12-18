@@ -81,8 +81,19 @@ def stored_bench(run_id: str = "pilot", **overrides: Any) -> dict[str, Any]:
     return {**b, **overrides}
 
 
+#: Issues as a catalog that shows their bodies lists them: every case's task verifiable.
+ISSUES = [
+    {"number": 17, "title": "Retry backoff", "body": "Back off exponentially."},
+    {"number": 18, "title": "Docs", "body": "Document the API."},
+]
+
+
+def verified(**overrides: Any) -> dict[str, Any]:
+    return catalog(**{"issues": copy.deepcopy(ISSUES), **overrides})
+
+
 def content() -> dict[str, Any]:
-    return from_bench(stored_bench(), catalog())
+    return from_bench(stored_bench(), verified())
 
 
 # --------------------------------------------------------------------------- #
@@ -98,11 +109,15 @@ def test_a_snapshot_pins_each_case_and_keeps_only_evidence_for_its_base_and_test
     assert retry["base_sha"] == BASE and retry["hidden_tests"]["sha"] == SHA
     assert retry["hidden_tests"]["expectedTotal"] == 8
     assert retry["issue_title"] == "Retry backoff"
-    assert retry["issue_fingerprint"] == issue_fingerprint(REPO, 17, "Retry backoff")
+    digest = hashlib.sha256(b"Back off exponentially.").hexdigest()
+    assert retry["issue_body_sha256"] == digest
+    assert retry["issue_fingerprint"] == issue_fingerprint(REPO, 17, "Retry backoff", digest)
     assert retry["validation"]["result"]["status"] == "valid"
     assert "state" not in retry["validation"]
-    assert snap["cases"][0]["issue_title"] is None  # not in the catalog
     assert snap["cases"][0]["validation"] is None
+    # An issue the catalog does not list is captured by number alone.
+    alone = from_bench(stored_bench(), catalog(issues=[]))["cases"][0]
+    assert alone["issue_title"] is None and alone["issue_body_sha256"] is None
 
     for stale in (
         evidence(base=OTHER),  # another base
@@ -294,7 +309,7 @@ def version(store: SuiteStore | None = None) -> dict[str, Any]:
 
 def launch(spec: dict[str, Any] | None = None, cat: dict[str, Any] | None = None, **kw: Any):
     body = {"run_id": "run-a", "workflow": "build", "judge": "judge", "arms": {"a": "flash"}}
-    return launch_bench(kw.get("v") or version(), {**body, **(spec or {})}, cat or catalog())
+    return launch_bench(kw.get("v") or version(), {**body, **(spec or {})}, cat or verified())
 
 
 def test_a_launched_run_has_the_versions_cases_frozen_and_its_plan_in_a_manifest():
@@ -348,16 +363,19 @@ def test_a_launch_is_refused_when_it_could_not_run_the_version_as_captured(monke
         launch({"arms": {"a": "flash", "b": "sonnet"}})
 
 
+def _retitled(title: str = "Retry backoff, but different") -> dict[str, Any]:
+    return verified(issues=[{**ISSUES[0], "title": title}, ISSUES[1]])
+
+
 def test_a_changed_issue_refuses_a_launch_unless_accepted_and_then_never_compares():
     v = version()
-    retitled = catalog(issues=[{"number": 17, "title": "Retry backoff, but different"}])
     with pytest.raises(ConflictError, match="not the task captured") as refused:
-        launch({"run_id": "b"}, retitled, v=v)
+        launch({"run_id": "b"}, _retitled(), v=v)
     assert refused.value.detail["issue_drift"][0]["case"] == "retry"
 
     a, warnings = launch({"run_id": "a"}, v=v)
-    assert warnings == [] and "issue_drift" not in a
-    b, warnings = launch({"run_id": "b", "accept_issue_drift": True}, retitled, v=v)
+    assert warnings == [] and "issue_drift" not in a and a["task_unverified"] == {}
+    b, warnings = launch({"run_id": "b", "accept_issue_drift": True}, _retitled(), v=v)
     assert "is now 'Retry backoff, but different'" in warnings[0]
     assert b["issue_drift"][0]["title"] == "Retry backoff, but different"
     # Same suite hash and grading identity, but other task text: not comparable.
@@ -367,37 +385,79 @@ def test_a_changed_issue_refuses_a_launch_unless_accepted_and_then_never_compare
     assert "ran issues that changed since their cases were captured (retry)" in result["reasons"][0]
     assert result["runs"][1]["issue_drift"][0]["case"] == "retry"
 
-    # An issue the catalog no longer lists cannot be checked, and is not drift.
-    _, warnings = launch({"run_id": "c"}, catalog(issues=[]), v=v)
-    assert warnings == []
 
-
-def _body_version(body: str) -> dict[str, Any]:
-    cat = catalog(issues=[{"number": 17, "title": "Retry backoff", "body": body}])
-    return SuiteStore(FakeTable()).save("core", from_bench(stored_bench(), cat), source="bench")[0]
-
-
-def test_an_issue_body_edited_under_the_same_title_is_drift_where_the_catalog_shows_it():
-    v = _body_version("Back off exponentially.")
-    retry = next(c for c in v["cases"] if c["id"] == "retry")
-    digest = hashlib.sha256(b"Back off exponentially.").hexdigest()
-    assert retry["issue_body_sha256"] == digest
-    assert retry["issue_fingerprint"] == issue_fingerprint(REPO, 17, "Retry backoff", digest)
-
-    edited = catalog(issues=[{"number": 17, "title": "Retry backoff", "body": "Retry forever."}])
+def test_a_body_edited_under_the_same_title_is_drift():
+    edited = verified(issues=[{**ISSUES[0], "body": "Retry forever."}, ISSUES[1]])
     with pytest.raises(ConflictError, match="its body was edited"):
-        launch(cat=edited, v=v)
+        launch(cat=edited)
     # The catalog's own digest counts as the body.
-    same = catalog(issues=[{"number": 17, "title": "Retry backoff", "bodySha256": digest}])
-    assert launch(cat=same, v=v)[1] == []
-    # A catalog that does not show bodies checks the title only.
-    assert launch(v=v)[1] == []
+    digest = hashlib.sha256(ISSUES[0]["body"].encode()).hexdigest()
+    same = verified(
+        issues=[{"number": 17, "title": "Retry backoff", "bodySha256": digest}, ISSUES[1]]
+    )
+    bench, warnings = launch(cat=same)
+    assert warnings == [] and bench["task_unverified"] == {}
+
+
+def test_a_title_only_catalog_leaves_the_task_unverified_and_the_run_descriptive():
+    v = version()
+    title_only = verified(issues=[{"number": i["number"], "title": i["title"]} for i in ISSUES])
+    a, _ = launch({"run_id": "a"}, v=v)
+    b, warnings = launch({"run_id": "b"}, title_only, v=v)
+    assert "task text unverified for 2 case(s) (docs, retry)" in warnings[0]
+    assert b["task_unverified"]["retry"] == "the catalog does not show the issue's body"
+    # Same suite and grading identity, and the titles match -- but the bodies were never
+    # compared, so the run is descriptive only.
+    assert grading_identity(a)["hash"] == grading_identity(b)["hash"]
+    result = comparability([a, b])
+    assert not result["comparable"]
+    assert "b: task text unverified for 2 case(s)" in result["reasons"][0]
+    # A suite captured from a title-only catalog has no digest to verify against either.
+    plain = from_bench(stored_bench(), title_only)
+    v2 = SuiteStore(FakeTable()).save("plain", plain, source="bench")[0]
+    c, _ = launch({"run_id": "c"}, v=v2)
+    assert c["task_unverified"]["retry"] == "the case captured no body to compare"
+    # Not listed at all (a truncated list): unverified too, with why.
+    d, _ = launch({"run_id": "d"}, verified(issues=[ISSUES[0]], issuesTruncated=True), v=v)
+    assert d["task_unverified"] == {
+        "docs": "the catalog does not list issue #18 (its issue list is truncated)"
+    }
+    e, _ = launch({"run_id": "e"}, verified(issues=[ISSUES[0]]), v=v)
+    assert e["task_unverified"] == {"docs": "the catalog does not list issue #18"}
+
+
+def test_a_captured_digest_unavailable_at_dispatch_is_never_taken_as_matching():
+    a, _ = launch({"run_id": "a"})
+    b, _ = launch({"run_id": "b"})
+    assert comparability([a, b])["comparable"]  # every task verified: comparable
+    assert check_issues(a, verified()) is a  # still verified: nothing to record
+
+    title_only = verified(issues=[{"number": i["number"], "title": i["title"]} for i in ISSUES])
+    resumed = check_issues(a, title_only)
+    assert resumed["task_unverified"] == {
+        "docs": "the catalog does not show the issue's body",
+        "retry": "the catalog does not show the issue's body",
+    }
+    check_manifest(resumed)  # recorded beside the manifest, not in it
+    # Once sent unverified, always descriptive: a later verified dispatch keeps it.
+    assert check_issues(resumed, verified()) is resumed
+    result = comparability([resumed, b])
+    assert not result["comparable"] and "a: task text unverified" in result["reasons"][0]
+
+
+def test_a_legacy_suite_run_without_fingerprints_is_unverified():
+    bench, _ = launch()
+    for case in bench["cases"]:
+        case.pop("issue_fingerprint")
+    assert suite_mod.task_check(bench, verified())["unchecked"]["retry"] == (
+        "no issue fingerprint was captured"
+    )
 
 
 def test_a_resumed_run_is_checked_against_its_issues_again():
     bench, _ = launch()
-    assert check_issues(bench, catalog()) is bench
-    retitled = catalog(issues=[{"number": 17, "title": "Renamed"}])
+    assert check_issues(bench, verified()) is bench
+    retitled = _retitled("Renamed")
     legacy = stored_bench()  # not launched from a suite version: nothing captured to check
     assert check_issues(legacy, retitled) is legacy
     with pytest.raises(ConflictError, match="not be dispatched"):
@@ -408,7 +468,7 @@ def test_a_resumed_run_is_checked_against_its_issues_again():
     # Drift already accepted is not asked about again; new drift is.
     assert check_issues(recorded, retitled) is recorded
     with pytest.raises(ConflictError):
-        check_issues(recorded, catalog(issues=[{"number": 17, "title": "Renamed again"}]))
+        check_issues(recorded, _retitled("Renamed again"))
 
 
 def test_an_agent_the_catalog_no_longer_describes_is_kept_by_name():
@@ -455,7 +515,7 @@ def test_a_run_that_no_longer_matches_its_manifest_is_not_dispatched(tamper):
 def test_runs_compare_across_model_releases_only_on_the_same_suite_and_grading():
     v = version()
     a, _ = launch({"run_id": "a"}, v=v)
-    newer = catalog(configVersion=8)
+    newer = verified(configVersion=8)
     newer["workflows"][0]["builders"][0]["model"] = "mistral-6-flash"
     b, _ = launch({"run_id": "b", "arms": {"x": "flash"}}, newer, v=v)
     result = comparability([a, b])
@@ -464,7 +524,7 @@ def test_runs_compare_across_model_releases_only_on_the_same_suite_and_grading()
     assert result["runs"][1]["arms"]["x"]["model"] == "mistral-6-flash"
     assert not comparability([a])["comparable"]  # one run compares with nothing
 
-    rejudged = catalog()
+    rejudged = verified()
     rejudged["workflows"][0]["judges"][0]["model"] = "gpt-6"
     c, _ = launch({"run_id": "c"}, rejudged, v=v)
     assert "graded with another judge" in comparability([a, c])["reasons"][0]
@@ -516,7 +576,9 @@ def table() -> FakeTable:
 
 @pytest.fixture
 def updraft() -> FakeUpdraft:
-    return FakeUpdraft()
+    fake = FakeUpdraft()
+    fake.catalog = verified()
+    return fake
 
 
 @pytest.fixture
@@ -657,7 +719,7 @@ async def test_a_launched_run_dispatches_resumes_and_compares(client, table, upd
     assert len({r["grading"]["hash"] for r in runs["items"]}) == 1
 
     # An issue changed since capture: the resume is refused, or accepted and recorded.
-    updraft.catalog = catalog(issues=[{"number": 17, "title": "Renamed"}])
+    updraft.catalog = _retitled("Renamed")
     stale = await client.post("/api/v1/benches/run-a/dispatch", json={"pass": "p5"})
     assert stale.status_code == 409 and stale.json()["error"]["detail"]["issue_drift"]
     accepted = await client.post(
@@ -766,7 +828,7 @@ def test_the_cli_refuses_a_changed_issue_unless_accepted(local, monkeypatch, upd
     cli("snapshot", "pilot", "--suite-id", "core")
     cli("launch", "core", "--workflow", "build", "--arm", "a=flash", "--run-id", "early",
         "--no-dispatch")  # fmt: skip
-    updraft.catalog = catalog(issues=[{"number": 17, "title": "Renamed"}])
+    updraft.catalog = _retitled("Renamed")
     argv = ("launch", "core", "--workflow", "build", "--arm", "a=flash", "--no-dispatch")
     refused = cli(*argv)
     assert refused.code == 1 and "not the task captured" in refused.err
@@ -795,3 +857,18 @@ def test_a_suite_reference_names_a_revision_or_the_latest():
     for bad in ("core@x", "@1", "no spaces"):
         with pytest.raises(Exception, match="expected SUITE_ID"):
             bench_suite.parse_ref(bad)
+
+
+def test_the_cli_says_when_task_text_could_not_be_verified(local, updraft):
+    cli("snapshot", "pilot", "--suite-id", "core")
+    cli("launch", "core", "--workflow", "build", "--arm", "a=flash", "--run-id", "r",
+        "--no-dispatch")  # fmt: skip
+    updraft.catalog = verified(issues=[{"number": 17, "title": "Retry backoff"}])
+    result = cli("dispatch", "r", "--json")
+    assert result.code == 0
+    assert "warning: task text unverified for 2 case(s) (docs, retry)" in result.err
+    assert "|   docs: the catalog does not list issue #18" in result.err
+    assert json.loads(result.out)["task_unverified"]["retry"] == (
+        "the catalog does not show the issue's body"
+    )
+    assert "task text unverified" in cli("compare", "r", "pilot").out

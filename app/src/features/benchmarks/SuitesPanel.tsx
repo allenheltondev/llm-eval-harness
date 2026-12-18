@@ -505,7 +505,9 @@ function RunsList() {
     return <p className="text-xs text-muted-foreground">No runs launched from these cases yet.</p>
   }
   const identities = new Set(runs.map(r => r.grading?.hash))
-  const drifted = runs.filter(r => r.issue_drift.length > 0).length
+  const descriptive = runs.filter(
+    r => r.issue_drift.length > 0 || Object.keys(r.task_unverified).length > 0
+  ).length
   return (
     <section className="space-y-1" data-testid="suite-runs">
       <h5 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
@@ -515,7 +517,8 @@ function RunsList() {
         {identities.size === 1
           ? 'All graded the same way: these runs compare.'
           : `${identities.size} grading identities: only runs with the same one compare.`}
-        {drifted > 0 && ` ${drifted} ran changed issues and compare with none.`}
+        {descriptive > 0 &&
+          ` ${descriptive} ran changed or unverified task text: descriptive only, they compare with none.`}
       </p>
       <ul className="text-sm">
         {runs.map(r => (
@@ -528,6 +531,8 @@ function RunsList() {
                 .join(', ')}{' '}
               · grading <span className="font-mono">{shortHash(r.grading?.hash)}</span>
               {r.issue_drift.length > 0 && ' · issue changed: not comparable'}
+              {Object.keys(r.task_unverified).length > 0 &&
+                ` · task text unverified for ${Object.keys(r.task_unverified).length} case(s): descriptive only`}
             </span>
           </li>
         ))}

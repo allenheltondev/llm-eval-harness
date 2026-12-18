@@ -676,43 +676,69 @@ def launch_bench(
         "hash": version["hash"],
     }
     bench["manifest"] = experiment_manifest(bench, catalog)
-    drift = issue_drift(bench, catalog)
+    checked = task_check(bench, catalog)
+    drift = checked["drift"]
     if drift:
         if spec.get("accept_issue_drift") is not True:
             raise _drift_error(drift, "launched")
         # Run anyway, on record: a run on other task text is never comparable.
         bench["issue_drift"] = drift
-    return bench, [_drift_text(d) for d in drift]
+    # Task text that cannot be verified does not stop the run, but is kept on it: the run
+    # is descriptive only (every dispatch adds what it could not verify).
+    bench["task_unverified"] = checked["unchecked"]
+    warnings = [_drift_text(d) for d in drift]
+    if checked["unchecked"]:
+        warnings.append(unverified_text(checked["unchecked"]))
+    return bench, warnings
 
 
-def issue_drift(bench: Mapping[str, Any], catalog: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """The cases whose issue is not the task captured: Updraft gives an arm the live issue,
-    so a retitled or (where the catalog shows bodies) edited issue is another task under
-    the same number. An issue the catalog does not list cannot be checked and is skipped
-    (Updraft refuses an issue no longer labeled); a body the catalog does not show is
-    taken as captured, so only the title is checked then."""
+def task_check(bench: Mapping[str, Any], catalog: Mapping[str, Any]) -> dict[str, Any]:
+    """Each case's issue -- the task Updraft gives an arm, live -- against what its case
+    captured. ``drift``: the title, or a body digest both sides have, differs: another
+    task under the same number. ``unchecked``: the task text cannot be verified (the
+    catalog does not list the issue, does not show its body, or the case captured no
+    body), with why. Only a case whose title and body digest both match is verified: a
+    missing digest is never taken as matching."""
     listed = {issue.get("number"): issue for issue in catalog.get("issues") or []}
-    drift = []
+    drift: list[dict[str, Any]] = []
+    unchecked: dict[str, str] = {}
     for case in bench["cases"]:
         entry = listed.get(case["issue"])
-        if entry is None or not case.get("issue_fingerprint"):
+        captured_body = case.get("issue_body_sha256")
+        if not case.get("issue_fingerprint"):
+            unchecked[case["id"]] = "no issue fingerprint was captured"
             continue
-        title, body_sha = catalog_issue(entry)
-        if body_sha is None:
-            body_sha = case.get("issue_body_sha256")
-        current = issue_fingerprint(bench["repository"], case["issue"], title, body_sha)
-        if current != case["issue_fingerprint"]:
+        if entry is None:
+            truncated = " (its issue list is truncated)" if catalog.get("issuesTruncated") else ""
+            unchecked[case["id"]] = f"the catalog does not list issue #{case['issue']}{truncated}"
+            continue
+        title, body = catalog_issue(entry)
+        if title != case.get("issue_title") or (body and captured_body and body != captured_body):
             drift.append(
                 {
                     "case": case["id"],
                     "issue": case["issue"],
                     "captured_title": case.get("issue_title"),
                     "title": title,
-                    "body_changed": body_sha != case.get("issue_body_sha256"),
-                    "fingerprint": current,
+                    "body_changed": title == case.get("issue_title"),
+                    "fingerprint": issue_fingerprint(
+                        bench["repository"], case["issue"], title, body
+                    ),
                 }
             )
-    return drift
+        elif body is None:
+            unchecked[case["id"]] = "the catalog does not show the issue's body"
+        elif captured_body is None:
+            unchecked[case["id"]] = "the case captured no body to compare"
+    return {"drift": drift, "unchecked": unchecked}
+
+
+def unverified_text(unverified: Mapping[str, str]) -> str:
+    return (
+        f"task text unverified for {len(unverified)} case(s) "
+        f"({', '.join(sorted(unverified))}): the run is descriptive only and compares with "
+        "no other run"
+    )
 
 
 def _drift_text(drift: Mapping[str, Any]) -> str:
@@ -738,16 +764,25 @@ def check_issues(
 ) -> dict[str, Any]:
     """Before a run launched from a suite version is dispatched (or resumed): refuse when
     an issue has drifted since the drift already accepted, unless ``accept``; then the
-    bench returned records it (save it), and the run is not comparable."""
+    bench returned records it (save it), and the run is not comparable. A case whose task
+    text this dispatch cannot verify is added to ``task_unverified`` (kept: a run once sent
+    unverified text stays descriptive only). Returns ``bench`` itself when nothing is new."""
     if not bench.get("suite"):
         return bench
+    checked = task_check(bench, catalog)
     known = {(d["case"], d["fingerprint"]) for d in bench.get("issue_drift") or []}
-    new = [d for d in issue_drift(bench, catalog) if (d["case"], d["fingerprint"]) not in known]
-    if not new:
-        return bench
-    if not accept:
+    new = [d for d in checked["drift"] if (d["case"], d["fingerprint"]) not in known]
+    if new and not accept:
         raise _drift_error(new, "dispatched")
-    return {**bench, "issue_drift": [*(bench.get("issue_drift") or []), *new]}
+    recorded = dict(bench.get("task_unverified") or {})
+    unverified = {**checked["unchecked"], **recorded}
+    if not new and unverified == recorded:
+        return bench
+    return {
+        **bench,
+        "issue_drift": [*(bench.get("issue_drift") or []), *new],
+        "task_unverified": unverified,
+    }
 
 
 def ensure_open(bench: Mapping[str, Any]) -> None:
@@ -817,6 +852,7 @@ def run_identity(bench: Mapping[str, Any]) -> dict[str, Any]:
         "config_version": bench.get("config_version"),
         "trials": bench.get("trials"),
         "issue_drift": list(bench.get("issue_drift") or []),
+        "task_unverified": dict(bench.get("task_unverified") or {}),
     }
 
 
@@ -831,12 +867,15 @@ def comparability(benches: list[Mapping[str, Any]]) -> dict[str, Any]:
                 f"{run['run_id']} was not launched from a suite version: its cases and "
                 "grading are not pinned, so it is descriptive only"
             )
-        elif run["issue_drift"]:
-            cases = ", ".join(sorted({d["case"] for d in run["issue_drift"]}))
-            reasons.append(
-                f"{run['run_id']} ran issues that changed since their cases were captured "
-                f"({cases}): its tasks are not the suite's"
-            )
+        else:
+            if run["issue_drift"]:
+                cases = ", ".join(sorted({d["case"] for d in run["issue_drift"]}))
+                reasons.append(
+                    f"{run['run_id']} ran issues that changed since their cases were captured "
+                    f"({cases}): its tasks are not the suite's"
+                )
+            if run["task_unverified"]:
+                reasons.append(f"{run['run_id']}: {unverified_text(run['task_unverified'])}")
     pinned = [run for run in runs if run["grading"] is not None]
     if pinned:
         first = pinned[0]

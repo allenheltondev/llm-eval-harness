@@ -138,7 +138,10 @@ def dispatch_bench(
         if checked is not bench:
             bench = store.save(checked, expected_version=bench["version"])
     bench = freeze_cases(bench, store)
-    return run_bench(bench, store, updraft, pass_id=pass_id)
+    result = run_bench(bench, store, updraft, pass_id=pass_id)
+    if bench.get("suite"):
+        result["task_unverified"] = bench.get("task_unverified") or {}
+    return result
 
 
 @router.post("/benches/{run_id}/cases/{case_id}/validate")
