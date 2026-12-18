@@ -48,7 +48,8 @@ import type {
   RunRequest,
   RunStreamEvent,
   RunSummary,
-  ToolsResponse
+  ToolsResponse,
+  UpdraftSettings
 } from './types'
 
 /** Options accepted by every plain (non-streaming) call. */
@@ -459,6 +460,28 @@ const suites = {
 }
 
 /* -------------------------------------------------------------------------- */
+/* Installation settings (#105)                                               */
+/* -------------------------------------------------------------------------- */
+
+const settings = {
+  /** `GET /settings/updraft` -> the Updraft connection; the key's prefix, never the key. */
+  updraft: (options: CallOptions = {}): Promise<UpdraftSettings> =>
+    http.get<UpdraftSettings>('/settings/updraft', { signal: options.signal }),
+
+  /**
+   * `PUT /settings/updraft/api-key` -> the connection with the new key set (write-only).
+   * 409 when the key comes from the server's environment, 400
+   * `updraft_key_store_unavailable` on a server with no secret to keep it in.
+   */
+  setUpdraftKey: (apiKey: string, options: CallOptions = {}): Promise<UpdraftSettings> =>
+    http.put<UpdraftSettings>(
+      '/settings/updraft/api-key',
+      { api_key: apiKey },
+      { signal: options.signal }
+    )
+}
+
+/* -------------------------------------------------------------------------- */
 
 /** `GET /health` — never raises server-side. */
 const health = (options: CallOptions = {}): Promise<HealthResponse> =>
@@ -474,7 +497,8 @@ export const api = {
   guardrails,
   benchmarks,
   benches,
-  suites
+  suites,
+  settings
 }
 
 export type Api = typeof api

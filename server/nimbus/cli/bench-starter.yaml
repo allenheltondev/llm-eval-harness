@@ -7,12 +7,13 @@
 #
 # Reference: https://github.com/allenheltondev/llm-eval-harness/blob/main/docs/cli.md#nimbus-bench
 
-# Where Updraft takes benchmark jobs. The request is signed with SigV4 (service
-# execute-api) from your standard AWS credentials, which must belong to the
-# account Updraft trusts for benchmarks (its BENCHMARK_ACCOUNT_ID).
+# Updraft's URL. Jobs are sent with this installation's Updraft API key (scopes
+# benchmark:read and benchmark:dispatch), read from NIMBUS_UPDRAFT_API_KEY; an
+# `api_key:` here works too, but keep it out of a file you commit. Without a key,
+# for one release, `region: us-east-1` here signs the requests with SigV4 from
+# your AWS credentials instead.
 updraft:
-  url: https://<updraft-api>/api/benchmark/jobs
-  region: us-east-1
+  url: https://updraft.example.com
 
 # The benchmark repository, and the published workflow in it that the jobs run.
 repository: owner/benchmark-repo

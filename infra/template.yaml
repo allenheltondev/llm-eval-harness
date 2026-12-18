@@ -66,15 +66,39 @@ Parameters:
       account (`make deploy-backend INGEST_AGENT_JOBS=true`). Needs the eval
       worker, whose zip the ingest function reuses.
 
+  UpdraftUrl:
+    Type: String
+    Default: ''
+    AllowedPattern: '^(|https://[^/\s]+)$'
+    ConstraintDescription: Updraft's https:// base URL with no path, e.g. https://updraft.example.com
+    Description: >
+      Updraft's well-known URL (https://updraft.<domain>, no path). Set, the server
+      calls Updraft's benchmark routes there -- the catalog, dispatch and
+      validations -- with this installation's API key, so the Benchmarks tab can
+      build and run benchmarks (docs/agent-jobs.md). The key lives in
+      UpdraftApiKeySecret: set it with UpdraftApiKey or, after the deploy, from
+      the app's Settings screen. Empty (and no UpdraftApiId): the tab only reads.
+
+  UpdraftApiKey:
+    Type: String
+    Default: ''
+    NoEcho: true
+    Description: >
+      Optional: this installation's Updraft API key (scopes benchmark:read,
+      benchmark:dispatch, benchmark:validate), written to UpdraftApiKeySecret.
+      Only a change of this value writes the secret, so a key rotated from the
+      app's Settings screen survives later deploys; leave it empty to manage the
+      key from the app alone.
+
   UpdraftApiId:
     Type: String
     Default: ''
     Description: >
-      The REST API id of the Updraft Cloud stack in this account (its UpdraftApi;
-      the host part of its ApiUrl output). Set, the server may call Updraft's
-      IAM-authenticated benchmark routes -- the catalog and dispatch -- so the
-      Benchmarks tab can build and run benchmarks (docs/agent-jobs.md). Empty:
-      the tab only reads results.
+      DEPRECATED (one release; use UpdraftUrl and an API key). The REST API id
+      of the Updraft Cloud stack in this account (its UpdraftApi; the host part
+      of its ApiUrl output). Set, the server calls Updraft's IAM-authenticated
+      benchmark routes SigV4-signed whenever no API key is set. Both stacks
+      must then be in one account.
 
   UpdraftApiStage:
     Type: String
@@ -243,7 +267,10 @@ Conditions:
     - !Condition DeployServer
     - !Condition DeployEvalWorker
   UseDefaultAdapterLayer: !Equals [!Ref LambdaAdapterLayerArn, '']
-  # Building and running benchmarks from the app (the UpdraftApiId parameter).
+  # Building and running benchmarks from the app: by URL and API key (UpdraftUrl),
+  # or -- deprecated, one release -- SigV4 on the execute-api URL (UpdraftApiId).
+  HasUpdraftUrl: !Not [!Equals [!Ref UpdraftUrl, '']]
+  HasUpdraftApiKey: !Not [!Equals [!Ref UpdraftApiKey, '']]
   ServerReachesUpdraft: !And
     - !Condition DeployServer
     - !Not [!Equals [!Ref UpdraftApiId, '']]
@@ -544,6 +571,21 @@ Resources:
       Threshold: 0
       ComparisonOperator: GreaterThanThreshold
       TreatMissingData: notBreaching
+  # This installation's Updraft API key (#105), as {"apiKey": "..."}. Created
+  # empty unless UpdraftApiKey seeds it; the app's Settings screen sets and
+  # rotates it (PutSecretValue, a new version), and only the server reads it.
+  # Under the AWS-managed aws/secretsmanager key, so there is no key to grant.
+  UpdraftApiKeySecret:
+    Type: AWS::SecretsManager::Secret
+    Condition: DeployServer
+    Properties:
+      Name: !Sub /nimbus/${AWS::StackName}/updraft-api-key
+      Description: Nimbus -- this installation's Updraft API key (write-only from the app)
+      SecretString: !If
+        - HasUpdraftApiKey
+        - !Sub '{"apiKey":"${UpdraftApiKey}"}'
+        - !Ref AWS::NoValue
+
   ServerFunction:
     Type: AWS::Serverless::Function
     Condition: DeployServer
@@ -597,7 +639,11 @@ Resources:
           NIMBUS_LOCAL_EVALS: 'off'
           NIMBUS_EVAL_TABLE: !Ref EvalTable
           NIMBUS_HISTORY_RETENTION_DAYS: !Ref HistoryRetentionDays
-          # Updraft's benchmark routes (nimbus.agentjobs.benches), when connected.
+          # Updraft's benchmark routes (nimbus.agentjobs.benches): its URL, and the
+          # secret its API key is kept in (set from the app's Settings screen).
+          NIMBUS_UPDRAFT_URL: !If [HasUpdraftUrl, !Ref UpdraftUrl, !Ref AWS::NoValue]
+          NIMBUS_UPDRAFT_API_KEY_SECRET: !Ref UpdraftApiKeySecret
+          # DEPRECATED, one release: SigV4 to the execute-api URL when no key is set.
           NIMBUS_UPDRAFT_API_URL: !If
             - ServerReachesUpdraft
             - !Sub https://${UpdraftApiId}.execute-api.${AWS::Region}.${AWS::URLSuffix}/${UpdraftApiStage}
@@ -683,8 +729,16 @@ Resources:
                 - ssm:GetParameter
                 - ssm:DeleteParameter
               Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/nimbus/${AWS::StackName}/mcp/*
-            # Updraft's benchmark catalog and dispatch, IAM-authenticated: this
-            # role is the caller Updraft checks (same account, BENCHMARK_ACCOUNT_ID).
+            # This installation's Updraft API key: read to call Updraft, written
+            # when it is set or rotated from the app's Settings screen.
+            - Effect: Allow
+              Action:
+                - secretsmanager:GetSecretValue
+                - secretsmanager:PutSecretValue
+              Resource: !Ref UpdraftApiKeySecret
+            # DEPRECATED, one release (UpdraftApiId): Updraft's benchmark routes,
+            # IAM-authenticated: this role is the caller Updraft checks (same
+            # account, BENCHMARK_ACCOUNT_ID). Removed with the SigV4 fallback.
             - !If
               - ServerReachesUpdraft
               - Effect: Allow

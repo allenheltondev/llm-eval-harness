@@ -344,8 +344,7 @@ The file:
 
 ```yaml
 updraft:
-  url: https://<updraft-api>/api/benchmark/jobs   # SigV4-signed (execute-api)
-  region: us-east-1
+  url: https://updraft.example.com   # Updraft's URL; the key comes from NIMBUS_UPDRAFT_API_KEY
 repository: owner/benchmark-repo
 workflow: implement            # a published workflow id in the benchmark installation
 actor: allenheltondev          # the GitHub login the jobs run as (Updraft's config must allow it)
@@ -442,9 +441,11 @@ see [The preflight](agent-jobs.md#the-preflight)): the jobs to send, validation 
 config version, each arm's agent availability, estimated cost with its interval and how many
 stored jobs it rests on, and job time; then any blockers and warnings.
 
-- Agent, judge and hidden-ref availability come from Updraft's catalog, read signed beside
-  `updraft.url` (`.../api/benchmark/catalog`). If it cannot be read, that is a
-  `catalog_unavailable` warning and those checks are skipped.
+- Agent, judge and hidden-ref availability come from Updraft's catalog, read with the same
+  key (or signature) as the dispatch at `{updraft.url}/api/benchmark/catalog`. If it cannot be
+  read, that is a `catalog_unavailable` warning and those checks are skipped; if Updraft
+  rejects the key (`401`) or it lacks `benchmark:read` (`403`), `run` stops there, exit 1,
+  before anything is dispatched.
 - Cost history comes from the signed-in stack (`GET /benchmark-cost-history`, or this
   machine's API with `--local`). Without stored jobs every arm's cost is unknown, a warning;
   a missing cost is never counted as zero.
@@ -517,9 +518,22 @@ dispatches anyway. A record counts only while `base` and `reference` still name 
 `run` looks each one up once (`git ls-remote`; a full SHA needs no lookup), and a ref that has
 moved — the default branch taking the fix, say — or cannot be looked up leaves the case unvalidated.
 
-`run` signs each `POST` with your standard AWS credentials (`AWS_PROFILE`, SSO, environment);
-they must belong to the account Updraft trusts for benchmarks (`BENCHMARK_ACCOUNT_ID`). Dispatch
-runs a few cells at a time and retries a throttled or failed request. Updraft makes it
+`run` sends each `POST` to `{updraft.url}/api/benchmark/jobs` with this installation's Updraft
+API key as `x-api-key` (software-factory-cli #241). The key needs the scopes `benchmark:read`
+and `benchmark:dispatch`. It is read from `NIMBUS_UPDRAFT_API_KEY`, else from the file's
+`updraft.api_key` (keep it out of a file you commit); the environment's wins. It is never
+printed. `updraft.url` is Updraft's base URL (`https://updraft.<domain>`); a file written
+before API keys, naming the full `.../api/benchmark/jobs` route, still works. A cell refused
+for the key is reported as such: `401 updraft_key_rejected` (missing, unknown or revoked key)
+or `403 updraft_scope_missing` (the key lacks `benchmark:dispatch`).
+
+*SigV4 fallback (deprecated, one release):* with no key, a file with `updraft.region` signs
+each request with your standard AWS credentials (`AWS_PROFILE`, SSO, environment) for
+`execute-api`, as before; they must belong to the account Updraft trusts for benchmarks
+(`BENCHMARK_ACCOUNT_ID`), and `updraft.url` must be Updraft's execute-api URL. With neither a
+key nor a region, `run` stops: `no Updraft API key`. The next release removes the fallback.
+
+Dispatch runs a few cells at a time and retries a throttled or failed request. Updraft makes it
 idempotent — a repeat answers `duplicate` — so `--run-id` resumes a run without starting
 anything twice. A cell Updraft refuses (`409 benchmark_identity_conflict`, `403`, any other
 `4xx`) is reported and the rest go on; the command then exits 1.

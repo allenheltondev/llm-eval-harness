@@ -15,9 +15,10 @@ commit each hidden-test ref is at. Appending follows ``nimbus bench run``'s resu
 tags changed; the repository, workflow, config version, judge, trials, an arm's agent and
 how a case is graded may not, as the arms already run would no longer be comparable.
 
-Dispatch is Updraft's ``POST /api/benchmark/jobs``, SigV4-signed with this server's own
-role, cell by cell, idempotent there: a cell sent twice answers ``duplicate``. One call
-sends at most :data:`DISPATCH_BATCH` cells and starts none after
+Dispatch is Updraft's ``POST /api/benchmark/jobs``, sent with this installation's API key
+(:mod:`nimbus.agentjobs.updraft`; SigV4-signed with this server's role, for one release,
+on a stack with no key), cell by cell, idempotent there: a cell sent twice answers
+``duplicate``. One call sends at most :data:`DISPATCH_BATCH` cells and starts none after
 :data:`DISPATCH_BUDGET_SECONDS`, each cell's result stored as soon as it is known, so it
 returns inside the API's timeout however slow Updraft is; the app calls again, with the
 same *pass*, until nothing is left. A pass tries each cell at most once, so cells Updraft
@@ -39,6 +40,7 @@ import httpx
 from boto3.dynamodb.conditions import Attr, Key
 from botocore.exceptions import ClientError
 
+from nimbus.agentjobs import updraft as contract
 from nimbus.agentjobs.benchmark import HIDDEN_TEST_PASSES
 from nimbus.agentjobs.compare import wilson
 from nimbus.cli.bench import (
@@ -574,26 +576,49 @@ def dispatch_body(
 
 
 class UpdraftClient:
-    """Updraft's IAM-authenticated benchmark routes, signed with this server's role."""
+    """Updraft's benchmark routes: sent with this installation's API key, or -- with none,
+    for one release -- SigV4-signed with this server's role. The key never leaves the
+    headers of a request: it is not logged, and not in any error."""
 
     def __init__(
         self,
         base_url: str,
         region: str,
         *,
+        api_key: str | None = None,
         credentials: Callable[[], Any] | None = None,
         http: httpx.Client | None = None,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        self._base = base_url.rstrip("/")
+        self._base = contract.base_url(base_url)
         self._region = region
+        self._api_key = api_key
         self._credentials = credentials or _role_credentials
         self._http = http or httpx.Client(timeout=30.0)
         self._sleep = sleep
         self.clock = clock
 
+    @property
+    def auth_mode(self) -> str:
+        """``api_key``, or ``sigv4`` (the fallback)."""
+        return "api_key" if self._api_key else "sigv4"
+
+    def _check_auth(self, response: httpx.Response, path: str) -> None:
+        """A keyed call's ``401`` or scope ``403`` is the key's problem, not a refusal of
+        the request: raised as such (:func:`nimbus.agentjobs.updraft.auth_error`)."""
+        if self._api_key and response.status_code in (401, 403):
+            try:
+                body = response.json()
+            except ValueError:
+                body = None
+            error = contract.auth_error(response.status_code, path, body)
+            if error is not None:
+                raise error
+
     def _signed(self, method: str, url: str, payload: bytes | None) -> dict[str, str]:
+        if self._api_key:
+            return contract.headers(self._api_key, json_body=payload is not None)
         from botocore.auth import SigV4Auth
         from botocore.awsrequest import AWSRequest
 
@@ -603,11 +628,12 @@ class UpdraftClient:
         return dict(request.headers.items())
 
     def catalog(self) -> dict[str, Any]:
-        url = f"{self._base}/api/benchmark/catalog"
+        url = f"{self._base}{contract.CATALOG_PATH}"
         try:
             response = self._http.get(url, headers=self._signed("GET", url, None))
         except httpx.HTTPError as exc:
             raise UpdraftError(f"Updraft could not be reached: {exc}") from exc
+        self._check_auth(response, contract.CATALOG_PATH)
         try:
             body = response.json()
         except ValueError:
@@ -639,6 +665,7 @@ class UpdraftClient:
             )
         except httpx.HTTPError as exc:
             raise UpdraftError(f"Updraft could not be reached: {exc}") from exc
+        self._check_auth(response, path)
         try:
             answer = response.json()
         except ValueError:
@@ -659,16 +686,17 @@ class UpdraftClient:
 
     def validate(self, body: Mapping[str, Any]) -> dict[str, Any]:
         """Start (or find) the validation of a case: software-factory-cli #236."""
-        return self._call("POST", "/api/benchmark/validations", body)
+        return self._call("POST", contract.VALIDATIONS_PATH, body)
 
     def validation(self, validation_id: str) -> dict[str, Any]:
-        return self._call("GET", f"/api/benchmark/validations/{validation_id}")
+        return self._call("GET", contract.validation_path(validation_id))
 
     def dispatch(self, body: Mapping[str, Any], *, deadline: float | None = None) -> dict[str, Any]:
         """One cell; a throttle, a 5xx or no answer is retried, as ``nimbus bench run`` does,
         but never past ``deadline`` (on :attr:`clock`): an attempt is cut short there and
-        no retry starts that would pass it."""
-        url = f"{self._base}/api/benchmark/jobs"
+        no retry starts that would pass it. A keyed call's ``401``/``403`` stops the pass:
+        no other cell would be taken either."""
+        url = f"{self._base}{contract.JOBS_PATH}"
         payload = json.dumps(body).encode()
         result: dict[str, Any] = {}
         for attempt in range(len(DISPATCH_RETRY_SECONDS) + 1):
@@ -685,6 +713,7 @@ class UpdraftClient:
             except httpx.HTTPError as exc:
                 result = {"status": None, "disposition": "unreachable", "message": str(exc)}
             else:
+                self._check_auth(response, contract.JOBS_PATH)
                 try:
                     answer = response.json()
                 except ValueError:

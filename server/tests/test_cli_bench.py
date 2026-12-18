@@ -701,6 +701,80 @@ class TestDispatch:
 
 
 # --------------------------------------------------------------------------- #
+# Updraft's API key (#105)
+# --------------------------------------------------------------------------- #
+
+KEY = "upd_live_0123456789abcdef"
+KEYED = {**SUITE, "updraft": {"url": "https://updraft.example.com"}}
+
+
+class TestApiKey:
+    def test_the_url_may_be_updrafts_base_and_region_is_optional(self):
+        suite = bench.parse_suite(KEYED)
+        assert suite.region == "" and suite.api_key is None
+        assert bench.updraft_url(suite, "/api/benchmark/jobs") == UPDRAFT
+        # A file written before API keys keeps working: the jobs route names the base.
+        assert bench.updraft_url(bench.parse_suite(SUITE), "/api/benchmark/catalog") == (
+            "https://updraft.example.com/api/benchmark/catalog"
+        )
+
+    def test_a_key_in_the_file_is_never_shown(self):
+        suite = bench.parse_suite({**SUITE, "updraft": {"url": UPDRAFT, "api_key": KEY}})
+        assert suite.api_key == KEY and KEY not in repr(suite)
+        with pytest.raises(bench.BenchSuiteError) as caught:
+            bench.parse_suite({**SUITE, "updraft": {"url": UPDRAFT, "api_key": "has space"}})
+        assert "updraft.api_key" in str(caught.value) and "has space" not in str(caught.value)
+        with pytest.raises(bench.BenchSuiteError, match="updraft.region"):
+            bench.parse_suite({**SUITE, "updraft": {"url": UPDRAFT, "region": 5}})
+
+    def test_the_environments_key_is_sent_and_no_aws_is_needed(
+        self, world, suite_file, monkeypatch
+    ):
+        def no_aws():
+            raise AssertionError("AWS credentials must not be read with a key")
+
+        monkeypatch.setattr(bench, "aws_credentials", no_aws)
+        monkeypatch.setenv("NIMBUS_UPDRAFT_API_KEY", KEY)
+        # The file's own key loses to the environment's.
+        spec = {**KEYED, "updraft": {"url": "https://updraft.example.com", "api_key": "other"}}
+        result = cli("bench", "run", "--suite", suite_file(spec), "--run-id", "r1", "--no-wait")
+        assert result.code == 0, result.err
+        assert len(world.dispatched) == 4
+        for _, headers in world.dispatched:
+            assert headers["x-api-key"] == KEY
+            assert "authorization" not in headers
+            assert headers["content-type"] == "application/json"
+        assert world.preflight_reads[0].headers["x-api-key"] == KEY
+        assert KEY not in result.err + result.out
+
+    def test_the_files_key_is_used_without_the_environments(self, world, suite_file):
+        spec = {**KEYED, "updraft": {"url": "https://updraft.example.com", "api_key": KEY}}
+        assert cli("bench", "run", "--suite", suite_file(spec), "--no-wait").code == 0
+        assert {headers["x-api-key"] for _, headers in world.dispatched} == {KEY}
+
+    def test_no_key_and_no_region_is_a_clear_error(self, world, suite_file):
+        result = cli("bench", "run", "--suite", suite_file(KEYED), "--no-wait")
+        assert result.code == 1
+        assert "no Updraft API key: set NIMBUS_UPDRAFT_API_KEY" in result.err
+        assert world.dispatched == []
+
+    def test_a_scope_refusal_is_said_as_such_and_another_403_is_a_refusal(
+        self, world, suite_file, monkeypatch
+    ):
+        monkeypatch.setenv("NIMBUS_UPDRAFT_API_KEY", KEY)
+        world.refuse[("fix-pagination", "flash")] = [(403, {"message": "Forbidden"})]
+        world.refuse[("fix-pagination", "baseline")] = [(403, {"disposition": "actor_not_allowed"})]
+        world.refuse[("add-retry-backoff", "flash")] = [(401, {"message": "Unauthorized"})]
+        result = cli("bench", "run", "--suite", suite_file(KEYED), "--no-wait", "--json")
+        assert result.code == 1
+        assert "FAILED 403 updraft_scope_missing" in result.err
+        assert "lacks the benchmark:dispatch scope" in result.err
+        assert "FAILED 403 actor_not_allowed" in result.err
+        assert "FAILED 401 updraft_key_rejected" in result.err
+        assert KEY not in result.err + result.out
+
+
+# --------------------------------------------------------------------------- #
 # Trials (#81)
 # --------------------------------------------------------------------------- #
 

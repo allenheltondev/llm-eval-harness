@@ -37,6 +37,7 @@ from nimbus.agentjobs.preflight import (
 )
 from nimbus.agentjobs.store import AgentJobStore
 from nimbus.agentjobs.suites import check_issues, check_manifest, ensure_open
+from nimbus.agentjobs.updraft_key import current_key
 from nimbus.config import Settings, get_settings
 from nimbus.errors import AppError, BadRequestError
 from nimbus.evals.ddb_reader import build_table
@@ -59,11 +60,22 @@ def get_bench_store(settings: Settings = Depends(get_settings)) -> BenchStore:
 
 
 def get_updraft(settings: Settings = Depends(get_settings)) -> UpdraftClient:
-    if not settings.updraft_api_url:
+    """Updraft at its URL with this installation's API key; with no key, for one release,
+    SigV4-signed on its execute-api URL (``UpdraftApiId``)."""
+    stored = current_key(settings) if settings.updraft_url else None
+    if settings.updraft_url and stored is not None:
+        return UpdraftClient(settings.updraft_url, settings.aws_region, api_key=stored.api_key)
+    if settings.updraft_api_url:
+        return UpdraftClient(settings.updraft_api_url, settings.aws_region)
+    if settings.updraft_url:
         raise UpdraftUnavailableError(
-            "This stack is not connected to Updraft (deploy it with UpdraftApiId)"
+            "This stack knows Updraft's URL but has no API key: set one under Settings",
+            detail={"missing": "api_key"},
         )
-    return UpdraftClient(settings.updraft_api_url, settings.aws_region)
+    raise UpdraftUnavailableError(
+        "This stack is not connected to Updraft (deploy it with UpdraftUrl and an API key)",
+        detail={"missing": "url"},
+    )
 
 
 def _view(bench: dict[str, Any], store: BenchStore) -> dict[str, Any]:

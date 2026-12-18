@@ -220,10 +220,45 @@ result is `pending`, so a runner can poll from the moment it dispatches. Poll un
 
 ### Building benchmarks in the app
 
-A run can also be built in the Benchmarks tab instead of from a suite file. This needs
-`UpdraftApiId` set on the stack (`make deploy-backend UPDRAFT_API_ID=<id>`): the server then
-calls Updraft's IAM-authenticated benchmark routes with its own role. Updraft accepts
-callers in its own account, so the two stacks must share one.
+A run can also be built in the Benchmarks tab instead of from a suite file. This needs the
+stack connected to Updraft (#105, software-factory-cli #241):
+
+- **`UpdraftUrl`**, Updraft's well-known URL (`make deploy-backend
+  UPDRAFT_URL=https://updraft.<domain>`). The server calls `{UpdraftUrl}/api/benchmark/...`,
+  which Updraft's CloudFront forwards to its API; the two stacks may be in different accounts.
+- **An API key** for this installation, created in Updraft with the scopes
+  `benchmark:read` (the catalog), `benchmark:dispatch` (jobs) and `benchmark:validate`
+  (validations). It is sent as `x-api-key` and kept in the stack's Secrets Manager secret
+  `/nimbus/<stack>/updraft-api-key` (`UpdraftApiKeySecret`). Set or rotate it on the app's
+  **Settings** screen: it is write-only there, showing only the key's first characters and
+  when it was set. The deploy can seed it instead (`UPDRAFT_API_KEY=...`, a `NoEcho`
+  parameter); only a change of that value rewrites the secret, so a key rotated in the app
+  survives later deploys. A local server reads `NIMBUS_UPDRAFT_URL` and
+  `NIMBUS_UPDRAFT_API_KEY` from its environment (an environment key wins over the secret,
+  and cannot be changed from the app).
+
+`GET /settings/updraft` shows the connection: `url`, `auth` (`api_key`, `sigv4` or `none`),
+and the key's `prefix`, `set_at` and `source` -- never the key. `PUT
+/settings/updraft/api-key {api_key}` sets it (`409` when the key comes from the
+environment, `400 updraft_key_store_unavailable` on a server with no secret).
+
+When Updraft refuses the key, the API says so rather than passing its status on (a `401`
+from Nimbus means *your* session ended):
+
+| Updraft answers | Nimbus answers | Means |
+|---|---|---|
+| `401` | `502 updraft_key_rejected` | the key is missing, unknown or revoked: set a current one |
+| `403` (scope check) | `502 updraft_scope_missing`, `detail.scope` | the key lacks the route's scope |
+| `400 updraft_unavailable` | (no call made) | no URL (`detail.missing: url`) or no key (`api_key`) |
+
+A `403` that names another disposition (`actor_not_allowed`, say) is still Updraft refusing
+the request, recorded on the cell as before.
+
+**SigV4 fallback (deprecated, one release).** A stack deployed with `UpdraftApiId`
+(`UPDRAFT_API_ID=<id>`) and no API key calls Updraft's execute-api URL SigV4-signed with its
+own role, as before #105; both stacks must then share an account. Any configured key wins.
+The next release removes the fallback, `UpdraftApiId`/`UPDRAFT_API_ID` and the
+`execute-api:Invoke` grant: set `UpdraftUrl` and a key before upgrading past it.
 
 A **bench** is what `nimbus bench run` records on one machine, stored in the shared table
 instead (`BENCH#<run id>`):
@@ -265,8 +300,8 @@ the agents that can be an arm or the judge, the open `updraft:benchmark` issues,
   a case with hidden tests and `expectedTotal` can be validated. The validation is kept on the
   case. `POST .../validation/refresh` reads it from Updraft again until it finishes, and the
   app does that every 15 seconds while one runs. The result is `valid`, `passes_on_base`,
-  `fails_on_reference`, `count_mismatch` or `error`. The stack's role needs
-  `execute-api:Invoke` on Updraft's validation routes, which the template grants.
+  `fails_on_reference`, `count_mismatch` or `error`. The key needs the `benchmark:validate`
+  scope (on the SigV4 fallback, the template grants `execute-api:Invoke` on these routes).
 
 `GET /agent-jobs/benchmarks/{run_id}` reads the stored bench, so its report lists every arm,
 case and trial dispatched (pending until each job finishes), from any device. It also adds

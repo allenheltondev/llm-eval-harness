@@ -473,3 +473,41 @@ def test_only_the_staging_and_production_stacks_consume_agent_jobs(workflow, env
     assert "DEPLOY_REGION=us-east-1" in command
     assert "INGEST_AGENT_JOBS=true" in command
     assert f"environment: {environment}" in text
+
+
+# --------------------------------------------------------------------------- #
+# Updraft by URL and API key (#105)
+# --------------------------------------------------------------------------- #
+
+
+def test_updraft_is_reached_by_url_with_a_key_kept_in_a_secret(
+    resources: dict, template: dict
+) -> None:
+    parameters = template["Parameters"]
+    assert parameters["UpdraftUrl"]["Default"] == ""
+    # The key parameter is never shown back by CloudFormation.
+    assert parameters["UpdraftApiKey"]["NoEcho"] is True
+    assert parameters["UpdraftApiKey"]["Default"] == ""
+    secret = resources["UpdraftApiKeySecret"]
+    assert secret["Type"] == "AWS::SecretsManager::Secret"
+    assert secret["Condition"] == "DeployServer"
+    # Seeded only when the parameter is given; otherwise created empty for the app to set.
+    seed = secret["Properties"]["SecretString"]["Fn::If"]
+    assert seed[0] == "HasUpdraftApiKey" and seed[2] == {"Fn::Ref": "AWS::NoValue"}
+    env = _env(resources, "ServerFunction")
+    assert env["NIMBUS_UPDRAFT_API_KEY_SECRET"] == {"Fn::Ref": "UpdraftApiKeySecret"}
+    assert env["NIMBUS_UPDRAFT_URL"]["Fn::If"][1] == {"Fn::Ref": "UpdraftUrl"}
+    statements = [
+        s
+        for policy in resources["ServerFunction"]["Properties"]["Policies"]
+        if isinstance(policy, dict)
+        for s in policy["Statement"]
+        if isinstance(s, dict) and "Action" in s
+    ]
+    (grant,) = [s for s in statements if s["Resource"] == {"Fn::Ref": "UpdraftApiKeySecret"}]
+    assert sorted(grant["Action"]) == [
+        "secretsmanager:GetSecretValue",
+        "secretsmanager:PutSecretValue",
+    ]
+    # The SigV4 fallback stays for one release, only with UpdraftApiId.
+    assert "ServerReachesUpdraft" in template["Conditions"]

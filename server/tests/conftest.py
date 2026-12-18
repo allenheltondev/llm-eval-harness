@@ -40,6 +40,15 @@ AUTH_ENV_VARS = (
     "EVALHARNESS_AUTH_CLIENT_ID",
 )
 
+#: Updraft's connection (nimbus.agentjobs.updraft_key): an exported key must never
+#: reach a test, let alone Updraft.
+UPDRAFT_ENV_VARS = (
+    "NIMBUS_UPDRAFT_URL",
+    "NIMBUS_UPDRAFT_API_KEY",
+    "NIMBUS_UPDRAFT_API_KEY_SECRET",
+    "NIMBUS_UPDRAFT_API_URL",
+)
+
 
 @pytest.fixture(autouse=True)
 def restored_environment():
@@ -71,10 +80,13 @@ def isolated_user_data(monkeypatch, tmp_path):
 @pytest.fixture(autouse=True)
 def isolated_providers(monkeypatch):
     """No provider is configured, and no listing is carried between tests."""
-    for name in PROVIDER_ENV_VARS + AUTH_ENV_VARS:
+    from nimbus.agentjobs import updraft_key
+
+    for name in PROVIDER_ENV_VARS + AUTH_ENV_VARS + UPDRAFT_ENV_VARS:
         monkeypatch.delenv(name, raising=False)
     models_catalog.catalog.clear()
     auth.jwks_cache.clear()
+    updraft_key.clear_cache()
     yield
     models_catalog.catalog.clear()
     auth.jwks_cache.clear()

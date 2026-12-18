@@ -155,7 +155,9 @@ smoke-agent-jobs:
 #   HISTORY_RETENTION_DAYS=365 make deploy-backend  # expire history after a year (default: keep forever)
 #   make deploy-backend ACCESS_GROUP_NAME=nimbus-team  # access group on the shared pool (default: the stack name)
 #   make deploy-backend INGEST_AGENT_JOBS=true  # store Updraft Job Finished events (the intended stack only; docs/agent-jobs.md)
-#   make deploy-backend UPDRAFT_API_ID=abc123   # build and run benchmarks from the app through Updraft's API (docs/agent-jobs.md)
+#   make deploy-backend UPDRAFT_URL=https://updraft.example.com  # build and run benchmarks from the app through Updraft's API (docs/agent-jobs.md);
+#       # set its API key afterwards on the app's Settings screen, or seed it with UPDRAFT_API_KEY=... (NoEcho)
+#   make deploy-backend UPDRAFT_API_ID=abc123   # DEPRECATED (one release): SigV4 to Updraft's execute-api URL when no key is set
 #   make deploy-backend APP_DOMAIN_NAME=nimbus.example.com APP_HOSTED_ZONE_ID=Z123...
 #       # serve on a custom domain (production passes these). Left off, a deploy
 #       # keeps whatever the stack has -- sam deploy reuses the previous value of
@@ -211,6 +213,8 @@ deploy-backend:
 		$${SPEND_WINDOW:+"SpendWindow=$$SPEND_WINDOW"} \
 		$(if $(ACCESS_GROUP_NAME),"AccessGroupName=$(ACCESS_GROUP_NAME)",) \
 		$(if $(INGEST_AGENT_JOBS),"IngestAgentJobs=$(INGEST_AGENT_JOBS)",) \
+		$(if $(UPDRAFT_URL),"UpdraftUrl=$(UPDRAFT_URL)",) \
+		$(if $(UPDRAFT_API_KEY),"UpdraftApiKey=$(UPDRAFT_API_KEY)",) \
 		$(if $(UPDRAFT_API_ID),"UpdraftApiId=$(UPDRAFT_API_ID)",) \
 		$(if $(UPDRAFT_API_STAGE),"UpdraftApiStage=$(UPDRAFT_API_STAGE)",) \
 		$(call domain_override,AppDomainName,APP_DOMAIN_NAME) \

@@ -1,13 +1,13 @@
 /**
  * Hash routes: a link to one evaluation or one run that survives a reload.
  *
- * The app has no router and does not need one — seven tabs and a few kinds of
+ * The app has no router and does not need one — eight tabs and a few kinds of
  * "open this thing" link. The routes live in the URL fragment (`#/evals/<id>`)
  * so they work unchanged behind any static host: the server never sees the
  * fragment, so there is no rewrite rule to configure. The CLI prints exactly
  * these links (`nimbus eval` on a signed-in stack), which is the reason they exist.
  *
- *   #/workbench  #/evals  #/history  #/benchmarks  #/guardrails  #/tools  #/about
+ *   #/workbench  #/evals  #/history  #/benchmarks  #/guardrails  #/tools  #/settings  #/about
  *   #/evals/<evaluation id>
  *   #/evals/compare/<id>,<id>[,<id>...]   (suite evaluations of different models, side by side)
  *   #/runs/<run id>          (the History tab, with that run open)
@@ -17,7 +17,7 @@
 import { useCallback, useEffect, useState } from 'react'
 
 export type TabId =
-  'workbench' | 'evals' | 'history' | 'benchmarks' | 'guardrails' | 'tools' | 'about'
+  'workbench' | 'evals' | 'history' | 'benchmarks' | 'guardrails' | 'tools' | 'settings' | 'about'
 
 export const TAB_IDS: TabId[] = [
   'workbench',
@@ -26,6 +26,7 @@ export const TAB_IDS: TabId[] = [
   'benchmarks',
   'guardrails',
   'tools',
+  'settings',
   'about'
 ]
 

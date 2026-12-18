@@ -612,3 +612,22 @@ describe('api.suites', () => {
     expect(run.run_id).toBe('run-a')
   })
 })
+
+describe('api.settings (#105)', () => {
+  it('reads the Updraft connection and sets its key', async () => {
+    const shown = {
+      url: 'https://updraft.example.com',
+      auth: 'api_key',
+      sigv4_fallback: false,
+      api_key: { configured: true, prefix: 'upd_live', set_at: null, source: 'secret' },
+      can_set_key: true,
+      scopes: ['benchmark:read']
+    }
+    const spy = mockFetch(jsonResponse(shown), jsonResponse(shown))
+    expect(await api.settings.updraft()).toEqual(shown)
+    await api.settings.setUpdraftKey('upd_live_x')
+    expect(urlsOf(spy)).toEqual([`${BASE}/settings/updraft`, `${BASE}/settings/updraft/api-key`])
+    expect(methodsOf(spy)).toEqual(['GET', 'PUT'])
+    expect(bodyOf(spy, 1)).toEqual({ api_key: 'upd_live_x' })
+  })
+})
