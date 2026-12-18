@@ -776,6 +776,7 @@ async def test_a_case_is_validated_through_updraft_and_its_result_kept(client, u
         "hiddenTests": {**HIDDEN, "sha": SHA, "expectedTotal": 8},
         "base": "main",
         "reference": "solution/retry",
+        "retry": True,
     }
     assert updraft.requests[-1].headers["authorization"].startswith("AWS4-HMAC-SHA256")
 

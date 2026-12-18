@@ -557,6 +557,7 @@ VALIDATION_REFUSALS = {
     "invalid_validation": "Updraft could not read that validation request",
     "validation_not_found": "Updraft has no such validation",
     "throttled": "Updraft is at capacity; try again in a minute",
+    "validation_retries_exhausted": "Validation failed to run 10 times; check the job logs",
 }
 
 VALIDATION_ID = re.compile(r"^val_[A-Za-z0-9_-]{16}$")
@@ -590,6 +591,9 @@ def validation_body(
         "hiddenTests": hidden,
         "base": base.strip(),
         "reference": reference.strip(),
+        # Pressing Validate is asking for a run: one that could not run before runs again.
+        # A pending validation, or one with a real result, is answered as it is.
+        "retry": True,
     }
 
 
