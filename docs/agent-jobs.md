@@ -270,8 +270,11 @@ Every arm and trial of a case must start from the same commit, or they did not g
 work (software-factory-cli #239). A case is pinned to a **base** commit: `nimbus bench run`
 resolves each case's `base` (the default branch when it names none) once and records it with
 the run. In the app, give a case a full SHA when you add it, or let a `valid` validation pin it
-to the base it ran on. That happens only while none of the case's jobs has been dispatched; a
-case dispatched unpinned stays that way. Every dispatch of a pinned case sends it as `baseSha`.
+to the base it ran on, whether Updraft answers at once or after a refresh. That happens only
+before the case is *frozen*: the first dispatch of a bench freezes every case in it
+(`frozen_cases`) before any job is sent, in a save conditional on the bench's version. A pin
+saved first is what the dispatch sends; a freeze saved first stops the pin. A case frozen
+unpinned stays that way, as a job whose answer was lost may have started it. Every dispatch of a pinned case sends it as `baseSha`.
 A validation counts only for the case's pinned base and hidden-test commit. Validating a
 pinned case always runs at its base.
 

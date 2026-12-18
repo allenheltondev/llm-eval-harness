@@ -383,13 +383,85 @@ def add_case(
 
 
 def pin_base(bench: dict[str, Any], case_id: str, sha: str) -> dict[str, Any]:
-    """The bench with an unpinned case pinned to start from ``sha`` -- call only while
-    none of its cells has been dispatched, or its arms would not share one start."""
+    """The bench with an unpinned case pinned to start from ``sha``; unchanged once the
+    case is frozen (:func:`freeze_cases`), as an arm may already have started it."""
+    if case_id in (bench.get("frozen_cases") or []):
+        return bench
     cases = [
         {**case, "base_sha": sha} if case["id"] == case_id and not case.get("base_sha") else case
         for case in bench["cases"]
     ]
     return {**bench, "cases": cases}
+
+
+#: How often a save that lost a race is tried again on the bench as it is now.
+SAVE_ATTEMPTS = 4
+
+
+def freeze_cases(bench: dict[str, Any], store: BenchStore) -> dict[str, Any]:
+    """The bench with every case frozen (``frozen_cases``), saved before the first dispatch
+    attempt of any of them: from then on how a case starts cannot change, as an attempt
+    whose answer was lost may have started an arm. The save is conditional on the version
+    read, so a pin saved meanwhile is seen -- the bench is read again and dispatched as it
+    now is -- and a pin read before it fails its own save (:func:`settle_validation`)."""
+    for _ in range(SAVE_ATTEMPTS):
+        frozen = set(bench.get("frozen_cases") or [])
+        ids = {case["id"] for case in bench["cases"]}
+        if ids <= frozen:
+            return bench
+        try:
+            return store.save(
+                {**bench, "frozen_cases": sorted(frozen | ids)}, expected_version=bench["version"]
+            )
+        except ConflictError:
+            bench = store.require(bench["run_id"])
+    raise ConflictError(
+        "The benchmark kept changing while it was being dispatched; try again",
+        detail={"run_id": bench["run_id"]},
+    )
+
+
+def settle_validation(bench: dict[str, Any], case_id: str, store: BenchStore) -> dict[str, Any]:
+    """Pin an unpinned case to the base its finished ``valid`` validation ran on, unless it
+    is frozen, or (a bench from before freezing) some arm already started it."""
+    case = next((c for c in bench["cases"] if c["id"] == case_id), None) or {}
+    done = case.get("validation") or {}
+    base = done.get("base")
+    if (
+        done.get("state") == "finished"
+        and (done.get("result") or {}).get("status") == "valid"
+        and isinstance(base, str)
+        and SHA.fullmatch(base)
+        and not case.get("base_sha")
+        and case_id not in (bench.get("frozen_cases") or [])
+        and not case_dispatched(bench, store, case_id)
+    ):
+        return pin_base(bench, case_id, base)
+    return bench
+
+
+def save_validation(
+    store: BenchStore,
+    run_id: str,
+    case_id: str,
+    answer: Mapping[str, Any],
+    requested: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Keep Updraft's answer on the case (and pin it, :func:`settle_validation`), saved on
+    the bench as it is now: a save that lost a race is redone on the bench read again."""
+    for _ in range(SAVE_ATTEMPTS):
+        bench = store.require(run_id)
+        changed = settle_validation(
+            with_validation(bench, case_id, answer, requested), case_id, store
+        )
+        try:
+            return store.save(changed, expected_version=bench["version"])
+        except ConflictError:
+            continue
+    raise ConflictError(
+        "The benchmark kept changing while the validation was saved; try again",
+        detail={"run_id": run_id},
+    )
 
 
 def case_dispatched(bench: Mapping[str, Any], store: BenchStore, case_id: str) -> bool:
