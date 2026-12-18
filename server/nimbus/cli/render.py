@@ -566,6 +566,44 @@ def _bench_profile_lines(report: dict[str, Any], arms: list[str], hidden: bool) 
         for arm, result in (entry.get("arms") or {}).items()
     ]
     lines += table(rows, ["TAG", "ARM", "CASES", *graded]).splitlines()
+    return lines + _bench_tier_lines(report, rates, graded)
+
+
+#: How a tier's recommended arm was chosen, for a person.
+_TIER_BASIS = {
+    "cheapest_noninferior": "cheapest of {candidates}, each within {margin} of {best}",
+    "best_none_noninferior": "best; no cheaper arm shown within {margin} of it",
+    "best_too_few_cases": "best; too few cases to show a cheaper arm within {margin}",
+    "best_unpriced": "best; {candidates} within {margin} but not every step priced",
+    "descriptive_only": "none; descriptive only ({issues})",
+    "no_results": "no results yet",
+}
+
+
+def _bench_tier_lines(report: dict[str, Any], rates: Any, graded: list[str]) -> list[str]:
+    """Each difficulty tier's rates per arm, then the arm each tier would route to."""
+    tiers = report.get("tiers")
+    if not isinstance(tiers, dict) or not tiers:
+        return []
+    rows = [
+        [str(tier), str(arm), str(entry.get("cases", "-")), *rates(result), _bench_cost(result)]
+        for tier, entry in tiers.items()
+        for arm, result in (entry.get("arms") or {}).items()
+    ]
+    lines = table(rows, ["TIER", "ARM", "CASES", *graded, "COST/SUCCESS"]).splitlines()
+    for tier, entry in tiers.items():
+        rec = entry.get("recommendation")
+        if not isinstance(rec, dict):
+            continue
+        margin = rec.get("margin")
+        basis = _TIER_BASIS.get(str(rec.get("basis")), str(rec.get("basis"))).format(
+            candidates=", ".join(rec.get("candidates") or []),
+            best=rec.get("best"),
+            margin=f"{margin:.0%}" if isinstance(margin, int | float) else "the margin",
+            issues="; ".join(rec.get("issues") or []) or "grading issues",
+        )
+        model = f" ({rec['model']})" if rec.get("model") else ""
+        lines.append(f"route {tier} to {rec.get('arm') or '-'}{model}: {basis}")
     return lines
 
 

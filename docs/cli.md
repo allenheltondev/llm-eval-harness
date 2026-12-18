@@ -503,7 +503,24 @@ Under the arm table the report prints, where the stack's report has them:
   report's case results and the run's recorded tags, and added to the JSON as `tags`:
   `{<tag>: {cases, arms: {<arm>: {success_rate, hidden_test_pass_rate}}}}`, each rate in the
   report's own `{rate, interval, successes, trials}` shape. A run read without its record has
-  no tags.
+  no tags;
+- success, hidden-test rate and cost per success by **difficulty tier** and arm, then the arm
+  each tier would route to. Updraft records on every job the tier its router gives the issue
+  (`routine`, `standard`, `complex`, `high-risk`; label, classifier or triage), a benchmark
+  job's too, so a case's tier is its jobs'. A case is put in a tier with a `tier:<name>` label
+  on its issue, or left to the factory's classifier. A tier gets a routing `recommendation`
+  only on the evidence a quality ranking needs: its jobs pass the report's grading checks
+  (hidden tests on every job, pinned suites, case fingerprints, one judge, nothing excluded),
+  nothing is pending and the run has no duplicate or unlabelled jobs; otherwise it is
+  `descriptive_only`, with the `issues` that stopped it. Then the route is the tier's best
+  arm, unless a cheaper arm is *noninferior*: over at least 20 paired cases, a conservative
+  one-sided upper bound on how far its per-case pass rate is below the best's (exact binomial
+  over the cases the best did better on with one trial a case, Hoeffding's with more;
+  Bonferroni-adjusted over every ordered pair of arms, since the best is picked from the same
+  data) is within 5 points. Even with no case worse, two arms at one trial a case need 72
+  cases in the tier; repeated trials need far more. Arms are priced by their own step's
+  cost, and only when every decided job of every candidate reported it. In the JSON as
+  `tiers` (`{<tier>: {cases, arms, recommendation}}`), and each case carries its `tier`.
 
 Before dispatching, `run` records the run's arms, cases, tags, trials, judge, stack, start time and hidden-test SHAs in
 `$XDG_DATA_HOME/nimbus/benchmarks/<run-id>.json` (default `~/.local/share/nimbus/...`), beside
