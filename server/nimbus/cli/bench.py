@@ -929,6 +929,9 @@ def record_manifest(suite: Suite, run_id: str, stack: str | None, now: datetime)
             **(earlier.get("bases") or {}),
             **{case["id"]: case["base_sha"] for case in suite.cases if case.get("base_sha")},
         },
+        # The cells Updraft took (2xx), by cell key: only these count as sent on a resume
+        # (:func:`record_dispatched`); the grid above is what was planned, not what was sent.
+        "dispatched": list(earlier.get("dispatched") or []),
         "hidden_tests": {
             **(earlier.get("hidden_tests") or {}),
             **{
@@ -938,6 +941,25 @@ def record_manifest(suite: Suite, run_id: str, stack: str | None, now: datetime)
             },
         },
     }
+    _save_manifest(run_id, manifest)
+    return manifest
+
+
+def record_dispatched(run_id: str, cells: list[Cell]) -> None:
+    """Add the cells Updraft took in this invocation to the run's manifest. A cell refused,
+    unreachable or never attempted (an interrupted run) is not recorded, so a resume counts
+    it as still to send."""
+    from nimbus.agentjobs.benches import cell_key
+
+    manifest = load_manifest(run_id)
+    if manifest is None:
+        return
+    taken = [cell_key(c.case_id, c.arm, c.trial) for c in cells if c.dispatched]
+    manifest["dispatched"] = list(dict.fromkeys([*(manifest.get("dispatched") or []), *taken]))
+    _save_manifest(run_id, manifest)
+
+
+def _save_manifest(run_id: str, manifest: dict[str, Any]) -> None:
     path = manifest_path(run_id)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".manifest-", suffix=".tmp")
@@ -949,7 +971,6 @@ def record_manifest(suite: Suite, run_id: str, stack: str | None, now: datetime)
         with contextlib.suppress(OSError):
             os.unlink(temporary)
         raise
-    return manifest
 
 
 #: In a report read without the run's manifest (``observation_only``).
@@ -1201,11 +1222,34 @@ async def _run(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     except BenchSuiteError as exc:
         _write(err, f"nimbus: --suite {args.suite}: {exc}\n")
         return EXIT_USAGE
-    from nimbus.cli import bench_validate
+    from nimbus.cli import bench_preflight, bench_validate
 
-    _write(err, await asyncio.to_thread(bench_validate.run_warning, suite, args.suite) or "")
+    unvalidated = await asyncio.to_thread(bench_validate.unvalidated_cases, suite)
+    _write(err, bench_validate.run_warning(suite, args.suite, unvalidated) or "")
+    # Nothing is dispatched or recorded until the preflight is clear (#97).
+    checked = await bench_preflight.run_preflight(suite, run_id, unvalidated, args)
+    for line in bench_preflight.preflight_lines(checked):
+        _write(err, line + "\n")
+    if args.preflight:
+        if args.json:
+            _write(out, render.dumps(checked) + "\n")
+        return EXIT_OK if checked["ready"] else EXIT_FAILED
+    if checked["blockers"]:
+        _write(err, "nimbus: not dispatched: the preflight found blockers\n")
+        return EXIT_USAGE
+    if checked["warnings"] and not (
+        args.yes
+        or bench_preflight.confirm(
+            f"| dispatch {checked['cells']['to_send']} job(s) despite "
+            f"{len(checked['warnings'])} warning(s)? [y/N] ",
+            err,
+        )
+    ):
+        _write(err, "nimbus: not dispatched: confirm the preflight's warnings, or pass --yes\n")
+        return EXIT_USAGE
     manifest = record_manifest(suite, run_id, args.stack, datetime.now(UTC))
     cells = await dispatch(suite, run_id, err)
+    record_dispatched(run_id, cells)
     failed = [cell for cell in cells if not cell.dispatched]
     duplicates = sum(1 for cell in cells if cell.dispatched and cell.disposition == "duplicate")
     _write(

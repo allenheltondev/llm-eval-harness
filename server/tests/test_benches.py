@@ -660,6 +660,15 @@ async def client(table, updraft) -> AsyncIterator[httpx.AsyncClient]:
         yield ac
 
 
+async def dispatch(client: httpx.AsyncClient, run_id: str, pass_id: str) -> httpx.Response:
+    """A dispatch that acknowledges its preflight's warnings, as the app's confirm does."""
+    checked = (await client.post(f"/api/v1/benches/{run_id}/preflight")).json()
+    return await client.post(
+        f"/api/v1/benches/{run_id}/dispatch",
+        json={"pass": pass_id, "plan": checked["plan"], "acknowledge": checked["acknowledge"]},
+    )
+
+
 async def test_a_bench_is_built_appended_to_and_run_through_the_api(client, table):
     assert (await client.get("/api/v1/benchmark-catalog")).json()["repository"] == "acme/sandbox"
 
@@ -688,7 +697,7 @@ async def test_a_bench_is_built_appended_to_and_run_through_the_api(client, tabl
 
     bad = await client.post("/api/v1/benches/pilot/dispatch", json={"pass": "no spaces"})
     assert bad.status_code == 400
-    ran = (await client.post("/api/v1/benches/pilot/dispatch", json={"pass": "p-1"})).json()
+    ran = (await dispatch(client, "pilot", "p-1")).json()
     assert (len(ran["sent"]), ran["remaining"]) == (1, 0)
     assert (await client.get("/api/v1/benches/pilot")).json()["progress"]["dispatched"] == 1
     assert [b["run_id"] for b in (await client.get("/api/v1/benches")).json()["items"]] == ["pilot"]
@@ -959,7 +968,7 @@ async def test_a_valid_validation_pins_an_unpinned_case_not_yet_dispatched(clien
     assert again.status_code == 400
     # Dispatched from it.
     await client.post("/api/v1/benches/pilot/arms", json={"name": "a", "agent": "flash"})
-    await client.post("/api/v1/benches/pilot/dispatch", json={"pass": "p"})
+    await dispatch(client, "pilot", "p")
     sent = json.loads(updraft.requests[-1].content)
     assert sent["baseSha"] == PINNED and sent["benchmark"]["caseId"] == "retry"
 
@@ -984,7 +993,7 @@ async def test_only_a_valid_validation_pins(client, updraft, status):
 async def test_a_case_already_dispatched_unpinned_is_not_pinned_afterwards(client, updraft):
     await _bench_with_case(client)
     await client.post("/api/v1/benches/pilot/arms", json={"name": "a", "agent": "flash"})
-    await client.post("/api/v1/benches/pilot/dispatch", json={"pass": "p"})
+    await dispatch(client, "pilot", "p")
     await client.post(
         "/api/v1/benches/pilot/cases/retry/validate", json={"base": "main", "reference": "fix"}
     )
@@ -1050,7 +1059,7 @@ async def test_dispatching_freezes_every_case_before_the_first_attempt(client, t
     await client.post("/api/v1/benches/pilot/arms", json={"name": "a", "agent": "flash"})
     # Updraft takes it, but its answer is lost: the cell looks refused here.
     updraft.answers = [httpx.Response(502), httpx.Response(502), httpx.Response(502)]
-    await client.post("/api/v1/benches/pilot/dispatch", json={"pass": "p"})
+    await dispatch(client, "pilot", "p")
     bench = BenchStore(table).require("pilot")
     assert bench["frozen_cases"] == ["retry"]
     assert not bench_mod.case_dispatched(bench, BenchStore(table), "retry")
@@ -1069,7 +1078,7 @@ async def test_dispatching_freezes_every_case_before_the_first_attempt(client, t
     assert done["cases"][0]["base_sha"] is None
     # A frozen bench is not saved again on the next dispatch.
     version = BenchStore(table).require("pilot")["version"]
-    await client.post("/api/v1/benches/pilot/dispatch", json={"pass": "q"})
+    await dispatch(client, "pilot", "q")
     assert BenchStore(table).require("pilot")["version"] == version
 
 

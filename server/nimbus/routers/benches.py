@@ -7,14 +7,17 @@ every cell dispatched. See :mod:`nimbus.agentjobs.benches` for the rules.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from fastapi import APIRouter, Body, Depends
+from fastapi import APIRouter, Body, Depends, Query
 
 from nimbus.agentjobs.benches import (
     ID,
+    MAX_CELLS,
     BenchStore,
     UpdraftClient,
+    UpdraftError,
     UpdraftUnavailableError,
     add_arm,
     add_case,
@@ -25,9 +28,18 @@ from nimbus.agentjobs.benches import (
     save_validation,
     validation_body,
 )
+from nimbus.agentjobs.preflight import (
+    HISTORY_DAYS,
+    agent_history,
+    preflight,
+    require_clearance,
+    require_plan,
+)
+from nimbus.agentjobs.store import AgentJobStore
 from nimbus.config import Settings, get_settings
 from nimbus.errors import AppError, BadRequestError
 from nimbus.evals.ddb_reader import build_table
+from nimbus.routers.agent_jobs import AgentJobsUnavailableError, get_agent_job_store
 
 router = APIRouter(tags=["benches"])
 
@@ -112,21 +124,98 @@ def post_case(
     return _view(store.save(changed, expected_version=bench["version"]), store)
 
 
+def _history(jobs: AgentJobStore | None, agents: list[str]) -> dict[str, Any]:
+    """The agents' cost and duration per job over the last :data:`HISTORY_DAYS` days; none
+    known on a server without stored jobs."""
+    if jobs is None:
+        return agent_history([], agents)
+    now = datetime.now(UTC)
+    found, _ = jobs.between(now - timedelta(days=HISTORY_DAYS), now)
+    return agent_history(found, agents)
+
+
+def _preflight(
+    bench: dict[str, Any],
+    store: BenchStore,
+    updraft: UpdraftClient,
+    jobs: AgentJobStore | None,
+    done: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """The bench's preflight (:mod:`nimbus.agentjobs.preflight`). Reads only."""
+    try:
+        catalog: dict[str, Any] | None = updraft.catalog()
+    except UpdraftError:
+        catalog = None
+    return preflight(
+        bench,
+        store.cells(bench["run_id"]) if done is None else done,
+        catalog=catalog,
+        history=_history(jobs, list(bench["arms"].values())),
+        max_cells=MAX_CELLS,
+    )
+
+
+@router.post("/benches/{run_id}/preflight")
+def preflight_bench(
+    run_id: str,
+    store: BenchStore = Depends(get_bench_store),
+    updraft: UpdraftClient = Depends(get_updraft),
+    jobs: AgentJobStore | None = Depends(get_agent_job_store),
+) -> dict[str, Any]:
+    """What a dispatch now would send, what it rests on and what it may cost; its blockers
+    and the warnings a dispatch must acknowledge. Writes nothing and dispatches nothing."""
+    return _preflight(store.require(run_id), store, updraft, jobs)
+
+
+@router.get("/benchmark-cost-history")
+def cost_history(
+    agent: list[str] = Query(default_factory=list),
+    jobs: AgentJobStore | None = Depends(get_agent_job_store),
+) -> dict[str, Any]:
+    """Each agent's cost and duration per job, from the stored jobs of the last
+    :data:`HISTORY_DAYS` days (``nimbus bench run``'s preflight)."""
+    if jobs is None:
+        raise AgentJobsUnavailableError(
+            "Agent jobs are stored in the deployed table; this server has none configured"
+        )
+    return {"history_days": HISTORY_DAYS, "agents": _history(jobs, agent)}
+
+
 @router.post("/benches/{run_id}/dispatch")
 def dispatch_bench(
     run_id: str,
     spec: dict[str, Any] | None = Body(None),
     store: BenchStore = Depends(get_bench_store),
     updraft: UpdraftClient = Depends(get_updraft),
+    jobs: AgentJobStore | None = Depends(get_agent_job_store),
 ) -> dict[str, Any]:
     """Send the cells not yet dispatched, a batch at a time: call again with the same
-    ``pass`` while ``remaining``; each cell is tried at most once in a pass."""
+    ``pass`` while ``remaining``; each cell is tried at most once in a pass.
+
+    Every call names the ``plan`` its preflight checked, and is refused (409
+    ``preflight_plan_changed``) once the bench is another plan -- an arm or case appended, a
+    base pinned -- whether that is seen before the freeze, on a freeze that lost a race, or
+    between batches. A pass starts only if its preflight finds no blocker and
+    ``acknowledge`` names its warnings as they are now (the preflight's ``acknowledge``);
+    a later batch of a pass started under the same plan goes on."""
     pass_id = (spec or {}).get("pass")
     if pass_id is not None and (not isinstance(pass_id, str) or not ID.fullmatch(pass_id)):
         raise BadRequestError("pass must be an id (letters, digits, '_', '.', '-')")
-    # Frozen first, so no case's start can change once any attempt to start it is made.
-    bench = freeze_cases(store.require(run_id), store)
-    return run_bench(bench, store, updraft, pass_id=pass_id)
+    plan = (spec or {}).get("plan")
+    bench = store.require(run_id)
+    done = store.cells(run_id)
+    started = pass_id is not None and any(
+        r.get("pass") == pass_id and r.get("plan") == plan for r in done.values()
+    )
+    if started:
+        require_plan(bench, plan)
+    else:
+        result = _preflight(bench, store, updraft, jobs, done)
+        require_clearance(result, (spec or {}).get("acknowledge"), plan)
+    # Frozen first, so no case's start can change once any attempt to start it is made; the
+    # bench frozen (read again after a lost race) must still be the plan cleared.
+    bench = freeze_cases(bench, store, lambda current: require_plan(current, plan))
+    return run_bench(bench, store, updraft, pass_id=pass_id, plan=plan)
 
 
 @router.post("/benches/{run_id}/cases/{case_id}/validate")

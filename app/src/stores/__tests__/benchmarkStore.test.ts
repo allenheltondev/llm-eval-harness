@@ -12,6 +12,7 @@ const benches = {
   addArm: vi.fn(),
   addCase: vi.fn(),
   dispatch: vi.fn(),
+  preflight: vi.fn(),
   validateCase: vi.fn(),
   refreshValidation: vi.fn()
 }
@@ -25,6 +26,7 @@ vi.mock('../../api', async importOriginal => {
 })
 
 const { ApiError } = await import('../../api')
+const { preflight } = await import('../../features/benchmarks/__tests__/fixtures')
 const { useBenchmarkStore, selectBaseline, INITIAL_BENCHMARK_STATE, MAX_DISPATCH_ROUNDS } =
   await import('../benchmarkStore')
 
@@ -479,6 +481,80 @@ describe('a stored bench', () => {
     useBenchmarkStore.setState({ runId: 'other' })
     expect(await failing).toBe(false)
     expect(useBenchmarkStore.getState().editError).toBeNull()
+  })
+
+  it('reads the preflight of the open bench, and closes it', async () => {
+    expect(await useBenchmarkStore.getState().checkPreflight()).toBe(false)
+    expect(benches.preflight).not.toHaveBeenCalled()
+    await openStored()
+    benches.preflight.mockResolvedValueOnce(preflight({ acknowledge: 'k' }))
+    expect(await useBenchmarkStore.getState().checkPreflight()).toBe(true)
+    expect(benches.preflight).toHaveBeenCalledWith('pilot')
+    expect(useBenchmarkStore.getState().preflight?.acknowledge).toBe('k')
+    expect(useBenchmarkStore.getState().preflightLoading).toBe(false)
+    useBenchmarkStore.getState().dismissPreflight()
+    expect(useBenchmarkStore.getState().preflight).toBeNull()
+
+    benches.preflight.mockRejectedValueOnce(new ApiError('down', { code: 'updraft_error' }))
+    expect(await useBenchmarkStore.getState().checkPreflight()).toBe(false)
+    expect(useBenchmarkStore.getState().editError?.code).toBe('updraft_error')
+  })
+
+  it('keeps a preflight for its own run', async () => {
+    await openStored()
+    let answer: (result: unknown) => void = () => {}
+    benches.preflight.mockReturnValueOnce(new Promise(resolve => (answer = resolve)))
+    const pending = useBenchmarkStore.getState().checkPreflight()
+    useBenchmarkStore.setState({ runId: 'other' })
+    answer(preflight())
+    expect(await pending).toBe(true)
+    expect(useBenchmarkStore.getState().preflight).toBeNull()
+
+    useBenchmarkStore.setState({ runId: 'pilot' })
+    benches.preflight.mockReturnValueOnce(new Promise((_, reject) => (answer = reject)))
+    const failing = useBenchmarkStore.getState().checkPreflight()
+    useBenchmarkStore.setState({ runId: 'other' })
+    answer(new ApiError('down', { code: 'updraft_error' }))
+    expect(await failing).toBe(false)
+    expect(useBenchmarkStore.getState().editError).toBeNull()
+  })
+
+  it('names the confirmed warnings and closes the preflight once sent', async () => {
+    await openStored()
+    useBenchmarkStore.setState({ preflight: preflight({ acknowledge: 'k' }) })
+    benches.dispatch.mockResolvedValue({
+      run_id: 'pilot',
+      sent: [],
+      refused: [],
+      remaining: 0,
+      total: 1
+    })
+    const clearance = { plan: 'p', acknowledge: 'k' }
+    expect(await useBenchmarkStore.getState().dispatch(clearance)).toBe(true)
+    expect(benches.dispatch).toHaveBeenCalledWith('pilot', expect.any(String), clearance)
+    expect(useBenchmarkStore.getState().preflight).toBeNull()
+  })
+
+  it('shows the preflight as it is now when the server refuses the confirmation', async () => {
+    await openStored()
+    useBenchmarkStore.setState({ preflight: preflight({ acknowledge: 'old' }) })
+    benches.dispatch.mockRejectedValueOnce(
+      new ApiError('review again', { code: 'preflight_unacknowledged', status: 409 })
+    )
+    benches.preflight.mockResolvedValueOnce(preflight({ acknowledge: 'new' }))
+    expect(await useBenchmarkStore.getState().dispatch({ plan: 'p', acknowledge: 'old' })).toBe(
+      false
+    )
+    const state = useBenchmarkStore.getState()
+    expect(state.preflight?.acknowledge).toBe('new')
+    expect(state.editError?.code).toBe('preflight_unacknowledged')
+
+    // Any other failure closes it.
+    benches.dispatch.mockRejectedValueOnce(new ApiError('down', { code: 'updraft_error' }))
+    expect(await useBenchmarkStore.getState().dispatch({ plan: 'p', acknowledge: 'new' })).toBe(
+      false
+    )
+    expect(useBenchmarkStore.getState().preflight).toBeNull()
   })
 
   it('keeps a dispatch’s refusals for its own run', async () => {
