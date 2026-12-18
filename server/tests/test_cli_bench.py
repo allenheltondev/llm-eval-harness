@@ -876,6 +876,28 @@ class TestTags:
         assert bench.tag_summary(document, None) == {}
         assert bench.tag_summary(document, {"add-retry-backoff": []}) == {}
 
+    def test_tags_count_hidden_tests_of_a_judge_failed_trial_with_no_arm_outcome(self):
+        """As the server's arm and pair rates do: observed hidden tests count, success does not."""
+        document = trial_report("r1", {("add-retry-backoff", "flash", 1)}, 2)
+        trials = document["cases"][0]["results"]["flash"]["trials"]
+        trials[0].update(
+            outcome="excluded",
+            excluded_reason="judge_failed",
+            judge_failed=True,
+            hidden_tests={"status": "passed"},
+        )
+        trials[1].update(
+            outcome="excluded",
+            excluded_reason="not_attributable",
+            judge_failed=False,
+            hidden_tests={"status": "failed"},
+        )
+        flash = bench.tag_summary(document, {"add-retry-backoff": ["x"]})["x"]["arms"]["flash"]
+        # Neither trial has an arm outcome; only the judge-failed one's hidden tests were observed.
+        assert flash["success_rate"] is None
+        hidden = flash["hidden_test_pass_rate"]
+        assert (hidden["successes"], hidden["trials"]) == (1, 1)
+
     def test_a_run_without_tags_reports_as_before(self, world, suite_file):
         world.reports = [report("r1", ALL_DONE)]
         result = cli("bench", "run", "--suite", suite_file(), "--run-id", "r1")

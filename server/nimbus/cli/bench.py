@@ -998,10 +998,14 @@ def tag_summary(report: Mapping[str, Any], case_tags: Any) -> dict[str, Any]:
                 listed = result.get("trials")
                 counts = entry["counts"][arm]
                 for trial in listed if isinstance(listed, list) else [result]:
-                    if trial.get("outcome") not in ("success", "failure"):
+                    decided = trial.get("outcome") in ("success", "failure")
+                    if decided:
+                        counts[0] += trial["outcome"] == "success"
+                        counts[1] += 1
+                    # Hidden tests count wherever the report observed them: a decided
+                    # trial, or one whose judge failed (benchmark._observed).
+                    if not (decided or trial.get("judge_failed")):
                         continue
-                    counts[0] += trial["outcome"] == "success"
-                    counts[1] += 1
                     passed = HIDDEN_TEST_PASSES.get((trial.get("hidden_tests") or {}).get("status"))
                     if passed is not None:
                         counts[2] += passed
