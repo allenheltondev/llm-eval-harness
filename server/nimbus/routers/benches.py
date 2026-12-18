@@ -13,12 +13,15 @@ from fastapi import APIRouter, Body, Depends
 
 from nimbus.agentjobs.benches import (
     ID,
+    SHA,
     BenchStore,
     UpdraftClient,
     UpdraftUnavailableError,
     add_arm,
     add_case,
+    case_dispatched,
     new_bench,
+    pin_base,
     progress,
     run_bench,
     validation_body,
@@ -159,4 +162,15 @@ def refresh_validation(
     if validation.get("state") == "finished":
         return _view(bench, store)
     changed = with_validation(bench, case_id, updraft.validation(validation["id"]))
+    done = next(c for c in changed["cases"] if c["id"] == case_id)["validation"]
+    base = done.get("base")
+    # A case that validated pins its starting commit to the base it validated on --
+    # unless some arm already started it from wherever the default branch was.
+    if (
+        (done.get("result") or {}).get("status") == "valid"
+        and isinstance(base, str)
+        and SHA.fullmatch(base)
+        and not case_dispatched(changed, store, case_id)
+    ):
+        changed = pin_base(changed, case_id, base)
     return _view(store.save(changed, expected_version=bench["version"]), store)

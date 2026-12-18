@@ -305,8 +305,24 @@ def _hidden_tests(raw: Any, catalog: Mapping[str, Any]) -> dict[str, Any] | None
 
 
 def _grading(case: Mapping[str, Any]) -> dict[str, Any]:
-    """What grades a case (as :func:`nimbus.cli.bench.case_spec`), its pinned SHA included."""
-    return {"issue": case.get("issue"), "hidden_tests": case.get("hidden_tests")}
+    """What grades a case (as :func:`nimbus.cli.bench.case_spec`): its issue, its hidden
+    tests with their pinned SHA, and the commit every arm starts from."""
+    return {
+        "issue": case.get("issue"),
+        "hidden_tests": case.get("hidden_tests"),
+        "base_sha": case.get("base_sha"),
+    }
+
+
+SHA = re.compile(r"^[0-9a-f]{40}$")
+
+
+def _base_sha(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not SHA.fullmatch(raw):
+        raise BadRequestError("base_sha must be a full commit SHA (40 lowercase hex characters)")
+    return raw
 
 
 def add_case(
@@ -328,9 +344,16 @@ def add_case(
         raise BadRequestError(
             f"tags must be at most {MAX_CASE_TAGS} ids (letters, digits, '_', '.', '-')"
         )
+    base_sha = _base_sha(raw.get("base_sha"))
     cases = [dict(case) for case in bench["cases"]]
     existing = next((case for case in cases if case["id"] == case_id), None)
     if existing is not None:
+        # The starting commit is part of the case: another one is another case.
+        if base_sha is not None and base_sha != existing.get("base_sha"):
+            raise ConflictError(
+                "That case starts from another commit; add it under a new id",
+                detail={"case": case_id, "grading": _grading(existing)},
+            )
         # The tags group a case in the report; they never grade it, so they may change.
         wanted = {"issue": issue, "hidden_tests": raw.get("hidden_tests")}
         same_ref = (wanted["hidden_tests"] or {}).get("ref") == (
@@ -348,9 +371,35 @@ def add_case(
     _check_cells(len(bench["arms"]), len(cases) + 1, bench["trials"])
     hidden = _hidden_tests(raw.get("hidden_tests"), catalog)
     cases.append(
-        {"id": case_id, "issue": issue, "hidden_tests": hidden, "tags": list(dict.fromkeys(tags))}
+        {
+            "id": case_id,
+            "issue": issue,
+            "hidden_tests": hidden,
+            "base_sha": base_sha,
+            "tags": list(dict.fromkeys(tags)),
+        }
     )
     return {**bench, "cases": cases}
+
+
+def pin_base(bench: dict[str, Any], case_id: str, sha: str) -> dict[str, Any]:
+    """The bench with an unpinned case pinned to start from ``sha`` -- call only while
+    none of its cells has been dispatched, or its arms would not share one start."""
+    cases = [
+        {**case, "base_sha": sha} if case["id"] == case_id and not case.get("base_sha") else case
+        for case in bench["cases"]
+    ]
+    return {**bench, "cases": cases}
+
+
+def case_dispatched(bench: Mapping[str, Any], store: BenchStore, case_id: str) -> bool:
+    """Whether Updraft took any cell of the case."""
+    done = store.cells(bench["run_id"])
+    return any(
+        dispatched(done.get(cell_key(case["id"], arm, trial)) or {})
+        for case, arm, trial in cells(bench)
+        if case["id"] == case_id
+    )
 
 
 def _same_hidden(existing: Mapping[str, Any], wanted: Mapping[str, Any]) -> bool:
@@ -396,6 +445,9 @@ def dispatch_body(
         body["benchmark"]["trial"] = trial
     if case.get("hidden_tests") is not None:
         body["hiddenTests"] = case["hidden_tests"]
+    # Every arm and trial starts from this commit (software-factory-cli #239).
+    if case.get("base_sha"):
+        body["baseSha"] = case["base_sha"]
     if bench.get("judge"):
         body["judge"] = {"agent": bench["judge"]}
     return body
@@ -580,6 +632,15 @@ def validation_body(
         raise BadRequestError(
             "Only a case with hidden tests and an expected test count can be validated"
         )
+    pinned = case.get("base_sha")
+    if pinned:
+        # A validation holds only for the commit the arms start from.
+        if base not in (None, "", pinned):
+            raise BadRequestError(
+                f"This case starts from {pinned[:12]}; validate it at that commit",
+                detail={"base_sha": pinned},
+            )
+        base = pinned
     for name, value in (("base", base), ("reference", reference)):
         if not isinstance(value, str) or not value.strip() or len(value) > 200:
             raise BadRequestError(f"{name} must be a branch, tag or commit")
@@ -604,7 +665,8 @@ def with_validation(
     requested: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The bench with Updraft's answer about a case's validation kept on the case: the commits
-    it resolved once it says them, else the names asked for."""
+    it resolved once it says them, else the names asked for, and the hidden tests' commit it
+    ran (a validation holds only for that suite and that base)."""
     validation_id = answer.get("validationId")
     if not isinstance(validation_id, str) or not VALIDATION_ID.fullmatch(validation_id):
         raise UpdraftError("Updraft did not name the validation", detail=dict(answer))
@@ -615,6 +677,12 @@ def with_validation(
         "reference": answer.get("reference") or (requested or {}).get("reference"),
         "checked_at": _now(),
     }
+    earlier = next((c.get("validation") for c in bench["cases"] if c["id"] == case_id), None)
+    hidden_sha = ((requested or {}).get("hiddenTests") or {}).get("sha") or (
+        (earlier or {}).get("hidden_sha") if (earlier or {}).get("id") == validation_id else None
+    )
+    if hidden_sha:
+        kept["hidden_sha"] = hidden_sha
     if kept["state"] == "finished" and isinstance(answer.get("result"), dict):
         kept["result"] = answer["result"]
     cases = [

@@ -75,6 +75,16 @@ duration are the whole job's. ``families`` is the same summary over every arm
 of one model family. Arms on different adapters differ in model *and* harness,
 and the report says so.
 
+**The starting commit.** Every arm and trial of a case must start from the same
+commit, or the arms did not get the same work (software-factory-cli #239). A case
+is *pinned* to a base commit: the stored bench's or the run's (``bases``), else the
+one its jobs were dispatched with (``benchmark.baseSha``). Each job reports the
+commit its workspace started from (``benchmark.startingSha``). A job that started
+anywhere else, or that does not say where it started, is ``excluded``
+(``base_mismatch``, ``base_unverified``) and counted nowhere. A case with no pinned
+base is a legacy run: its results are shown but the report is descriptive only.
+Each case lists its planned base and the commits its jobs started from.
+
 **Difficulty tiers.** Updraft records on every job the tier its router gives the
 issue -- ``routing.assessedTier``: ``routine``, ``standard``, ``complex`` or
 ``high-risk`` -- even on a benchmark job, whose agent is fixed by its arm
@@ -376,6 +386,8 @@ def _duration_ms(job: Mapping[str, Any]) -> int | None:
 
 def _pending() -> dict[str, Any]:
     return {
+        "base_check": None,
+        "starting_sha": None,
         "job_id": None,
         "id": None,
         "outcome": "pending",
@@ -440,10 +452,41 @@ def _grade(job: Mapping[str, Any], outcome: str, reviewed: bool) -> dict[str, An
     }
 
 
-def case_result(job: Mapping[str, Any] | None) -> dict[str, Any]:
-    """One case/arm's result from its job, or ``pending`` with none."""
+def base_check(job: Mapping[str, Any], planned: str | None) -> str:
+    """How a job's start compares with its case's pinned base (module docstring):
+    ``unpinned``, ``match``, ``mismatch`` or ``unverified``."""
+    sent = _benchmark(job).get("base_sha")
+    planned = planned or sent
+    if planned is None:
+        return "unpinned"
+    if sent is not None and sent != planned:
+        return "mismatch"
+    started = _benchmark(job).get("starting_sha")
+    if started is None:
+        return "unverified"
+    return "match" if started == planned else "mismatch"
+
+
+def case_result(job: Mapping[str, Any] | None, planned: str | None = None) -> dict[str, Any]:
+    """One case/arm's result from its job, or ``pending`` with none. ``planned`` is the
+    case's pinned base commit, when the caller knows it."""
     if job is None:
         return _pending()
+    result = _case_result(job)
+    result["base_check"] = base_check(job, planned)
+    result["starting_sha"] = _benchmark(job).get("starting_sha")
+    if result["base_check"] in ("mismatch", "unverified"):
+        # Not the same work as the other arms': counted nowhere, the judge's included.
+        result |= {
+            "outcome": "excluded",
+            "excluded_reason": f"base_{result['base_check']}",
+            "judge_failed": False,
+            "hidden_test_passed": None,
+        }
+    return result
+
+
+def _case_result(job: Mapping[str, Any]) -> dict[str, Any]:
     verdict = outcome_class(job)
     decided = verdict in DECIDED
     quality = job.get("quality") or {}
@@ -1082,6 +1125,16 @@ def _grading_issues(
         if len(signatures) > 1:
             issues.append("Case inputs or grader configuration differ across arms or trials.")
             break
+    checks = {r["base_check"] for row in table for cell in row.values() for r, _ in cell}
+    if "unpinned" in checks:
+        issues.append(
+            "Cases without a pinned starting commit (a legacy run). Results are descriptive only."
+        )
+    if checks & {"mismatch", "unverified"}:
+        issues.append(
+            "Jobs that did not start from their case's pinned base commit were excluded. "
+            "No quality ranking."
+        )
     if any(r["outcome"] == "excluded" for row in table for cell in row.values() for r, _ in cell):
         issues.append("Excluded trials prevent a complete comparison.")
     return issues
@@ -1095,6 +1148,7 @@ def benchmark_report(
     arms: Iterable[str] | None = None,
     cases: Iterable[str] | None = None,
     trials: int | None = None,
+    bases: Mapping[str, str | None] | None = None,
 ) -> dict[str, Any]:
     """Pair a benchmark run's jobs by case and compare its arms.
 
@@ -1109,6 +1163,8 @@ def benchmark_report(
         trials: How many times the run dispatched each case/arm. Every cell
             has that many trials -- or as many as some job has reported, if
             more -- each ``pending`` until its job finishes. Default: 1.
+        bases: Each case's pinned base commit, when the caller recorded it; else
+            the one its jobs were dispatched with (module docstring).
 
     Every arm is paired with every later arm, on the job's outcome and, where
     both ran them, on hidden tests.
@@ -1140,8 +1196,20 @@ def benchmark_report(
     _check_size(arm_names, case_ids, trial_count)
     duplicates = 0
     table: list[dict[str, Cell]] = []
+    planned_bases: dict[str, str | None] = {}
     for case_id in case_ids:
         row: dict[str, Cell] = {}
+        planned = (bases or {}).get(case_id) or next(
+            (
+                sent
+                for (c, _, _), found in grouped.items()
+                if c == case_id
+                for job in found
+                if (sent := _benchmark(job).get("base_sha"))
+            ),
+            None,
+        )
+        planned_bases[case_id] = planned
         for arm in arm_names:
             cell: Cell = []
             for trial in range(1, trial_count + 1):
@@ -1153,7 +1221,7 @@ def benchmark_report(
                 ]
                 duplicates += max(0, len(current) - 1)
                 job = current[-1] if current else None
-                cell.append((case_result(job), job))
+                cell.append((case_result(job, planned), job))
             row[arm] = cell
         table.append(row)
 
@@ -1201,6 +1269,7 @@ def benchmark_report(
             {
                 "case_id": case_id,
                 "tier": tier,
+                "base": _case_base(planned_bases[case_id], row),
                 "results": {arm: cell_result(row[arm]) for arm in arm_names},
             }
             for case_id, row, tier in zip(case_ids, table, case_tiers, strict=True)
@@ -1223,6 +1292,22 @@ def benchmark_report(
         + _warnings(summary, pairs, pending, duplicates, unlabelled, bool(table), trial_count)
         + _tier_warnings(case_ids, assessed, current_jobs),
     }
+
+
+def _case_base(planned: str | None, row: Mapping[str, Cell]) -> dict[str, Any]:
+    """A case's planned base, the commits its jobs started from, and how they compare:
+    ``unpinned``, ``mismatch`` (a job started elsewhere or did not say), or ``pinned``."""
+    results = [r for cell in row.values() for r, _ in cell if r["base_check"] is not None]
+    observed = sorted({r["starting_sha"] for r in results if r["starting_sha"]})
+    checks = {r["base_check"] for r in results}
+    status = (
+        "unpinned"
+        if planned is None
+        else "mismatch"
+        if checks & {"mismatch", "unverified"}
+        else "pinned"
+    )
+    return {"planned": planned, "observed": observed, "status": status}
 
 
 def _tier_warnings(

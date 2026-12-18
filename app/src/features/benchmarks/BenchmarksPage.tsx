@@ -23,11 +23,13 @@ import {
   StatTile,
   StatusBadge
 } from '@readysetcloud/ui'
-import type { BenchmarkReport } from '../../api'
+import type { BenchmarkCaseBase, BenchmarkReport } from '../../api'
 import { selectBaseline, useBenchmarkStore } from '../../stores'
 import { BenchEditor, NewBenchForm } from './BenchBuilder'
 import {
   armRows,
+  baseLabel,
+  EXCLUDED_REASONS,
   basisText,
   caseRows,
   duration,
@@ -889,6 +891,7 @@ function CasesCard({ report }: { report: BenchmarkReport }) {
                   <tr key={row.caseId}>
                     <th scope="row" className="whitespace-nowrap pr-3 text-left font-normal">
                       {row.caseId}
+                      <CaseBase caseId={row.caseId} base={row.base} />
                     </th>
                     {row.cells.map(cell => (
                       <td key={cell.arm} className="px-1 py-0.5 text-center">
@@ -918,6 +921,28 @@ function isPartial(cell: CellView): boolean {
   return cell.total > 1 && cell.graded < cell.total && cell.status !== 'pending'
 }
 
+const BASE_TONES = {
+  muted: 'text-muted-foreground',
+  warning: 'text-warning-600',
+  error: 'text-error-600'
+} as const
+
+/** Where a case's arms started, beside its id (software-factory-cli #239). */
+function CaseBase({ caseId, base }: { caseId: string; base: BenchmarkCaseBase | null }) {
+  const label = baseLabel(base)
+  if (!label) return null
+  return (
+    <span
+      className={`ml-2 font-mono text-[10px] ${BASE_TONES[label.tone]}`}
+      title={label.title}
+      data-testid={`case-base-${caseId}`}
+    >
+      {label.text}
+      <span className="sr-only"> ({label.title})</span>
+    </span>
+  )
+}
+
 function cellTitle(cell: CellView): string {
   const names: Record<CellStatus, string> = {
     pass: 'passed',
@@ -928,7 +953,10 @@ function cellTitle(cell: CellView): string {
     excluded: 'excluded',
     missing: 'no job'
   }
-  const name = names[cell.status]
+  const name =
+    cell.status === 'excluded' && cell.reason && EXCLUDED_REASONS[cell.reason]
+      ? `excluded: ${EXCLUDED_REASONS[cell.reason]}`
+      : names[cell.status]
   if (cell.total <= 1) return name
   const counted = cell.label ? `, ${cell.label} passed` : ''
   return `${name}${counted} (${cell.graded} of ${cell.total} trials graded)`

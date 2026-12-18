@@ -374,7 +374,8 @@ def parse_suite(spec: Any) -> Suite:
                     if key not in case:
                         continue
                     value = case[key]
-                    if "hidden_tests" not in case:
+                    # Any case starts from a base; only hidden tests have a reference.
+                    if key == "reference" and "hidden_tests" not in case:
                         problems.append(f"{where}.{key}: only a case with hidden_tests has one")
                     elif not (
                         isinstance(value, str)
@@ -461,6 +462,9 @@ def dispatch_body(
         body["benchmark"]["trial"] = trial
     if case.get("hidden_tests") is not None:
         body["hiddenTests"] = case["hidden_tests"]
+    # Every arm and trial of the case starts from this commit (software-factory-cli #239).
+    if case.get("base_sha"):
+        body["baseSha"] = case["base_sha"]
     # One independent review of the arm's final head (software-factory-cli #228).
     if suite.judge is not None:
         body["judge"] = {"agent": suite.judge}
@@ -842,6 +846,52 @@ async def pin_hidden_tests(suite: Suite, run_id: str) -> None:
         raise BenchSuiteError("; ".join(problems))
 
 
+async def pin_bases(suite: Suite, run_id: str) -> None:
+    """Give every case the commit all its arms and trials start from (software-factory-cli
+    #239): its ``base`` (the default branch when it names none), resolved once.
+
+    A full SHA is used as written. A resumed run reuses the commit its manifest recorded --
+    never re-resolved, so a branch that has moved since cannot move the experiment -- and
+    a suite that names another commit is refused. A new run resolves each base once by
+    ``git ls-remote``. Raises :class:`BenchSuiteError`, before anything is dispatched, for
+    a base that resolves to nothing.
+    """
+    from nimbus.cli import bench_validate
+
+    recorded = (load_manifest(run_id) or {}).get("bases") or {}
+    resolved: dict[str, str | None] = {}
+    problems: list[str] = []
+    for case in suite.cases:
+        where = f"cases[{case['id']}].base"
+        ref = case.get("base") or "HEAD"
+        explicit = ref if _HIDDEN_SHA.fullmatch(ref) else None
+        earlier = recorded.get(case["id"]) if isinstance(recorded, dict) else None
+        if isinstance(earlier, str) and _HIDDEN_SHA.fullmatch(earlier):
+            if explicit not in (None, earlier):
+                problems.append(
+                    f"{where}: run {run_id} started this case from {earlier}; "
+                    "a resumed run cannot change it"
+                )
+            case["base_sha"] = earlier
+            continue
+        if explicit:
+            case["base_sha"] = explicit
+            continue
+        if ref not in resolved:
+            resolved[ref] = await asyncio.to_thread(
+                bench_validate.resolve_ref, suite.repository, ref
+            )
+        if resolved[ref] is None:
+            problems.append(
+                f"{where}: {ref!r} does not resolve to a commit in {suite.repository} "
+                "(git ls-remote); push it, or give a full SHA"
+            )
+        else:
+            case["base_sha"] = resolved[ref]
+    if problems:
+        raise BenchSuiteError("; ".join(problems))
+
+
 def record_manifest(suite: Suite, run_id: str, stack: str | None, now: datetime) -> dict[str, Any]:
     """Record the run's expected grid before dispatching, merged with what an earlier
     invocation of the same run id recorded; written to a temporary file and moved into
@@ -873,6 +923,11 @@ def record_manifest(suite: Suite, run_id: str, stack: str | None, now: datetime)
         "case_tags": {
             **(earlier.get("case_tags") or {}),
             **{case["id"]: list(case.get("tags") or []) for case in suite.cases},
+        },
+        # The commit each case's arms start from: fixed for the run (:func:`pin_bases`).
+        "bases": {
+            **(earlier.get("bases") or {}),
+            **{case["id"]: case["base_sha"] for case in suite.cases if case.get("base_sha")},
         },
         "hidden_tests": {
             **(earlier.get("hidden_tests") or {}),
@@ -1142,6 +1197,7 @@ async def _run(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         check_run_identity(suite, run_id)
         check_run_grid(suite, run_id)
         await pin_hidden_tests(suite, run_id)
+        await pin_bases(suite, run_id)
     except BenchSuiteError as exc:
         _write(err, f"nimbus: --suite {args.suite}: {exc}\n")
         return EXIT_USAGE
