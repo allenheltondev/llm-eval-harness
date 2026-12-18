@@ -28,7 +28,8 @@ export function familyColor(slot: number | null): string {
 export const STATUS_STYLE: Record<CellStatus, { color: string; glyph: string; label: string }> = {
   pass: { color: 'var(--viz-pass)', glyph: '✓', label: 'Passed' },
   fail: { color: 'var(--viz-fail)', glyph: '✕', label: 'Failed' },
-  error: { color: 'var(--viz-error)', glyph: '!', label: 'Grading error' },
+  tie: { color: 'var(--viz-pending)', glyph: '=', label: 'Tied trials' },
+  error: { color: 'var(--viz-error)', glyph: '!', label: 'Not graded' },
   pending: { color: 'var(--viz-pending)', glyph: '…', label: 'Pending' },
   excluded: { color: 'var(--viz-pending)', glyph: '–', label: 'Excluded' },
   missing: { color: 'transparent', glyph: '', label: 'No job' }
@@ -676,7 +677,19 @@ export function StatusLegend({ statuses }: { statuses: CellStatus[] }) {
   )
 }
 
-export function StatusSwatch({ status, label }: { status: CellStatus; label?: string | null }) {
+/**
+ * One cell's result: filled for a graded pass/fail or a grading error, outlined
+ * otherwise. `partial` marks a cell whose trials were not all graded (`*`).
+ */
+export function StatusSwatch({
+  status,
+  label,
+  partial = false
+}: {
+  status: CellStatus
+  label?: string | null
+  partial?: boolean
+}) {
   const style = STATUS_STYLE[status]
   const filled = status === 'pass' || status === 'fail' || status === 'error'
   return (
@@ -692,6 +705,7 @@ export function StatusSwatch({ status, label }: { status: CellStatus; label?: st
       }}
     >
       {label ?? style.glyph}
+      {partial ? '*' : null}
     </span>
   )
 }

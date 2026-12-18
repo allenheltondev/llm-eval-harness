@@ -1198,6 +1198,8 @@ export interface BenchmarkArmSummary {
   cost_coverage?: { costed: number; decided: number }
   mean_cost_usd?: number | null
   mean_step_cost_usd?: number | null
+  /** How many decided jobs reported their own step's cost (`mean_step_cost_usd` is over those). */
+  step_cost_coverage?: { costed: number; jobs: number }
   decided: number
   pending: number
   small_sample: boolean
@@ -1236,6 +1238,11 @@ export interface BenchmarkPair {
 export interface BenchmarkTrialResult {
   outcome: 'success' | 'failure' | 'pending' | 'excluded' | string
   hidden_tests?: { status: string; passed?: number; failed?: number; total?: number } | null
+  /**
+   * The hidden-test result as the report counts it (status, fingerprint and counts
+   * checked); `null` when ungraded. Absent from servers that predate it.
+   */
+  hidden_test_passed?: boolean | null
   cost_usd?: number | null
   duration_ms?: number | null
   job_id?: string | null

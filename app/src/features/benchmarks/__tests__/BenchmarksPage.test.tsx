@@ -124,6 +124,68 @@ describe('BenchmarksPage', () => {
     expect(screen.getByText('Against nano')).toBeInTheDocument()
   })
 
+  it('calls no difference, and says so, when the report allows no ranking', async () => {
+    listMock.mockResolvedValueOnce(listing('pilot'))
+    const base = report()
+    getMock.mockResolvedValueOnce({
+      ...base,
+      pairs: base.pairs.map(p => ({ ...p, distinguishable: true, ranking_eligible: false }))
+    })
+    render(<BenchmarksPage runId={null} onSelectRun={vi.fn()} />)
+
+    const card = await screen.findByTestId('card-versus')
+    expect(card).toHaveTextContent('Descriptive only')
+    expect(card).not.toHaveTextContent('✱')
+    fireEvent.click(within(card).getByRole('button', { name: 'Table' }))
+    expect(within(card).getAllByText('descriptive only')).toHaveLength(2)
+  })
+
+  it('marks a called difference where the report allows ranking', async () => {
+    listMock.mockResolvedValueOnce(listing('pilot'))
+    getMock.mockResolvedValueOnce(report())
+    render(<BenchmarksPage runId={null} onSelectRun={vi.fn()} />)
+
+    const card = await screen.findByTestId('card-versus')
+    expect(card).toHaveTextContent('−40 pts ✱')
+    expect(card).toHaveTextContent('✱ distinguishable from the baseline')
+  })
+
+  it('shows how many jobs priced a step that was not fully priced', async () => {
+    listMock.mockResolvedValueOnce(listing('pilot'))
+    getMock.mockResolvedValueOnce(report())
+    render(<BenchmarksPage runId={null} onSelectRun={vi.fn()} />)
+
+    const card = await screen.findByTestId('card-cost')
+    fireEvent.click(within(card).getByRole('button', { name: 'Table' }))
+    expect(within(card).getByText('— (7 of 10 priced)')).toBeInTheDocument()
+  })
+
+  it('marks a case whose trials were not all graded', async () => {
+    listMock.mockResolvedValueOnce(listing('pilot'))
+    const base = report()
+    const trial = (hidden_test_passed: boolean | null) => ({
+      outcome: 'success',
+      hidden_test_passed
+    })
+    const cases = [
+      {
+        case_id: 'c-1',
+        tier: 'routine',
+        results: {
+          baseline: { outcome: 'success', trials: [trial(true), trial(null), trial(null)] }
+        }
+      }
+    ]
+    getMock.mockResolvedValueOnce({ ...base, arms: ['baseline'], cases, trials: 3 })
+    render(<BenchmarksPage runId={null} onSelectRun={vi.fn()} />)
+
+    const card = await screen.findByTestId('card-cases')
+    expect(card).toHaveTextContent('* Not every trial of that cell was graded')
+    expect(
+      within(card).getByText('passed, 1/1 passed (1 of 3 trials graded)', { selector: '.sr-only' })
+    ).toBeInTheDocument()
+  })
+
   it('shows the grading issues that stop a ranking', async () => {
     listMock.mockResolvedValueOnce(listing('pilot'))
     getMock.mockResolvedValueOnce(

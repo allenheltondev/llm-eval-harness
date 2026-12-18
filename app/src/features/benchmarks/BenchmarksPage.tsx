@@ -41,7 +41,8 @@ import {
   usd,
   versusBaseline,
   type ArmRow,
-  type CellStatus
+  type CellStatus,
+  type CellView
 } from './benchmarkView'
 import {
   BarChart,
@@ -425,6 +426,10 @@ function QualityCard({ rows, label }: { rows: ArmRow[]; label: string }) {
   )
 }
 
+/** Why no difference is called, when the report allows no ranking on these pairs. */
+const DESCRIPTIVE_NOTE =
+  'Descriptive only: the report allows no ranking here (a grading issue, pending trials, fewer than 20 cases, or no hidden tests), so no difference is called.'
+
 function VersusCard({
   report,
   rows,
@@ -443,6 +448,7 @@ function VersusCard({
     ...versus.flatMap(row => [Math.abs(row.low ?? row.mean), Math.abs(row.high ?? row.mean)])
   )
   const edge = Math.ceil(reach * 10) / 10
+  const ranked = versus.some(row => row.rankingEligible)
   return (
     <ChartCard
       id="versus"
@@ -474,9 +480,11 @@ function VersusCard({
                   Only {row.arm} passed {row.armOnly}; only {baseline} passed {row.baselineOnly} (of{' '}
                   {row.cases} cases)
                   <br />
-                  {row.distinguishable
-                    ? 'Distinguishable at 95% (adjusted)'
-                    : 'Not distinguishable at 95%'}
+                  {!row.rankingEligible
+                    ? 'Descriptive only: not eligible for ranking'
+                    : row.distinguishable
+                      ? 'Distinguishable at 95% (adjusted)'
+                      : 'Not distinguishable at 95%'}
                 </>
               )
             }))}
@@ -485,17 +493,29 @@ function VersusCard({
       }
       table={
         <DataTable
-          head={['Arm', 'Difference', 'Interval', `Only arm / only ${baseline}`, 'Adjusted p']}
+          head={[
+            'Arm',
+            'Difference',
+            'Interval',
+            `Only arm / only ${baseline}`,
+            'Adjusted p',
+            'Called'
+          ]}
           rows={versus.map(row => [
             row.arm,
             signedPoints(row.mean),
             `${signedPoints(row.low)} to ${signedPoints(row.high)}`,
             `${row.armOnly} / ${row.baselineOnly}`,
-            row.adjustedP === null ? '—' : row.adjustedP.toFixed(3)
+            row.adjustedP === null ? '—' : row.adjustedP.toFixed(3),
+            !row.rankingEligible ? 'descriptive only' : row.distinguishable ? 'yes' : 'no'
           ])}
         />
       }
-      footer="✱ distinguishable from the baseline at 95%, adjusted for the comparisons made. A hollow dot is not."
+      footer={
+        ranked
+          ? '✱ distinguishable from the baseline at 95%, adjusted for the comparisons made. A hollow dot is not, or may not be ranked.'
+          : DESCRIPTIVE_NOTE
+      }
     />
   )
 }
@@ -543,7 +563,7 @@ function CostCard({ rows, label }: { rows: ArmRow[]; label: string }) {
           rows={rows.map(row => [
             row.arm,
             usd(row.costPerSuccess),
-            usd(row.stepCost),
+            stepCostText(row),
             pct(row.rate),
             best.has(row.arm) ? 'yes' : ''
           ])}
@@ -552,6 +572,13 @@ function CostCard({ rows, label }: { rows: ArmRow[]; label: string }) {
       footer="The line joins the arms nothing else beats on both cost and quality. Cost per success is the whole job (judge included) over its successes."
     />
   )
+}
+
+/** The arm's own step cost per job, or how many jobs reported it when not all did. */
+function stepCostText(row: ArmRow): string {
+  if (row.stepCost !== null) return usd(row.stepCost)
+  const coverage = row.stepCostCoverage
+  return coverage ? `— (${coverage.costed} of ${coverage.jobs} priced)` : '—'
 }
 
 function TimeCard({ rows }: { rows: ArmRow[] }) {
@@ -696,13 +723,14 @@ function TierCard({ report, label }: { report: BenchmarkReport; label: string })
   )
 }
 
-const STATUSES: CellStatus[] = ['pass', 'fail', 'error', 'pending', 'excluded']
+const STATUSES: CellStatus[] = ['pass', 'fail', 'tie', 'error', 'pending', 'excluded']
 
 function CasesCard({ report }: { report: BenchmarkReport }) {
   const rows = caseRows(report)
   const shown = STATUSES.filter(status =>
     rows.some(row => row.cells.some(cell => cell.status === status))
   )
+  const partial = rows.some(row => row.cells.some(cell => isPartial(cell)))
   let lastTier: string | null | undefined
   return (
     <Card role="region" aria-labelledby="cases-heading" data-testid="card-cases">
@@ -716,6 +744,11 @@ function CasesCard({ report }: { report: BenchmarkReport }) {
           </p>
         </div>
         <StatusLegend statuses={shown} />
+        {partial && (
+          <p className="text-xs text-muted-foreground">
+            * Not every trial of that cell was graded: the count is of the graded ones.
+          </p>
+        )}
       </CardHeader>
       <CardBody>
         <div className="max-h-[32rem] overflow-auto">
@@ -760,11 +793,13 @@ function CasesCard({ report }: { report: BenchmarkReport }) {
                     </th>
                     {row.cells.map(cell => (
                       <td key={cell.arm} className="px-1 py-0.5 text-center">
-                        <span
-                          title={`${row.caseId} · ${cell.arm}: ${cellTitle(cell.status, cell.label)}`}
-                        >
-                          <StatusSwatch status={cell.status} label={cell.label} />
-                          <span className="sr-only">{cellTitle(cell.status, cell.label)}</span>
+                        <span title={`${row.caseId} · ${cell.arm}: ${cellTitle(cell)}`}>
+                          <StatusSwatch
+                            status={cell.status}
+                            label={cell.label}
+                            partial={isPartial(cell)}
+                          />
+                          <span className="sr-only">{cellTitle(cell)}</span>
                         </span>
                       </td>
                     ))}
@@ -780,14 +815,22 @@ function CasesCard({ report }: { report: BenchmarkReport }) {
   )
 }
 
-function cellTitle(status: CellStatus, label: string | null): string {
+function isPartial(cell: CellView): boolean {
+  return cell.total > 1 && cell.graded < cell.total && cell.status !== 'pending'
+}
+
+function cellTitle(cell: CellView): string {
   const names: Record<CellStatus, string> = {
     pass: 'passed',
     fail: 'failed',
-    error: 'grading error',
+    tie: 'trials tied',
+    error: 'not graded',
     pending: 'pending',
     excluded: 'excluded',
     missing: 'no job'
   }
-  return label ? `${names[status]} (${label} trials passed)` : names[status]
+  const name = names[cell.status]
+  if (cell.total <= 1) return name
+  const counted = cell.label ? `, ${cell.label} passed` : ''
+  return `${name}${counted} (${cell.graded} of ${cell.total} trials graded)`
 }

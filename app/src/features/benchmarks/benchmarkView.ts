@@ -76,6 +76,8 @@ export interface ArmRow {
   costPerSuccess: number | null
   /** The arm's own step, per job; `null` unless every decided job reported it. */
   stepCost: number | null
+  /** Jobs that reported their own step's cost, of those observed; `null` from older servers. */
+  stepCostCoverage: { costed: number; jobs: number } | null
   p50: number | null
   p90: number | null
   toolErrorRate: number | null
@@ -95,9 +97,14 @@ function rateParts(rate: BenchmarkRate | null | undefined) {
   }
 }
 
-function fullyCosted(summary: BenchmarkArmSummary): boolean {
-  const coverage = summary.cost_coverage
-  return !coverage || (coverage.decided > 0 && coverage.costed === coverage.decided)
+/**
+ * Whether every job the step mean is over reported its own step's cost. Whole-job
+ * coverage says nothing about the step, and a server that does not say is not
+ * taken on trust: the mean is then over however many happened to report.
+ */
+function stepFullyCosted(summary: BenchmarkArmSummary): boolean {
+  const coverage = summary.step_cost_coverage
+  return Boolean(coverage && coverage.jobs > 0 && coverage.costed === coverage.jobs)
 }
 
 export function armRows(report: BenchmarkReport): ArmRow[] {
@@ -116,7 +123,8 @@ export function armRows(report: BenchmarkReport): ArmRow[] {
       adapter: summary.adapter ?? null,
       ...rateParts(summary[headline]),
       costPerSuccess: summary.cost_per_success ?? null,
-      stepCost: fullyCosted(summary) ? (summary.mean_step_cost_usd ?? null) : null,
+      stepCost: stepFullyCosted(summary) ? (summary.mean_step_cost_usd ?? null) : null,
+      stepCostCoverage: summary.step_cost_coverage ?? null,
       p50: summary.duration_ms_p50 ?? null,
       p90: summary.duration_ms_p90 ?? null,
       toolErrorRate: tools?.rate ?? null,
@@ -138,7 +146,10 @@ export interface VersusRow {
   /** Cases only the arm passed, and only the baseline passed. */
   armOnly: number
   baselineOnly: number
+  /** The server's distinguishability, shown only when the pair may be ranked. */
   distinguishable: boolean
+  /** The report allows ranking on this pair (sound grading, nothing pending, enough cases). */
+  rankingEligible: boolean
   adjustedP: number | null
 }
 
@@ -176,7 +187,10 @@ function fromPair(pair: BenchmarkPair, arm: string): VersusRow | null {
     cases: pair.cases,
     armOnly: sign === 1 ? pair.a_only : pair.b_only,
     baselineOnly: sign === 1 ? pair.b_only : pair.a_only,
-    distinguishable: Boolean(pair.distinguishable),
+    // A difference is called only where the report allows ranking: otherwise the
+    // pair is descriptive, however small its p-value.
+    distinguishable: Boolean(pair.ranking_eligible && pair.distinguishable),
+    rankingEligible: Boolean(pair.ranking_eligible),
     adjustedP: pair.adjusted_p ?? null
   }
 }
@@ -285,48 +299,73 @@ export function basisText(recommendation: BenchmarkTierRecommendation): string {
   return template.replace('{margin}', margin).replace('{best}', recommendation.best ?? 'the best')
 }
 
-export type CellStatus = 'pass' | 'fail' | 'error' | 'pending' | 'excluded' | 'missing'
+export type CellStatus = 'pass' | 'fail' | 'tie' | 'error' | 'pending' | 'excluded' | 'missing'
 
-/** What one case/arm cell shows: its status and, with trials, how many passed. */
-export function cellStatus(
-  cell: BenchmarkCellResult | undefined,
-  headline: Headline
-): { status: CellStatus; label: string | null } {
-  if (!cell) return { status: 'missing', label: null }
-  const trials = cell.trials ?? []
-  if (trials.length > 1) {
-    const statuses = trials.map(trial => trialStatus(trial, headline))
-    if (statuses.includes('pending')) return { status: 'pending', label: null }
-    const decided = statuses.filter(s => s === 'pass' || s === 'fail')
-    const passes = statuses.filter(s => s === 'pass').length
-    if (decided.length === 0) return { status: statuses[0], label: null }
-    // Majority, as the report pairs them; an even split reads as a fail-safe "fail".
-    return {
-      status: passes * 2 > decided.length ? 'pass' : 'fail',
-      label: `${passes}/${decided.length}`
-    }
-  }
-  return { status: trialStatus(trials[0] ?? cell, headline), label: null }
+export interface CellView {
+  status: CellStatus
+  /** With repeated trials: graded trials that passed, of those graded (`3/4`). */
+  label: string | null
+  /** Trials graded on the headline, and trials run. */
+  graded: number
+  total: number
 }
 
-function trialStatus(trial: BenchmarkTrialResult, headline: Headline): CellStatus {
+/** How one trial went on the headline: `true`/`false`, or `null` when ungraded. */
+function vote(trial: BenchmarkTrialResult, headline: Headline): boolean | null {
+  if (headline === 'hidden_test_pass_rate') {
+    // The server's own count of it (fingerprint and counts checked), never the
+    // raw status: a "passed" with a short or failing count is not a pass.
+    return trial.hidden_test_passed ?? null
+  }
+  if (trial.outcome === 'success') return true
+  if (trial.outcome === 'failure') return false
+  return null
+}
+
+/** Why a trial has no vote: still running, excluded by the report, or not graded. */
+function unvoted(trial: BenchmarkTrialResult): CellStatus {
   if (trial.outcome === 'pending') return 'pending'
   if (trial.outcome === 'excluded') return 'excluded'
-  if (headline === 'hidden_test_pass_rate') {
-    const status = trial.hidden_tests?.status
-    if (status === 'passed') return 'pass'
-    if (status === 'failed') return 'fail'
-    return 'error'
-  }
-  if (trial.outcome === 'success') return 'pass'
-  if (trial.outcome === 'failure') return 'fail'
   return 'error'
+}
+
+/**
+ * What one case/arm cell shows. One trial: its result. Several: pending until all
+ * have run, then the majority of the graded ones -- `tie` when they split evenly,
+ * as the report's pairing leaves those out -- with how many were graded, so one
+ * pass among nine grading errors never reads as a clean pass.
+ */
+export function cellStatus(cell: BenchmarkCellResult | undefined, headline: Headline): CellView {
+  if (!cell) return { status: 'missing', label: null, graded: 0, total: 0 }
+  const trials = cell.trials && cell.trials.length > 0 ? cell.trials : [cell]
+  const votes = trials.map(trial => vote(trial, headline))
+  const graded = votes.filter((v): v is boolean => v !== null)
+  const view = { graded: graded.length, total: trials.length }
+  if (trials.some(trial => trial.outcome === 'pending')) {
+    return { status: 'pending', label: null, ...view }
+  }
+  if (trials.length === 1) {
+    const only = votes[0]
+    return {
+      status: only === null ? unvoted(trials[0]) : only ? 'pass' : 'fail',
+      label: null,
+      ...view
+    }
+  }
+  if (graded.length === 0) {
+    const statuses = new Set(trials.map(unvoted))
+    return { status: statuses.size === 1 ? [...statuses][0] : 'error', label: null, ...view }
+  }
+  const passes = graded.filter(Boolean).length
+  const status: CellStatus =
+    passes * 2 === graded.length ? 'tie' : passes * 2 > graded.length ? 'pass' : 'fail'
+  return { status, label: `${passes}/${graded.length}`, ...view }
 }
 
 export interface CaseRow {
   caseId: string
   tier: string | null
-  cells: { arm: string; status: CellStatus; label: string | null }[]
+  cells: ({ arm: string } & CellView)[]
 }
 
 /** Cases by tier (easiest first, untiered last), then id; each with a cell per arm. */

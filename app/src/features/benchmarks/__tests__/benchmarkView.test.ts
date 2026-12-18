@@ -87,22 +87,18 @@ describe('armRows', () => {
     expect(armRows(report({ primary_metric: 'success_rate' }))[0].rate).toBe(0.9)
   })
 
-  it('prices an arm’s own step only when every decided job reported it', () => {
+  it('prices an arm’s own step only when every job reported its step cost', () => {
     const rows = armRows(report())
+    // nano: 7 of 10 steps priced, though 8 of 10 whole jobs were.
     expect(rows[2].stepCost).toBeNull()
-    const none = armRows(
-      report({
-        summary: {
-          ...report().summary,
-          baseline: arm({ cost_coverage: { costed: 0, decided: 0 } })
-        }
-      })
-    )
-    expect(none[0].stepCost).toBeNull()
-    const legacy = armRows(
-      report({ summary: { ...report().summary, baseline: arm({ cost_coverage: undefined }) } })
-    )
-    expect(legacy[0].stepCost).toBe(0.4)
+    expect(rows[2].stepCostCoverage).toEqual({ costed: 7, jobs: 10 })
+    const withSummary = (overrides: Parameters<typeof arm>[0]) =>
+      armRows(report({ arms: ['baseline'], summary: { baseline: arm(overrides) } }))[0]
+    // Whole-job coverage is not step coverage: no step coverage, no step price.
+    expect(withSummary({ step_cost_coverage: undefined }).stepCost).toBeNull()
+    expect(withSummary({ step_cost_coverage: undefined }).stepCostCoverage).toBeNull()
+    expect(withSummary({ step_cost_coverage: { costed: 0, jobs: 0 } }).stepCost).toBeNull()
+    expect(withSummary({ step_cost_coverage: { costed: 1, jobs: 1 } }).stepCost).toBe(0.4)
   })
 
   it('fills what an arm does not report with nothing, not zeros that look measured', () => {
@@ -178,12 +174,30 @@ describe('versusBaseline', () => {
     expect(versusBaseline({ ...base, pairs: [] }, 'baseline')).toEqual([])
   })
 
+  it('calls a difference only where the report allows ranking the pair', () => {
+    const base = report()
+    const [flash, nano] = versusBaseline(base, 'baseline')
+    expect(flash).toMatchObject({ rankingEligible: false, distinguishable: false })
+    expect(nano).toMatchObject({ rankingEligible: true, distinguishable: true })
+    // Distinguishable on the server, but the report forbids ranking it: not called.
+    const pairs = base.pairs.map(p => ({ ...p, distinguishable: true, ranking_eligible: false }))
+    for (const row of versusBaseline({ ...base, pairs }, 'baseline')) {
+      expect(row).toMatchObject({ rankingEligible: false, distinguishable: false })
+    }
+  })
+
   it('reports no adjusted p as null and a missing flag as not distinguishable', () => {
     const base = report()
-    const pairs = base.pairs.map(p => ({ ...p, adjusted_p: undefined, distinguishable: undefined }))
+    const pairs = base.pairs.map(p => ({
+      ...p,
+      adjusted_p: undefined,
+      distinguishable: undefined,
+      ranking_eligible: undefined
+    }))
     expect(versusBaseline({ ...base, pairs }, 'baseline')[1]).toMatchObject({
       adjustedP: null,
-      distinguishable: false
+      distinguishable: false,
+      rankingEligible: false
     })
   })
 })
@@ -299,15 +313,27 @@ describe('basisText', () => {
 })
 
 describe('cellStatus', () => {
-  it('reads hidden tests for the hidden-test headline', () => {
-    expect(cellStatus(cell('passed'), 'hidden_test_pass_rate')).toEqual({
-      status: 'pass',
-      label: null
-    })
-    expect(cellStatus(cell('failed'), 'hidden_test_pass_rate').status).toBe('fail')
-    expect(cellStatus(cell('error'), 'hidden_test_pass_rate').status).toBe('error')
-    expect(cellStatus(cell('not-run'), 'hidden_test_pass_rate').status).toBe('error')
-    expect(cellStatus({ outcome: 'success' }, 'hidden_test_pass_rate').status).toBe('error')
+  const one = (status: string, label: string | null = null) => ({
+    status,
+    label,
+    graded: status === 'pass' || status === 'fail' ? 1 : 0,
+    total: 1
+  })
+
+  it('reads the hidden-test result the server counts, never the raw status', () => {
+    expect(cellStatus(cell('passed'), 'hidden_test_pass_rate')).toEqual(one('pass'))
+    expect(cellStatus(cell('failed'), 'hidden_test_pass_rate')).toEqual(one('fail'))
+    expect(cellStatus(cell('error'), 'hidden_test_pass_rate')).toEqual(one('error'))
+    // A "passed" whose counts the server rejected is not a pass.
+    const malformed = { ...cell('passed'), hidden_test_passed: null }
+    expect(cellStatus(malformed, 'hidden_test_pass_rate').status).toBe('error')
+    // A server too old to say grades nothing.
+    expect(
+      cellStatus(
+        { outcome: 'success', hidden_tests: { status: 'passed' } },
+        'hidden_test_pass_rate'
+      ).status
+    ).toBe('error')
   })
 
   it('reads the outcome for the success headline', () => {
@@ -317,9 +343,14 @@ describe('cellStatus', () => {
   })
 
   it('shows pending, excluded and missing as such', () => {
-    expect(cellStatus({ outcome: 'pending' }, 'success_rate').status).toBe('pending')
-    expect(cellStatus({ outcome: 'excluded' }, 'hidden_test_pass_rate').status).toBe('excluded')
-    expect(cellStatus(undefined, 'success_rate')).toEqual({ status: 'missing', label: null })
+    expect(cellStatus({ outcome: 'pending' }, 'success_rate')).toEqual(one('pending'))
+    expect(cellStatus({ outcome: 'excluded' }, 'hidden_test_pass_rate')).toEqual(one('excluded'))
+    expect(cellStatus(undefined, 'success_rate')).toEqual({
+      status: 'missing',
+      label: null,
+      graded: 0,
+      total: 0
+    })
   })
 
   it('reads a lone trial the same as the cell', () => {
@@ -328,30 +359,67 @@ describe('cellStatus', () => {
     ).toBe('fail')
   })
 
-  it('shows repeated trials as a majority with how many passed', () => {
-    const trials = (...outcomes: string[]) => ({
-      outcome: 'success',
-      trials: outcomes.map(outcome => ({ outcome }))
-    })
+  const trials = (...outcomes: string[]) => ({
+    outcome: 'success',
+    trials: outcomes.map(outcome => ({ outcome }))
+  })
+
+  it('shows repeated trials as the majority of the graded ones, with how many', () => {
     expect(cellStatus(trials('success', 'success', 'failure'), 'success_rate')).toEqual({
       status: 'pass',
-      label: '2/3'
+      label: '2/3',
+      graded: 3,
+      total: 3
     })
-    expect(cellStatus(trials('success', 'failure'), 'success_rate')).toEqual({
+    expect(cellStatus(trials('success', 'failure', 'failure'), 'success_rate')).toMatchObject({
       status: 'fail',
-      label: '1/2'
+      label: '1/3'
     })
-    expect(cellStatus(trials('success', 'excluded', 'success'), 'success_rate')).toEqual({
+  })
+
+  it('shows an even split as a tie, as the report’s pairing leaves it out', () => {
+    expect(cellStatus(trials('success', 'failure'), 'success_rate')).toEqual({
+      status: 'tie',
+      label: '1/2',
+      graded: 2,
+      total: 2
+    })
+  })
+
+  it('says how many trials were graded, so one pass among errors is not a clean pass', () => {
+    const cellOf = (...passed: (boolean | null)[]) => ({
+      outcome: 'success',
+      trials: passed.map(p => ({ outcome: 'success', hidden_test_passed: p }))
+    })
+    expect(cellStatus(cellOf(true, null, null, null), 'hidden_test_pass_rate')).toEqual({
       status: 'pass',
-      label: '2/2'
+      label: '1/1',
+      graded: 1,
+      total: 4
     })
-    expect(cellStatus(trials('success', 'pending'), 'success_rate')).toEqual({
+    expect(cellStatus(trials('success', 'excluded', 'success'), 'success_rate')).toMatchObject({
+      status: 'pass',
+      label: '2/2',
+      graded: 2,
+      total: 3
+    })
+  })
+
+  it('waits for every trial, and names a cell none of whose trials was graded', () => {
+    expect(cellStatus(trials('success', 'pending'), 'success_rate')).toMatchObject({
       status: 'pending',
-      label: null
+      label: null,
+      graded: 1,
+      total: 2
     })
-    expect(cellStatus(trials('excluded', 'excluded'), 'success_rate')).toEqual({
+    expect(cellStatus(trials('excluded', 'excluded'), 'success_rate')).toMatchObject({
       status: 'excluded',
       label: null
+    })
+    expect(cellStatus(trials('excluded', 'odd'), 'success_rate')).toMatchObject({
+      status: 'error',
+      label: null,
+      graded: 0
     })
   })
 })
@@ -368,9 +436,9 @@ describe('caseRows', () => {
     const rows = caseRows({ ...base, cases })
     expect(rows.map(row => row.caseId)).toEqual(['b-routine', 'c-1', 'c-2', 'a-untiered', 'weird'])
     expect(rows[1].cells).toEqual([
-      { arm: 'baseline', status: 'pass', label: null },
-      { arm: 'flash', status: 'pass', label: null },
-      { arm: 'nano', status: 'error', label: null }
+      { arm: 'baseline', status: 'pass', label: null, graded: 1, total: 1 },
+      { arm: 'flash', status: 'pass', label: null, graded: 1, total: 1 },
+      { arm: 'nano', status: 'error', label: null, graded: 0, total: 1 }
     ])
     expect(rows[3].tier).toBeNull()
     expect(rows[3].cells[0].status).toBe('missing')

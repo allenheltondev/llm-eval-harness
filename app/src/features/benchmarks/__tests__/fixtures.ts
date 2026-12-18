@@ -27,6 +27,7 @@ export function arm(overrides: Partial<BenchmarkArmSummary> = {}): BenchmarkArmS
     cost_coverage: { costed: 10, decided: 10 },
     mean_cost_usd: 0.45,
     mean_step_cost_usd: 0.4,
+    step_cost_coverage: { costed: 10, jobs: 10 },
     decided: 10,
     pending: 0,
     small_sample: true,
@@ -68,8 +69,10 @@ export function pair(a: string, b: string, overrides: Partial<BenchmarkPair> = {
   }
 }
 
+/** A case/arm result; `hidden_test_passed` is what the server counts, here the status's own. */
 export function cell(hidden: string, outcome = 'success'): BenchmarkCellResult {
-  return { outcome, hidden_tests: { status: hidden } }
+  const passed = hidden === 'passed' ? true : hidden === 'failed' ? false : null
+  return { outcome, hidden_tests: { status: hidden }, hidden_test_passed: passed }
 }
 
 export function report(overrides: Partial<BenchmarkReport> = {}): BenchmarkReport {
@@ -108,7 +111,8 @@ export function report(overrides: Partial<BenchmarkReport> = {}): BenchmarkRepor
         adapter: 'vibe',
         hidden_test_pass_rate: rate(4, 10),
         cost_per_success: 0.2,
-        cost_coverage: { costed: 8, decided: 10 }
+        cost_coverage: { costed: 8, decided: 10 },
+        step_cost_coverage: { costed: 7, jobs: 10 }
       })
     },
     pairs: [
@@ -117,6 +121,7 @@ export function report(overrides: Partial<BenchmarkReport> = {}): BenchmarkRepor
       }),
       pair('baseline', 'nano', {
         distinguishable: true,
+        ranking_eligible: true,
         adjusted_p: 0.01,
         pass_rate_difference: { mean: 0.4, interval: [0.2, 0.6], cases: 10 },
         a_only: 5,
