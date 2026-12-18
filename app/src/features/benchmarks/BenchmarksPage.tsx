@@ -25,6 +25,7 @@ import {
 } from '@readysetcloud/ui'
 import type { BenchmarkReport } from '../../api'
 import { selectBaseline, useBenchmarkStore } from '../../stores'
+import { BenchEditor, NewBenchForm } from './BenchBuilder'
 import {
   armRows,
   basisText,
@@ -37,6 +38,7 @@ import {
   inputSizeMatrix,
   pct,
   signedPoints,
+  tagMatrix,
   tierView,
   usd,
   versusBaseline,
@@ -78,9 +80,25 @@ export default function BenchmarksPage({ runId, onSelectRun }: BenchmarksPagePro
     if (current) void openRun(current)
   }, [current, openRun])
 
+  const [creating, setCreating] = useState(false)
+
   return (
     <div className="bench-viz space-y-4" data-testid="benchmarks-page">
-      <PageBody runId={runId} current={current} onSelectRun={onSelectRun} />
+      {creating && (
+        <NewBenchForm
+          onCreated={id => {
+            setCreating(false)
+            onSelectRun(id)
+          }}
+          onCancel={() => setCreating(false)}
+        />
+      )}
+      <PageBody
+        runId={runId}
+        current={current}
+        onSelectRun={onSelectRun}
+        onNew={creating ? null : () => setCreating(true)}
+      />
     </div>
   )
 }
@@ -88,12 +106,16 @@ export default function BenchmarksPage({ runId, onSelectRun }: BenchmarksPagePro
 function PageBody({
   runId,
   current,
-  onSelectRun
+  onSelectRun,
+  onNew
 }: {
   runId: string | null
   current: string | null
   onSelectRun: (runId: string | null) => void
+  /** Opens the new-benchmark form; `null` while it is open. */
+  onNew: (() => void) | null
 }) {
+  const bench = useBenchmarkStore(state => state.bench)
   const runs = useBenchmarkStore(state => state.runs)
   const runsLoaded = useBenchmarkStore(state => state.runsLoaded)
   const runsError = useBenchmarkStore(state => state.runsError)
@@ -116,9 +138,16 @@ function PageBody({
         title="No benchmark runs yet"
         description={
           <>
-            Runs dispatched with <code>nimbus bench run</code> appear here once their jobs finish.
-            This lists runs with jobs finished in the last 30 days.
+            Build one here, or run one with <code>nimbus bench run</code>. This lists benchmarks
+            built here and runs with jobs finished in the last 30 days.
           </>
+        }
+        action={
+          onNew ? (
+            <Button onClick={onNew} data-testid="new-bench-open">
+              New benchmark
+            </Button>
+          ) : undefined
         }
       />
     )
@@ -126,7 +155,8 @@ function PageBody({
 
   return (
     <>
-      <RunControls current={current} onSelectRun={onSelectRun} />
+      <RunControls current={current} onSelectRun={onSelectRun} onNew={onNew} />
+      {bench && bench.run_id === current && <BenchEditor bench={bench} />}
       {truncated && (
         <Alert variant="info">
           More jobs finished in the last 30 days than one listing reads, so older runs may be
@@ -142,12 +172,19 @@ function PageBody({
 /* The filter row                                                             */
 /* -------------------------------------------------------------------------- */
 
+/** `1 case`, `3 cases`. */
+export function count(n: number, noun: string): string {
+  return `${n} ${noun}${n === 1 ? '' : 's'}`
+}
+
 function RunControls({
   current,
-  onSelectRun
+  onSelectRun,
+  onNew
 }: {
   current: string | null
   onSelectRun: (runId: string | null) => void
+  onNew: (() => void) | null
 }) {
   const runs = useBenchmarkStore(state => state.runs)
   const report = useBenchmarkStore(state => state.report)
@@ -158,7 +195,7 @@ function RunControls({
   const listed = runs.some(run => run.run_id === current)
 
   return (
-    <div className="grid grid-cols-1 gap-3 sm:grid-cols-[2fr_1fr_auto] sm:items-end">
+    <div className="grid grid-cols-1 gap-3 sm:grid-cols-[2fr_1fr_auto_auto] sm:items-end">
       <Select
         label="Run"
         data-testid="benchmark-run"
@@ -168,7 +205,8 @@ function RunControls({
         {!listed && current && <option value={current}>{current}</option>}
         {runs.map(run => (
           <option key={run.run_id} value={run.run_id}>
-            {run.run_id} · {run.arms.length} arms · {run.case_count} cases
+            {run.run_id} · {count(run.arms.length, 'arm')} · {count(run.case_count, 'case')}
+            {run.stored && run.jobs === 0 ? ' · not run yet' : ''}
           </option>
         ))}
       </Select>
@@ -188,6 +226,9 @@ function RunControls({
       <Button variant="secondary" loading={reportLoading} onClick={() => void refresh()}>
         Refresh
       </Button>
+      <Button onClick={() => onNew?.()} disabled={!onNew} data-testid="new-bench-open">
+        New benchmark
+      </Button>
     </div>
   )
 }
@@ -202,7 +243,10 @@ function ReportView() {
   const reportLoading = useBenchmarkStore(state => state.reportLoading)
   const refresh = useBenchmarkStore(state => state.refresh)
   const baseline = useBenchmarkStore(selectBaseline)
+  const bench = useBenchmarkStore(state => state.bench)
 
+  // A bench with nothing in it yet has no report: the editor above says what to do.
+  if (reportError?.code === 'not_found' && bench) return null
   if (reportError) {
     return (
       <ErrorState
@@ -253,6 +297,36 @@ function Report({ report, baseline }: { report: BenchmarkReport; baseline: strin
           </ul>
         </Alert>
       )}
+      {report.arms.every(arm => (report.summary[arm]?.decided ?? 0) === 0) ? (
+        <>
+          <Alert variant="info" data-testid="benchmark-nothing-finished">
+            Nothing has finished yet. Results fill in here as each job finishes; press Refresh to
+            check.
+          </Alert>
+          <CasesCard report={report} />
+        </>
+      ) : (
+        <Charts report={report} rows={rows} families={families} baseline={baseline} label={label} />
+      )}
+    </>
+  )
+}
+
+function Charts({
+  report,
+  rows,
+  families,
+  baseline,
+  label
+}: {
+  report: BenchmarkReport
+  rows: ArmRow[]
+  families: { name: string; slot: number | null }[]
+  baseline: string
+  label: string
+}) {
+  return (
+    <>
       <FamilyLegend families={families} />
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
         <QualityCard rows={rows} label={label} />
@@ -262,6 +336,7 @@ function Report({ report, baseline }: { report: BenchmarkReport; baseline: strin
         <ToolsCard rows={rows} />
         <InputSizeCard report={report} label={label} />
       </div>
+      <TagCard report={report} label={label} />
       <TierCard report={report} label={label} />
       <CasesCard report={report} />
     </>
@@ -676,6 +751,30 @@ function InputSizeCard({ report, label }: { report: BenchmarkReport; label: stri
           matrix={matrix}
           columnLabels={matrix.columns.map(column => `${column} tokens`)}
           ariaLabel={`${label} by input size`}
+        />
+      </CardBody>
+    </Card>
+  )
+}
+
+function TagCard({ report, label }: { report: BenchmarkReport; label: string }) {
+  const matrix = tagMatrix(report)
+  if (!matrix) return null
+  return (
+    <Card role="region" aria-labelledby="tags-heading" data-testid="card-tags">
+      <CardHeader>
+        <h3 id="tags-heading" className="text-sm font-semibold">
+          By domain
+        </h3>
+        <p className="text-xs text-muted-foreground">
+          {label} for the cases with each tag. A case with several tags counts in each.
+        </p>
+      </CardHeader>
+      <CardBody>
+        <Heatmap
+          matrix={matrix}
+          columnLabels={matrix.columns.map((tag, index) => `${tag} (${matrix.cases[index]})`)}
+          ariaLabel={`${label} by tag`}
         />
       </CardBody>
     </Card>

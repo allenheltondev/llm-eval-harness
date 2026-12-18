@@ -15,6 +15,7 @@ import {
   pairMetric,
   pct,
   signedPoints,
+  tagMatrix,
   tierView,
   ticks,
   usd,
@@ -491,4 +492,29 @@ describe('formatting', () => {
 
 it('rate helper in fixtures stays consistent', () => {
   expect(rate(0, 0)).toEqual({ rate: null, interval: null, successes: 0, trials: 0 })
+})
+
+describe('tagMatrix', () => {
+  it('has a column per tag, sorted, with each arm’s headline rate', () => {
+    const tags = {
+      ui: {
+        cases: 2,
+        arms: { baseline: { success_rate: rate(2, 2), hidden_test_pass_rate: rate(1, 2) } }
+      },
+      auth: { cases: 1, arms: { flash: { success_rate: rate(1, 1), hidden_test_pass_rate: null } } }
+    }
+    const matrix = tagMatrix(report({ tags }))!
+    expect(matrix.columns).toEqual(['auth', 'ui'])
+    expect(matrix.cases).toEqual([1, 2])
+    expect(matrix.rows[0].cells[1]).toEqual({ rate: 0.5, successes: 1, trials: 2 })
+    expect(matrix.rows[1].cells[0]).toEqual({ rate: null, successes: 0, trials: 0 })
+    expect(tagMatrix(report({ tags, primary_metric: 'success_rate' }))!.rows[0].cells[1].rate).toBe(
+      1
+    )
+  })
+
+  it('is null without tags', () => {
+    expect(tagMatrix(report())).toBeNull()
+    expect(tagMatrix(report({ tags: {} }))).toBeNull()
+  })
 })

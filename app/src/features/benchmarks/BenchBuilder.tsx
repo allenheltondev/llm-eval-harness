@@ -1,0 +1,556 @@
+/**
+ * Building a benchmark in the app: a new bench, then arms and cases added to it and
+ * dispatched, from Updraft's catalog (what it can run).
+ *
+ * Every picker is filled from the catalog, so what can be chosen is what Updraft will
+ * accept. The server keeps the rules a resumed run keeps: an arm's agent and a case's
+ * grading never change once added, so this only ever adds.
+ */
+
+import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
+import { Alert, Button, Card, CardBody, CardHeader, Input, Select } from '@readysetcloud/ui'
+import type { BenchmarkCatalog, CatalogAgent, StoredBench } from '../../api'
+import { useBenchmarkStore } from '../../stores'
+
+/** Where hidden tests usually live and how they run, offered as a starting point. */
+export const DEFAULT_HIDDEN_PATHS = 'tests/hidden/'
+export const DEFAULT_HIDDEN_COMMAND = 'sh tests/hidden/run.sh'
+
+export function agentLabel(agent: CatalogAgent): string {
+  return [agent.name, agent.model, agent.effort && `${agent.effort} effort`]
+    .filter(Boolean)
+    .join(' · ')
+}
+
+/** An id Updraft accepts, made from free text: `Flash (low)` -> `flash-low`. */
+export function slug(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/[^a-z0-9_.-]+/g, '-')
+    .replace(/^[^a-z0-9]+|-+$/g, '')
+    .slice(0, 64)
+}
+
+/** Comma- or space-separated tags, each made an id, duplicates dropped. */
+export function parseTags(text: string): string[] {
+  return [
+    ...new Set(
+      text
+        .split(/[\s,]+/)
+        .map(slug)
+        .filter(Boolean)
+    )
+  ]
+}
+
+/** The catalog, loaded once; why it cannot be read when it cannot. */
+function useCatalog(): { catalog: BenchmarkCatalog | null; problem: ReactNode } {
+  const catalog = useBenchmarkStore(state => state.catalog)
+  const loading = useBenchmarkStore(state => state.catalogLoading)
+  const error = useBenchmarkStore(state => state.catalogError)
+  const loadCatalog = useBenchmarkStore(state => state.loadCatalog)
+  useEffect(() => {
+    if (!catalog && !loading && !error) void loadCatalog()
+  }, [catalog, loading, error, loadCatalog])
+  const problem = error ? (
+    <Alert variant="error" data-testid="catalog-error">
+      {error.code === 'updraft_unavailable'
+        ? 'This Nimbus stack is not connected to the software factory, so it can show results but not build benchmarks. Deploy it with UPDRAFT_API_ID set.'
+        : `The software factory's catalog could not be read: ${error.message}`}
+    </Alert>
+  ) : null
+  return { catalog, problem }
+}
+
+function EditError() {
+  const error = useBenchmarkStore(state => state.editError)
+  if (!error) return null
+  return (
+    <Alert variant="error" data-testid="bench-edit-error">
+      {error.message}
+    </Alert>
+  )
+}
+
+/* -------------------------------------------------------------------------- */
+/* A new bench                                                                */
+/* -------------------------------------------------------------------------- */
+
+export function NewBenchForm({
+  onCreated,
+  onCancel
+}: {
+  onCreated: (runId: string) => void
+  onCancel: () => void
+}) {
+  const { catalog, problem } = useCatalog()
+  const createBench = useBenchmarkStore(state => state.createBench)
+  const saving = useBenchmarkStore(state => state.saving)
+  const [name, setName] = useState('')
+  const [workflowId, setWorkflowId] = useState('')
+  const [judge, setJudge] = useState('')
+  const [actor, setActor] = useState('')
+  const [trials, setTrials] = useState('1')
+
+  const workflow =
+    catalog?.workflows.find(w => w.id === workflowId) ?? catalog?.workflows[0] ?? null
+
+  async function submit(event: FormEvent) {
+    event.preventDefault()
+    if (!workflow) return
+    const runId = await createBench({
+      ...(name.trim() ? { run_id: slug(name) } : {}),
+      workflow: workflow.id,
+      ...(actor || workflow.actors.length === 1 ? { actor: actor || workflow.actors[0] } : {}),
+      trials: Number(trials),
+      judge: judge || null
+    })
+    if (runId) onCreated(runId)
+  }
+
+  return (
+    <Card data-testid="new-bench">
+      <CardHeader>
+        <h3 className="text-sm font-semibold">New benchmark</h3>
+        <p className="text-xs text-muted-foreground">
+          Pick what every arm is run through. Arms and cases are added next, and more can be added
+          any time.
+        </p>
+      </CardHeader>
+      <CardBody className="space-y-3">
+        {problem}
+        {catalog && catalog.workflows.length === 0 && (
+          <Alert variant="info">
+            The software factory has no workflow triggered by the <code>updraft:benchmark</code>{' '}
+            label in {catalog.repository}.
+          </Alert>
+        )}
+        {catalog && workflow && (
+          <form className="grid grid-cols-1 gap-3 sm:grid-cols-2" onSubmit={submit}>
+            <Input
+              label="Name"
+              placeholder="mistral-5 (optional)"
+              hint={name.trim() ? `Run id: ${slug(name)}` : 'Leave empty for a generated id'}
+              value={name}
+              onChange={event => setName(event.target.value)}
+              data-testid="new-bench-name"
+            />
+            <Select
+              label="Workflow"
+              value={workflow.id}
+              onChange={event => setWorkflowId(event.target.value)}
+              data-testid="new-bench-workflow"
+            >
+              {catalog.workflows.map(w => (
+                <option key={w.id} value={w.id}>
+                  {w.id}
+                </option>
+              ))}
+            </Select>
+            <Select
+              label="Judge"
+              hint="Reviews every arm's change once against the issue's criteria"
+              value={judge}
+              onChange={event => setJudge(event.target.value)}
+              data-testid="new-bench-judge"
+            >
+              <option value="">No judge</option>
+              {workflow.judges.map(agent => (
+                <option key={agent.name} value={agent.name}>
+                  {agentLabel(agent)}
+                </option>
+              ))}
+            </Select>
+            <Input
+              label="Trials per case"
+              type="number"
+              min={1}
+              max={10}
+              hint="1 is right for comparing arms; repeat only to measure consistency"
+              value={trials}
+              onChange={event => setTrials(event.target.value)}
+              data-testid="new-bench-trials"
+            />
+            {workflow.actors.length > 1 && (
+              <Select
+                label="Dispatch as"
+                hint="The login that applied the benchmark label to the issues"
+                value={actor}
+                onChange={event => setActor(event.target.value)}
+                data-testid="new-bench-actor"
+              >
+                <option value="">Pick a login</option>
+                {workflow.actors.map(login => (
+                  <option key={login} value={login}>
+                    {login}
+                  </option>
+                ))}
+              </Select>
+            )}
+            <p className="text-xs text-muted-foreground sm:col-span-2">
+              {catalog.repository} · config version {catalog.configVersion} (pinned for every arm)
+            </p>
+            <div className="sm:col-span-2">
+              <EditError />
+            </div>
+            <div className="flex gap-2 sm:col-span-2">
+              <Button type="submit" loading={saving} data-testid="new-bench-create">
+                Create
+              </Button>
+              <Button type="button" variant="ghost" onClick={onCancel}>
+                Cancel
+              </Button>
+            </div>
+          </form>
+        )}
+      </CardBody>
+    </Card>
+  )
+}
+
+/* -------------------------------------------------------------------------- */
+/* Appending to a bench                                                       */
+/* -------------------------------------------------------------------------- */
+
+export function BenchEditor({ bench }: { bench: StoredBench }) {
+  const { catalog, problem } = useCatalog()
+  const workflow = catalog?.workflows.find(w => w.id === bench.workflow) ?? null
+  return (
+    <Card data-testid="bench-editor">
+      <CardHeader>
+        <h3 className="text-sm font-semibold">Build this benchmark</h3>
+        <p className="text-xs text-muted-foreground">
+          {bench.repository} · {bench.workflow} · config v{bench.config_version} ·{' '}
+          {bench.judge ? `judged by ${bench.judge}` : 'no judge'} · {bench.trials}{' '}
+          {bench.trials === 1 ? 'trial' : 'trials'} per case. A new arm runs every case; a new case
+          runs on every arm.
+        </p>
+      </CardHeader>
+      <CardBody className="space-y-4">
+        {problem}
+        <EditError />
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+          <ArmsSection bench={bench} builders={workflow?.builders ?? []} ready={Boolean(catalog)} />
+          <CasesSection bench={bench} catalog={catalog} />
+        </div>
+        <RunSection bench={bench} />
+      </CardBody>
+    </Card>
+  )
+}
+
+function ArmsSection({
+  bench,
+  builders,
+  ready
+}: {
+  bench: StoredBench
+  builders: CatalogAgent[]
+  ready: boolean
+}) {
+  const addArm = useBenchmarkStore(state => state.addArm)
+  const saving = useBenchmarkStore(state => state.saving)
+  const [agent, setAgent] = useState('')
+  const [name, setName] = useState('')
+  const chosen = builders.find(b => b.name === agent) ?? builders[0]
+  const suggested = chosen
+    ? slug(chosen.effort ? `${chosen.name}-${chosen.effort}` : chosen.name)
+    : ''
+
+  async function submit(event: FormEvent) {
+    event.preventDefault()
+    if (!chosen) return
+    if (await addArm(slug(name) || suggested, chosen.name)) setName('')
+  }
+
+  return (
+    <section aria-labelledby="arms-heading" className="space-y-2">
+      <h4
+        id="arms-heading"
+        className="text-xs font-semibold uppercase tracking-wide text-muted-foreground"
+      >
+        Arms ({Object.keys(bench.arms).length})
+      </h4>
+      <ul className="space-y-1 text-sm" data-testid="bench-arms">
+        {Object.entries(bench.arms).map(([arm, agentName]) => {
+          const known = builders.find(b => b.name === agentName)
+          return (
+            <li key={arm}>
+              <span className="font-medium">{arm}</span>{' '}
+              <span className="text-muted-foreground">
+                — {known ? agentLabel(known) : agentName}
+              </span>
+            </li>
+          )
+        })}
+      </ul>
+      {ready && builders.length > 0 && (
+        <form
+          className="grid grid-cols-1 gap-2 sm:grid-cols-[2fr_1fr_auto] sm:items-end"
+          onSubmit={submit}
+        >
+          <Select
+            label="Agent"
+            value={chosen?.name ?? ''}
+            onChange={event => setAgent(event.target.value)}
+            data-testid="add-arm-agent"
+          >
+            {builders.map(b => (
+              <option key={b.name} value={b.name}>
+                {agentLabel(b)}
+              </option>
+            ))}
+          </Select>
+          <Input
+            label="Arm name"
+            placeholder={suggested}
+            value={name}
+            onChange={event => setName(event.target.value)}
+            data-testid="add-arm-name"
+          />
+          <Button type="submit" variant="secondary" loading={saving} data-testid="add-arm">
+            Add arm
+          </Button>
+        </form>
+      )}
+    </section>
+  )
+}
+
+function CasesSection({
+  bench,
+  catalog
+}: {
+  bench: StoredBench
+  catalog: BenchmarkCatalog | null
+}) {
+  const addCase = useBenchmarkStore(state => state.addCase)
+  const saving = useBenchmarkStore(state => state.saving)
+  const used = new Set(bench.cases.map(c => c.issue))
+  const issues = (catalog?.issues ?? []).filter(issue => !used.has(issue.number))
+  const [issue, setIssue] = useState('')
+  const [caseId, setCaseId] = useState('')
+  const [ref, setRef] = useState('')
+  const [paths, setPaths] = useState(DEFAULT_HIDDEN_PATHS)
+  const [command, setCommand] = useState(DEFAULT_HIDDEN_COMMAND)
+  const [expected, setExpected] = useState('')
+  const [tags, setTags] = useState('')
+  const chosen = issues.find(i => String(i.number) === issue) ?? issues[0]
+  const suggested = chosen ? `issue-${chosen.number}` : ''
+
+  async function submit(event: FormEvent) {
+    event.preventDefault()
+    if (!chosen) return
+    const added = await addCase({
+      id: slug(caseId) || suggested,
+      issue: chosen.number,
+      hidden_tests: ref
+        ? {
+            ref,
+            paths: paths.split(/[\s,]+/).filter(Boolean),
+            command,
+            ...(expected ? { expectedTotal: Number(expected) } : {})
+          }
+        : null,
+      tags: parseTags(tags)
+    })
+    if (added) {
+      setCaseId('')
+      setIssue('')
+      setRef('')
+      setExpected('')
+      setTags('')
+    }
+  }
+
+  return (
+    <section aria-labelledby="cases-heading-build" className="space-y-2">
+      <h4
+        id="cases-heading-build"
+        className="text-xs font-semibold uppercase tracking-wide text-muted-foreground"
+      >
+        Cases ({bench.cases.length})
+      </h4>
+      {bench.cases.length > 0 && (
+        <ul className="max-h-40 space-y-1 overflow-auto text-sm" data-testid="bench-cases">
+          {bench.cases.map(c => (
+            <li key={c.id}>
+              <span className="font-medium">{c.id}</span>{' '}
+              <span className="text-muted-foreground">
+                — #{c.issue}
+                {c.hidden_tests
+                  ? ` · ${c.hidden_tests.ref.replace('refs/updraft/hidden/', '')}`
+                  : ' · no hidden tests'}
+                {c.hidden_tests?.expectedTotal ? ` (${c.hidden_tests.expectedTotal} tests)` : ''}
+                {c.tags.length > 0 ? ` · ${c.tags.join(', ')}` : ''}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+      {catalog && issues.length === 0 && (
+        <p className="text-xs text-muted-foreground">
+          Every open issue labeled <code>updraft:benchmark</code> in {catalog.repository} is already
+          a case. Label another to add it.
+        </p>
+      )}
+      {catalog && chosen && (
+        <form className="grid grid-cols-1 gap-2 sm:grid-cols-2" onSubmit={submit}>
+          <Select
+            label="Issue"
+            value={String(chosen.number)}
+            onChange={event => setIssue(event.target.value)}
+            data-testid="add-case-issue"
+          >
+            {issues.map(i => (
+              <option key={i.number} value={i.number}>
+                #{i.number} {i.title}
+              </option>
+            ))}
+          </Select>
+          <Input
+            label="Case id"
+            placeholder={suggested}
+            value={caseId}
+            onChange={event => setCaseId(event.target.value)}
+            data-testid="add-case-id"
+          />
+          <Select
+            label="Hidden tests"
+            hint={
+              catalog.private
+                ? 'A ref under refs/updraft/hidden/, pinned to its current commit'
+                : 'The benchmark repository is public: hidden tests are refused'
+            }
+            value={ref}
+            onChange={event => setRef(event.target.value)}
+            data-testid="add-case-ref"
+          >
+            <option value="">None</option>
+            {catalog.hiddenRefs.map(r => (
+              <option key={r.ref} value={r.ref}>
+                {r.ref.replace('refs/updraft/hidden/', '')} ({r.sha.slice(0, 7)})
+              </option>
+            ))}
+          </Select>
+          <Input
+            label="Expected tests"
+            type="number"
+            min={1}
+            hint="How many tests the suite has; needed to rank on hidden tests"
+            value={expected}
+            disabled={!ref}
+            onChange={event => setExpected(event.target.value)}
+            data-testid="add-case-expected"
+          />
+          {ref && (
+            <>
+              <Input
+                label="Test paths"
+                value={paths}
+                onChange={event => setPaths(event.target.value)}
+                data-testid="add-case-paths"
+              />
+              <Input
+                label="Test command"
+                value={command}
+                onChange={event => setCommand(event.target.value)}
+                data-testid="add-case-command"
+              />
+            </>
+          )}
+          <Input
+            label="Tags"
+            placeholder="payments, long-context"
+            hint="Group cases in the report: domain, size, anything you want a rate for"
+            value={tags}
+            onChange={event => setTags(event.target.value)}
+            data-testid="add-case-tags"
+          />
+          <div className="flex items-end">
+            <Button type="submit" variant="secondary" loading={saving} data-testid="add-case">
+              Add case
+            </Button>
+          </div>
+        </form>
+      )}
+    </section>
+  )
+}
+
+function RunSection({ bench }: { bench: StoredBench }) {
+  const dispatch = useBenchmarkStore(state => state.dispatch)
+  const saving = useBenchmarkStore(state => state.saving)
+  const refused = useBenchmarkStore(state => state.refused)
+  const unfinished = useBenchmarkStore(state => state.unfinished)
+  const { dispatched, refused: refusedCount, unsent } = bench.progress
+  const toSend = unsent + refusedCount
+  const ready = Object.keys(bench.arms).length > 0 && bench.cases.length > 0
+  return (
+    <section aria-label="Run" className="space-y-2 border-t border-border pt-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="text-sm" data-testid="bench-progress">
+          <span className="font-medium">{dispatched}</span> dispatched
+          {refusedCount > 0 && (
+            <>
+              {' '}
+              · <span className="font-medium">{refusedCount}</span> refused
+            </>
+          )}{' '}
+          · <span className="font-medium">{unsent}</span> not sent yet
+        </p>
+        <Button
+          onClick={() => void dispatch()}
+          loading={saving}
+          disabled={!ready || toSend === 0}
+          data-testid="bench-run"
+        >
+          {toSend === 0
+            ? 'Nothing new to run'
+            : `Run ${toSend} new ${toSend === 1 ? 'job' : 'jobs'}`}
+        </Button>
+      </div>
+      {!ready && (
+        <p className="text-xs text-muted-foreground">Add at least one arm and one case to run.</p>
+      )}
+      {unfinished > 0 && (
+        <Alert variant="info" data-testid="bench-unfinished">
+          Stopped with {unfinished} {unfinished === 1 ? 'job' : 'jobs'} still to try. Run again to
+          continue: jobs already sent are not sent twice.
+        </Alert>
+      )}
+      {refused.length > 0 && (
+        <Alert variant="error" data-testid="bench-refused">
+          <p className="font-medium">The software factory refused {refused.length}:</p>
+          <ul className="mt-1 list-disc space-y-0.5 pl-5 text-sm">
+            {refused.slice(0, 10).map(cell => (
+              <li key={`${cell.case_id}/${cell.arm}/${cell.trial ?? 1}`}>
+                {cell.case_id} × {cell.arm}: {refusalText(cell.disposition, cell.status)}
+              </li>
+            ))}
+          </ul>
+          {refused.length > 10 && <p className="text-sm">…and {refused.length - 10} more.</p>}
+          <p className="mt-1 text-sm">
+            Fix what it says, then run again: refused jobs are retried.
+          </p>
+        </Alert>
+      )}
+    </section>
+  )
+}
+
+/** What a refusal means, for the ones a person can fix. */
+export function refusalText(disposition: string | null, status: number | null): string {
+  const known: Record<string, string> = {
+    issue_needs_benchmark_label:
+      'the issue is closed or not labeled updraft:benchmark by the dispatching login',
+    hidden_tests_need_private_repo: 'the benchmark repository must be private for hidden tests',
+    actor_not_allowed: 'the dispatching login is not allowed for this workflow',
+    invalid_benchmark_agent: 'that agent can no longer build for this workflow',
+    invalid_benchmark_judge: 'the judge can no longer review this workflow',
+    benchmark_identity_conflict: 'a job with this id was dispatched differently before',
+    no_config: 'the pinned config version is gone',
+    unreachable: 'the software factory could not be reached'
+  }
+  return known[disposition ?? ''] ?? `${disposition ?? 'refused'}${status ? ` (${status})` : ''}`
+}

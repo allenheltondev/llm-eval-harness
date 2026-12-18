@@ -1,0 +1,402 @@
+/** Building a benchmark in the app: the forms send what Updraft's catalog allows. */
+
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import type { BenchmarkCatalog, StoredBench } from '../../../api'
+
+const benches = {
+  catalog: vi.fn(),
+  get: vi.fn(),
+  create: vi.fn(),
+  addArm: vi.fn(),
+  addCase: vi.fn(),
+  dispatch: vi.fn()
+}
+const benchmarks = { list: vi.fn(), get: vi.fn() }
+
+vi.mock('../../../api', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../../api')>()
+  return { ...actual, api: { ...actual.api, benches, benchmarks } }
+})
+
+const { ApiError } = await import('../../../api')
+const {
+  BenchEditor,
+  NewBenchForm,
+  agentLabel,
+  parseTags,
+  refusalText,
+  slug,
+  DEFAULT_HIDDEN_COMMAND,
+  DEFAULT_HIDDEN_PATHS
+} = await import('../BenchBuilder')
+const { useBenchmarkStore } = await import('../../../stores')
+
+function catalog(overrides: Partial<BenchmarkCatalog> = {}): BenchmarkCatalog {
+  return {
+    repository: 'acme/sandbox',
+    private: true,
+    configVersion: 12,
+    workflows: [
+      {
+        id: 'build',
+        builders: [
+          { name: 'flash', adapter: 'vibe', model: 'mistral-5-0-flash', effort: 'high' },
+          { name: 'sonnet', adapter: 'claude', model: 'claude-sonnet-4-5' }
+        ],
+        judges: [{ name: 'judge', adapter: 'codex', model: 'gpt-5-codex' }],
+        actors: ['allen']
+      }
+    ],
+    issues: [
+      { number: 41, title: 'Okra upload' },
+      { number: 42, title: 'Lineage export' }
+    ],
+    issuesTruncated: false,
+    hiddenRefs: [{ ref: 'refs/updraft/hidden/okra', sha: 'b'.repeat(40) }],
+    hiddenRefsTruncated: false,
+    ...overrides
+  }
+}
+
+function stored(overrides: Partial<StoredBench> = {}): StoredBench {
+  return {
+    run_id: 'pilot',
+    repository: 'acme/sandbox',
+    workflow: 'build',
+    actor: 'allen',
+    config_version: 12,
+    trials: 1,
+    judge: 'judge',
+    arms: {},
+    cases: [],
+    created_at: 'c',
+    updated_at: 'u',
+    version: 0,
+    progress: { dispatched: 0, refused: 0, unsent: 0 },
+    ...overrides
+  }
+}
+
+beforeEach(() => {
+  for (const mock of [...Object.values(benches), ...Object.values(benchmarks)]) mock.mockReset()
+  benches.catalog.mockResolvedValue(catalog())
+  benchmarks.list.mockResolvedValue({
+    items: [],
+    window: { since: 's', until: 'u' },
+    truncated: false
+  })
+  benchmarks.get.mockReturnValue(new Promise(() => {}))
+  useBenchmarkStore.getState().clear()
+  // The editor appends to the run open in the store.
+  useBenchmarkStore.setState({ runId: 'pilot' })
+})
+
+describe('helpers', () => {
+  it('makes ids Updraft accepts from free text', () => {
+    expect(slug('Flash (low)')).toBe('flash-low')
+    expect(slug('  Okra pilot! ')).toBe('okra-pilot')
+    expect(slug('--x--')).toBe('x')
+    expect(slug('a'.repeat(80))).toHaveLength(64)
+    expect(slug('')).toBe('')
+  })
+
+  it('reads tags separated by commas or spaces, once each', () => {
+    expect(parseTags('Payments, long context,ui ui')).toEqual(['payments', 'long', 'context', 'ui'])
+    expect(parseTags('  ')).toEqual([])
+  })
+
+  it('names an agent by name, model and effort', () => {
+    expect(agentLabel({ name: 'flash', adapter: 'vibe', model: 'm', effort: 'low' })).toBe(
+      'flash · m · low effort'
+    )
+    expect(agentLabel({ name: 'x', adapter: 'claude', model: 'm' })).toBe('x · m')
+  })
+
+  it('says what a refusal means, and passes on one it does not know', () => {
+    expect(refusalText('issue_needs_benchmark_label', 409)).toContain(
+      'not labeled updraft:benchmark'
+    )
+    expect(refusalText('something_new', 418)).toBe('something_new (418)')
+    expect(refusalText(null, null)).toBe('refused')
+  })
+})
+
+describe('NewBenchForm', () => {
+  it('creates a bench on the catalog’s workflow, with the name as its run id', async () => {
+    benches.create.mockResolvedValueOnce(stored({ run_id: 'okra-pilot' }))
+    const onCreated = vi.fn()
+    render(<NewBenchForm onCreated={onCreated} onCancel={vi.fn()} />)
+
+    await screen.findByText(/config version 12/)
+    fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Okra pilot' } })
+    expect(screen.getByText('Run id: okra-pilot')).toBeInTheDocument()
+    fireEvent.change(screen.getByLabelText('Judge'), { target: { value: 'judge' } })
+    fireEvent.change(screen.getByLabelText('Trials per case'), { target: { value: '3' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Create' }))
+
+    await waitFor(() => expect(onCreated).toHaveBeenCalledWith('okra-pilot'))
+    expect(benches.create).toHaveBeenCalledWith({
+      run_id: 'okra-pilot',
+      workflow: 'build',
+      actor: 'allen',
+      trials: 3,
+      judge: 'judge'
+    })
+  })
+
+  it('sends no run id or judge when none is given, and shows a refusal', async () => {
+    benches.create.mockRejectedValueOnce(new ApiError('taken', { code: 'conflict', status: 409 }))
+    const onCreated = vi.fn()
+    render(<NewBenchForm onCreated={onCreated} onCancel={vi.fn()} />)
+    await screen.findByText(/config version 12/)
+    fireEvent.click(screen.getByRole('button', { name: 'Create' }))
+
+    expect(await screen.findByTestId('bench-edit-error')).toHaveTextContent('taken')
+    expect(benches.create).toHaveBeenCalledWith({
+      workflow: 'build',
+      actor: 'allen',
+      trials: 1,
+      judge: null
+    })
+    expect(onCreated).not.toHaveBeenCalled()
+  })
+
+  it('asks which login dispatches when the workflow allows several', async () => {
+    const two = catalog()
+    two.workflows[0].actors = ['allen', 'mallory']
+    benches.catalog.mockResolvedValue(two)
+    benches.create.mockResolvedValueOnce(stored())
+    render(<NewBenchForm onCreated={vi.fn()} onCancel={vi.fn()} />)
+
+    fireEvent.change(await screen.findByLabelText('Dispatch as'), { target: { value: 'mallory' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Create' }))
+    await waitFor(() => expect(benches.create).toHaveBeenCalled())
+    expect(benches.create.mock.calls[0][0].actor).toBe('mallory')
+  })
+
+  it('says when this stack cannot build benchmarks', async () => {
+    benches.catalog.mockRejectedValue(
+      new ApiError('no', { code: 'updraft_unavailable', status: 400 })
+    )
+    render(<NewBenchForm onCreated={vi.fn()} onCancel={vi.fn()} />)
+    expect(await screen.findByTestId('catalog-error')).toHaveTextContent('not connected')
+    expect(screen.queryByRole('button', { name: 'Create' })).not.toBeInTheDocument()
+  })
+
+  it('says when the catalog cannot be read for another reason', async () => {
+    benches.catalog.mockRejectedValue(new ApiError('timeout', { code: 'updraft_error' }))
+    render(<NewBenchForm onCreated={vi.fn()} onCancel={vi.fn()} />)
+    expect(await screen.findByTestId('catalog-error')).toHaveTextContent('timeout')
+  })
+
+  it('says when no workflow can be benchmarked', async () => {
+    benches.catalog.mockResolvedValue(catalog({ workflows: [] }))
+    render(<NewBenchForm onCreated={vi.fn()} onCancel={vi.fn()} />)
+    expect(await screen.findByText(/has no workflow triggered/)).toBeInTheDocument()
+  })
+
+  it('cancels', async () => {
+    const onCancel = vi.fn()
+    render(<NewBenchForm onCreated={vi.fn()} onCancel={onCancel} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Cancel' }))
+    expect(onCancel).toHaveBeenCalled()
+  })
+})
+
+describe('BenchEditor', () => {
+  it('adds an arm named after its agent and effort unless given a name', async () => {
+    benches.addArm.mockResolvedValue(stored({ arms: { 'flash-high': 'flash' } }))
+    render(<BenchEditor bench={stored()} />)
+
+    fireEvent.click(await screen.findByTestId('add-arm'))
+    await waitFor(() =>
+      expect(benches.addArm).toHaveBeenCalledWith('pilot', { name: 'flash-high', agent: 'flash' })
+    )
+    fireEvent.change(screen.getByLabelText('Agent'), { target: { value: 'sonnet' } })
+    fireEvent.change(screen.getByLabelText('Arm name'), { target: { value: 'Baseline' } })
+    fireEvent.click(screen.getByTestId('add-arm'))
+    await waitFor(() =>
+      expect(benches.addArm).toHaveBeenLastCalledWith('pilot', {
+        name: 'baseline',
+        agent: 'sonnet'
+      })
+    )
+  })
+
+  it('adds a case with its hidden tests and tags, offering only issues not yet used', async () => {
+    benches.addCase.mockResolvedValue(stored())
+    const bench = stored({
+      cases: [{ id: 'issue-41', issue: 41, hidden_tests: null, tags: [] }]
+    })
+    render(<BenchEditor bench={bench} />)
+
+    const issue = await screen.findByLabelText('Issue')
+    expect(
+      within(issue)
+        .getAllByRole('option')
+        .map(o => o.textContent)
+    ).toEqual(['#42 Lineage export'])
+    expect(screen.getByLabelText('Expected tests')).toBeDisabled()
+    fireEvent.change(screen.getByLabelText('Hidden tests'), {
+      target: { value: 'refs/updraft/hidden/okra' }
+    })
+    expect(screen.getByLabelText('Test paths')).toHaveValue(DEFAULT_HIDDEN_PATHS)
+    expect(screen.getByLabelText('Test command')).toHaveValue(DEFAULT_HIDDEN_COMMAND)
+    fireEvent.change(screen.getByLabelText('Test paths'), {
+      target: { value: 'tests/a/, tests/b/' }
+    })
+    fireEvent.change(screen.getByLabelText('Expected tests'), { target: { value: '8' } })
+    fireEvent.change(screen.getByLabelText('Tags'), { target: { value: 'Uploads, ui' } })
+    fireEvent.click(screen.getByTestId('add-case'))
+
+    await waitFor(() =>
+      expect(benches.addCase).toHaveBeenCalledWith('pilot', {
+        id: 'issue-42',
+        issue: 42,
+        hidden_tests: {
+          ref: 'refs/updraft/hidden/okra',
+          paths: ['tests/a/', 'tests/b/'],
+          command: DEFAULT_HIDDEN_COMMAND,
+          expectedTotal: 8
+        },
+        tags: ['uploads', 'ui']
+      })
+    )
+    // The form is cleared for the next case.
+    await waitFor(() => expect(screen.getByLabelText('Hidden tests')).toHaveValue(''))
+    expect(screen.getByLabelText('Tags')).toHaveValue('')
+  })
+
+  it('adds a case with no hidden tests under the id given', async () => {
+    benches.addCase.mockResolvedValue(stored())
+    render(<BenchEditor bench={stored()} />)
+    fireEvent.change(await screen.findByLabelText('Case id'), { target: { value: 'Okra Upload' } })
+    fireEvent.click(screen.getByTestId('add-case'))
+    await waitFor(() =>
+      expect(benches.addCase).toHaveBeenCalledWith('pilot', {
+        id: 'okra-upload',
+        issue: 41,
+        hidden_tests: null,
+        tags: []
+      })
+    )
+  })
+
+  it('says when every labeled issue is already a case, and warns of a public repository', async () => {
+    benches.catalog.mockResolvedValue(catalog({ issues: [{ number: 41, title: 'x' }] }))
+    render(
+      <BenchEditor
+        bench={stored({ cases: [{ id: 'a', issue: 41, hidden_tests: null, tags: [] }] })}
+      />
+    )
+    expect(await screen.findByText(/already a case/)).toBeInTheDocument()
+
+    useBenchmarkStore.setState({ catalog: catalog({ private: false }) })
+    expect(await screen.findByText(/repository is public/)).toBeInTheDocument()
+  })
+
+  it('lists its arms and cases with what grades them', async () => {
+    render(
+      <BenchEditor
+        bench={stored({
+          arms: { 'flash-high': 'flash', old: 'retired' },
+          cases: [
+            {
+              id: 'okra',
+              issue: 41,
+              hidden_tests: {
+                ref: 'refs/updraft/hidden/okra',
+                sha: 'b'.repeat(40),
+                paths: ['tests/'],
+                command: 'x',
+                expectedTotal: 8
+              },
+              tags: ['ui']
+            }
+          ]
+        })}
+      />
+    )
+    const arms = await screen.findByTestId('bench-arms')
+    await waitFor(() => expect(arms).toHaveTextContent('flash · mistral-5-0-flash · high effort'))
+    expect(arms).toHaveTextContent('old — retired')
+    expect(screen.getByTestId('bench-cases')).toHaveTextContent('#41 · okra (8 tests) · ui')
+  })
+
+  it('runs only once there are arms and cases, then shows what was refused', async () => {
+    const { rerender } = render(<BenchEditor bench={stored()} />)
+    expect(await screen.findByTestId('bench-run')).toBeDisabled()
+    expect(screen.getByText(/Add at least one arm and one case/)).toBeInTheDocument()
+
+    benches.dispatch.mockResolvedValueOnce({
+      run_id: 'pilot',
+      sent: [],
+      refused: [
+        {
+          case_id: 'okra',
+          arm: 'flash',
+          trial: null,
+          status: 409,
+          disposition: 'issue_needs_benchmark_label'
+        }
+      ],
+      remaining: 0,
+      total: 2
+    })
+    benches.get.mockResolvedValue(stored())
+    const ready = stored({
+      arms: { flash: 'flash' },
+      cases: [{ id: 'okra', issue: 41, hidden_tests: null, tags: [] }],
+      progress: { dispatched: 1, refused: 1, unsent: 1 }
+    })
+    rerender(<BenchEditor bench={ready} />)
+    expect(screen.getByTestId('bench-progress')).toHaveTextContent(
+      '1 dispatched · 1 refused · 1 not sent yet'
+    )
+    const run = screen.getByTestId('bench-run')
+    expect(run).toHaveTextContent('Run 2 new jobs')
+    fireEvent.click(run)
+
+    expect(await screen.findByTestId('bench-refused')).toHaveTextContent(
+      'okra × flash: the issue is closed or not labeled'
+    )
+    expect(benches.dispatch).toHaveBeenCalledWith('pilot', expect.any(String))
+
+    rerender(
+      <BenchEditor bench={{ ...ready, progress: { dispatched: 2, refused: 0, unsent: 0 } }} />
+    )
+    expect(screen.getByTestId('bench-run')).toHaveTextContent('Nothing new to run')
+    expect(screen.getByTestId('bench-run')).toBeDisabled()
+  })
+
+  it('says when a run stopped before trying every job', async () => {
+    useBenchmarkStore.setState({ unfinished: 1 })
+    const { rerender } = render(<BenchEditor bench={stored()} />)
+    expect(await screen.findByTestId('bench-unfinished')).toHaveTextContent(
+      'Stopped with 1 job still to try'
+    )
+    useBenchmarkStore.setState({ unfinished: 7 })
+    rerender(<BenchEditor bench={stored()} />)
+    expect(screen.getByTestId('bench-unfinished')).toHaveTextContent('7 jobs')
+    useBenchmarkStore.setState({ unfinished: 0 })
+    rerender(<BenchEditor bench={stored()} />)
+    expect(screen.queryByTestId('bench-unfinished')).not.toBeInTheDocument()
+  })
+
+  it('shows at most ten refusals and counts the rest', async () => {
+    useBenchmarkStore.setState({
+      refused: Array.from({ length: 12 }, (_, i) => ({
+        case_id: `c${i}`,
+        arm: 'a',
+        trial: null,
+        status: 409,
+        disposition: 'x'
+      }))
+    })
+    render(<BenchEditor bench={stored()} />)
+    const refused = await screen.findByTestId('bench-refused')
+    expect(within(refused).getAllByRole('listitem')).toHaveLength(10)
+    expect(refused).toHaveTextContent('…and 2 more.')
+  })
+})

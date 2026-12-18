@@ -1165,6 +1165,9 @@ export interface BenchmarkRunSummary {
   jobs: number
   first_finished_at: string | null
   last_finished_at: string | null
+  /** Built in the app: a stored bench, listed before any of its jobs finished. */
+  stored?: boolean
+  created_at?: string
 }
 
 export interface BenchmarkRunList {
@@ -1297,4 +1300,104 @@ export interface BenchmarkReport {
   pending: number
   complete: boolean
   warnings: string[]
+  /** For a bench built in the app: how far dispatching got, and each tag's rates. */
+  stored?: boolean
+  progress?: { dispatched: number; refused: number; unsent: number }
+  tags?: Record<
+    string,
+    {
+      cases: number
+      arms: Record<
+        string,
+        { success_rate: BenchmarkRate | null; hidden_test_pass_rate: BenchmarkRate | null }
+      >
+    }
+  >
+}
+
+/* -------------------------------------------------------------------------- */
+/* Benches: benchmarks built in the app (`/benches`, `/benchmark-catalog`)     */
+/* -------------------------------------------------------------------------- */
+
+export interface CatalogAgent {
+  name: string
+  adapter: string
+  model: string
+  effort?: string
+}
+
+/** What Updraft can benchmark (its `GET /api/benchmark/catalog`). */
+export interface BenchmarkCatalog {
+  repository: string
+  private: boolean
+  configVersion: number
+  workflows: { id: string; builders: CatalogAgent[]; judges: CatalogAgent[]; actors: string[] }[]
+  issues: { number: number; title: string }[]
+  issuesTruncated: boolean
+  hiddenRefs: { ref: string; sha: string }[]
+  hiddenRefsTruncated: boolean
+}
+
+export interface BenchHiddenTests {
+  ref: string
+  sha?: string
+  paths: string[]
+  command: string
+  expectedTotal?: number
+}
+
+export interface BenchCase {
+  id: string
+  issue: number
+  hidden_tests: BenchHiddenTests | null
+  tags: string[]
+}
+
+/** A benchmark stored on the stack, and how far dispatching it got. */
+export interface StoredBench {
+  run_id: string
+  repository: string
+  workflow: string
+  actor: string
+  config_version: number
+  trials: number
+  judge: string | null
+  arms: Record<string, string>
+  cases: BenchCase[]
+  created_at: string
+  updated_at: string
+  version: number
+  progress: { dispatched: number; refused: number; unsent: number }
+}
+
+export interface BenchCreate {
+  run_id?: string
+  workflow: string
+  actor?: string
+  trials?: number
+  judge?: string | null
+}
+
+export interface BenchCaseCreate {
+  id: string
+  issue: number
+  hidden_tests?: Omit<BenchHiddenTests, 'sha'> | null
+  tags?: string[]
+}
+
+export interface BenchCellResult {
+  case_id: string
+  arm: string
+  trial: number | null
+  status: number | null
+  disposition: string | null
+  job_id?: string | null
+}
+
+export interface BenchDispatchResult {
+  run_id: string
+  sent: BenchCellResult[]
+  refused: BenchCellResult[]
+  remaining: number
+  total: number
 }

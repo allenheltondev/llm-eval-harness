@@ -9,8 +9,13 @@
 import { http } from './http'
 import { getNdjson, streamNdjson, type StreamOptions } from './stream'
 import type {
+  BenchCaseCreate,
+  BenchCreate,
+  BenchDispatchResult,
+  BenchmarkCatalog,
   BenchmarkReport,
   BenchmarkRunList,
+  StoredBench,
   EvalStreamEvent,
   EvaluationDetail,
   EvaluationListParams,
@@ -330,6 +335,47 @@ const benchmarks = {
 }
 
 /* -------------------------------------------------------------------------- */
+/* Benches: benchmarks built in the app                                       */
+/* -------------------------------------------------------------------------- */
+
+const benches = {
+  /** `GET /benchmark-catalog` -> what Updraft can benchmark (400 `updraft_unavailable` when not connected). */
+  catalog: (options: CallOptions = {}): Promise<BenchmarkCatalog> =>
+    http.get<BenchmarkCatalog>('/benchmark-catalog', { signal: options.signal }),
+
+  /** `GET /benches/{run_id}` -> the stored bench (404 for a run not built in the app). */
+  get: (runId: string, options: CallOptions = {}): Promise<StoredBench> =>
+    http.get<StoredBench>(`/benches/${encode(runId)}`, { signal: options.signal }),
+
+  /** `POST /benches` -> 201, the new empty bench (409 when the run id is taken). */
+  create: (body: BenchCreate, options: CallOptions = {}): Promise<StoredBench> =>
+    http.post<StoredBench>('/benches', body, { signal: options.signal }),
+
+  /** `POST /benches/{run_id}/arms` -> the bench with the arm added. */
+  addArm: (
+    runId: string,
+    body: { name: string; agent: string },
+    options: CallOptions = {}
+  ): Promise<StoredBench> =>
+    http.post<StoredBench>(`/benches/${encode(runId)}/arms`, body, { signal: options.signal }),
+
+  /** `POST /benches/{run_id}/cases` -> the bench with the case added (or its tags changed). */
+  addCase: (runId: string, body: BenchCaseCreate, options: CallOptions = {}): Promise<StoredBench> =>
+    http.post<StoredBench>(`/benches/${encode(runId)}/cases`, body, { signal: options.signal }),
+
+  /**
+   * `POST /benches/{run_id}/dispatch` -> one batch of cells sent. Call again with the same
+   * `pass` while `remaining`: a pass tries each cell once.
+   */
+  dispatch: (runId: string, pass: string, options: CallOptions = {}): Promise<BenchDispatchResult> =>
+    http.post<BenchDispatchResult>(
+      `/benches/${encode(runId)}/dispatch`,
+      { pass },
+      { signal: options.signal }
+    )
+}
+
+/* -------------------------------------------------------------------------- */
 
 /** `GET /health` — never raises server-side. */
 const health = (options: CallOptions = {}): Promise<HealthResponse> =>
@@ -343,7 +389,8 @@ export const api = {
   runs,
   evaluations,
   guardrails,
-  benchmarks
+  benchmarks,
+  benches
 }
 
 export type Api = typeof api
