@@ -81,14 +81,21 @@ issue -- ``routing.assessedTier``: ``routine``, ``standard``, ``complex`` or
 (software-factory-cli tier routing). Each case takes the tier its jobs report
 (the most common one, should they differ; ``None`` when none reports one), and
 ``tiers`` gives each tier's arm rates over its cases, counted as ``summary``
-counts them. Each tier also names an arm to route that tier to: the cheapest
-arm that is *not distinguishable* from the tier's best arm on the headline
-metric -- an exact McNemar test on the tier's cases, Bonferroni-adjusted over
-the arms compared with the best -- and only where the pair covers at least
-``MIN_SAMPLE`` cases. With fewer, too few cases back calling a cheaper arm as
-good, and the recommendation is the best arm. Not distinguishable is not proof
-of equal: the recommendation is a starting point for a tier's pool, which the
-tier's own rates and intervals should confirm.
+counts them.
+
+Each tier also names an arm to route it to, but only on the evidence a quality
+ranking needs: the tier's own jobs must pass the report's grading-integrity
+checks (``grading_issues``: hidden tests on every job, pinned suites, case
+fingerprints, one judge, no excluded trials), with no trial pending and no
+duplicate or unlabelled job in the run. Otherwise the tier is descriptive only.
+The route is the tier's best arm on the headline metric unless a cheaper arm is
+*noninferior* to it: over at least ``MIN_SAMPLE`` paired cases, the
+one-sided upper confidence bound on (best - arm) per-case pass rate is within
+``NONINFERIORITY_MARGIN``, the bound Bonferroni-adjusted over the arms compared
+with the best. Failing to tell two arms apart is not evidence a cheaper one is
+good enough, so a McNemar p-value plays no part. Arms are priced by their own
+step's cost (not a judge's), and only when every decided job of every arm
+compared reported it.
 """
 
 from __future__ import annotations
@@ -149,6 +156,9 @@ INPUT_BUCKETS: tuple[tuple[str, int | None], ...] = (
     (">200k", None),
 )
 
+#: How far (in per-case pass rate) a cheaper arm may fall below a tier's best and
+#: still route that tier, fixed before any run is read.
+NONINFERIORITY_MARGIN = 0.05
 #: Updraft's difficulty tiers (``routing.assessedTier``), easiest first.
 TIERS = ("routine", "standard", "complex", "high-risk")
 #: What a tier's arms report: the fields of an arm's ``summary`` that say how
@@ -229,9 +239,13 @@ def mcnemar_exact(a_only: int, b_only: int) -> float:
 
 
 def bootstrap_mean_interval(
-    values: list[float], *, resamples: int = BOOTSTRAP_RESAMPLES, seed: int = BOOTSTRAP_SEED
+    values: list[float],
+    *,
+    level: float = 0.95,
+    resamples: int = BOOTSTRAP_RESAMPLES,
+    seed: int = BOOTSTRAP_SEED,
 ) -> tuple[float, float] | None:
-    """A percentile-bootstrap 95% interval for the mean of ``values``.
+    """A two-sided percentile-bootstrap interval (95% by default) for the mean of ``values``.
 
     Deterministic: the generator is seeded, so the same values give the same
     interval. ``None`` with fewer than two values -- one case resampled is
@@ -242,7 +256,8 @@ def bootstrap_mean_interval(
         return None
     rng = random.Random(seed)
     means = sorted(statistics.fmean(rng.choices(values, k=n)) for _ in range(resamples))
-    return means[math.floor(0.025 * resamples)], means[math.ceil(0.975 * resamples) - 1]
+    tail = (1 - level) / 2
+    return means[math.floor(tail * resamples)], means[math.ceil((1 - tail) * resamples) - 1]
 
 
 def _benchmark(job: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -722,14 +737,19 @@ def case_tier(row: Mapping[str, Cell]) -> tuple[str | None, bool]:
     return max(seen, key=lambda tier: (seen[tier], TIERS.index(tier))), len(seen) > 1
 
 
-def _tier_cost(entry: Mapping[str, Any]) -> float | None:
-    """What one job of an arm costs, to compare arms by: the arm's own step when every
-    decided job reported its cost (a judge's cost is not the arm's), else ``None``."""
-    coverage = entry.get("cost_coverage") or {}
-    if not coverage.get("decided") or coverage.get("costed") != coverage.get("decided"):
-        return None
-    step = entry.get("mean_step_cost_usd")
-    return step if step is not None else entry.get("mean_cost_usd")
+def _step_cost(cells: list[Cell]) -> float | None:
+    """An arm's mean own-step cost over its decided jobs, or ``None`` unless every one
+    of them reported it: a mean over the few that did would price the arm on them."""
+    costs = []
+    for cell in cells:
+        for result, job in cell:
+            if result["outcome"] not in DECIDED:
+                continue
+            cost = ((primary_step(job or {}) or {}).get("usage") or {}).get("cost_usd")
+            if cost is None:
+                return None
+            costs.append(float(cost))
+    return statistics.fmean(costs) if costs else None
 
 
 def _recommend(
@@ -737,6 +757,7 @@ def _recommend(
     rows: list[dict[str, Cell]],
     arms: Mapping[str, Mapping[str, Any]],
     primary: str,
+    issues: list[str],
 ) -> dict[str, Any] | None:
     """The arm to route a tier to (module docstring), or ``None`` with under two arms."""
     if len(arm_names) < 2:
@@ -744,33 +765,42 @@ def _recommend(
     metric = "hidden_tests" if primary == "hidden_test_pass_rate" else "success"
     rates = {arm: (arms[arm].get(primary) or {}).get("rate") for arm in arm_names}
     rated = [arm for arm in arm_names if rates[arm] is not None]
-    if not rated:
-        return {
-            "metric": metric,
-            "best": None,
-            "arm": None,
-            "candidates": [],
-            "basis": "no_results",
-        }
     # The highest rate; of equal rates, the arm listed first.
-    best = max(rated, key=lambda arm: (rates[arm], -arm_names.index(arm)))
+    best = max(rated, key=lambda arm: (rates[arm], -arm_names.index(arm))) if rated else None
+    out: dict[str, Any] = {
+        "metric": metric,
+        "margin": NONINFERIORITY_MARGIN,
+        "best": best,
+        "arm": None,
+        "candidates": [],
+        "basis": "no_results",
+        "issues": issues,
+    }
+    if issues:
+        return out | {"basis": "descriptive_only"}
+    if best is None:
+        return out
     comparisons = len(rated) - 1
+    # One-sided at ALPHA / comparisons, read off a two-sided interval.
+    level = 1 - 2 * ALPHA / max(1, comparisons)
     candidates = [best]
     short = False
+    bounds: dict[str, float] = {}
     for arm in rated:
         if arm == best:
             continue
-        pair = _pair(best, arm, metric, rows)
-        if pair is None or pair["cases"] < MIN_SAMPLE or pair["mcnemar_p"] is None:
+        pair = _pair(best, arm, metric, rows, level=level)
+        difference = (pair or {}).get("pass_rate_difference") or {}
+        if not pair or pair["cases"] < MIN_SAMPLE or not difference.get("interval"):
             short = True
             continue
-        if min(1.0, pair["mcnemar_p"] * comparisons) >= ALPHA:
+        bounds[arm] = difference["interval"][1]
+        if bounds[arm] <= NONINFERIORITY_MARGIN:
             candidates.append(arm)
-    costs = {arm: _tier_cost(arms[arm]) for arm in candidates}
-    priced = [arm for arm in candidates if costs[arm] is not None]
-    if len(candidates) > 1 and len(priced) == len(candidates):
-        chosen = min(priced, key=lambda arm: (costs[arm], candidates.index(arm)))
-        basis = "cheapest_not_distinguishable"
+    costs = {arm: _step_cost([row[arm] for row in rows]) for arm in candidates}
+    if len(candidates) > 1 and all(costs[arm] is not None for arm in candidates):
+        chosen = min(candidates, key=lambda arm: (costs[arm], candidates.index(arm)))
+        basis = "cheapest_noninferior"
     else:
         chosen = best
         basis = (
@@ -778,14 +808,14 @@ def _recommend(
             if len(candidates) > 1
             else "best_too_few_cases"
             if short
-            else "best_distinguishable"
+            else "best_none_noninferior"
         )
-    return {
-        "metric": metric,
-        "best": best,
+    return out | {
         "arm": chosen,
         "candidates": candidates,
         "basis": basis,
+        # Per arm compared: the upper bound on how far below the best it is.
+        "shortfall_bounds": bounds,
         "cost_usd": costs.get(chosen),
         # What the tier's pool would be: the chosen arm's agent and model.
         "agent": arms[chosen].get("agent"),
@@ -798,6 +828,8 @@ def _tiers(
     table: list[dict[str, Cell]],
     tiers: list[str | None],
     primary: str,
+    hidden: bool,
+    run_issues: list[str],
 ) -> dict[str, Any]:
     """Each difficulty tier's arm rates over its cases, and the arm to route it to."""
     out: dict[str, Any] = {}
@@ -807,12 +839,11 @@ def _tiers(
             continue
         full = {arm: _summarize([row[arm] for row in rows]) for arm in arm_names}
         arms = {arm: {key: full[arm].get(key) for key in TIER_FIELDS} for arm in arm_names}
-        recommendation = _recommend(
-            arm_names, rows, {arm: {**arms[arm], **full[arm]} for arm in arm_names}, primary
-        )
-        if recommendation is not None:
-            # Rates that count unfinished trials can still move.
-            recommendation["provisional"] = any(arms[arm]["pending"] for arm in arm_names)
+        jobs = [job for row in rows for cell in row.values() for _, job in cell if job]
+        issues = list(run_issues) + _grading_issues(rows, jobs, hidden)
+        if any(arms[arm]["pending"] for arm in arm_names):
+            issues.append("Trials are still pending in this tier.")
+        recommendation = _recommend(arm_names, rows, full, primary, issues)
         out[tier] = {"cases": len(rows), "arms": arms, "recommendation": recommendation}
     return out
 
@@ -884,6 +915,8 @@ def _pair(
     b: str,
     metric: str,
     cases: list[dict[str, Cell]],
+    *,
+    level: float = 0.95,
 ) -> dict[str, Any] | None:
     counts = {"a_only": 0, "b_only": 0, "both": 0, "neither": 0}
     ties = 0
@@ -909,7 +942,7 @@ def _pair(
     if metric != "success" and not differences:
         return None
     p = mcnemar_exact(counts["a_only"], counts["b_only"]) if paired else None
-    interval = bootstrap_mean_interval(differences)
+    interval = bootstrap_mean_interval(differences, level=level)
     return {
         "a": a,
         "b": b,
@@ -1116,7 +1149,15 @@ def benchmark_report(
         ],
         "summary": summary,
         "families": _families(arm_names, summary, table),
-        "tiers": _tiers(arm_names, table, case_tiers, primary),
+        "tiers": _tiers(
+            arm_names,
+            table,
+            case_tiers,
+            primary,
+            has_hidden,
+            (["Duplicate jobs in the run."] if duplicates else [])
+            + (["Jobs without a case or arm label in the run."] if unlabelled else []),
+        ),
         "pairs": pairs,
         "pending": pending,
         "complete": bool(table) and pending == 0,

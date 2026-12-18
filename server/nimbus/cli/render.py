@@ -571,10 +571,11 @@ def _bench_profile_lines(report: dict[str, Any], arms: list[str], hidden: bool) 
 
 #: How a tier's recommended arm was chosen, for a person.
 _TIER_BASIS = {
-    "cheapest_not_distinguishable": "cheapest of {candidates}, none distinguishable from {best}",
-    "best_distinguishable": "best; every other arm is distinguishably worse",
-    "best_too_few_cases": "best; too few cases to call a cheaper arm as good",
-    "best_unpriced": "best; {candidates} not distinguishable but not all priced",
+    "cheapest_noninferior": "cheapest of {candidates}, each within {margin} of {best}",
+    "best_none_noninferior": "best; no cheaper arm shown within {margin} of it",
+    "best_too_few_cases": "best; too few cases to show a cheaper arm within {margin}",
+    "best_unpriced": "best; {candidates} within {margin} but not every step priced",
+    "descriptive_only": "none; descriptive only ({issues})",
     "no_results": "no results yet",
 }
 
@@ -594,14 +595,15 @@ def _bench_tier_lines(report: dict[str, Any], rates: Any, graded: list[str]) -> 
         rec = entry.get("recommendation")
         if not isinstance(rec, dict):
             continue
+        margin = rec.get("margin")
         basis = _TIER_BASIS.get(str(rec.get("basis")), str(rec.get("basis"))).format(
-            candidates=", ".join(rec.get("candidates") or []), best=rec.get("best")
+            candidates=", ".join(rec.get("candidates") or []),
+            best=rec.get("best"),
+            margin=f"{margin:.0%}" if isinstance(margin, int | float) else "the margin",
+            issues="; ".join(rec.get("issues") or []) or "grading issues",
         )
         model = f" ({rec['model']})" if rec.get("model") else ""
-        lines.append(
-            f"route {tier} to {rec.get('arm') or '-'}{model}: {basis}"
-            + (" [provisional]" if rec.get("provisional") else "")
-        )
+        lines.append(f"route {tier} to {rec.get('arm') or '-'}{model}: {basis}")
     return lines
 
 

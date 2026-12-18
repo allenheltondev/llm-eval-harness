@@ -1006,20 +1006,21 @@ class TestTags:
                     "arm": "flash",
                     "best": "baseline",
                     "candidates": ["baseline", "flash"],
-                    "basis": "cheapest_not_distinguishable",
+                    "basis": "cheapest_noninferior",
+                    "margin": 0.05,
                     "model": "mistral-5-0-flash",
-                    "provisional": False,
                 },
             },
             "complex": {
                 "cases": 4,
                 "arms": {"flash": {"success_rate": rate}},
                 "recommendation": {
-                    "arm": "baseline",
+                    "arm": None,
                     "best": "baseline",
-                    "candidates": ["baseline"],
-                    "basis": "best_too_few_cases",
-                    "provisional": True,
+                    "candidates": [],
+                    "basis": "descriptive_only",
+                    "margin": 0.05,
+                    "issues": ["Trials are still pending in this tier."],
                 },
             },
         }
@@ -1029,11 +1030,10 @@ class TestTags:
         assert "$0.12" in row
         assert (
             "| route routine to flash (mistral-5-0-flash): cheapest of baseline, flash, "
-            "none distinguishable from baseline"
+            "each within 5% of baseline"
         ) in lines
         assert (
-            "| route complex to baseline: best; too few cases to call a cheaper arm as good "
-            "[provisional]"
+            "| route complex to -: none; descriptive only (Trials are still pending in this tier.)"
         ) in lines
 
     def test_a_report_without_tiers_renders_no_tier_table(self):
