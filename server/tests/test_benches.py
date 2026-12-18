@@ -1138,3 +1138,64 @@ def test_a_save_that_keeps_losing_gives_up():
         bench_mod.freeze_cases(busy.require("pilot"), busy)
     with pytest.raises(ConflictError, match="kept changing while the validation"):
         bench_mod.save_validation(busy, "pilot", "c", {"validationId": VAL, "state": "pending"})
+
+
+VAL_B = "val_BBBBBBBBBBBBBBBB"
+VALID = {"status": "valid", "base": {"status": "failed"}, "reference": {"status": "passed"}}
+
+
+def _with_validation(store: BenchStore, validation: dict[str, Any]) -> None:
+    b = store.require("pilot")
+    cases = [{**c, "validation": validation} if c["id"] == "c" else c for c in b["cases"]]
+    store.save({**b, "cases": cases}, expected_version=b["version"])
+
+
+def test_a_late_refresh_of_an_older_validation_is_dropped():
+    store = BenchStore(FakeTable())
+    store.create(_valid_case())
+    # Validation B was started after A; A's refresh answers late, valid at an old base.
+    _with_validation(store, {"id": VAL_B, "state": "pending", "base": "main", "reference": "fix"})
+    late = {"validationId": VAL, "state": "finished", "base": "e" * 40, "result": VALID}
+    kept = bench_mod.save_validation(store, "pilot", "c", late, refreshing=VAL)
+    case = kept["cases"][0]
+    assert case["validation"]["id"] == VAL_B and case["validation"]["state"] == "pending"
+    assert case["base_sha"] is None
+
+
+def test_a_finished_validation_never_goes_back_to_pending():
+    store = BenchStore(FakeTable())
+    store.create(_valid_case())
+    done = {"id": VAL, "state": "finished", "base": PINNED, "reference": "c" * 40, "result": VALID}
+    _with_validation(store, done)
+    version = store.require("pilot")["version"]
+    stale = {"validationId": VAL, "state": "pending", "base": PINNED}
+    for kwargs in ({"refreshing": VAL}, {"prior": VAL}):
+        kept = bench_mod.save_validation(store, "pilot", "c", stale, **kwargs)
+        assert kept["cases"][0]["validation"]["result"] == VALID
+    assert store.require("pilot")["version"] == version
+
+
+def test_a_late_answer_to_a_request_does_not_replace_a_newer_one():
+    store = BenchStore(FakeTable())
+    store.create(_valid_case())
+    # Asked with no validation on the case; meanwhile another request saved B.
+    _with_validation(store, {"id": VAL_B, "state": "pending", "base": "main", "reference": "x"})
+    late = {"validationId": VAL, "state": "finished", "base": "e" * 40, "result": VALID}
+    with pytest.raises(ConflictError, match="Another validation of this case"):
+        bench_mod.save_validation(store, "pilot", "c", late, {"base": "main"}, prior=None)
+    assert store.require("pilot")["cases"][0]["validation"]["id"] == VAL_B
+
+
+def test_a_request_for_a_base_the_case_was_pinned_away_from_is_refused():
+    store = BenchStore(FakeTable())
+    created = store.create(_valid_case())
+    # Asked at main; meanwhile the case was pinned to PINNED.
+    store.save(bench_mod.pin_base(created, "c", PINNED), expected_version=created["version"])
+    answer = {"validationId": VAL, "state": "finished", "base": "e" * 40, "result": VALID}
+    with pytest.raises(ConflictError, match="pinned to another base meanwhile"):
+        bench_mod.save_validation(store, "pilot", "c", answer, {"base": "main"})
+    assert store.require("pilot")["cases"][0]["base_sha"] == PINNED
+    # Asked at the pinned base itself, it is kept.
+    asked = {"validationId": VAL, "state": "pending", "base": PINNED}
+    saved = bench_mod.save_validation(store, "pilot", "c", asked, {"base": PINNED})
+    assert saved["cases"][0]["validation"]["id"] == VAL

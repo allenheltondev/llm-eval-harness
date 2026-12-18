@@ -446,11 +446,45 @@ def save_validation(
     case_id: str,
     answer: Mapping[str, Any],
     requested: Mapping[str, Any] | None = None,
+    *,
+    refreshing: str | None = None,
+    prior: str | None = None,
 ) -> dict[str, Any]:
     """Keep Updraft's answer on the case (and pin it, :func:`settle_validation`), saved on
-    the bench as it is now: a save that lost a race is redone on the bench read again."""
+    the bench as it is now: a save that lost a race is redone on the bench read again, and
+    the answer is checked against that bench first, so an old answer never wins.
+
+    ``refreshing`` is the validation a refresh read: if the case has another one by now,
+    the answer is dropped. For a new request, ``prior`` is the validation the case had
+    when it was asked for: if the case has a third one by now, or has been pinned to
+    another base than the one asked for, the answer is refused (409). Either way a
+    finished validation never goes back to pending.
+    """
+    answer_id = answer.get("validationId")
     for _ in range(SAVE_ATTEMPTS):
         bench = store.require(run_id)
+        case = next((c for c in bench["cases"] if c["id"] == case_id), None) or {}
+        current = case.get("validation") or {}
+        if refreshing is not None and current.get("id") != refreshing:
+            return bench
+        if refreshing is None:
+            if current.get("id") not in (prior, answer_id):
+                raise ConflictError(
+                    "Another validation of this case was started meanwhile",
+                    detail={"case": case_id, "validation": current.get("id")},
+                )
+            asked = (requested or {}).get("base")
+            if case.get("base_sha") and asked != case["base_sha"]:
+                raise ConflictError(
+                    "This case was pinned to another base meanwhile; validate it again",
+                    detail={"case": case_id, "base_sha": case["base_sha"]},
+                )
+        if (
+            current.get("id") == answer_id
+            and current.get("state") == "finished"
+            and answer.get("state") != "finished"
+        ):
+            return bench
         changed = settle_validation(
             with_validation(bench, case_id, answer, requested), case_id, store
         )

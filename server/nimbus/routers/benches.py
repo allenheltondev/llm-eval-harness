@@ -144,7 +144,10 @@ def validate_case(
     answer = updraft.validate(body)
     # Updraft may answer with a finished result at once (the same suite and commits were
     # validated before): it pins the case just as a refresh would.
-    return _view(save_validation(store, run_id, case_id, answer, body), store)
+    prior = next((c.get("validation") or {} for c in bench["cases"] if c["id"] == case_id), {})
+    return _view(
+        save_validation(store, run_id, case_id, answer, body, prior=prior.get("id")), store
+    )
 
 
 @router.post("/benches/{run_id}/cases/{case_id}/validation/refresh")
@@ -163,4 +166,6 @@ def refresh_validation(
     if validation.get("state") == "finished":
         return _view(bench, store)
     answer = updraft.validation(validation["id"])
-    return _view(save_validation(store, run_id, case_id, answer), store)
+    return _view(
+        save_validation(store, run_id, case_id, answer, refreshing=validation["id"]), store
+    )
