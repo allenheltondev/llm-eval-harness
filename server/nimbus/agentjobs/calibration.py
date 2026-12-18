@@ -28,7 +28,13 @@ name its judge. A call from another judge is left out and keeps the verdict
 ``advisory``; so does one whose judge is not shown. Only a *completed judge review* is a
 judge's call: the job's composite readiness (which a failed run, failing hidden tests
 or failed verification also decide) is not. Each patch is a distinct job: a job named
-twice, in one split or both, is refused. The report's ``evidence_hash`` covers the
+twice, in one split or both, is refused -- and so is one *revision* named twice: each
+patch names the immutable revision reviewed (``revision: {repository, head_sha}``), two
+jobs that left the same head are one patch, and the review packet points reviewers at
+that commit, never at a pull request that can still move. A stored job's repository must
+match its patch's revision, and its head too where Updraft reports it
+(``pr.headSha``); a head not reported leaves the verdict ``advisory``. The report's
+``evidence_hash`` covers the
 dataset and every automated call it measured, so a stored job that changes later gives
 another hash.
 
@@ -69,6 +75,7 @@ import itertools
 import json
 import math
 import random
+import re
 import statistics
 import sys
 from collections.abc import Callable, Iterable, Mapping
@@ -212,6 +219,22 @@ def _judge(raw: Any) -> dict[str, str] | None:
     return None
 
 
+_REPOSITORY = re.compile(r"^[\w.-]{1,100}/[\w.-]{1,100}$")
+_SHA = re.compile(r"^[0-9a-f]{40}$")
+
+
+def _revision(raw: Any) -> dict[str, str] | None:
+    if (
+        isinstance(raw, dict)
+        and isinstance(raw.get("repository"), str)
+        and _REPOSITORY.match(raw["repository"])
+        and isinstance(raw.get("head_sha"), str)
+        and _SHA.match(raw["head_sha"])
+    ):
+        return {"repository": raw["repository"], "head_sha": raw["head_sha"]}
+    return None
+
+
 #: The rubric versions this module can measure: the benchmark rubric v1 (DIMENSIONS).
 RUBRIC_VERSIONS = (1,)
 
@@ -243,6 +266,7 @@ def parse_dataset(spec: Any, *, reviewed: bool = True) -> dict[str, Any]:
     patches: list[dict[str, Any]] = []
     seen: set[str] = set()
     jobs_seen: set[str] = set()
+    revisions_seen: dict[tuple[str, str], str] = {}
     for index, raw in enumerate(patches_in):
         where = f"patches[{index}]"
         if not isinstance(raw, dict):
@@ -279,6 +303,20 @@ def parse_dataset(spec: Any, *, reviewed: bool = True) -> dict[str, Any]:
             if job in jobs_seen:
                 problems.append(f"{where}.job: job {job!r} is already another patch")
             jobs_seen.add(job)
+        revision = _revision(raw.get("revision"))
+        if revision is None:
+            problems.append(
+                f"{where}.revision: {{repository: owner/name, head_sha: <40-hex>}}: "
+                "the immutable revision reviewed"
+            )
+        else:
+            key = (revision["repository"].lower(), revision["head_sha"])
+            if key in revisions_seen:
+                problems.append(
+                    f"{where}.revision: the same revision as patch {revisions_seen[key]!r}; "
+                    "one revision is one patch"
+                )
+            revisions_seen.setdefault(key, str(patch_id))
         human_in = raw.get("human")
         if human_in is None and not reviewed:
             human_in = []
@@ -306,7 +344,14 @@ def parse_dataset(spec: Any, *, reviewed: bool = True) -> dict[str, Any]:
         if len({h["reviewer"] for h in human}) != len(human):
             problems.append(f"{where}.human: one review per reviewer")
         patches.append(
-            {"id": patch_id, "split": split, "job": job, "automated": automated, "human": human}
+            {
+                "id": patch_id,
+                "split": split,
+                "job": job,
+                "revision": revision,
+                "automated": automated,
+                "human": human,
+            }
         )
     if problems:
         raise CalibrationError("; ".join(problems))
@@ -325,19 +370,22 @@ def parse_dataset(spec: Any, *, reviewed: bool = True) -> dict[str, Any]:
 def blind_packet(
     dataset: Mapping[str, Any], jobs: Mapping[str, Mapping[str, Any]], *, seed: int = BOOTSTRAP_SEED
 ) -> list[dict[str, Any]]:
-    """What reviewers see: per patch only its blind id, repository, issue and pull
-    request -- never the arm, agent, model, judge or any automated score -- in a seeded
-    random order (not the dataset's, which may follow arms), with blank fields to fill."""
+    """What reviewers see: per patch only its blind id, the issue, and the immutable
+    revision to review (repository and head commit, and a link to that commit) -- never
+    the arm, agent, model, judge or any automated score -- in a seeded random order (not
+    the dataset's, which may follow arms), with blank fields to fill. The pull request is
+    context only: it may have moved since, the revision has not."""
     packet = []
     for patch in dataset["patches"]:
         job = jobs.get(patch["id"]) or {}
-        pr = job.get("pr") or {}
+        revision = patch["revision"]
         packet.append(
             {
                 "id": patch["id"],
-                "repository": job.get("repository"),
+                "revision": dict(revision),
+                "commit_url": f"https://github.com/{revision['repository']}/commit/{revision['head_sha']}",
                 "issue": job.get("issue"),
-                "pull_request": pr.get("url"),
+                "pull_request_context": (job.get("pr") or {}).get("url"),
                 "review": {
                     "reviewer": None,
                     "ready": None,
@@ -370,6 +418,11 @@ def automated_from_job(job: Mapping[str, Any]) -> dict[str, Any] | None:
         "ready": verdict == "ready-to-merge",
         "rubric": {k: float(v) for k, v in rubric.items() if k in DIMENSIONS} if rubric else None,
         "judge": _judge({"agent": step.get("agent"), "model": step.get("model")}),
+        # What the job says it reviewed: checked against the patch's revision.
+        "revision": {
+            "repository": job.get("repository"),
+            "head_sha": (job.get("pr") or {}).get("head_sha"),
+        },
     }
 
 
@@ -490,6 +543,8 @@ def calibration_report(dataset: Mapping[str, Any], automated: Mapping[str, Any])
     tied = missing = 0
     other_judge: list[str] = []
     unshown_judge: list[str] = []
+    other_revision: list[str] = []
+    unverified_revision: list[str] = []
     evidence: dict[str, Any] = {}
     for patch in dataset["patches"]:
         auto = patch["automated"] or automated.get(patch["id"])
@@ -497,6 +552,17 @@ def calibration_report(dataset: Mapping[str, Any], automated: Mapping[str, Any])
             missing += 1
             continue
         evidence[patch["id"]] = auto
+        seen = auto.get("revision")
+        if seen is not None:
+            declared = patch["revision"]
+            if (seen.get("repository") or "").lower() != declared["repository"].lower() or (
+                seen.get("head_sha") not in (None, declared["head_sha"])
+            ):
+                # The job reviewed another patch than the one people reviewed.
+                other_revision.append(patch["id"])
+                continue
+            if seen.get("head_sha") is None:
+                unverified_revision.append(patch["id"])
         judge = auto.get("judge")
         if judge is None:
             unshown_judge.append(patch["id"])
@@ -539,6 +605,16 @@ def calibration_report(dataset: Mapping[str, Any], automated: Mapping[str, Any])
         )
     if unshown_judge:
         reasons.append(f"{len(unshown_judge)} automated call(s) do not show which judge made them")
+    if other_revision:
+        reasons.append(
+            f"{len(other_revision)} stored job(s) reviewed another revision than their patch "
+            "names and were left out"
+        )
+    if unverified_revision:
+        reasons.append(
+            f"{len(unverified_revision)} stored job(s) do not report the head they reviewed "
+            "(pr.headSha), so their revision is unverified"
+        )
     if reasons:
         verdict = "advisory"
     return {
@@ -555,6 +631,8 @@ def calibration_report(dataset: Mapping[str, Any], automated: Mapping[str, Any])
         ).hexdigest(),
         "other_judge": sorted(other_judge),
         "unshown_judge": sorted(unshown_judge),
+        "other_revision": sorted(other_revision),
+        "unverified_revision": sorted(unverified_revision),
         "judge": dataset.get("judge"),
         "rubric_version": dataset.get("rubric_version"),
         "patches": len(dataset["patches"]),

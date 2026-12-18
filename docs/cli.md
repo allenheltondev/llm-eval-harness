@@ -561,6 +561,7 @@ rubric_version: 1                            # required: only 1 (benchmark rubri
 patches:
   - id: p01                                  # a blind id: never the arm or the model
     split: calibration                       # or heldout: nothing is tuned on these
+    revision: { repository: acme/sandbox, head_sha: 3f9c... }  # required: the commit reviewed
     job: updraft-prod#job_abc123             # the stored job its automated calls come from
     human:
       - { reviewer: r1, ready: false, rubric: { implementation: 2, tests: 3, security: 4, conventions: 3 }, evidence: "retry loop never backs off" }
@@ -574,10 +575,14 @@ Only a judge's completed review counts as its call. A job with no judge, or whos
 failed, has none, however the job's own readiness went: a failed run, failing hidden tests
 or failed verification aren't the judge's call. A call from another judge than the one named
 is left out, and a call that doesn't show its judge counts but keeps the verdict advisory.
-Each patch must be a different job.
+Each patch must be a different job and a different revision: two jobs that left the same head
+are one patch. A stored job must have reviewed its patch's revision: the same repository, and
+the same head where Updraft reports it (`pr.headSha`). A job that reviewed another revision is
+left out. One that doesn't report its head keeps the verdict advisory.
 
 `nimbus bench blind FILE [--out PACKET] [--seed N]` writes what reviewers see. It works before
-any patch has a review. For each patch,
+any patch has a review. Each patch points at its immutable revision: the repository, the head
+commit and a link to it. The pull request is given only as context, since it may have moved. For each patch,
 that is its blind id, repository, issue and pull request, with blank fields to fill in. It never
 includes the arm, agent, model, judge or any automated score. Patches are in a seeded random
 order, not the dataset's.

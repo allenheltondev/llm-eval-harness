@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -20,8 +21,15 @@ RUBRIC = {"implementation": 4, "tests": 4, "security": 4, "conventions": 4}
 JUDGE = {"agent": "judge", "model": "gpt-5-codex"}
 
 
+def rev(name: Any) -> dict[str, str]:
+    """A distinct immutable revision for a patch."""
+    return {"repository": "acme/sandbox", "head_sha": hashlib.sha1(str(name).encode()).hexdigest()}
+
+
 def dataset(patches: list[dict[str, Any]], **extra: Any) -> dict[str, Any]:
-    return {"version": "v", "judge": JUDGE, "rubric_version": 1, "patches": patches, **extra}
+    """A dataset of ``patches``, each given a distinct revision unless it names one."""
+    named = [{"revision": rev(p.get("id")), **p} if isinstance(p, dict) else p for p in patches]
+    return {"version": "v", "judge": JUDGE, "rubric_version": 1, "patches": named, **extra}
 
 
 def fixture() -> dict[str, Any]:
@@ -51,10 +59,10 @@ def test_the_fixture_report_is_reproducible():
     report = cal.calibration_report(cal.parse_dataset(fixture()), {})
     assert report["version"] == "cal-fixture-v1"
     assert report["dataset_hash"] == (
-        "201b7f774561826e19a7b02e5885f4cae777a3e3a675942fc9242a9a536b25d6"
+        "29324caa72348740814e1171f59a8e13595174bee9586405dc78ac09d2e30519"
     )
     assert report["evidence_hash"] == (
-        "6b345eadf807d22e1da41b2655f933139f7df5cc2cdd4bdf8b8364e4f758c225"
+        "58c5fcdb277e8703f210f59ba9a1c472ad8dfbe8d77a580ae951817c546fed40"
     )
     assert report["other_judge"] == [] and report["unshown_judge"] == []
     assert (report["patches"], report["compared"], report["human_ties"]) == (40, 36, 4)
@@ -104,7 +112,7 @@ def test_the_fixture_renders():
     report = cal.calibration_report(cal.parse_dataset(fixture()), {})
     lines = render.calibration_report_lines(report)
     assert lines[0] == (
-        "calibration cal-fixture-v1 (evidence 6b345eadf807): judge gpt-5-codex, rubric v1"
+        "calibration cal-fixture-v1 (evidence 58c5fcdb277e): judge gpt-5-codex, rubric v1"
     )
     assert lines[1] == "36 of 40 patches compared; 4 tied among reviewers"
     assert lines[2].startswith("reviewers r1 and r2 on 14 patches: kappa 0.32 [")
@@ -268,7 +276,11 @@ def test_only_a_completed_judge_review_is_an_automated_call():
         "ready": True,
         "rubric": {k: float(v) for k, v in RUBRIC.items()},
         "judge": JUDGE,
+        "revision": {"repository": judged["repository"], "head_sha": None},
     }
+    head = "f" * 40
+    reported = {**judged, "pr": {**(judged.get("pr") or {}), "head_sha": head}}
+    assert cal.automated_from_job(reported)["revision"]["head_sha"] == head
     assert cal.automated_from_job(_with_judge_step(_judged("changes-requested")))["ready"] is False
     # No judge: the job's own readiness (decided by its outcome here) is no judge's call.
     assert cal.automated_from_job({**_judged(), "steps": _builder_steps(_judged())}) is None
@@ -400,11 +412,14 @@ def test_the_review_packet_names_no_model_and_is_shuffled_reproducibly():
     assert [p["id"] for p in packet] == [p["id"] for p in cal.blind_packet(dataset, jobs)]
     assert [p["id"] for p in packet] != [p["id"] for p in dataset["patches"]]
     first = next(p for p in packet if p["id"] == "p01")
+    sha = dataset["patches"][0]["revision"]["head_sha"]
     assert first == {
         "id": "p01",
-        "repository": "acme/sandbox",
+        # The immutable revision people review; the pull request is only context.
+        "revision": {"repository": "acme/sandbox", "head_sha": sha},
+        "commit_url": f"https://github.com/acme/sandbox/commit/{sha}",
         "issue": 17,
-        "pull_request": "https://github.com/acme/sandbox/pull/3",
+        "pull_request_context": "https://github.com/acme/sandbox/pull/3",
         "review": {
             "reviewer": None,
             "ready": None,
@@ -483,7 +498,8 @@ def test_blind_works_before_any_review(world, tmp_path, monkeypatch):  # noqa: F
     waiting = dataset([{"id": "a", "split": "heldout", "job": "s#1"}])
     path.write_text(yaml.safe_dump(waiting), encoding="utf-8")
     printed = json.loads(cli("bench", "blind", str(path)).out)
-    assert printed["patches"][0]["repository"] == "acme/sandbox"
+    assert printed["patches"][0]["revision"]["repository"] == "acme/sandbox"
+    assert printed["patches"][0]["issue"] == 3
     assert cli("bench", "calibrate", str(path)).code != 0
 
 
@@ -540,3 +556,92 @@ def test_routing_recommendations_stay_advisory():
         [],
     )
     assert lines[-1].endswith("(advisory)")
+
+
+# --------------------------------------------------------------------------- #
+# One immutable revision is one patch (#95 review)
+# --------------------------------------------------------------------------- #
+
+
+def test_every_patch_names_the_revision_reviewed():
+    bare = {
+        "version": "v",
+        "judge": JUDGE,
+        "rubric_version": 1,
+        "patches": [
+            {
+                "id": "a",
+                "split": "heldout",
+                "automated": {"ready": True, "judge": JUDGE},
+                "human": [{"reviewer": "r", "ready": True}],
+            }
+        ],
+    }
+    with pytest.raises(cal.CalibrationError, match=r"patches\[0\]\.revision"):
+        cal.parse_dataset(bare)
+    bare["patches"][0]["revision"] = {"repository": "acme/sandbox", "head_sha": "main"}
+    with pytest.raises(cal.CalibrationError, match="the immutable revision reviewed"):
+        cal.parse_dataset(bare)
+
+
+def test_two_jobs_that_left_one_head_are_one_patch():
+    review = [{"reviewer": "r", "ready": True}]
+    same = rev("shared")
+    spec = dataset(
+        [
+            {"id": "a", "split": "calibration", "job": "s#1", "revision": same, "human": review},
+            {"id": "b", "split": "heldout", "job": "s#2", "revision": same, "human": review},
+            {
+                "id": "c",
+                "split": "heldout",
+                "revision": {**same, "repository": "ACME/Sandbox"},
+                "automated": {"ready": True, "judge": JUDGE},
+                "human": review,
+            },
+        ]
+    )
+    with pytest.raises(cal.CalibrationError) as raised:
+        cal.parse_dataset(spec)
+    assert "patches[1].revision: the same revision as patch 'a'" in str(raised.value)
+    assert "patches[2].revision: the same revision as patch 'a'" in str(raised.value)
+
+
+def test_a_stored_job_must_have_reviewed_the_patchs_revision():
+    review = [{"reviewer": "r", "ready": True}]
+    spec = cal.parse_dataset(
+        dataset(
+            [
+                {"id": "a", "split": "heldout", "job": "s#1", "human": review},
+                {"id": "b", "split": "heldout", "job": "s#2", "human": review},
+                {"id": "c", "split": "heldout", "job": "s#3", "human": review},
+                {"id": "d", "split": "heldout", "job": "s#4", "human": review},
+            ]
+        )
+    )
+    heads = {p["id"]: p["revision"]["head_sha"] for p in spec["patches"]}
+
+    def call(repository: str, head: str | None) -> dict[str, Any]:
+        return {
+            "ready": True,
+            "rubric": None,
+            "judge": JUDGE,
+            "revision": {"repository": repository, "head_sha": head},
+        }
+
+    report = cal.calibration_report(
+        spec,
+        {
+            "a": call("acme/sandbox", heads["a"]),  # verified
+            "b": call("acme/sandbox", "0" * 40),  # another head
+            "c": call("acme/other", heads["c"]),  # another repository
+            "d": call("Acme/Sandbox", None),  # head not reported
+        },
+    )
+    assert report["other_revision"] == ["b", "c"]
+    assert report["unverified_revision"] == ["d"]
+    assert report["compared"] == 2
+    assert any("reviewed another revision" in r for r in report["reasons"])
+    assert any("do not report the head they reviewed" in r for r in report["reasons"])
+    lines = render.calibration_report_lines(report)
+    assert "2 automated call(s) of another revision, left out: b, c" in lines
+    assert "1 automated call(s) with the reviewed head unverified: d" in lines

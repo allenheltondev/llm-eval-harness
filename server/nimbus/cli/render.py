@@ -634,6 +634,8 @@ def calibration_report_lines(report: dict[str, Any]) -> list[str]:
     for key, what in (
         ("other_judge", "from another judge, left out"),
         ("unshown_judge", "with no judge shown"),
+        ("other_revision", "of another revision, left out"),
+        ("unverified_revision", "with the reviewed head unverified"),
     ):
         if report.get(key):
             lines.append(f"{len(report[key])} automated call(s) {what}: {', '.join(report[key])}")
