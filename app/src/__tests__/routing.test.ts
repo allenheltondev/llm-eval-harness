@@ -4,7 +4,15 @@
  */
 
 import { describe, expect, it } from 'vitest'
-import { compareHref, evaluationHref, parseRoute, routeHash, runHref, TAB_IDS } from '../routing'
+import {
+  benchmarkHref,
+  compareHref,
+  evaluationHref,
+  parseRoute,
+  routeHash,
+  runHref,
+  TAB_IDS
+} from '../routing'
 
 describe('routing', () => {
   it('opens an evaluation from its link', () => {
@@ -14,6 +22,22 @@ describe('routing', () => {
   it('opens a run on the History tab', () => {
     expect(parseRoute('#/runs/run-1')).toEqual({ tab: 'history', runId: 'run-1' })
     expect(parseRoute('#/runs')).toEqual({ tab: 'history' })
+  })
+
+  it('opens a benchmark run on the Benchmarks tab, its id escaped', () => {
+    expect(parseRoute('#/benchmarks/mistral-pilot')).toEqual({
+      tab: 'benchmarks',
+      benchmarkRunId: 'mistral-pilot'
+    })
+    expect(parseRoute('#/benchmarks')).toEqual({ tab: 'benchmarks' })
+    expect(benchmarkHref('a b/c')).toBe('#/benchmarks/a%20b%2Fc')
+    expect(parseRoute(benchmarkHref('a b/c'))).toEqual({
+      tab: 'benchmarks',
+      benchmarkRunId: 'a b/c'
+    })
+    expect(routeHash({ tab: 'benchmarks', benchmarkRunId: 'r1' })).toBe('#/benchmarks/r1')
+    expect(routeHash({ tab: 'benchmarks' })).toBe('#/benchmarks')
+    expect(parseRoute('#/benchmarks/%E0%A4%A')).toEqual({ tab: 'benchmarks' })
   })
 
   it('maps every tab to itself', () => {

@@ -1,0 +1,390 @@
+/**
+ * A benchmark report, reshaped for the Benchmarks tab's charts.
+ *
+ * Pure: every function takes the server's report (`GET /agent-jobs/benchmarks/{run}`)
+ * and returns plain rows. Nothing here decides anything the server did not: rates,
+ * intervals, distinguishability and tier recommendations are the report's own; this
+ * only picks the headline metric, lines pairs up against the baseline, and orders
+ * things for reading.
+ */
+
+import type {
+  BenchmarkArmSummary,
+  BenchmarkCellResult,
+  BenchmarkPair,
+  BenchmarkRate,
+  BenchmarkReport,
+  BenchmarkTierRecommendation,
+  BenchmarkTrialResult
+} from '../../api'
+
+export type Headline = 'hidden_test_pass_rate' | 'success_rate'
+
+/** The categorical slots a family can take; any family past them is `other`. */
+export const FAMILY_SLOTS = 3
+
+/** Size buckets as the server names them, smallest first. */
+export const INPUT_BUCKETS = ['<50k', '50-200k', '>200k']
+
+/** Updraft's difficulty tiers, easiest first. */
+export const TIERS = ['routine', 'standard', 'complex', 'high-risk']
+
+export function headlineOf(report: BenchmarkReport): Headline {
+  return report.primary_metric === 'success_rate' ? 'success_rate' : 'hidden_test_pass_rate'
+}
+
+export function headlineLabel(headline: Headline): string {
+  return headline === 'hidden_test_pass_rate' ? 'Hidden-test pass rate' : 'Success rate'
+}
+
+/** The pair metric that matches the headline. */
+export function pairMetric(headline: Headline): string {
+  return headline === 'hidden_test_pass_rate' ? 'hidden_tests' : 'success'
+}
+
+/**
+ * Each model family's color slot (0..FAMILY_SLOTS-1), in the order the families
+ * first appear among the arms; a family past the slots, or none reported, is
+ * `null` (drawn neutral). Color follows the family, so it never moves when the
+ * reader changes the baseline.
+ */
+export function familySlots(report: BenchmarkReport): Record<string, number | null> {
+  const slots: Record<string, number | null> = {}
+  let next = 0
+  for (const arm of report.arms) {
+    const family = report.summary[arm]?.model_family
+    if (!family || family in slots) continue
+    slots[family] = next < FAMILY_SLOTS ? next : null
+    next += 1
+  }
+  return slots
+}
+
+export interface ArmRow {
+  arm: string
+  family: string | null
+  /** Color slot, or `null` for neutral. */
+  slot: number | null
+  model: string | null
+  effort: string | null
+  adapter: string | null
+  rate: number | null
+  low: number | null
+  high: number | null
+  successes: number
+  trials: number
+  costPerSuccess: number | null
+  /** The arm's own step, per job; `null` unless every decided job reported it. */
+  stepCost: number | null
+  p50: number | null
+  p90: number | null
+  toolErrorRate: number | null
+  toolErrors: number
+  toolCalls: number
+  smallSample: boolean
+  pending: number
+}
+
+function rateParts(rate: BenchmarkRate | null | undefined) {
+  return {
+    rate: rate?.rate ?? null,
+    low: rate?.interval?.[0] ?? null,
+    high: rate?.interval?.[1] ?? null,
+    successes: rate?.successes ?? 0,
+    trials: rate?.trials ?? 0
+  }
+}
+
+function fullyCosted(summary: BenchmarkArmSummary): boolean {
+  const coverage = summary.cost_coverage
+  return !coverage || (coverage.decided > 0 && coverage.costed === coverage.decided)
+}
+
+export function armRows(report: BenchmarkReport): ArmRow[] {
+  const headline = headlineOf(report)
+  const slots = familySlots(report)
+  return report.arms.map(arm => {
+    const summary = report.summary[arm] ?? ({} as BenchmarkArmSummary)
+    const family = summary.model_family ?? null
+    const tools = summary.tool_error_rate
+    return {
+      arm,
+      family,
+      slot: family ? (slots[family] ?? null) : null,
+      model: summary.model ?? null,
+      effort: summary.effort ?? null,
+      adapter: summary.adapter ?? null,
+      ...rateParts(summary[headline]),
+      costPerSuccess: summary.cost_per_success ?? null,
+      stepCost: fullyCosted(summary) ? (summary.mean_step_cost_usd ?? null) : null,
+      p50: summary.duration_ms_p50 ?? null,
+      p90: summary.duration_ms_p90 ?? null,
+      toolErrorRate: tools?.rate ?? null,
+      toolErrors: tools?.tool_errors ?? 0,
+      toolCalls: tools?.tool_calls ?? 0,
+      smallSample: Boolean(summary.small_sample),
+      pending: summary.pending ?? 0
+    }
+  })
+}
+
+export interface VersusRow {
+  arm: string
+  /** rate(arm) - rate(baseline), per case, averaged. */
+  mean: number
+  low: number | null
+  high: number | null
+  cases: number
+  /** Cases only the arm passed, and only the baseline passed. */
+  armOnly: number
+  baselineOnly: number
+  distinguishable: boolean
+  adjustedP: number | null
+}
+
+/** Each other arm against `baseline` on the headline metric, signed arm minus baseline. */
+export function versusBaseline(report: BenchmarkReport, baseline: string): VersusRow[] {
+  const metric = pairMetric(headlineOf(report))
+  const rows: VersusRow[] = []
+  for (const arm of report.arms) {
+    if (arm === baseline) continue
+    const pair = report.pairs.find(
+      p =>
+        p.metric === metric &&
+        ((p.a === baseline && p.b === arm) || (p.a === arm && p.b === baseline))
+    )
+    const row = pair && fromPair(pair, arm)
+    if (row) rows.push(row)
+  }
+  return rows
+}
+
+function fromPair(pair: BenchmarkPair, arm: string): VersusRow | null {
+  const difference = pair.pass_rate_difference
+  if (!difference) return null
+  // The report's difference is a minus b: flip it when the arm is b.
+  const sign = pair.a === arm ? 1 : -1
+  const interval = difference.interval
+  // Negating an interval swaps its ends.
+  const low = interval ? (sign === 1 ? interval[0] : -interval[1]) : null
+  const high = interval ? (sign === 1 ? interval[1] : -interval[0]) : null
+  return {
+    arm,
+    mean: sign * difference.mean,
+    low,
+    high,
+    cases: pair.cases,
+    armOnly: sign === 1 ? pair.a_only : pair.b_only,
+    baselineOnly: sign === 1 ? pair.b_only : pair.a_only,
+    distinguishable: Boolean(pair.distinguishable),
+    adjustedP: pair.adjusted_p ?? null
+  }
+}
+
+/**
+ * Arms on the cost/quality frontier: no other arm is at least as good on both
+ * cost per success and rate, and better on one. Arms missing either are left out.
+ */
+export function frontier(rows: ArmRow[]): Set<string> {
+  const priced = rows.filter(row => row.costPerSuccess !== null && row.rate !== null)
+  const onFrontier = new Set<string>()
+  for (const row of priced) {
+    // An arm never strictly beats itself, so comparing it with itself is harmless.
+    const dominated = priced.some(
+      other =>
+        other.costPerSuccess! <= row.costPerSuccess! &&
+        other.rate! >= row.rate! &&
+        (other.costPerSuccess! < row.costPerSuccess! || other.rate! > row.rate!)
+    )
+    if (!dominated) onFrontier.add(row.arm)
+  }
+  return onFrontier
+}
+
+export interface MatrixCell {
+  rate: number | null
+  successes: number
+  trials: number
+}
+
+export interface Matrix {
+  columns: string[]
+  rows: { arm: string; cells: MatrixCell[] }[]
+}
+
+/** Headline rate by input size: arms by the buckets any arm has jobs in. */
+export function inputSizeMatrix(report: BenchmarkReport): Matrix {
+  const headline = headlineOf(report)
+  const bucketsOf = (arm: string) => report.summary[arm]?.input_size?.buckets ?? []
+  const columns = INPUT_BUCKETS.filter(name =>
+    report.arms.some(arm => bucketsOf(arm).some(b => b.bucket === name && b.jobs > 0))
+  )
+  return {
+    columns,
+    rows: report.arms.map(arm => ({
+      arm,
+      cells: columns.map(name => {
+        const bucket = bucketsOf(arm).find(b => b.bucket === name)
+        const { rate, successes, trials } = rateParts(bucket?.[headline])
+        return { rate, successes, trials }
+      })
+    }))
+  }
+}
+
+export interface TierView {
+  columns: string[]
+  cases: number[]
+  rows: { arm: string; cells: MatrixCell[] }[]
+  recommendations: { tier: string; recommendation: BenchmarkTierRecommendation | null }[]
+}
+
+/** Headline rate by difficulty tier, easiest first, and each tier's recommendation. */
+export function tierView(report: BenchmarkReport): TierView | null {
+  const tiers = report.tiers
+  if (!tiers) return null
+  const columns = TIERS.filter(tier => tier in tiers)
+  if (columns.length === 0) return null
+  const headline = headlineOf(report)
+  return {
+    columns,
+    cases: columns.map(tier => tiers[tier].cases),
+    rows: report.arms.map(arm => ({
+      arm,
+      cells: columns.map(tier => {
+        const { rate, successes, trials } = rateParts(tiers[tier].arms[arm]?.[headline])
+        return { rate, successes, trials }
+      })
+    })),
+    recommendations: columns.map(tier => ({
+      tier,
+      recommendation: tiers[tier].recommendation
+    }))
+  }
+}
+
+const BASIS: Record<string, string> = {
+  cheapest_noninferior: 'cheapest arm within {margin} of {best}',
+  best_none_noninferior: 'best arm; no cheaper arm shown within {margin} of it',
+  best_too_few_cases: 'best arm; too few cases to show a cheaper arm within {margin}',
+  best_unpriced: 'best arm; a cheaper arm is within {margin} but not every step was priced',
+  descriptive_only: 'none: descriptive only',
+  no_results: 'no results yet',
+  // Servers before the noninferiority rule.
+  cheapest_not_distinguishable: 'cheapest arm not distinguishable from {best}',
+  best_distinguishable: 'best arm; every other arm is distinguishably worse'
+}
+
+/** A tier recommendation's basis, said plainly. */
+export function basisText(recommendation: BenchmarkTierRecommendation): string {
+  const margin =
+    typeof recommendation.margin === 'number'
+      ? `${Math.round(recommendation.margin * 100)} points`
+      : 'the margin'
+  const template = BASIS[recommendation.basis] ?? recommendation.basis.replace(/_/g, ' ')
+  return template.replace('{margin}', margin).replace('{best}', recommendation.best ?? 'the best')
+}
+
+export type CellStatus = 'pass' | 'fail' | 'error' | 'pending' | 'excluded' | 'missing'
+
+/** What one case/arm cell shows: its status and, with trials, how many passed. */
+export function cellStatus(
+  cell: BenchmarkCellResult | undefined,
+  headline: Headline
+): { status: CellStatus; label: string | null } {
+  if (!cell) return { status: 'missing', label: null }
+  const trials = cell.trials ?? []
+  if (trials.length > 1) {
+    const statuses = trials.map(trial => trialStatus(trial, headline))
+    if (statuses.includes('pending')) return { status: 'pending', label: null }
+    const decided = statuses.filter(s => s === 'pass' || s === 'fail')
+    const passes = statuses.filter(s => s === 'pass').length
+    if (decided.length === 0) return { status: statuses[0], label: null }
+    // Majority, as the report pairs them; an even split reads as a fail-safe "fail".
+    return {
+      status: passes * 2 > decided.length ? 'pass' : 'fail',
+      label: `${passes}/${decided.length}`
+    }
+  }
+  return { status: trialStatus(trials[0] ?? cell, headline), label: null }
+}
+
+function trialStatus(trial: BenchmarkTrialResult, headline: Headline): CellStatus {
+  if (trial.outcome === 'pending') return 'pending'
+  if (trial.outcome === 'excluded') return 'excluded'
+  if (headline === 'hidden_test_pass_rate') {
+    const status = trial.hidden_tests?.status
+    if (status === 'passed') return 'pass'
+    if (status === 'failed') return 'fail'
+    return 'error'
+  }
+  if (trial.outcome === 'success') return 'pass'
+  if (trial.outcome === 'failure') return 'fail'
+  return 'error'
+}
+
+export interface CaseRow {
+  caseId: string
+  tier: string | null
+  cells: { arm: string; status: CellStatus; label: string | null }[]
+}
+
+/** Cases by tier (easiest first, untiered last), then id; each with a cell per arm. */
+export function caseRows(report: BenchmarkReport): CaseRow[] {
+  const headline = headlineOf(report)
+  const order = (tier: string | null | undefined) => {
+    const index = tier ? TIERS.indexOf(tier) : -1
+    return index === -1 ? TIERS.length : index
+  }
+  return [...report.cases]
+    .sort((x, y) => order(x.tier) - order(y.tier) || x.case_id.localeCompare(y.case_id))
+    .map(row => ({
+      caseId: row.case_id,
+      tier: row.tier ?? null,
+      cells: report.arms.map(arm => ({ arm, ...cellStatus(row.results[arm], headline) }))
+    }))
+}
+
+/* -------------------------------------------------------------------------- */
+/* Formatting and scales                                                      */
+/* -------------------------------------------------------------------------- */
+
+export function pct(value: number | null | undefined, digits = 0): string {
+  return value === null || value === undefined ? '—' : `${(value * 100).toFixed(digits)}%`
+}
+
+/** A signed difference in points: `+12 pts`, `−3 pts`, `0 pts`. */
+export function signedPoints(value: number | null | undefined): string {
+  if (value === null || value === undefined) return '—'
+  const points = Math.round(value * 100)
+  if (points === 0) return '0 pts'
+  return `${points > 0 ? '+' : '−'}${Math.abs(points)} pts`
+}
+
+export function usd(value: number | null | undefined): string {
+  if (value === null || value === undefined) return '—'
+  return value < 1 ? `$${value.toFixed(3)}` : `$${value.toFixed(2)}`
+}
+
+export function duration(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined) return '—'
+  const seconds = Math.round(ms / 1000)
+  if (seconds < 60) return `${seconds}s`
+  const minutes = Math.floor(seconds / 60)
+  const rest = seconds % 60
+  return rest === 0 ? `${minutes}m` : `${minutes}m ${rest}s`
+}
+
+/** Round tick values covering [0, max], about `count` of them. */
+export function ticks(max: number, count = 4): number[] {
+  if (!(max > 0)) return [0]
+  const raw = max / count
+  const magnitude = 10 ** Math.floor(Math.log10(raw))
+  const step = [1, 2, 2.5, 5, 10].map(m => m * magnitude).find(s => s >= raw) ?? raw
+  const out: number[] = []
+  for (let value = 0; value <= max + step * 1e-9; value += step) {
+    out.push(Number(value.toPrecision(12)))
+  }
+  if (out[out.length - 1] < max) out.push(Number((out[out.length - 1] + step).toPrecision(12)))
+  return out
+}

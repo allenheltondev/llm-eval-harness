@@ -28,6 +28,7 @@ import GuardrailsPage from './features/guardrails/GuardrailsPage'
 import HistoryPage from './features/history/HistoryPage'
 import ToolsPage from './features/tools/ToolsPage'
 import WorkbenchPage from './features/workbench/WorkbenchPage'
+import BenchmarksPage from './features/benchmarks/BenchmarksPage'
 import { parseRoute, routeHash, useHashRoute, type Route, type TabId } from './routing'
 
 export type { TabId } from './routing'
@@ -107,6 +108,21 @@ export const TABS: TabDef[] = [
     )
   },
   {
+    id: 'benchmarks',
+    label: 'Benchmarks',
+    section: 'Review',
+    description:
+      'Software factory benchmark runs: quality, cost, speed and reliability, arm against arm.',
+    icon: (
+      <Icon>
+        <path d="M4 20V10" />
+        <path d="M10 20V4" />
+        <path d="M16 20v-7" />
+        <path d="M3 20h18" />
+      </Icon>
+    )
+  },
+  {
     id: 'guardrails',
     label: 'Guardrails',
     section: 'Manage',
@@ -174,6 +190,13 @@ function TabPage({ route, navigate }: { route: Route; navigate: (next: Route) =>
         <HistoryPage
           runId={route.runId ?? null}
           onSelectRun={id => navigate({ tab: 'history', runId: id ?? undefined })}
+        />
+      )
+    case 'benchmarks':
+      return (
+        <BenchmarksPage
+          runId={route.benchmarkRunId ?? null}
+          onSelectRun={id => navigate({ tab: 'benchmarks', benchmarkRunId: id ?? undefined })}
         />
       )
     case 'guardrails':

@@ -1,23 +1,33 @@
 /**
  * Hash routes: a link to one evaluation or one run that survives a reload.
  *
- * The app has no router and does not need one — six tabs and two kinds of
+ * The app has no router and does not need one — seven tabs and a few kinds of
  * "open this thing" link. The routes live in the URL fragment (`#/evals/<id>`)
  * so they work unchanged behind any static host: the server never sees the
  * fragment, so there is no rewrite rule to configure. The CLI prints exactly
  * these links (`nimbus eval` on a signed-in stack), which is the reason they exist.
  *
- *   #/workbench  #/evals  #/history  #/guardrails  #/tools  #/about
+ *   #/workbench  #/evals  #/history  #/benchmarks  #/guardrails  #/tools  #/about
  *   #/evals/<evaluation id>
  *   #/evals/compare/<id>,<id>[,<id>...]   (suite evaluations of different models, side by side)
  *   #/runs/<run id>          (the History tab, with that run open)
+ *   #/benchmarks/<run id>    (the Benchmarks tab, with that benchmark run open)
  */
 
 import { useCallback, useEffect, useState } from 'react'
 
-export type TabId = 'workbench' | 'evals' | 'history' | 'guardrails' | 'tools' | 'about'
+export type TabId =
+  'workbench' | 'evals' | 'history' | 'benchmarks' | 'guardrails' | 'tools' | 'about'
 
-export const TAB_IDS: TabId[] = ['workbench', 'evals', 'history', 'guardrails', 'tools', 'about']
+export const TAB_IDS: TabId[] = [
+  'workbench',
+  'evals',
+  'history',
+  'benchmarks',
+  'guardrails',
+  'tools',
+  'about'
+]
 
 export interface Route {
   tab: TabId
@@ -27,6 +37,8 @@ export interface Route {
   compareIds?: string[]
   /** With `tab: 'history'` — the run to open. */
   runId?: string
+  /** With `tab: 'benchmarks'` — the benchmark run to open. */
+  benchmarkRunId?: string
 }
 
 export const DEFAULT_ROUTE: Route = { tab: 'workbench' }
@@ -58,6 +70,10 @@ export function parseRoute(hash: string): Route {
       .filter((id): id is string => id !== undefined)
     return compareIds.length >= 2 ? { tab: 'evals', compareIds } : { tab: 'evals' }
   }
+  if (first === 'benchmarks') {
+    const benchmarkRunId = decode(second)
+    return benchmarkRunId ? { tab: 'benchmarks', benchmarkRunId } : { tab: 'benchmarks' }
+  }
   if (first && isTab(first)) {
     const evaluationId = first === 'evals' ? decode(second) : undefined
     return evaluationId ? { tab: 'evals', evaluationId } : { tab: first }
@@ -72,6 +88,9 @@ export function routeHash(route: Route): string {
   }
   if (route.tab === 'evals' && route.evaluationId) return evaluationHref(route.evaluationId)
   if (route.tab === 'history' && route.runId) return runHref(route.runId)
+  if (route.tab === 'benchmarks' && route.benchmarkRunId) {
+    return benchmarkHref(route.benchmarkRunId)
+  }
   return `#/${route.tab}`
 }
 
@@ -86,6 +105,10 @@ export function compareHref(evaluationIds: string[]): string {
 
 export function runHref(runId: string): string {
   return `#/runs/${encodeURIComponent(runId)}`
+}
+
+export function benchmarkHref(runId: string): string {
+  return `#/benchmarks/${encodeURIComponent(runId)}`
 }
 
 /**

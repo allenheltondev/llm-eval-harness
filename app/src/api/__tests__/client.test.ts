@@ -564,3 +564,21 @@ describe('api.guardrails', () => {
     expect(published.version).toBe('1')
   })
 })
+
+describe('api.benchmarks', () => {
+  it('lists runs and fetches one report, the run id escaped', async () => {
+    const spy = mockFetch(
+      jsonResponse({ items: [], window: { since: 'a', until: 'b' }, truncated: false }),
+      jsonResponse({ run_id: 'pilot/1', arms: [], cases: [], summary: {}, pairs: [] })
+    )
+
+    const runs = await api.benchmarks.list()
+    const report = await api.benchmarks.get('pilot/1')
+
+    expect(urlOf(spy, 0)).toBe(`${BASE}/agent-jobs/benchmarks`)
+    expect(urlOf(spy, 1)).toBe(`${BASE}/agent-jobs/benchmarks/pilot%2F1`)
+    expect(methodsOf(spy)).toEqual(['GET', 'GET'])
+    expect(runs.truncated).toBe(false)
+    expect(report.run_id).toBe('pilot/1')
+  })
+})
