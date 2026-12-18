@@ -619,6 +619,7 @@ def benchmark_report_lines(report: dict[str, Any]) -> list[str]:
             f"{b} only {pair.get('b_only', 0)}, "
             f"both {pair.get('both', 0)}, neither {pair.get('neither', 0)}"
             + (f", tied {pair['ties']}" if pair.get("ties") else "")
+            + (f", waiting {pair['pending_cases']}" if pair.get("pending_cases") else "")
             + (f"; McNemar p={p:.2f}" if isinstance(p, int | float) else "")
             + f" ({verdict})"
             + _pair_difference(pair)
