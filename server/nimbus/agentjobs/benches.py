@@ -17,8 +17,11 @@ how a case is graded may not, as the arms already run would no longer be compara
 
 Dispatch is Updraft's ``POST /api/benchmark/jobs``, SigV4-signed with this server's own
 role, cell by cell, idempotent there: a cell sent twice answers ``duplicate``. One call
-sends at most :data:`DISPATCH_BATCH` new cells, so it returns well inside an API
-timeout; the app calls again until nothing is left.
+sends at most :data:`DISPATCH_BATCH` cells and starts none after
+:data:`DISPATCH_BUDGET_SECONDS`, each cell's result stored as soon as it is known, so it
+returns inside the API's timeout however slow Updraft is; the app calls again, with the
+same *pass*, until nothing is left. A pass tries each cell at most once, so cells Updraft
+refuses never hold back the ones after them.
 """
 
 from __future__ import annotations
@@ -63,6 +66,11 @@ DISPATCH_BATCH = 40
 DISPATCH_CONCURRENCY = 6
 #: Waits before retrying a throttled or failed dispatch, as ``nimbus bench run`` does.
 DISPATCH_RETRY_SECONDS = (1.0, 3.0)
+# How long one dispatch call may spend sending: the API in front of the server gives up
+# at 30 seconds, and a request still waiting at the budget is cut off then.
+DISPATCH_BUDGET_SECONDS = 20.0
+# The longest one request to Updraft may take, inside the budget.
+DISPATCH_ATTEMPT_SECONDS = 10.0
 #: The most benches one listing returns.
 MAX_LISTED = 200
 
@@ -169,11 +177,25 @@ def new_bench(spec: Mapping[str, Any], catalog: Mapping[str, Any]) -> dict[str, 
     }
 
 
+def _same_repository(bench: Mapping[str, Any], catalog: Mapping[str, Any]) -> None:
+    if catalog.get("repository") != bench["repository"]:
+        raise ConflictError(
+            "Updraft now benchmarks another repository than this bench was built on; "
+            "create a new benchmark",
+            detail={"bench": bench["repository"], "updraft": catalog.get("repository")},
+        )
+
+
 def add_arm(
     bench: dict[str, Any], name: Any, agent: Any, catalog: Mapping[str, Any]
 ) -> dict[str, Any]:
     """The bench with arm ``name`` running ``agent``. Adding an arm that is already there
-    with the same agent changes nothing; with another agent it is refused."""
+    with the same agent changes nothing; with another agent it is refused.
+
+    The catalog describes Updraft's active config, and a bench dispatches with the config
+    version it was created on; once they differ, the catalog cannot say whether an agent
+    exists in the bench's version, so a new arm is refused rather than accepted here and
+    refused by every dispatch."""
     _id(name, "arm")
     arms: dict[str, str] = dict(bench["arms"])
     if name in arms:
@@ -183,6 +205,18 @@ def add_arm(
                 detail={"arm": name, "agent": arms[name]},
             )
         return bench
+    _same_repository(bench, catalog)
+    if catalog.get("configVersion") != bench["config_version"]:
+        raise ConflictError(
+            f"Updraft's config has changed since this bench was created (it runs config "
+            f"version {bench['config_version']}, Updraft is on {catalog.get('configVersion')}), "
+            "so a new arm can't be checked against it; create a new benchmark to compare "
+            "agents on the current config",
+            detail={
+                "config_version": bench["config_version"],
+                "active": catalog.get("configVersion"),
+            },
+        )
     workflow = _workflow(catalog, bench["workflow"])
     if agent not in _names(workflow.get("builders") or []):
         raise BadRequestError(
@@ -274,6 +308,7 @@ def add_case(
     """The bench with case ``raw`` added -- or, for a case already there, its tags updated;
     a case already there graded any other way is refused."""
     case_id = _id(raw.get("id"), "case id")
+    _same_repository(bench, catalog)
     issue = raw.get("issue")
     if type(issue) is not int or issue < 1:
         raise BadRequestError("issue must be the number of an issue in the benchmark repository")
@@ -375,12 +410,14 @@ class UpdraftClient:
         credentials: Callable[[], Any] | None = None,
         http: httpx.Client | None = None,
         sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._base = base_url.rstrip("/")
         self._region = region
         self._credentials = credentials or _role_credentials
         self._http = http or httpx.Client(timeout=30.0)
         self._sleep = sleep
+        self.clock = clock
 
     def _signed(self, method: str, url: str, payload: bytes | None) -> dict[str, str]:
         from botocore.auth import SigV4Auth
@@ -411,15 +448,23 @@ class UpdraftClient:
             )
         return body
 
-    def dispatch(self, body: Mapping[str, Any]) -> dict[str, Any]:
-        """One cell; a throttle, a 5xx or no answer is retried, as ``nimbus bench run`` does."""
+    def dispatch(self, body: Mapping[str, Any], *, deadline: float | None = None) -> dict[str, Any]:
+        """One cell; a throttle, a 5xx or no answer is retried, as ``nimbus bench run`` does,
+        but never past ``deadline`` (on :attr:`clock`): an attempt is cut short there and
+        no retry starts that would pass it."""
         url = f"{self._base}/api/benchmark/jobs"
         payload = json.dumps(body).encode()
         result: dict[str, Any] = {}
         for attempt in range(len(DISPATCH_RETRY_SECONDS) + 1):
+            timeout = DISPATCH_ATTEMPT_SECONDS
+            if deadline is not None:
+                timeout = min(timeout, max(deadline - self.clock(), 1.0))
             try:
                 response = self._http.post(
-                    url, content=payload, headers=self._signed("POST", url, payload)
+                    url,
+                    content=payload,
+                    headers=self._signed("POST", url, payload),
+                    timeout=timeout,
                 )
             except httpx.HTTPError as exc:
                 result = {"status": None, "disposition": "unreachable", "message": str(exc)}
@@ -436,8 +481,12 @@ class UpdraftClient:
                 }
                 if response.status_code != 429 and response.status_code < 500:
                     return result
-            if attempt < len(DISPATCH_RETRY_SECONDS):
-                self._sleep(DISPATCH_RETRY_SECONDS[attempt])
+            if attempt == len(DISPATCH_RETRY_SECONDS):
+                break
+            wait = DISPATCH_RETRY_SECONDS[attempt]
+            if deadline is not None and self.clock() + wait + 1.0 > deadline:
+                break
+            self._sleep(wait)
         return result
 
 
@@ -571,37 +620,50 @@ def run_bench(
     updraft: UpdraftClient,
     *,
     batch: int = DISPATCH_BATCH,
+    pass_id: str | None = None,
+    budget: float = DISPATCH_BUDGET_SECONDS,
 ) -> dict[str, Any]:
     """Dispatch up to ``batch`` of the cells not yet dispatched; record how each went.
 
-    A cell Updraft refused (a 4xx) is recorded and tried again on the next call, as a
-    resumed ``nimbus bench run`` does: the refusal may have been fixed meanwhile (the
-    issue labeled, the agent enabled). Returns what this call sent, what it could not,
-    and how many cells are still to send.
+    A cell Updraft refused (a 4xx) is recorded and tried again later, as a resumed
+    ``nimbus bench run`` does: the refusal may have been fixed meanwhile (the issue
+    labeled, the agent enabled). Within one *pass* (``pass_id``, the app's one press of
+    Run) a cell is tried once: cells already tried in it are skipped, so a batch of
+    refusals never keeps the loop from reaching the cells after them. Cells never sent come
+    before refused ones. No cell starts after ``budget`` seconds; those left count in
+    ``remaining``. Returns what this call sent, what it could not, and how many cells are
+    still to try in this pass.
     """
     if not bench["arms"] or not bench["cases"]:
         raise BadRequestError("Add at least one arm and one case before running")
+    deadline = updraft.clock() + budget
     done = store.cells(bench["run_id"])
-    todo = [
-        cell
-        for cell in cells(bench)
-        if not dispatched(done.get(cell_key(cell[0]["id"], cell[1], cell[2])) or {})
-    ]
-    now, later = todo[:batch], todo[batch:]
+    unsent: list[tuple[dict[str, Any], str, int | None]] = []
+    refused: list[tuple[dict[str, Any], str, int | None]] = []
+    for cell in cells(bench):
+        result = done.get(cell_key(cell[0]["id"], cell[1], cell[2]))
+        if result is None:
+            unsent.append(cell)
+        elif not dispatched(result) and (pass_id is None or result.get("pass") != pass_id):
+            refused.append(cell)
+    todo = unsent + refused
 
-    def one(cell: tuple[dict[str, Any], str, int | None]) -> dict[str, Any]:
+    def one(cell: tuple[dict[str, Any], str, int | None]) -> dict[str, Any] | None:
+        if updraft.clock() >= deadline:
+            return None
         case, arm, trial = cell
-        result = updraft.dispatch(dispatch_body(bench, case, arm, trial))
-        store.put_cell(bench["run_id"], cell_key(case["id"], arm, trial), result)
+        result = updraft.dispatch(dispatch_body(bench, case, arm, trial), deadline=deadline)
+        recorded = {**result, "pass": pass_id} if pass_id else result
+        store.put_cell(bench["run_id"], cell_key(case["id"], arm, trial), recorded)
         return {"case_id": case["id"], "arm": arm, "trial": trial, **result}
 
     with ThreadPoolExecutor(max_workers=DISPATCH_CONCURRENCY) as pool:
-        results = list(pool.map(one, now))
+        results = [r for r in pool.map(one, todo[:batch]) if r is not None]
     return {
         "run_id": bench["run_id"],
         "sent": [r for r in results if dispatched(r)],
         "refused": [r for r in results if not dispatched(r)],
-        "remaining": len(later),
+        "remaining": len(todo) - len(results),
         "total": len(cells(bench)),
     }
 

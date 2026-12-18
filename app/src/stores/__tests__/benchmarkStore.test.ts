@@ -385,17 +385,23 @@ describe('a stored bench', () => {
     expect(await useBenchmarkStore.getState().dispatch()).toBe(true)
 
     expect(benches.dispatch).toHaveBeenCalledTimes(2)
+    // Both calls are one pass, so the server tries each cell once.
+    const [[run, pass], [, again]] = benches.dispatch.mock.calls
+    expect(run).toBe('pilot')
+    expect(pass).toMatch(/^run-[a-z0-9]+-[a-z0-9]+$/)
+    expect(again).toBe(pass)
     const state = useBenchmarkStore.getState()
     expect(state.refused.map(r => r.case_id)).toEqual(['c1', 'c2'])
     expect(state.saving).toBe(false)
     expect(state.bench?.progress.dispatched).toBe(79)
   })
 
-  it('stops at the round limit, and keeps what was refused when a batch fails', async () => {
+  it('stops at the round limit, or on a call that tried nothing', async () => {
     await openStored()
+    const cell = { case_id: 'c', arm: 'a', trial: null, status: 202, disposition: 'launched' }
     benches.dispatch.mockResolvedValue({
       run_id: 'pilot',
-      sent: [],
+      sent: [cell],
       refused: [],
       remaining: 1,
       total: 1
@@ -403,6 +409,20 @@ describe('a stored bench', () => {
     await useBenchmarkStore.getState().dispatch()
     expect(benches.dispatch).toHaveBeenCalledTimes(MAX_DISPATCH_ROUNDS)
 
+    benches.dispatch.mockReset()
+    benches.dispatch.mockResolvedValue({
+      run_id: 'pilot',
+      sent: [],
+      refused: [],
+      remaining: 3,
+      total: 3
+    })
+    expect(await useBenchmarkStore.getState().dispatch()).toBe(true)
+    expect(benches.dispatch).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps what was refused when a batch fails', async () => {
+    await openStored()
     benches.dispatch.mockReset()
     benches.dispatch
       .mockResolvedValueOnce({
@@ -418,5 +438,47 @@ describe('a stored bench', () => {
     expect(await useBenchmarkStore.getState().dispatch()).toBe(false)
     expect(useBenchmarkStore.getState().refused).toHaveLength(1)
     expect(useBenchmarkStore.getState().editError?.code).toBe('updraft_error')
+  })
+  it('keeps an append for run A out of run B when the reader moved on', async () => {
+    await openStored()
+    let answer: (bench: unknown) => void = () => {}
+    benches.addArm.mockReturnValueOnce(new Promise(resolve => (answer = resolve)))
+    const pending = useBenchmarkStore.getState().addArm('a', 'flash')
+    benches.get.mockResolvedValueOnce(stored({ run_id: 'other' }))
+    getMock.mockResolvedValue(report('other'))
+    await useBenchmarkStore.getState().openRun('other')
+    answer(stored({ arms: { a: 'flash' }, version: 1 }))
+    expect(await pending).toBe(true)
+    const state = useBenchmarkStore.getState()
+    expect(state.runId).toBe('other')
+    expect(state.bench?.run_id).toBe('other')
+    expect(state.bench?.arms).toEqual({})
+    expect(state.saving).toBe(false)
+
+    // Nor does its error show on run B.
+    benches.addArm.mockRejectedValueOnce(new ApiError('agent changed', { code: 'conflict' }))
+    useBenchmarkStore.setState({ runId: 'pilot' })
+    const failing = useBenchmarkStore.getState().addArm('a', 'sonnet')
+    useBenchmarkStore.setState({ runId: 'other' })
+    expect(await failing).toBe(false)
+    expect(useBenchmarkStore.getState().editError).toBeNull()
+  })
+
+  it('keeps a dispatch’s refusals for its own run', async () => {
+    await openStored()
+    let answer: (result: unknown) => void = () => {}
+    benches.dispatch.mockReturnValueOnce(new Promise(resolve => (answer = resolve)))
+    const pending = useBenchmarkStore.getState().dispatch()
+    useBenchmarkStore.setState({ runId: 'other' })
+    answer({
+      run_id: 'pilot',
+      sent: [],
+      refused: [{ case_id: 'c', arm: 'a', trial: null, status: 409, disposition: 'x' }],
+      remaining: 0,
+      total: 1
+    })
+    expect(await pending).toBe(true)
+    expect(useBenchmarkStore.getState().refused).toEqual([])
+    expect(useBenchmarkStore.getState().saving).toBe(false)
   })
 })

@@ -12,6 +12,7 @@ from typing import Any
 from fastapi import APIRouter, Body, Depends
 
 from nimbus.agentjobs.benches import (
+    ID,
     BenchStore,
     UpdraftClient,
     UpdraftUnavailableError,
@@ -22,7 +23,7 @@ from nimbus.agentjobs.benches import (
     run_bench,
 )
 from nimbus.config import Settings, get_settings
-from nimbus.errors import AppError
+from nimbus.errors import AppError, BadRequestError
 from nimbus.evals.ddb_reader import build_table
 
 router = APIRouter(tags=["benches"])
@@ -111,8 +112,13 @@ def post_case(
 @router.post("/benches/{run_id}/dispatch")
 def dispatch_bench(
     run_id: str,
+    spec: dict[str, Any] | None = Body(None),
     store: BenchStore = Depends(get_bench_store),
     updraft: UpdraftClient = Depends(get_updraft),
 ) -> dict[str, Any]:
-    """Send the cells not yet dispatched, a batch at a time (call again while ``remaining``)."""
-    return run_bench(store.require(run_id), store, updraft)
+    """Send the cells not yet dispatched, a batch at a time: call again with the same
+    ``pass`` while ``remaining``; each cell is tried at most once in a pass."""
+    pass_id = (spec or {}).get("pass")
+    if pass_id is not None and (not isinstance(pass_id, str) or not ID.fullmatch(pass_id)):
+        raise BadRequestError("pass must be an id (letters, digits, '_', '.', '-')")
+    return run_bench(store.require(run_id), store, updraft, pass_id=pass_id)

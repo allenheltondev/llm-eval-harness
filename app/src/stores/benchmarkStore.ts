@@ -100,6 +100,11 @@ export const INITIAL_BENCHMARK_STATE: BenchmarkStateData = {
 /** Batches one `dispatch` sends at most before it stops (40 cells a batch). */
 export const MAX_DISPATCH_ROUNDS = 250
 
+/** One press of Run: the server tries each cell at most once under it. */
+function newPass(): string {
+  return `run-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+}
+
 let reportRequest: AbortController | null = null
 
 export const useBenchmarkStore = create<BenchmarkStore>()((set, get) => {
@@ -115,18 +120,27 @@ export const useBenchmarkStore = create<BenchmarkStore>()((set, get) => {
     }
   }
 
-  /** Run `change`, keep the bench it returns, and refresh the report and the run list. */
-  async function edit(change: () => Promise<StoredBench>): Promise<boolean> {
+  /**
+   * Run `change` on run `runId`, keep the bench it returns, and refresh the report and the
+   * run list. If the reader has moved to another run meanwhile, the answer is not that
+   * run's: only the run list is refreshed.
+   */
+  async function edit(runId: string, change: () => Promise<StoredBench>): Promise<boolean> {
     set({ saving: true, editError: null })
     try {
       const bench = await change()
-      set({ bench, saving: false })
+      const current = get().runId === runId
+      set(current ? { bench, saving: false } : { saving: false })
       // The run list counts arms and cases; the report shows what was added as pending.
-      void get().refresh()
+      if (current) void get().refresh()
       void get().loadRuns()
       return true
     } catch (error) {
-      set({ saving: false, editError: toStoreError(error) })
+      set(
+        get().runId === runId
+          ? { saving: false, editError: toStoreError(error) }
+          : { saving: false }
+      )
       return false
     }
   }
@@ -213,30 +227,35 @@ export const useBenchmarkStore = create<BenchmarkStore>()((set, get) => {
     async addArm(name, agent) {
       const runId = get().runId
       if (!runId) return false
-      return edit(() => api.benches.addArm(runId, { name, agent }))
+      return edit(runId, () => api.benches.addArm(runId, { name, agent }))
     },
 
     async addCase(spec) {
       const runId = get().runId
       if (!runId) return false
-      return edit(() => api.benches.addCase(runId, spec))
+      return edit(runId, () => api.benches.addCase(runId, spec))
     },
 
     async dispatch() {
       const runId = get().runId
       if (!runId) return false
       set({ saving: true, editError: null, refused: [] })
+      const pass = newPass()
       const refused: BenchCellResult[] = []
+      // Results for this run only: the reader may move to another run while it sends.
+      const settle = (state: Partial<BenchmarkStateData>) =>
+        set(get().runId === runId ? { saving: false, ...state } : { saving: false })
       try {
         for (let round = 0; round < MAX_DISPATCH_ROUNDS; round += 1) {
-          const result = await api.benches.dispatch(runId)
+          const result = await api.benches.dispatch(runId, pass)
           refused.push(...result.refused)
-          if (result.remaining === 0) break
+          // Done, or a call that tried nothing (the server ran out of time before a cell).
+          if (result.remaining === 0 || result.sent.length + result.refused.length === 0) break
         }
-        set({ saving: false, refused })
+        settle({ refused })
         return true
       } catch (error) {
-        set({ saving: false, refused, editError: toStoreError(error) })
+        settle({ refused, editError: toStoreError(error) })
         return false
       } finally {
         if (get().runId === runId) {

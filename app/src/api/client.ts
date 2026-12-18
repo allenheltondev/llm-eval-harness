@@ -363,11 +363,16 @@ const benches = {
   addCase: (runId: string, body: BenchCaseCreate, options: CallOptions = {}): Promise<StoredBench> =>
     http.post<StoredBench>(`/benches/${encode(runId)}/cases`, body, { signal: options.signal }),
 
-  /** `POST /benches/{run_id}/dispatch` -> one batch of new cells sent; call again while `remaining`. */
-  dispatch: (runId: string, options: CallOptions = {}): Promise<BenchDispatchResult> =>
-    http.post<BenchDispatchResult>(`/benches/${encode(runId)}/dispatch`, undefined, {
-      signal: options.signal
-    })
+  /**
+   * `POST /benches/{run_id}/dispatch` -> one batch of cells sent. Call again with the same
+   * `pass` while `remaining`: a pass tries each cell once.
+   */
+  dispatch: (runId: string, pass: string, options: CallOptions = {}): Promise<BenchDispatchResult> =>
+    http.post<BenchDispatchResult>(
+      `/benches/${encode(runId)}/dispatch`,
+      { pass },
+      { signal: options.signal }
+    )
 }
 
 /* -------------------------------------------------------------------------- */

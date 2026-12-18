@@ -361,7 +361,7 @@ describe('BenchEditor', () => {
     expect(await screen.findByTestId('bench-refused')).toHaveTextContent(
       'okra × flash: the issue is closed or not labeled'
     )
-    expect(benches.dispatch).toHaveBeenCalledWith('pilot')
+    expect(benches.dispatch).toHaveBeenCalledWith('pilot', expect.any(String))
 
     rerender(
       <BenchEditor bench={{ ...ready, progress: { dispatched: 2, refused: 0, unsent: 0 } }} />

@@ -163,6 +163,30 @@ def test_an_arm_the_workflow_cannot_build_with_is_refused(name, agent, message):
         add_arm(bench(), name, agent, catalog())
 
 
+def test_a_new_arm_is_refused_once_updraft_is_on_another_config():
+    b = bench()
+    with pytest.raises(ConflictError, match="config has changed") as raised:
+        add_arm(b, "a", "flash", catalog(configVersion=b["config_version"] + 1))
+    assert raised.value.detail == {
+        "config_version": b["config_version"],
+        "active": b["config_version"] + 1,
+    }
+    # An arm already there is still fine: nothing changes.
+    with_arm = add_arm(b, "a", "flash", catalog())
+    assert add_arm(with_arm, "a", "flash", catalog(configVersion=99)) is with_arm
+    # Cases don't depend on the config's agents.
+    add_case(b, {"id": "x", "issue": 1}, catalog(configVersion=99))
+
+
+def test_nothing_is_added_from_another_repository():
+    b = bench()
+    other = catalog(repository="acme/elsewhere")
+    with pytest.raises(ConflictError, match="another repository"):
+        add_arm(b, "a", "flash", other)
+    with pytest.raises(ConflictError, match="another repository"):
+        add_case(b, {"id": "x", "issue": 1}, other)
+
+
 def test_the_judge_cannot_be_an_arm():
     both = catalog()
     both["workflows"][0]["judges"].append({"name": "flash", "adapter": "vibe", "model": "m"})
@@ -307,13 +331,14 @@ class FakeUpdraft:
             202, json={"disposition": "launched", "jobId": f"job-{b['caseId']}-{b['arm']}"}
         )
 
-    def client(self) -> UpdraftClient:
+    def client(self, clock: Any = None, sleep: Any = None) -> UpdraftClient:
         return UpdraftClient(
             BASE,
             "us-east-1",
             credentials=lambda: Credentials("AKID", "SECRET", "TOKEN"),
             http=httpx.Client(transport=httpx.MockTransport(self.handler)),
-            sleep=lambda _: None,
+            sleep=sleep or (lambda _: None),
+            **({"clock": clock} if clock else {}),
         )
 
 
@@ -421,6 +446,102 @@ def test_running_sends_only_what_was_not_dispatched_and_a_batch_at_a_time():
         ("more", "nano"),
         ("retry", "nano"),
     ]
+
+
+def _cases(b: dict[str, Any], n: int) -> dict[str, Any]:
+    for i in range(n):
+        b = add_case(b, {"id": f"c{i}", "issue": 100 + i}, catalog())
+    return b
+
+
+def test_a_pass_tries_each_cell_once_so_refusals_never_block_the_cells_after_them():
+    store = BenchStore(FakeTable())
+    b = _cases(add_arm(bench(), "a", "flash", catalog()), 5)
+    store.create(b)
+    updraft = FakeUpdraft()
+    # The first two cells are refused; a later call in the pass reaches the rest.
+    updraft.answers = [httpx.Response(409, json={"disposition": "nope"}) for _ in range(2)]
+    client = updraft.client()
+    first = run_bench(b, store, client, batch=2, pass_id="p1")
+    assert len(first["refused"]) == 2 and first["remaining"] == 3
+    second = run_bench(b, store, client, batch=2, pass_id="p1")
+    assert [r["case_id"] for r in second["sent"]] == ["c2", "c3"]
+    third = run_bench(b, store, client, batch=2, pass_id="p1")
+    assert [r["case_id"] for r in third["sent"]] == ["c4"] and third["remaining"] == 0
+    assert len(updraft.requests) == 5
+
+    # A new pass tries the refused cells again, after any never sent.
+    b = add_case(b, {"id": "late", "issue": 99}, catalog())
+    again = run_bench(b, store, client, batch=1, pass_id="p2")
+    assert [r["case_id"] for r in again["sent"]] == ["late"] and again["remaining"] == 2
+    rest = run_bench(b, store, client, pass_id="p2")
+    assert sorted(r["case_id"] for r in rest["sent"]) == ["c0", "c1"]
+    assert progress(b, store) == {"dispatched": 6, "refused": 0, "unsent": 0}
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+def test_no_cell_starts_after_the_budget_and_the_rest_wait_for_the_next_call(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    store = BenchStore(FakeTable())
+    b = _cases(add_arm(bench(), "a", "flash", catalog()), 4)
+    store.create(b)
+    clock = Clock()
+    updraft = FakeUpdraft()
+
+    def slow(request: httpx.Request) -> httpx.Response:
+        clock.now += 8.0  # each answer takes 8 seconds
+        return FakeUpdraft.handler(updraft, request)
+
+    client = UpdraftClient(
+        BASE,
+        "us-east-1",
+        credentials=lambda: Credentials("A", "S"),
+        http=httpx.Client(transport=httpx.MockTransport(slow)),
+        clock=clock,
+    )
+    monkeypatch.setattr(bench_mod, "DISPATCH_CONCURRENCY", 1)
+    first = run_bench(b, store, client, budget=20.0, pass_id="p")
+    # Cells start at 0, 8 and 16 seconds; the fourth would start at 24 and waits.
+    assert len(first["sent"]) == 3 and first["remaining"] == 1
+    assert progress(b, store) == {"dispatched": 3, "refused": 0, "unsent": 1}
+
+
+def test_a_dispatch_never_retries_past_its_deadline_and_cuts_each_attempt_short():
+    clock = Clock()
+    timeouts: list[Any] = []
+
+    def down(request: httpx.Request) -> httpx.Response:
+        timeouts.append(request.extensions["timeout"]["read"])
+        clock.now += 2.0
+        return httpx.Response(503)
+
+    client = UpdraftClient(
+        BASE,
+        "us-east-1",
+        credentials=lambda: Credentials("A", "S"),
+        http=httpx.Client(transport=httpx.MockTransport(down)),
+        sleep=clock.sleep,
+        clock=clock,
+    )
+    # 2s, wait 1s, 2s (at 5s), then a 3s wait would pass the 6s deadline.
+    assert client.dispatch({}, deadline=6.0)["status"] == 503
+    assert len(timeouts) == 2
+    assert timeouts == [6.0, 3.0]
+    # With no deadline every retry is made, each attempt capped.
+    timeouts.clear()
+    client.dispatch({})
+    assert timeouts == [bench_mod.DISPATCH_ATTEMPT_SECONDS] * 3
 
 
 def test_a_bench_without_arms_or_cases_does_not_run():
@@ -548,7 +669,9 @@ async def test_a_bench_is_built_appended_to_and_run_through_the_api(client, tabl
         await client.post("/api/v1/benches/pilot/arms", json={"name": "x", "agent": "judge"})
     ).status_code == 400
 
-    ran = (await client.post("/api/v1/benches/pilot/dispatch")).json()
+    bad = await client.post("/api/v1/benches/pilot/dispatch", json={"pass": "no spaces"})
+    assert bad.status_code == 400
+    ran = (await client.post("/api/v1/benches/pilot/dispatch", json={"pass": "p-1"})).json()
     assert (len(ran["sent"]), ran["remaining"]) == (1, 0)
     assert (await client.get("/api/v1/benches/pilot")).json()["progress"]["dispatched"] == 1
     assert [b["run_id"] for b in (await client.get("/api/v1/benches")).json()["items"]] == ["pilot"]
