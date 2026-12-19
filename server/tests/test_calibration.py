@@ -332,10 +332,21 @@ def test_the_call_is_one_review_steps_own_record():
     assert _call([IMPLEMENT, _review("approve", reviewed)]) is None
 
 
+def test_the_rubric_is_the_selected_review_steps_own():
+    head, scored = "b" * 40, {"implementation": 1, "tests": 2, "security": 3, "conventions": 0}
+    step = _review("ready-to-merge", head)
+    step["review"]["rubric"] = scored
+    # The job's quality.rubric (RUBRIC) is another review's: never the call's.
+    assert _call([IMPLEMENT, step])["rubric"] == {k: float(v) for k, v in scored.items()}
+    # A selected step without a rubric makes a call without one.
+    assert _call([IMPLEMENT, _review("ready-to-merge", head)])["rubric"] is None
+
+
 def test_older_events_keep_the_loop_verdict_and_verify_only_a_last_review():
     pushed = "a" * 40
     call = _call([IMPLEMENT, _review()], loop="changes-requested", head_sha=pushed)
     assert call["ready"] is False and call["revision"]["head_sha"] == pushed
+    assert call["rubric"] == {k: float(v) for k, v in RUBRIC.items()}
     # A revision after the review moved the pushed head: unverified.
     assert _call([IMPLEMENT, _review(), REVISION], head_sha=pushed)["revision"]["head_sha"] is None
     # Neither head reported.

@@ -443,8 +443,8 @@ The judge's calls (merge-ready, rubric scores) are an automated opinion. Nimbus 
 against people who reviewed the same patches blind (`nimbus bench blind`, `nimbus bench
 calibrate`; see [the CLI](cli.md#nimbus-bench-calibrate-and-nimbus-bench-blind)) and only
 calls them **credible** on held-out patches nothing was tuned on. Each call is one review step's own
-record on the job's pull request (`steps[].review: {pullRequest, headSha, verdict}`), so its
-verdict, judge and reviewed commit belong to the same review; a revision after it can't be
+record on the job's pull request (`steps[].review: {pullRequest, headSha, verdict, rubric?}`), so its
+verdict, judge, rubric and reviewed commit belong to the same review; a revision after it can't be
 mistaken for what it judged. Until then every tier
 recommendation carries `advisory: true`. Nothing routes on it, and the app and `report` say
 so.

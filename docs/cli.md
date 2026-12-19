@@ -622,10 +622,13 @@ is left out, and a call that doesn't show its judge counts but keeps the verdict
 Each patch must be a different job and a different revision: two jobs that left the same head
 are one patch. A stored job must have reviewed its patch's revision: the same repository, and
 the same head where Updraft reports it. The judge's call is one review step's own record
-(`steps[].review: {pullRequest, headSha, verdict}`): the last review on the job's pull request
-(`pr.number`) with a recorded verdict gives the verdict, the judge and the head together. A later
-review there without a verdict leaves the head unverified. Events from before steps carried
-`review` use `loop.verdict`, and `pr.headSha` only when the review was the job's last step. A
+(`steps[].review: {pullRequest, headSha, verdict, rubric?}`): the last review on the job's pull
+request (`pr.number`) with a recorded verdict gives the verdict, the judge, the head and the
+rubric together. A review that scored no rubric makes a call without one (`quality.rubric` is not
+used): it counts toward ready/not-ready agreement, but not toward per-dimension bias, tuning or the
+tuned rule's held-out score. A later review there without a verdict leaves the head unverified.
+Events from before steps carried `review` use `loop.verdict` and `quality.rubric`, and
+`pr.headSha` only when the review was the job's last step. A
 job that reviewed another revision is left out. One that doesn't report its reviewed head keeps
 the verdict advisory.
 

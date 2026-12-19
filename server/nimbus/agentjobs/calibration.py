@@ -406,10 +406,12 @@ def automated_from_job(job: Mapping[str, Any]) -> dict[str, Any] | None:
     a failed run, failing hidden tests or failed verification are not a judge's call.
 
     The call is one review step's own record (``step.review``, #111): the last ``review``
-    step on the job's pull request with a recorded verdict gives the verdict, the judge
-    and the head it reviewed, together. A later review that may be on that pull request
-    but recorded no verdict leaves the head unverified. Events from before steps carried
-    ``review`` keep ``loop.verdict``, and ``pr.headSha`` only when the review ran last."""
+    step on the job's pull request with a recorded verdict gives the verdict, the judge,
+    the head it reviewed and its rubric, together -- a step without a rubric makes a call
+    without one (``quality.rubric`` is not used). A later review that may be on that pull
+    request but recorded no verdict leaves the head unverified. Events from before steps
+    carried ``review`` keep ``loop.verdict`` and ``quality.rubric``, and ``pr.headSha``
+    only when the review ran last."""
     from nimbus.agentjobs.benchmark import _judge_failed, _judge_step, case_result
 
     steps = [s for s in job.get("steps") or [] if isinstance(s, Mapping)]
@@ -420,6 +422,7 @@ def automated_from_job(job: Mapping[str, Any]) -> dict[str, Any] | None:
         if found is None:
             return None
         step, verdict, head = found
+        rubric = step["review"].get("rubric") or None
     else:
         result = case_result(job)
         step = _judge_step(job)
@@ -428,9 +431,9 @@ def automated_from_job(job: Mapping[str, Any]) -> dict[str, Any] | None:
             return None
         # The pushed head is the reviewed one only if nothing ran after the review.
         head = pr.get("head_sha") if steps[-1] is step else None
+        rubric = (job.get("quality") or {}).get("rubric") or None
     if verdict not in ("ready-to-merge", "changes-requested"):
         return None
-    rubric = (job.get("quality") or {}).get("rubric") or None
     return {
         "ready": verdict == "ready-to-merge",
         "rubric": {k: float(v) for k, v in rubric.items() if k in DIMENSIONS} if rubric else None,

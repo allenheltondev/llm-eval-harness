@@ -71,14 +71,27 @@ class Usage(_Lenient):
     duration_ms: int | None = Field(default=None, ge=0, alias="durationMs")
 
 
+_Score = Annotated[int, Field(strict=True, ge=0, le=4)]
+
+
+class StepRubric(_Lenient):
+    """A review run's own rubric scores (benchmark rubric v1), for the head it reviewed."""
+
+    implementation: _Score
+    tests: _Score
+    security: _Score
+    conventions: _Score
+
+
 class StepReview(_Lenient):
     """A review step's own recorded verdict (#111): the pull request and commit that run
-    reviewed, and what it concluded. Absent when the run recorded no verdict."""
+    reviewed, what it concluded, and its rubric when it scored one for that head. Absent
+    when the run recorded no verdict."""
 
-    pull_request: int | None = Field(default=None, ge=0, alias="pullRequest")
-    head_sha: str | None = Field(default=None, alias="headSha", pattern=r"^[0-9a-f]{40}$")
-    #: The ``loop.verdict`` vocabulary: ``ready-to-merge``, ``changes-requested``.
-    verdict: str | None = Field(default=None, max_length=64)
+    pull_request: int = Field(ge=1, alias="pullRequest")
+    head_sha: str = Field(alias="headSha", pattern=r"^[0-9a-f]{40}$")
+    verdict: Literal["ready-to-merge", "changes-requested"]
+    rubric: StepRubric | None = None
 
 
 class JobStep(_Lenient):
