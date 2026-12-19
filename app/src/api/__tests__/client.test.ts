@@ -628,7 +628,6 @@ describe('api.settings (#105)', () => {
     const shown = {
       url: 'https://updraft.example.com',
       auth: 'api_key',
-      sigv4_fallback: false,
       api_key: {
         configured: true,
         valid: true,

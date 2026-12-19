@@ -531,11 +531,9 @@ before API keys, naming the full `.../api/benchmark/jobs` route, still works. A 
 for the key is reported as such: `401 updraft_key_rejected` (missing, unknown or revoked key)
 or `403 updraft_scope_missing` (the key lacks `benchmark:dispatch`).
 
-*SigV4 fallback (deprecated, one release):* with no key, a file with `updraft.region` signs
-each request with your standard AWS credentials (`AWS_PROFILE`, SSO, environment) for
-`execute-api`, as before; they must belong to the account Updraft trusts for benchmarks
-(`BENCHMARK_ACCOUNT_ID`), and `updraft.url` must be Updraft's execute-api URL. With neither a
-key nor a region, `run` stops: `no Updraft API key`. The next release removes the fallback.
+With no key, `run` stops: `not connected to Updraft: no API key`. The key is the only way in
+(#109): AWS credentials are not used, and `updraft.region` -- the old SigV4 fallback's -- is
+now an unknown key.
 
 Dispatch runs a few cells at a time and retries a throttled or failed request. Updraft makes it
 idempotent — a repeat answers `duplicate` — so `--run-id` resumes a run without starting

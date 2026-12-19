@@ -9,7 +9,6 @@ from typing import Any
 
 import httpx
 import pytest
-from botocore.credentials import Credentials
 from fastapi import FastAPI
 
 from nimbus.agentjobs import benches as bench_mod
@@ -36,6 +35,7 @@ from tests.test_agentjobs_benchmark import bench_detail
 SHA = "a" * 40
 VAL = "val_AAAAAAAAAAAAAAAA"
 BASE = "https://api.example/prod"
+KEY = "upd_live_0123456789abcdef"
 
 
 def catalog(**overrides: Any) -> dict[str, Any]:
@@ -351,15 +351,14 @@ class FakeUpdraft:
     def client(self, clock: Any = None, sleep: Any = None) -> UpdraftClient:
         return UpdraftClient(
             BASE,
-            "us-east-1",
-            credentials=lambda: Credentials("AKID", "SECRET", "TOKEN"),
+            api_key=KEY,
             http=httpx.Client(transport=httpx.MockTransport(self.handler)),
             sleep=sleep or (lambda _: None),
             **({"clock": clock} if clock else {}),
         )
 
 
-def test_the_catalog_and_each_dispatch_are_sigv4_signed_for_execute_api():
+def test_the_catalog_and_each_dispatch_carry_the_api_key():
     updraft = FakeUpdraft()
     client = updraft.client()
     assert client.catalog()["repository"] == "acme/sandbox"
@@ -369,10 +368,8 @@ def test_the_catalog_and_each_dispatch_are_sigv4_signed_for_execute_api():
     assert str(get.url) == f"{BASE}/api/benchmark/catalog"
     assert str(post.url) == f"{BASE}/api/benchmark/jobs"
     for request in (get, post):
-        auth = request.headers["authorization"]
-        assert auth.startswith("AWS4-HMAC-SHA256 Credential=AKID/")
-        assert "/us-east-1/execute-api/aws4_request" in auth
-        assert request.headers["x-amz-security-token"] == "TOKEN"
+        assert request.headers["x-api-key"] == KEY
+        assert "authorization" not in request.headers
 
 
 def test_a_throttle_or_a_5xx_is_retried_and_a_refusal_is_not():
@@ -400,8 +397,7 @@ def test_a_catalog_updraft_will_not_give_is_an_upstream_error():
     updraft.catalog = {"disposition": "benchmark_unavailable"}
     client = UpdraftClient(
         BASE,
-        "us-east-1",
-        credentials=lambda: Credentials("A", "S"),
+        api_key=KEY,
         http=httpx.Client(
             transport=httpx.MockTransport(
                 lambda r: httpx.Response(404, json={"disposition": "benchmark_unavailable"})
@@ -522,8 +518,7 @@ def test_no_cell_starts_after_the_budget_and_the_rest_wait_for_the_next_call(
 
     client = UpdraftClient(
         BASE,
-        "us-east-1",
-        credentials=lambda: Credentials("A", "S"),
+        api_key=KEY,
         http=httpx.Client(transport=httpx.MockTransport(slow)),
         clock=clock,
     )
@@ -545,8 +540,7 @@ def test_a_dispatch_never_retries_past_its_deadline_and_cuts_each_attempt_short(
 
     client = UpdraftClient(
         BASE,
-        "us-east-1",
-        credentials=lambda: Credentials("A", "S"),
+        api_key=KEY,
         http=httpx.Client(transport=httpx.MockTransport(down)),
         sleep=clock.sleep,
         clock=clock,
@@ -794,7 +788,7 @@ async def test_a_case_is_validated_through_updraft_and_its_result_kept(client, u
         "reference": "solution/retry",
         "retry": True,
     }
-    assert updraft.requests[-1].headers["authorization"].startswith("AWS4-HMAC-SHA256")
+    assert updraft.requests[-1].headers["x-api-key"] == KEY
 
     # Still running: kept pending, the resolved commits now known.
     updraft.validation = {"state": "pending", "base": "b" * 40, "reference": "c" * 40}
@@ -898,8 +892,7 @@ def test_an_unreachable_updraft_is_an_upstream_error():
 
     client = UpdraftClient(
         BASE,
-        "us-east-1",
-        credentials=lambda: Credentials("A", "S"),
+        api_key=KEY,
         http=httpx.Client(transport=httpx.MockTransport(boom)),
     )
     with pytest.raises(bench_mod.UpdraftError, match="could not be reached"):

@@ -2,8 +2,8 @@
 
 ``bench run`` dispatches every case x arm (x trial, when the suite repeats
 them) of a suite file to Updraft's ``POST /api/benchmark/jobs`` (with this
-installation's API key, ``NIMBUS_UPDRAFT_API_KEY`` or the suite's ``updraft.api_key``;
-with neither, for one release, SigV4-signed for ``execute-api``), waits for the jobs
+installation's API key, ``NIMBUS_UPDRAFT_API_KEY`` or the suite's ``updraft.api_key``),
+waits for the jobs
 to finish by polling the harness's paired report
 (``GET /agent-jobs/benchmarks/{run_id}``), and prints it. ``bench report`` and
 ``bench runs`` read the same routes later.
@@ -70,7 +70,7 @@ _TOP_KEYS = {
     "judge",
 }
 _REQUIRED = ("updraft", "repository", "workflow", "actor", "arms", "cases")
-_UPDRAFT_KEYS = {"url", "region", "api_key"}
+_UPDRAFT_KEYS = {"url", "api_key"}
 _ARM_KEYS = {"agent"}
 _JUDGE_KEYS = {"agent"}
 _CASE_KEYS = {"id", "issue", "hidden_tests", "tags", "base", "reference"}
@@ -126,8 +126,6 @@ class Suite:
     #: Updraft's base URL (``https://updraft.<domain>``), or -- as files written before
     #: API keys name it -- the full jobs route; :func:`updraft_url` reads either.
     url: str
-    #: The AWS region to sign in, for the SigV4 fallback only (no API key); else empty.
-    region: str
     repository: str
     workflow: str
     actor: str
@@ -269,14 +267,14 @@ def parse_suite(spec: Any) -> Suite:
             problems.append(f"missing {key!r}")
 
     updraft = spec.get("updraft")
-    url = region = ""
+    url = ""
     api_key = None
     if "updraft" in spec:
         if not isinstance(updraft, dict):
-            problems.append("updraft: expected a mapping of url (and api_key or region)")
+            problems.append("updraft: expected a mapping of url (and api_key)")
         else:
             _unknown(updraft, _UPDRAFT_KEYS, "updraft: ", problems)
-            url, region = updraft.get("url"), updraft.get("region", "")
+            url = updraft.get("url")
             api_key = updraft.get("api_key")
             try:
                 if not isinstance(url, str):
@@ -284,8 +282,6 @@ def parse_suite(spec: Any) -> Suite:
                 contract.checked_base_url(url)
             except ValueError as exc:
                 problems.append(f"updraft.url: {exc}, e.g. https://updraft.example.com")
-            if region != "" and not (isinstance(region, str) and region.strip()):
-                problems.append("updraft.region: expected an AWS region, e.g. us-east-1")
             # Never echoed: it is a secret, whatever is wrong with it.
             if api_key is not None and not contract.key_ok(api_key):
                 problems.append("updraft.api_key: expected one Updraft API key (no spaces)")
@@ -422,7 +418,6 @@ def parse_suite(spec: Any) -> Suite:
         raise BenchSuiteError("; ".join(problems))
     return Suite(
         url=url,
-        region=region,
         repository=repository,
         workflow=workflow,
         actor=actor,
@@ -495,59 +490,23 @@ def updraft_url(suite: Suite, path: str) -> str:
     return contract.base_url(suite.url) + path
 
 
-def updraft_headers(
-    suite: Suite, method: str, url: str, payload: bytes | None, credentials: Any = None
-) -> dict[str, str]:
-    """The headers of one call to Updraft: the API key, or -- with none, for one release --
-    SigV4 (``credentials``, or the standard chain's)."""
-    if suite.api_key:
-        return contract.headers(suite.api_key, json_body=payload is not None)
-    if not suite.region:
+def updraft_headers(suite: Suite, payload: bytes | None) -> dict[str, str]:
+    """The headers of one call to Updraft: its API key, the only way in."""
+    if not suite.api_key:
         raise AppError(
-            "no Updraft API key: set NIMBUS_UPDRAFT_API_KEY (or the suite's updraft.api_key); "
-            "updraft.region signs with AWS credentials instead, until that fallback is removed"
+            "not connected to Updraft: no API key (set NIMBUS_UPDRAFT_API_KEY with "
+            "NIMBUS_UPDRAFT_URL naming the suite's updraft.url, or the suite's updraft.api_key)"
         )
-    from botocore.auth import SigV4Auth
-    from botocore.awsrequest import AWSRequest
-
-    headers = {"Content-Type": "application/json"} if payload is not None else {}
-    request = AWSRequest(method=method, url=url, data=payload or b"", headers=headers)
-    SigV4Auth(credentials or aws_credentials(), "execute-api", suite.region).add_auth(request)
-    return dict(request.headers.items())
-
-
-def aws_credentials() -> Any:
-    """The standard AWS credential chain, frozen; tests replace this."""
-    import botocore.session
-
-    credentials = botocore.session.Session().get_credentials()
-    if credentials is None:
-        raise AppError(
-            "no AWS credentials: Updraft's benchmark route is IAM-authenticated "
-            "(set AWS_PROFILE, or run `aws sso login`)"
-        )
-    return credentials.get_frozen_credentials()
-
-
-def signed_headers(url: str, region: str, payload: bytes, credentials: Any) -> dict[str, str]:
-    """SigV4 headers (service ``execute-api``) for a JSON ``POST`` of ``payload``."""
-    from botocore.auth import SigV4Auth
-    from botocore.awsrequest import AWSRequest
-
-    request = AWSRequest(
-        method="POST", url=url, data=payload, headers={"Content-Type": "application/json"}
-    )
-    SigV4Auth(credentials, "execute-api", region).add_auth(request)
-    return dict(request.headers.items())
+    return contract.headers(suite.api_key, json_body=payload is not None)
 
 
 async def _dispatch_one(
-    http: httpx.AsyncClient, suite: Suite, credentials: Any, cell: Cell, body: dict[str, Any]
+    http: httpx.AsyncClient, suite: Suite, cell: Cell, body: dict[str, Any]
 ) -> None:
     payload = json.dumps(body).encode()
     url = updraft_url(suite, contract.JOBS_PATH)
     for attempt in range(len(DISPATCH_RETRY_SECONDS) + 1):
-        headers = updraft_headers(suite, "POST", url, payload, credentials)
+        headers = updraft_headers(suite, payload)
         try:
             response = await http.post(url, content=payload, headers=headers)
         except httpx.HTTPError as exc:
@@ -584,7 +543,6 @@ def _cell_line(cell: Cell) -> str:
 async def dispatch(suite: Suite, run_id: str, err: TextIO) -> list[Cell]:
     """Dispatch every case x arm x trial, a few at a time; a refused cell does not stop
     the rest."""
-    credentials = None if suite.api_key else aws_credentials()
     gate = asyncio.Semaphore(DISPATCH_CONCURRENCY)
     cells: list[Cell] = []
 
@@ -594,9 +552,7 @@ async def dispatch(suite: Suite, run_id: str, err: TextIO) -> list[Cell]:
         cell = Cell(case["id"], arm, trial)
         cells.append(cell)
         async with gate:
-            await _dispatch_one(
-                http, suite, credentials, cell, dispatch_body(suite, run_id, case, arm, trial)
-            )
+            await _dispatch_one(http, suite, cell, dispatch_body(suite, run_id, case, arm, trial))
         _write(err, _cell_line(cell) + "\n")
 
     async with remote.http_client() as http:
@@ -1536,7 +1492,7 @@ def _use_environment_key(suite: Suite, settings: Settings, err: TextIO) -> None:
     """Give the suite ``NIMBUS_UPDRAFT_API_KEY`` -- winning over the file's own key -- only
     when the suite's ``updraft.url`` is the Updraft named by ``NIMBUS_UPDRAFT_URL``: a suite
     file names any host it likes, and a reusable key is never sent to one it was not issued
-    for. Elsewhere the file's own key (or the SigV4 fallback) is all the suite has."""
+    for. Elsewhere the file's own key is all the suite has."""
     trusted = settings.updraft_url
     if trusted and contract.same_updraft(suite.url, trusted):
         suite.api_key = contract.require_key(settings.updraft_api_key, "NIMBUS_UPDRAFT_API_KEY")

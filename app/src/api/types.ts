@@ -1798,16 +1798,14 @@ export interface SuiteComparability {
 /* Installation settings (#105)                                               */
 /* -------------------------------------------------------------------------- */
 
-/** How the server reaches Updraft: its API key, the deprecated SigV4 fallback, or not at all. */
-export type UpdraftAuth = 'api_key' | 'sigv4' | 'none'
+/** How the server reaches Updraft: its API key, or not at all. */
+export type UpdraftAuth = 'api_key' | 'none'
 
 /** `GET /api/v1/settings/updraft`. The key itself is never returned. */
 export interface UpdraftSettings {
   /** Updraft's base URL (`https://updraft.<domain>`), `null` when not set. */
   url: string | null
   auth: UpdraftAuth
-  /** Whether the deprecated SigV4 fallback (`UpdraftApiId`) is configured. */
-  sigv4_fallback: boolean
   api_key: {
     configured: boolean
     /** Whether the stored value can be a key (one that cannot is never sent); `null` with none. */

@@ -25,13 +25,11 @@ import type { UpdraftSettings } from '../../api'
 
 const AUTH_LABELS: Record<UpdraftSettings['auth'], string> = {
   api_key: 'API key',
-  sigv4: 'SigV4 (deprecated)',
   none: 'Not connected'
 }
 
-const AUTH_TONES: Record<UpdraftSettings['auth'], 'success' | 'warning' | 'neutral'> = {
+const AUTH_TONES: Record<UpdraftSettings['auth'], 'success' | 'neutral'> = {
   api_key: 'success',
-  sigv4: 'warning',
   none: 'neutral'
 }
 
@@ -142,13 +140,7 @@ function UpdraftCard({ updraft }: { updraft: UpdraftSettings }) {
           </dd>
         </dl>
 
-        {updraft.auth === 'sigv4' && (
-          <Alert variant="info" data-testid="updraft-sigv4-note">
-            This stack reaches Updraft SigV4-signed through UpdraftApiId, which is deprecated and
-            goes away in the next release. Set Updraft's URL and an API key to switch over.
-          </Alert>
-        )}
-        {updraft.url && !key.configured && updraft.auth !== 'sigv4' && (
+        {updraft.url && !key.configured && (
           <Alert variant="info" data-testid="updraft-key-needed">
             Benchmarks can't be built or run until this installation has an API key.
           </Alert>

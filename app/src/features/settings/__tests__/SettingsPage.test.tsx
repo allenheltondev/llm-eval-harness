@@ -32,7 +32,6 @@ function settings(overrides: Partial<UpdraftSettings> = {}): UpdraftSettings {
   return {
     url: 'https://updraft.example.com',
     auth: 'none',
-    sigv4_fallback: false,
     api_key: { configured: false, valid: null, prefix: null, set_at: null, source: null },
     can_set_key: true,
     scopes: ['benchmark:dispatch', 'benchmark:read', 'benchmark:validate'],
@@ -138,14 +137,6 @@ describe('SettingsPage', () => {
     expect(await screen.findByTestId('updraft-key-save-error')).toHaveTextContent(
       'Saving failed upstream'
     )
-  })
-
-  it('notes the deprecated SigV4 fallback', async () => {
-    getMock.mockResolvedValue(settings({ auth: 'sigv4', sigv4_fallback: true }))
-    renderPage()
-    expect(await screen.findByTestId('updraft-sigv4-note')).toHaveTextContent('next release')
-    expect(screen.getByTestId('updraft-auth')).toHaveTextContent('SigV4 (deprecated)')
-    expect(screen.queryByTestId('updraft-key-needed')).not.toBeInTheDocument()
   })
 
   it('cannot set a key that comes from the environment', async () => {

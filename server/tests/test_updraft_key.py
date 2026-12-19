@@ -268,9 +268,7 @@ class Recorder:
 def keyed(recorder: Recorder, base: str = URL) -> UpdraftClient:
     return UpdraftClient(
         base,
-        "us-east-1",
         api_key=KEY,
-        credentials=lambda: pytest.fail("a keyed client never signs"),
         http=httpx.Client(transport=httpx.MockTransport(recorder)),
         sleep=lambda _: None,
     )
@@ -279,7 +277,6 @@ def keyed(recorder: Recorder, base: str = URL) -> UpdraftClient:
 def test_a_keyed_client_sends_the_key_to_updrafts_url():
     recorder = Recorder()
     client = keyed(recorder, f"{URL}/")
-    assert client.auth_mode == "api_key"
     assert client.catalog() == {"repository": "acme/sandbox"}
     assert client.dispatch({"benchmark": {}})["status"] == 202
     get, post = recorder.requests
@@ -327,21 +324,14 @@ def test_another_403_to_a_keyed_call_is_still_a_refusal():
         client.validate({})
 
 
-def test_without_a_key_a_401_is_a_refusal_as_before():
-    from botocore.credentials import Credentials
-
-    client = UpdraftClient(
-        "https://abc.execute-api.us-east-1.amazonaws.com/prod",
-        "us-east-1",
-        credentials=lambda: Credentials("AKID", "SECRET"),
-        http=httpx.Client(
-            transport=httpx.MockTransport(lambda r: httpx.Response(401, json={"message": "x"}))
-        ),
-    )
-    assert client.auth_mode == "sigv4"
-    with pytest.raises(UpdraftRefusedError):
-        client.validate({})
-    assert client.dispatch({})["status"] == 401
+def test_a_client_cannot_be_built_without_a_key():
+    recorder = Recorder()
+    for missing in (None, ""):
+        with pytest.raises(contract.UpdraftKeyInvalidError):
+            UpdraftClient(
+                URL, api_key=missing, http=httpx.Client(transport=httpx.MockTransport(recorder))
+            )
+    assert recorder.requests == []
 
 
 # --------------------------------------------------------------------------- #
@@ -349,19 +339,18 @@ def test_without_a_key_a_401_is_a_refusal_as_before():
 # --------------------------------------------------------------------------- #
 
 
-def test_the_key_wins_and_sigv4_is_the_fallback():
-    keyed_client = benches.get_updraft(Settings(updraft_url=URL, updraft_api_key=KEY))
-    assert keyed_client.auth_mode == "api_key"
-    both = benches.get_updraft(
-        Settings(updraft_url=URL, updraft_api_key=KEY, updraft_api_url="https://x/prod")
-    )
-    assert both.auth_mode == "api_key"
-    fallback = benches.get_updraft(Settings(updraft_url=URL, updraft_api_url="https://x/prod"))
-    assert fallback.auth_mode == "sigv4"
-    # A key without Updraft's URL cannot be used: the fallback still can.
-    assert (
-        benches.get_updraft(Settings(updraft_api_key=KEY, updraft_api_url="https://x/prod"))
-    ).auth_mode == "sigv4"
+def test_the_key_is_the_only_way_in(monkeypatch):
+    client = benches.get_updraft(Settings(updraft_url=URL, updraft_api_key=KEY))
+    assert isinstance(client, UpdraftClient)
+    # The old SigV4 fallback's execute-api URL (#109) connects nothing any more.
+    monkeypatch.setenv("NIMBUS_UPDRAFT_API_URL", "https://x/prod")
+    with pytest.raises(UpdraftUnavailableError) as no_key:
+        benches.get_updraft(Settings(updraft_url=URL))
+    assert no_key.value.detail == {"missing": "api_key"}
+    with pytest.raises(UpdraftUnavailableError) as no_url:
+        benches.get_updraft(Settings(updraft_api_key=KEY))
+    assert no_url.value.detail == {"missing": "url"}
+    assert "not connected to Updraft" in no_url.value.message
 
 
 def test_without_a_key_or_url_the_stack_is_not_connected():
@@ -427,9 +416,7 @@ def settings_client(settings: Settings) -> httpx.AsyncClient:
 
 @pytest.fixture
 async def deployed(secrets) -> AsyncIterator[httpx.AsyncClient]:
-    async with settings_client(
-        Settings(updraft_url=URL, updraft_api_key_secret=SECRET, updraft_api_url="https://x/prod")
-    ) as ac:
+    async with settings_client(Settings(updraft_url=URL, updraft_api_key_secret=SECRET)) as ac:
         yield ac
 
 
@@ -438,8 +425,7 @@ async def test_a_deployed_stack_shows_and_sets_its_key_write_only(deployed, secr
     before = (await deployed.get("/api/v1/settings/updraft")).json()
     assert before == {
         "url": URL,
-        "auth": "sigv4",
-        "sigv4_fallback": True,
+        "auth": "none",
         "api_key": {
             "configured": False,
             "valid": None,
@@ -578,7 +564,6 @@ def test_an_invalid_key_is_never_handed_to_the_http_client():
     with pytest.raises(contract.UpdraftKeyInvalidError):
         UpdraftClient(
             URL,
-            "us-east-1",
             api_key="kéy_0123456789abcdef",
             http=httpx.Client(transport=httpx.MockTransport(recorder)),
         )

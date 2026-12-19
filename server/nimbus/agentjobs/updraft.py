@@ -8,8 +8,8 @@ route's scope (:data:`SCOPES`) is ``403``. Both are turned into
 :class:`UpdraftKeyRejectedError` / :class:`UpdraftScopeMissingError` here, for the server
 and the CLI alike, so neither is mistaken for Updraft refusing the request itself.
 
-Before #241 the same routes were reached SigV4-signed on Updraft's execute-api URL
-(``UpdraftApiId``); that stays as a fallback, for one release, when no key is configured.
+The key is the only way in: Updraft's routes no longer accept SigV4 (software-factory-cli
+#242), so Nimbus has no fallback without one.
 
 A key is a secret: nothing here logs it or puts it in an error. :func:`key_prefix` is the
 most of one that is ever shown.
