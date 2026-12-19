@@ -151,6 +151,19 @@ class Benchmark(_Lenient):
     starting_sha: str | None = Field(default=None, alias="startingSha", pattern=r"^[0-9a-f]{40}$")
 
 
+class BenchmarkBase(_Lenient):
+    """A benchmark job's pinned base and Updraft's verdict on it (software-factory-cli
+    #239): ``sha`` as dispatched, absent when unpinned; ``status`` is ``verified``,
+    ``incomparable`` or ``legacy_unpinned``. These supersede ``benchmark.baseSha``.
+
+    ``status`` is kept as a string so a status Updraft adds later does not fail
+    ingestion; the report compares SHAs for one it does not know.
+    """
+
+    sha: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}$")
+    status: str | None = Field(default=None, max_length=32)
+
+
 _COUNT = Field(default=None, ge=0)
 #: The most severities one ``quality.findings`` may name.
 MAX_FINDING_SEVERITIES = 16
@@ -206,6 +219,10 @@ class HiddenTests(_Lenient):
 class Quality(_Lenient):
     """Updraft's quality signals for the job: counts only, never text (#223)."""
 
+    #: The commit the job's workspace started from (software-factory-cli #239); supersedes
+    #: ``benchmark.startingSha``.
+    starting_sha: str | None = Field(default=None, alias="startingSha", pattern=r"^[0-9a-f]{40}$")
+
     case_fingerprint: str | None = Field(
         default=None, alias="caseFingerprint", pattern=r"^[a-f0-9]{64}$"
     )
@@ -252,6 +269,7 @@ class JobFinished(_Lenient):
     telemetry: Telemetry | None = None
     retried_as: str | None = Field(default=None, max_length=128, alias="retriedAs")
     benchmark: Benchmark | None = None
+    benchmark_base: BenchmarkBase | None = Field(default=None, alias="benchmarkBase")
     quality: Quality | None = None
     #: Nimbus's own field, set only on synthetic events: the one Nimbus stack
     #: that should store it.

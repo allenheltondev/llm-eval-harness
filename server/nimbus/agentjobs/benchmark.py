@@ -78,10 +78,13 @@ and the report says so.
 **The starting commit.** Every arm and trial of a case must start from the same
 commit, or the arms did not get the same work (software-factory-cli #239). A case
 is *pinned* to a base commit: the stored bench's or the run's (``bases``), else the
-one its jobs were dispatched with (``benchmark.baseSha``). Each job reports the
-commit its workspace started from (``benchmark.startingSha``). A job that started
-anywhere else, or that does not say where it started, is ``excluded``
-(``base_mismatch``, ``base_unverified``) and counted nowhere. A case with no pinned
+one its jobs were dispatched with (``benchmarkBase.sha``; ``benchmark.baseSha`` on
+older events). Each job reports the commit its workspace started from
+(``quality.startingSha``; ``benchmark.startingSha`` on older events), and Updraft
+its verdict on it (``benchmarkBase.status``), which is taken where it applies:
+``verified`` matches, ``incomparable`` mismatches. A job that started anywhere else,
+or that does not say where it started, is ``excluded`` (``base_mismatch``,
+``base_unverified``) and counted nowhere. A case with no pinned
 base is a legacy run: its results are shown but the report is descriptive only.
 Each case lists its planned base and the commits its jobs started from.
 
@@ -273,6 +276,22 @@ def _benchmark(job: Mapping[str, Any]) -> Mapping[str, Any]:
     return job.get("benchmark") or {}
 
 
+def _sent_base(job: Mapping[str, Any]) -> str | None:
+    """The base the job was dispatched with: ``benchmarkBase.sha``, else the older
+    ``benchmark.baseSha``."""
+    return (job.get("benchmark_base") or {}).get("sha") or _benchmark(job).get("base_sha")
+
+
+def _starting_sha(job: Mapping[str, Any]) -> str | None:
+    """The commit the job started from: ``quality.startingSha``, else the older
+    ``benchmark.startingSha``."""
+    return (job.get("quality") or {}).get("starting_sha") or _benchmark(job).get("starting_sha")
+
+
+#: Updraft's verdict on a pinned job's start (``benchmarkBase.status``) as a base check.
+_UPDRAFT_BASE_CHECKS = {"verified": "match", "incomparable": "mismatch"}
+
+
 def _in_scope(job: Mapping[str, Any], stack: str | None) -> bool:
     """A real (non-synthetic) benchmark job on the stack asked for."""
     if is_synthetic(job.get("stack")) or (stack and job.get("stack") != stack):
@@ -455,13 +474,18 @@ def _grade(job: Mapping[str, Any], outcome: str, reviewed: bool) -> dict[str, An
 def base_check(job: Mapping[str, Any], planned: str | None) -> str:
     """How a job's start compares with its case's pinned base (module docstring):
     ``unpinned``, ``match``, ``mismatch`` or ``unverified``."""
-    sent = _benchmark(job).get("base_sha")
+    sent = _sent_base(job)
     planned = planned or sent
     if planned is None:
         return "unpinned"
     if sent is not None and sent != planned:
         return "mismatch"
-    started = _benchmark(job).get("starting_sha")
+    # Updraft's own verdict on the pin it dispatched; an unpinned (``legacy_unpinned``)
+    # or unknown status leaves it to the SHAs.
+    status = (job.get("benchmark_base") or {}).get("status")
+    if sent is not None and status in _UPDRAFT_BASE_CHECKS:
+        return _UPDRAFT_BASE_CHECKS[status]
+    started = _starting_sha(job)
     if started is None:
         return "unverified"
     return "match" if started == planned else "mismatch"
@@ -474,7 +498,7 @@ def case_result(job: Mapping[str, Any] | None, planned: str | None = None) -> di
         return _pending()
     result = _case_result(job)
     result["base_check"] = base_check(job, planned)
-    result["starting_sha"] = _benchmark(job).get("starting_sha")
+    result["starting_sha"] = _starting_sha(job)
     if result["base_check"] in ("mismatch", "unverified"):
         # Not the same work as the other arms': counted nowhere, the judge's included.
         result |= {
@@ -1208,7 +1232,7 @@ def benchmark_report(
                 for (c, _, _), found in grouped.items()
                 if c == case_id
                 for job in found
-                if (sent := _benchmark(job).get("base_sha"))
+                if (sent := _sent_base(job))
             ),
             None,
         )

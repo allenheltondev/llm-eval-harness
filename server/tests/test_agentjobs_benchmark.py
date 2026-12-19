@@ -1849,3 +1849,103 @@ def test_the_starting_commit_is_ingested_and_a_malformed_one_ignored():
                 benchmark={"runId": "r", "caseId": "c", "arm": "a", "startingSha": "main"},
             )
         )
+
+
+# What Updraft sends since software-factory-cli #239/#240 (cloud/server/src/jobs/
+# job-finished-event.ts, as its job-finished-lambda tests build it): the pin and its
+# verdict under ``benchmarkBase``, the observed start under ``quality.startingSha``, and
+# no ``caseFingerprint`` on an incomparable job.
+UPDRAFT_PIN = "a" * 40
+UPDRAFT_START = "b" * 40
+UPDRAFT_FINGERPRINT = "c" * 64
+
+
+def updraft_detail(case: str, arm: str, status: str, **quality: Any) -> dict[str, Any]:
+    """A benchmark job's Job Finished ``detail`` in Updraft's #240 shape."""
+    pin = {"sha": UPDRAFT_PIN} if status != "legacy_unpinned" else {}
+    return detail(
+        tenantId="42",
+        jobId=f"job_{case}_{arm}",
+        repository="example/repo",
+        issue=17,
+        retriedAs=None,
+        benchmark={"runId": "pilot", "caseId": case, "arm": arm},
+        benchmarkBase={"status": status, **pin},
+        **({"quality": quality} if quality else {}),
+    )
+
+
+def updraft_job(case: str, arm: str, status: str, **quality: Any) -> dict[str, Any]:
+    event = JobFinished.model_validate(updraft_detail(case, arm, status, **quality))
+    return record_of(build_item(event, received_at=RECEIVED))
+
+
+def test_updraft_benchmark_base_and_quality_starting_sha_are_ingested():
+    stored = JobFinished.model_validate(
+        updraft_detail(
+            "issue-17",
+            "fast",
+            "verified",
+            startingSha=UPDRAFT_PIN,
+            caseFingerprint=UPDRAFT_FINGERPRINT,
+        )
+    ).stored()
+    assert stored["benchmark_base"] == {"sha": UPDRAFT_PIN, "status": "verified"}
+    assert stored["quality"]["starting_sha"] == UPDRAFT_PIN
+    assert "base_sha" not in stored["benchmark"]
+    with pytest.raises(ValueError):
+        JobFinished.model_validate(detail(benchmarkBase={"sha": "main", "status": "verified"}))
+
+
+def test_updraft_base_verdicts_decide_exclusion_in_the_report():
+    verified = updraft_job(
+        "issue-17", "fast", "verified", startingSha=UPDRAFT_PIN, caseFingerprint=UPDRAFT_FINGERPRINT
+    )
+    incomparable = updraft_job("issue-17", "slow", "incomparable", startingSha=UPDRAFT_START)
+    legacy = [updraft_job("issue-18", arm, "legacy_unpinned") for arm in ("fast", "slow")]
+    report = bench.benchmark_report([verified, incomparable, *legacy], "pilot")
+    pinned, unpinned = report["cases"]
+    fast, slow = pinned["results"]["fast"], pinned["results"]["slow"]
+    assert (fast["outcome"], fast["base_check"], fast["starting_sha"]) == (
+        "success",
+        "match",
+        UPDRAFT_PIN,
+    )
+    assert (slow["outcome"], slow["excluded_reason"], slow["starting_sha"]) == (
+        "excluded",
+        "base_mismatch",
+        UPDRAFT_START,
+    )
+    assert pinned["base"] == {
+        "planned": UPDRAFT_PIN,
+        "observed": [UPDRAFT_PIN, UPDRAFT_START],
+        "status": "mismatch",
+    }
+    assert unpinned["base"] == {"planned": None, "observed": [], "status": "unpinned"}
+    assert {arm: unpinned["results"][arm]["base_check"] for arm in ("fast", "slow")} == {
+        "fast": "unpinned",
+        "slow": "unpinned",
+    }
+    # Only the incomparable trial is excluded; the legacy case is counted, descriptively.
+    assert {arm: (s["decided"], s["excluded"]) for arm, s in report["summary"].items()} == {
+        "fast": (2, 0),
+        "slow": (1, 1),
+    }
+    assert any("did not start from their case's pinned base" in i for i in report["grading_issues"])
+    assert any("without a pinned starting commit" in i for i in report["grading_issues"])
+
+
+def test_updraft_status_is_preferred_to_comparing_shas():
+    # A pinned job that never reported where it started: Updraft calls it incomparable,
+    # so it is a mismatch, not merely unverified.
+    silent = updraft_job("issue-17", "fast", "incomparable")
+    assert bench.case_result(silent)["excluded_reason"] == "base_mismatch"
+    # A verified pinned job matches, all three verdicts on their own.
+    verified = updraft_job("issue-17", "fast", "verified", startingSha=UPDRAFT_PIN)
+    assert bench.case_result(verified)["base_check"] == "match"
+    assert bench.case_result(updraft_job("c", "a", "legacy_unpinned"))["base_check"] == "unpinned"
+    # Nimbus's own recorded base still wins over a verdict on a different pin.
+    assert bench.case_result(verified, OTHER_SHA)["excluded_reason"] == "base_mismatch"
+    # A status this Nimbus does not know falls back to the SHAs.
+    unknown = updraft_job("issue-17", "fast", "something_new", startingSha=UPDRAFT_START)
+    assert bench.case_result(unknown)["excluded_reason"] == "base_mismatch"
