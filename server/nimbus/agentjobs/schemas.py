@@ -71,6 +71,16 @@ class Usage(_Lenient):
     duration_ms: int | None = Field(default=None, ge=0, alias="durationMs")
 
 
+class StepReview(_Lenient):
+    """A review step's own recorded verdict (#111): the pull request and commit that run
+    reviewed, and what it concluded. Absent when the run recorded no verdict."""
+
+    pull_request: int | None = Field(default=None, ge=0, alias="pullRequest")
+    head_sha: str | None = Field(default=None, alias="headSha", pattern=r"^[0-9a-f]{40}$")
+    #: The ``loop.verdict`` vocabulary: ``ready-to-merge``, ``changes-requested``.
+    verdict: str | None = Field(default=None, max_length=64)
+
+
 class JobStep(_Lenient):
     """One step of a job: its own work, then reviewer runs and revisions."""
 
@@ -93,6 +103,8 @@ class JobStep(_Lenient):
     outcome: str | None = Field(default=None, max_length=64)
     verification_passed: bool | None = Field(default=None, alias="verificationPassed")
     publication: str | None = Field(default=None, max_length=64)
+    #: A ``review`` step's own verdict and the commit it was for.
+    review: StepReview | None = None
 
 
 class PullRequest(_Lenient):
@@ -101,11 +113,6 @@ class PullRequest(_Lenient):
     #: The commit the job left its pull request at, where Updraft reports it: the
     #: revision a judge reviewed (#95).
     head_sha: str | None = Field(default=None, alias="headSha", pattern=r"^[0-9a-f]{40}$")
-    #: The commit the job's last review step with a recorded verdict reviewed: the
-    #: revision the judge's call is paired with (#111).
-    reviewed_head_sha: str | None = Field(
-        default=None, alias="reviewedHeadSha", pattern=r"^[0-9a-f]{40}$"
-    )
 
 
 class Loop(_Lenient):

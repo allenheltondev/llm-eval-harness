@@ -621,10 +621,13 @@ or failed verification aren't the judge's call. A call from another judge than t
 is left out, and a call that doesn't show its judge counts but keeps the verdict advisory.
 Each patch must be a different job and a different revision: two jobs that left the same head
 are one patch. A stored job must have reviewed its patch's revision: the same repository, and
-the same head where Updraft reports it: `pr.reviewedHeadSha`, the commit the judge's review
-reviewed, or else `pr.headSha` when no step ran after that review (a later revision moves the
-pushed head off it). A job that reviewed another revision is left out. One that doesn't report
-its reviewed head keeps the verdict advisory.
+the same head where Updraft reports it. The judge's call is one review step's own record
+(`steps[].review: {pullRequest, headSha, verdict}`): the last review on the job's pull request
+(`pr.number`) with a recorded verdict gives the verdict, the judge and the head together. A later
+review there without a verdict leaves the head unverified. Events from before steps carried
+`review` use `loop.verdict`, and `pr.headSha` only when the review was the job's last step. A
+job that reviewed another revision is left out. One that doesn't report its reviewed head keeps
+the verdict advisory.
 
 `nimbus bench blind FILE [--out PACKET] [--seed N]` writes what reviewers see. It works before
 any patch has a review. Each patch points at its immutable revision: the repository, the head

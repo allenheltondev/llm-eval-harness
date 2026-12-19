@@ -738,15 +738,19 @@ def test_each_arm_counts_how_its_model_was_known():
     assert arm(nameless, "unknown")["model_source"] == {"no_model": 1}
 
 
-def test_the_pull_requests_heads_survive_ingestion():
-    head, reviewed = "a" * 40, "b" * 40
-    pr = {"url": "https://github.com/acme/app/pull/34", "number": 34}
-    job = stored(pr={**pr, "headSha": head, "reviewedHeadSha": reviewed})
-    assert job["pr"] == {**pr, "head_sha": head, "reviewed_head_sha": reviewed}
-    # Older events carry neither.
-    assert stored()["pr"] == pr
+def test_a_review_steps_own_verdict_survives_ingestion():
+    head = "a" * 40
+    review = {"pullRequest": 34, "headSha": head, "verdict": "ready-to-merge"}
+    steps = [{"kind": "review", "agent": "rev", "model": "reviewer-x", "review": review}]
+    assert stored(steps=steps)["steps"][0]["review"] == {
+        "pull_request": 34,
+        "head_sha": head,
+        "verdict": "ready-to-merge",
+    }
+    # Older events carry none.
+    assert "review" not in stored()["steps"][1]
     with pytest.raises(ValidationError):
-        JobFinished.model_validate(detail(pr={**pr, "reviewedHeadSha": "B" * 40}))
+        JobFinished.model_validate(detail(steps=[{**steps[0], "review": {"headSha": "B" * 40}}]))
 
 
 def test_step_usage_and_provenance_survive_ingestion():

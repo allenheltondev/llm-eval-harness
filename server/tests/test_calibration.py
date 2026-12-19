@@ -289,28 +289,57 @@ def test_only_a_completed_judge_review_is_an_automated_call():
     assert cal.automated_from_job(_with_judge_step(_judged(), outcome="failed")) is None
 
 
-def test_the_call_is_paired_with_the_head_the_judge_reviewed():
-    pushed, reviewed = "a" * 40, "b" * 40
-    implement = {"kind": "implement", "agent": "main", "model": "m"}
-    review = {"kind": "review", "agent": "judge", "model": "gpt-5-codex", "outcome": "succeeded"}
-    revision = {"kind": "revision", "agent": "main", "model": "m"}
+IMPLEMENT = {"kind": "implement", "agent": "main", "model": "m"}
+REVISION = {"kind": "revision", "agent": "main", "model": "m"}
 
-    def head(steps: list[dict[str, Any]], **pr: str) -> str | None:
-        stored = {**_judged(), "steps": steps, "pr": pr}
-        return cal.automated_from_job(stored)["revision"]["head_sha"]
 
-    # implement -> review: the review saw the pushed head.
-    assert head([implement, review], head_sha=reviewed, reviewed_head_sha=reviewed) == reviewed
-    assert head([implement, review], head_sha=pushed) == pushed
-    # implement -> review -> revision: the reviewed head, not the pushed one.
-    assert head([implement, review, revision], head_sha=pushed, reviewed_head_sha=reviewed) == (
-        reviewed
-    )
-    # A revision after the review and no reviewed head: unverified, never the pushed head.
-    assert head([implement, review, revision], head_sha=pushed) is None
-    # Older events report neither.
-    assert head([implement, review]) is None
-    assert head([implement, review, revision]) is None
+def _review(verdict: str | None = None, head: str | None = None, pr: int = 3, **step: Any):
+    """A review step; with ``verdict``, its own recorded review of ``head`` on ``pr``."""
+    out = {"kind": "review", "agent": "judge", "model": "gpt-5-codex", "outcome": "succeeded"}
+    if verdict:
+        out["review"] = {"pull_request": pr, "head_sha": head, "verdict": verdict}
+    return {**out, **step}
+
+
+def _call(steps: list[dict[str, Any]], loop: str = "ready-to-merge", **pr: Any):
+    stored = {**_judged(loop), "steps": steps, "pr": {"number": 3, **pr}}
+    return cal.automated_from_job(stored)
+
+
+def test_the_call_is_one_review_steps_own_record():
+    pushed, reviewed, earlier = "a" * 40, "b" * 40, "c" * 40
+    ready = "ready-to-merge"
+    # implement -> review: the review's own head.
+    call = _call([IMPLEMENT, _review(ready, reviewed)], head_sha=reviewed)
+    assert call["ready"] is True and call["revision"]["head_sha"] == reviewed
+    # implement -> review -> revision: the reviewed head, never the pushed one.
+    call = _call([IMPLEMENT, _review(ready, reviewed), REVISION], head_sha=pushed)
+    assert call["revision"]["head_sha"] == reviewed
+    # The step's verdict and judge, not loop.verdict's.
+    other = _review("changes-requested", reviewed, model="claude-x")
+    call = _call([IMPLEMENT, other], loop=ready)
+    assert call["ready"] is False and call["judge"]["model"] == "claude-x"
+    # A review on another pull request is ignored, wherever it ran.
+    call = _call([IMPLEMENT, _review(ready, reviewed), _review("changes-requested", pushed, pr=9)])
+    assert call["ready"] is True and call["revision"]["head_sha"] == reviewed
+    assert _call([IMPLEMENT, _review(ready, reviewed, pr=9)]) is None
+    # A later review with no recorded verdict: the latest call is unknown, so no head.
+    call = _call([IMPLEMENT, _review(ready, earlier), REVISION, _review()], head_sha=pushed)
+    assert call["ready"] is True and call["revision"]["head_sha"] is None
+    # A failed review with its own record made no call.
+    assert _call([IMPLEMENT, _review(ready, reviewed, outcome="failed")]) is None
+    # An unknown verdict is no call.
+    assert _call([IMPLEMENT, _review("approve", reviewed)]) is None
+
+
+def test_older_events_keep_the_loop_verdict_and_verify_only_a_last_review():
+    pushed = "a" * 40
+    call = _call([IMPLEMENT, _review()], loop="changes-requested", head_sha=pushed)
+    assert call["ready"] is False and call["revision"]["head_sha"] == pushed
+    # A revision after the review moved the pushed head: unverified.
+    assert _call([IMPLEMENT, _review(), REVISION], head_sha=pushed)["revision"]["head_sha"] is None
+    # Neither head reported.
+    assert _call([IMPLEMENT, _review()])["revision"]["head_sha"] is None
 
 
 def test_calls_from_another_judge_or_none_shown_keep_it_advisory():
