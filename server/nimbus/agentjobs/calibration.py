@@ -33,7 +33,8 @@ patch names the immutable revision reviewed (``revision: {repository, head_sha}`
 jobs that left the same head are one patch, and the review packet points reviewers at
 that commit, never at a pull request that can still move. A stored job's repository must
 match its patch's revision, and its head too where Updraft reports it
-(``pr.headSha``); a head not reported leaves the verdict ``advisory``. The report's
+(``pr.reviewedHeadSha``, or ``pr.headSha`` when nothing ran after the review); a head
+not reported leaves the verdict ``advisory``. The report's
 ``evidence_hash`` covers the
 dataset and every automated call it measured, so a stored job that changes later gives
 another hash.
@@ -421,9 +422,19 @@ def automated_from_job(job: Mapping[str, Any]) -> dict[str, Any] | None:
         # What the job says it reviewed: checked against the patch's revision.
         "revision": {
             "repository": job.get("repository"),
-            "head_sha": (job.get("pr") or {}).get("head_sha"),
+            "head_sha": _reviewed_head(job, step),
         },
     }
+
+
+def _reviewed_head(job: Mapping[str, Any], step: Mapping[str, Any]) -> str | None:
+    """The commit the judge's review reviewed: ``pr.reviewed_head_sha``, else the pushed
+    head only when nothing ran after the review (a later revision moved it), else ``None``."""
+    pr = job.get("pr") or {}
+    if pr.get("reviewed_head_sha"):
+        return pr["reviewed_head_sha"]
+    steps = job.get("steps") or []
+    return pr.get("head_sha") if steps and steps[-1] is step else None
 
 
 # --------------------------------------------------------------------------- #
@@ -613,7 +624,7 @@ def calibration_report(dataset: Mapping[str, Any], automated: Mapping[str, Any])
     if unverified_revision:
         reasons.append(
             f"{len(unverified_revision)} stored job(s) do not report the head they reviewed "
-            "(pr.headSha), so their revision is unverified"
+            "(pr.reviewedHeadSha), so their revision is unverified"
         )
     if reasons:
         verdict = "advisory"

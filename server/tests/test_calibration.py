@@ -289,6 +289,30 @@ def test_only_a_completed_judge_review_is_an_automated_call():
     assert cal.automated_from_job(_with_judge_step(_judged(), outcome="failed")) is None
 
 
+def test_the_call_is_paired_with_the_head_the_judge_reviewed():
+    pushed, reviewed = "a" * 40, "b" * 40
+    implement = {"kind": "implement", "agent": "main", "model": "m"}
+    review = {"kind": "review", "agent": "judge", "model": "gpt-5-codex", "outcome": "succeeded"}
+    revision = {"kind": "revision", "agent": "main", "model": "m"}
+
+    def head(steps: list[dict[str, Any]], **pr: str) -> str | None:
+        stored = {**_judged(), "steps": steps, "pr": pr}
+        return cal.automated_from_job(stored)["revision"]["head_sha"]
+
+    # implement -> review: the review saw the pushed head.
+    assert head([implement, review], head_sha=reviewed, reviewed_head_sha=reviewed) == reviewed
+    assert head([implement, review], head_sha=pushed) == pushed
+    # implement -> review -> revision: the reviewed head, not the pushed one.
+    assert head([implement, review, revision], head_sha=pushed, reviewed_head_sha=reviewed) == (
+        reviewed
+    )
+    # A revision after the review and no reviewed head: unverified, never the pushed head.
+    assert head([implement, review, revision], head_sha=pushed) is None
+    # Older events report neither.
+    assert head([implement, review]) is None
+    assert head([implement, review, revision]) is None
+
+
 def test_calls_from_another_judge_or_none_shown_keep_it_advisory():
     patches = [patch(i, i % 2 == 0, i % 2 == 0) for i in range(40)]
     other = {**JUDGE, "model": "claude-x"}

@@ -11,6 +11,7 @@ from typing import Any
 import httpx
 import pytest
 from fastapi import FastAPI
+from pydantic import ValidationError
 
 from nimbus.agentjobs import compare as cmp
 from nimbus.agentjobs import lambda_app
@@ -735,6 +736,17 @@ def test_each_arm_counts_how_its_model_was_known():
     }
     nameless = cmp.compare_jobs([stored(jobId="n", steps=[{"kind": "implement", "agent": "a"}])])
     assert arm(nameless, "unknown")["model_source"] == {"no_model": 1}
+
+
+def test_the_pull_requests_heads_survive_ingestion():
+    head, reviewed = "a" * 40, "b" * 40
+    pr = {"url": "https://github.com/acme/app/pull/34", "number": 34}
+    job = stored(pr={**pr, "headSha": head, "reviewedHeadSha": reviewed})
+    assert job["pr"] == {**pr, "head_sha": head, "reviewed_head_sha": reviewed}
+    # Older events carry neither.
+    assert stored()["pr"] == pr
+    with pytest.raises(ValidationError):
+        JobFinished.model_validate(detail(pr={**pr, "reviewedHeadSha": "B" * 40}))
 
 
 def test_step_usage_and_provenance_survive_ingestion():

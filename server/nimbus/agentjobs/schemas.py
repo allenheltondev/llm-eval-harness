@@ -101,6 +101,11 @@ class PullRequest(_Lenient):
     #: The commit the job left its pull request at, where Updraft reports it: the
     #: revision a judge reviewed (#95).
     head_sha: str | None = Field(default=None, alias="headSha", pattern=r"^[0-9a-f]{40}$")
+    #: The commit the job's last review step with a recorded verdict reviewed: the
+    #: revision the judge's call is paired with (#111).
+    reviewed_head_sha: str | None = Field(
+        default=None, alias="reviewedHeadSha", pattern=r"^[0-9a-f]{40}$"
+    )
 
 
 class Loop(_Lenient):
