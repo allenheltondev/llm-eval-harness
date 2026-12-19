@@ -16,8 +16,7 @@ tags changed; the repository, workflow, config version, judge, trials, an arm's 
 how a case is graded may not, as the arms already run would no longer be comparable.
 
 Dispatch is Updraft's ``POST /api/benchmark/jobs``, sent with this installation's API key
-(:mod:`nimbus.agentjobs.updraft`; SigV4-signed with this server's role, for one release,
-on a stack with no key), cell by cell, idempotent there: a cell sent twice answers
+(:mod:`nimbus.agentjobs.updraft`), cell by cell, idempotent there: a cell sent twice answers
 ``duplicate``. One call sends at most :data:`DISPATCH_BATCH` cells and starts none after
 :data:`DISPATCH_BUDGET_SECONDS`, each cell's result stored as soon as it is known, so it
 returns inside the API's timeout however slow Updraft is; the app calls again, with the
@@ -576,39 +575,29 @@ def dispatch_body(
 
 
 class UpdraftClient:
-    """Updraft's benchmark routes: sent with this installation's API key, or -- with none,
-    for one release -- SigV4-signed with this server's role. The key never leaves the
-    headers of a request: it is not logged, and not in any error."""
+    """Updraft's benchmark routes, sent with this installation's API key. The key never
+    leaves the headers of a request: it is not logged, and not in any error."""
 
     def __init__(
         self,
         base_url: str,
-        region: str,
         *,
-        api_key: str | None = None,
-        credentials: Callable[[], Any] | None = None,
+        api_key: str,
         http: httpx.Client | None = None,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._base = contract.base_url(base_url)
-        self._region = region
         # Checked before anything is built with it: an invalid value is never sent.
-        self._api_key = contract.require_key(api_key, "this request") if api_key else None
-        self._credentials = credentials or _role_credentials
+        self._api_key = contract.require_key(api_key, "this request")
         self._http = http or httpx.Client(timeout=30.0)
         self._sleep = sleep
         self.clock = clock
 
-    @property
-    def auth_mode(self) -> str:
-        """``api_key``, or ``sigv4`` (the fallback)."""
-        return "api_key" if self._api_key else "sigv4"
-
     def _check_auth(self, response: httpx.Response, path: str) -> None:
-        """A keyed call's ``401`` or scope ``403`` is the key's problem, not a refusal of
-        the request: raised as such (:func:`nimbus.agentjobs.updraft.auth_error`)."""
-        if self._api_key and response.status_code in (401, 403):
+        """A ``401`` or scope ``403`` is the key's problem, not a refusal of the request:
+        raised as such (:func:`nimbus.agentjobs.updraft.auth_error`)."""
+        if response.status_code in (401, 403):
             try:
                 body = response.json()
             except ValueError:
@@ -617,21 +606,13 @@ class UpdraftClient:
             if error is not None:
                 raise error
 
-    def _signed(self, method: str, url: str, payload: bytes | None) -> dict[str, str]:
-        if self._api_key:
-            return contract.headers(self._api_key, json_body=payload is not None)
-        from botocore.auth import SigV4Auth
-        from botocore.awsrequest import AWSRequest
-
-        headers = {"Content-Type": "application/json"} if payload is not None else {}
-        request = AWSRequest(method=method, url=url, data=payload or b"", headers=headers)
-        SigV4Auth(self._credentials(), "execute-api", self._region).add_auth(request)
-        return dict(request.headers.items())
+    def _headers(self, payload: bytes | None) -> dict[str, str]:
+        return contract.headers(self._api_key, json_body=payload is not None)
 
     def catalog(self) -> dict[str, Any]:
         url = f"{self._base}{contract.CATALOG_PATH}"
         try:
-            response = self._http.get(url, headers=self._signed("GET", url, None))
+            response = self._http.get(url, headers=self._headers(None))
         except httpx.HTTPError as exc:
             raise UpdraftError(f"Updraft could not be reached: {exc}") from exc
         self._check_auth(response, contract.CATALOG_PATH)
@@ -652,7 +633,7 @@ class UpdraftClient:
     def _call(
         self, method: str, path: str, body: Mapping[str, Any] | None = None
     ) -> dict[str, Any]:
-        """One signed call that must answer JSON: a 4xx is Updraft's refusal, anything else
+        """One call that must answer JSON: a 4xx is Updraft's refusal, anything else
         not 2xx (or no answer) is an upstream error."""
         url = f"{self._base}{path}"
         payload = json.dumps(body).encode() if body is not None else None
@@ -661,7 +642,7 @@ class UpdraftClient:
                 method,
                 url,
                 content=payload,
-                headers=self._signed(method, url, payload),
+                headers=self._headers(payload),
                 timeout=DISPATCH_ATTEMPT_SECONDS,
             )
         except httpx.HTTPError as exc:
@@ -708,7 +689,7 @@ class UpdraftClient:
                 response = self._http.post(
                     url,
                     content=payload,
-                    headers=self._signed("POST", url, payload),
+                    headers=self._headers(payload),
                     timeout=timeout,
                 )
             except httpx.HTTPError as exc:
@@ -734,15 +715,6 @@ class UpdraftClient:
                 break
             self._sleep(wait)
         return result
-
-
-def _role_credentials() -> Any:
-    import botocore.session
-
-    credentials = botocore.session.Session().get_credentials()
-    if credentials is None:
-        raise UpdraftUnavailableError("This server has no AWS credentials to sign Updraft calls")
-    return credentials.get_frozen_credentials()
 
 
 # What Updraft's validation refusals mean, for the person who pressed Validate.

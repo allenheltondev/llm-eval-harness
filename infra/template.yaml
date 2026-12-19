@@ -78,23 +78,8 @@ Parameters:
       build and run benchmarks (docs/agent-jobs.md). The key lives in
       UpdraftApiKeySecret, set after the deploy from the app's Settings screen
       (or `make set-updraft-key`, which reads it from stdin) -- never a
-      parameter, which would put it on deploy command lines. Empty (and no
-      UpdraftApiId): the tab only reads.
-
-  UpdraftApiId:
-    Type: String
-    Default: ''
-    Description: >
-      DEPRECATED (one release; use UpdraftUrl and an API key). The REST API id
-      of the Updraft Cloud stack in this account (its UpdraftApi; the host part
-      of its ApiUrl output). Set, the server calls Updraft's IAM-authenticated
-      benchmark routes SigV4-signed whenever no API key is set. Both stacks
-      must then be in one account.
-
-  UpdraftApiStage:
-    Type: String
-    Default: prod
-    Description: The Updraft API's stage name (its ApiStageName).
+      parameter, which would put it on deploy command lines. Empty: the tab
+      only reads.
 
   HistoryRetentionDays:
     Type: Number
@@ -258,12 +243,8 @@ Conditions:
     - !Condition DeployServer
     - !Condition DeployEvalWorker
   UseDefaultAdapterLayer: !Equals [!Ref LambdaAdapterLayerArn, '']
-  # Building and running benchmarks from the app: by URL and API key (UpdraftUrl),
-  # or -- deprecated, one release -- SigV4 on the execute-api URL (UpdraftApiId).
+  # Building and running benchmarks from the app: by URL and API key (UpdraftUrl).
   HasUpdraftUrl: !Not [!Equals [!Ref UpdraftUrl, '']]
-  ServerReachesUpdraft: !And
-    - !Condition DeployServer
-    - !Not [!Equals [!Ref UpdraftApiId, '']]
   # The Function URL's resource policy. See ServerFunctionUrlPublicPermission
   # for why this is ours to declare rather than SAM's to emit.
   ServerFunctionUrlIsPublic: !And
@@ -630,11 +611,6 @@ Resources:
           # secret its API key is kept in (set from the app's Settings screen).
           NIMBUS_UPDRAFT_URL: !If [HasUpdraftUrl, !Ref UpdraftUrl, !Ref AWS::NoValue]
           NIMBUS_UPDRAFT_API_KEY_SECRET: !Ref UpdraftApiKeySecret
-          # DEPRECATED, one release: SigV4 to the execute-api URL when no key is set.
-          NIMBUS_UPDRAFT_API_URL: !If
-            - ServerReachesUpdraft
-            - !Sub https://${UpdraftApiId}.execute-api.${AWS::Region}.${AWS::URLSuffix}/${UpdraftApiStage}
-            - !Ref AWS::NoValue
           # Per-user spend: counted in the shared table, capped when a limit is set.
           NIMBUS_SPEND_LIMIT_USD: !If [HasSpendLimit, !Ref SpendLimitUsd, !Ref 'AWS::NoValue']
           NIMBUS_SPEND_WINDOW: !Ref SpendWindow
@@ -723,19 +699,6 @@ Resources:
                 - secretsmanager:GetSecretValue
                 - secretsmanager:PutSecretValue
               Resource: !Ref UpdraftApiKeySecret
-            # DEPRECATED, one release (UpdraftApiId): Updraft's benchmark routes,
-            # IAM-authenticated: this role is the caller Updraft checks (same
-            # account, BENCHMARK_ACCOUNT_ID). Removed with the SigV4 fallback.
-            - !If
-              - ServerReachesUpdraft
-              - Effect: Allow
-                Action: execute-api:Invoke
-                Resource:
-                  - !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${UpdraftApiId}/${UpdraftApiStage}/GET/api/benchmark/catalog
-                  - !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${UpdraftApiId}/${UpdraftApiStage}/POST/api/benchmark/jobs
-                  - !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${UpdraftApiId}/${UpdraftApiStage}/POST/api/benchmark/validations
-                  - !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${UpdraftApiId}/${UpdraftApiStage}/GET/api/benchmark/validations/*
-              - !Ref AWS::NoValue
             # Dispatching an evaluation to the cloud lane.
             - !If
               - ServerHasEvalWorker

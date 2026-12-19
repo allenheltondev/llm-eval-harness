@@ -157,7 +157,6 @@ smoke-agent-jobs:
 #   make deploy-backend INGEST_AGENT_JOBS=true  # store Updraft Job Finished events (the intended stack only; docs/agent-jobs.md)
 #   make deploy-backend UPDRAFT_URL=https://updraft.example.com  # build and run benchmarks from the app through Updraft's API (docs/agent-jobs.md);
 #       # then set its API key on the app's Settings screen, or `make set-updraft-key` (reads it from stdin)
-#   make deploy-backend UPDRAFT_API_ID=abc123   # DEPRECATED (one release): SigV4 to Updraft's execute-api URL when no key is set
 #   make deploy-backend APP_DOMAIN_NAME=nimbus.example.com APP_HOSTED_ZONE_ID=Z123...
 #       # serve on a custom domain (production passes these). Left off, a deploy
 #       # keeps whatever the stack has -- sam deploy reuses the previous value of
@@ -214,8 +213,6 @@ deploy-backend:
 		$(if $(ACCESS_GROUP_NAME),"AccessGroupName=$(ACCESS_GROUP_NAME)",) \
 		$(if $(INGEST_AGENT_JOBS),"IngestAgentJobs=$(INGEST_AGENT_JOBS)",) \
 		$(if $(UPDRAFT_URL),"UpdraftUrl=$(UPDRAFT_URL)",) \
-		$(if $(UPDRAFT_API_ID),"UpdraftApiId=$(UPDRAFT_API_ID)",) \
-		$(if $(UPDRAFT_API_STAGE),"UpdraftApiStage=$(UPDRAFT_API_STAGE)",) \
 		$(call domain_override,AppDomainName,APP_DOMAIN_NAME) \
 		$(call domain_override,AppHostedZoneId,APP_HOSTED_ZONE_ID) ); \
 	echo; \

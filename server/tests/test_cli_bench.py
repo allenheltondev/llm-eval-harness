@@ -18,7 +18,6 @@ from typing import Any
 import httpx
 import pytest
 import yaml
-from botocore.credentials import Credentials
 from fastapi import FastAPI
 
 from nimbus.cli import bench, bench_preflight, bench_validate, remote, render
@@ -31,9 +30,10 @@ SHA_B = "b" * 40
 HEAD_SHA = "e" * 40
 UPDRAFT = "https://updraft.example.com/api/benchmark/jobs"
 STACK = "https://harness.example.com"
+KEY = "upd_live_0123456789abcdef"
 
 SUITE = {
-    "updraft": {"url": UPDRAFT, "region": "us-east-1"},
+    "updraft": {"url": UPDRAFT, "api_key": KEY},
     "repository": "owner/benchmark-repo",
     "workflow": "implement",
     "actor": "allenheltondev",
@@ -207,7 +207,6 @@ def world(tmp_path, monkeypatch) -> World:
     remote.save_login(remote.Login(url=STACK))
     world = World()
     monkeypatch.setattr(remote, "transport", httpx.MockTransport(world.handle))
-    monkeypatch.setattr(bench, "aws_credentials", lambda: Credentials("AKIDEXAMPLE", "secret"))
     monkeypatch.setattr(bench, "ls_remote", world.ls_remote)
     monkeypatch.setattr(bench_validate, "resolve_ref", world.resolve_ref)
     monkeypatch.setattr(bench, "DISPATCH_RETRY_SECONDS", (0.0, 0.0))
@@ -277,8 +276,10 @@ class TestSuite:
         ("change", "message"),
         [
             ({"extra": 1}, "unknown key 'extra'"),
-            ({"updraft": {"url": UPDRAFT, "region": "us-east-1", "stage": "x"}}, "'stage'"),
-            ({"updraft": {"url": "http://plain", "region": "us-east-1"}}, "updraft.url"),
+            ({"updraft": {"url": UPDRAFT, "api_key": KEY, "stage": "x"}}, "'stage'"),
+            # The SigV4 fallback's region is gone with it (#109).
+            ({"updraft": {"url": UPDRAFT, "region": "us-east-1"}}, "'region'"),
+            ({"updraft": {"url": "http://plain", "api_key": KEY}}, "updraft.url"),
             ({"repository": "not-a-repo"}, "repository: expected owner/name"),
             ({"actor": "-bad"}, "actor"),
             ({"config_version": 0}, "config_version"),
@@ -605,19 +606,10 @@ class TestDispatch:
         ]  # once per run, not once per arm
         assert "hiddenTests" not in bodies[2]  # fix-pagination has none
         for _, headers in world.dispatched:
-            authorization = headers["authorization"]
-            assert authorization.startswith("AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/")
-            assert "/us-east-1/execute-api/aws4_request" in authorization
-            assert "x-amz-date" in headers
+            assert headers["x-api-key"] == KEY
+            assert "authorization" not in headers
             assert headers["content-type"] == "application/json"
         assert world.harness == []  # --no-wait reads no report
-
-    def test_the_signature_covers_the_body(self):
-        creds = Credentials("AKIDEXAMPLE", "secret")
-        one = bench.signed_headers(UPDRAFT, "us-east-1", b'{"a":1}', creds)
-        two = bench.signed_headers(UPDRAFT, "us-east-1", b'{"a":2}', creds)
-        signature = lambda h: h["Authorization"].rsplit("Signature=", 1)[1]  # noqa: E731
-        assert signature(one) != signature(two)
 
     def test_no_config_version_leaves_it_out(self):
         spec = {key: value for key, value in SUITE.items() if key != "config_version"}
@@ -686,33 +678,19 @@ class TestDispatch:
         assert {cell["disposition"] for cell in cells} == {"duplicate"}
         assert "(4 already dispatched)" in again.err
 
-    def test_no_aws_credentials_is_a_clear_error(self, monkeypatch):
-        import botocore.session
-
-        monkeypatch.setattr(botocore.session.Session, "get_credentials", lambda self: None)
-        with pytest.raises(AppError, match="no AWS credentials"):
-            bench.aws_credentials()
-
-    def test_credentials_come_from_the_standard_chain(self, monkeypatch):
-        monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIDENV")
-        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "secret")
-        monkeypatch.delenv("AWS_PROFILE", raising=False)
-        assert bench.aws_credentials().access_key == "AKIDENV"
-
 
 # --------------------------------------------------------------------------- #
 # Updraft's API key (#105)
 # --------------------------------------------------------------------------- #
 
-KEY = "upd_live_0123456789abcdef"
 OTHER = "upd_live_ffffffffffffffff"
 KEYED = {**SUITE, "updraft": {"url": "https://updraft.example.com"}}
 
 
 class TestApiKey:
-    def test_the_url_may_be_updrafts_base_and_region_is_optional(self):
+    def test_the_url_may_be_updrafts_base(self):
         suite = bench.parse_suite(KEYED)
-        assert suite.region == "" and suite.api_key is None
+        assert suite.api_key is None
         assert bench.updraft_url(suite, "/api/benchmark/jobs") == UPDRAFT
         # A file written before API keys keeps working: the jobs route names the base.
         assert bench.updraft_url(bench.parse_suite(SUITE), "/api/benchmark/catalog") == (
@@ -727,16 +705,8 @@ class TestApiKey:
         assert "updraft.api_key" in str(caught.value) and "has space" not in str(caught.value)
         with pytest.raises(bench.BenchSuiteError, match="updraft.api_key"):
             bench.parse_suite({**SUITE, "updraft": {"url": UPDRAFT, "api_key": "ké" * 10}})
-        with pytest.raises(bench.BenchSuiteError, match="updraft.region"):
-            bench.parse_suite({**SUITE, "updraft": {"url": UPDRAFT, "region": 5}})
 
-    def test_the_environments_key_is_sent_and_no_aws_is_needed(
-        self, world, suite_file, monkeypatch
-    ):
-        def no_aws():
-            raise AssertionError("AWS credentials must not be read with a key")
-
-        monkeypatch.setattr(bench, "aws_credentials", no_aws)
+    def test_the_environments_key_is_sent(self, world, suite_file, monkeypatch):
         monkeypatch.setenv("NIMBUS_UPDRAFT_API_KEY", KEY)
         # The environment's key goes only to the Updraft it is configured for.
         monkeypatch.setenv("NIMBUS_UPDRAFT_URL", "https://updraft.example.com/")
@@ -757,10 +727,10 @@ class TestApiKey:
         assert cli("bench", "run", "--suite", suite_file(spec), "--no-wait").code == 0
         assert {headers["x-api-key"] for _, headers in world.dispatched} == {KEY}
 
-    def test_no_key_and_no_region_is_a_clear_error(self, world, suite_file):
+    def test_no_key_is_not_connected_to_updraft(self, world, suite_file):
         result = cli("bench", "run", "--suite", suite_file(KEYED), "--no-wait")
         assert result.code == 1
-        assert "no Updraft API key: set NIMBUS_UPDRAFT_API_KEY" in result.err
+        assert "not connected to Updraft: no API key (set NIMBUS_UPDRAFT_API_KEY" in result.err
         assert world.dispatched == []
 
     def test_a_scope_refusal_is_said_as_such_and_another_403_is_a_refusal(
@@ -797,7 +767,7 @@ class TestApiKey:
         if trusted:
             monkeypatch.setenv("NIMBUS_UPDRAFT_URL", trusted)
         # A shared suite file naming some other host: with a key of its own, that is what
-        # goes there; without one, nothing keyed is sent (no region: no fallback either).
+        # goes there; without one, nothing keyed is sent.
         elsewhere = {"url": "https://updraft.example.com"}
         result = cli(
             "bench", "run", "--suite", suite_file({**KEYED, "updraft": elsewhere}), "--preflight"

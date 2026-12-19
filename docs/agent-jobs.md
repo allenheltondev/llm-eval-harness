@@ -242,7 +242,7 @@ stack connected to Updraft (#105, software-factory-cli #241):
   `NIMBUS_UPDRAFT_API_KEY` from its environment (an environment key wins over the secret,
   and cannot be changed from the app).
 
-`GET /settings/updraft` shows the connection: `url`, `auth` (`api_key`, `sigv4` or `none`),
+`GET /settings/updraft` shows the connection: `url`, `auth` (`api_key` or `none`),
 and the key's `prefix`, `set_at` and `source` -- never the key. `PUT
 /settings/updraft/api-key {api_key}` sets it (`409` when the key comes from the
 environment, `400 updraft_key_store_unavailable` on a server with no secret).
@@ -259,11 +259,10 @@ from Nimbus means *your* session ended):
 A `403` that names another disposition (`actor_not_allowed`, say) is still Updraft refusing
 the request, recorded on the cell as before.
 
-**SigV4 fallback (deprecated, one release).** A stack deployed with `UpdraftApiId`
-(`UPDRAFT_API_ID=<id>`) and no API key calls Updraft's execute-api URL SigV4-signed with its
-own role, as before #105; both stacks must then share an account. Any configured key wins.
-The next release removes the fallback, `UpdraftApiId`/`UPDRAFT_API_ID` and the
-`execute-api:Invoke` grant: set `UpdraftUrl` and a key before upgrading past it.
+The API key is the only way in: Updraft's benchmark routes no longer accept SigV4
+(software-factory-cli #242), so the old `UpdraftApiId`/`UPDRAFT_API_ID` fallback and its
+`execute-api:Invoke` grant are gone (#109). A stack without `UpdraftUrl` and a key is not
+connected to Updraft.
 
 A **bench** is what `nimbus bench run` records on one machine, stored in the shared table
 instead (`BENCH#<run id>`):
@@ -306,7 +305,7 @@ the agents that can be an arm or the judge, the open `updraft:benchmark` issues,
   case. `POST .../validation/refresh` reads it from Updraft again until it finishes, and the
   app does that every 15 seconds while one runs. The result is `valid`, `passes_on_base`,
   `fails_on_reference`, `count_mismatch` or `error`. The key needs the `benchmark:validate`
-  scope (on the SigV4 fallback, the template grants `execute-api:Invoke` on these routes).
+  scope.
 
 `GET /agent-jobs/benchmarks/{run_id}` reads the stored bench, so its report lists every arm,
 case and trial dispatched (pending until each job finishes), from any device. It also adds

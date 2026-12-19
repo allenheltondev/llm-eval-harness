@@ -12,6 +12,7 @@ import pytest
 
 from nimbus.cli import bench, bench_preflight
 from tests import test_cli_bench
+from tests.test_cli_bench import KEY as SUITE_KEY
 from tests.test_cli_bench import SHA_A, SUITE, UPDRAFT, cli
 
 # The same Updraft and harness, from memory, as `bench run`'s own tests.
@@ -70,10 +71,10 @@ def test_preflight_only_prints_and_dispatches_nothing(world, suite_file):
     assert checked["availability"]["arms"] == {"flash": "available", "baseline": "available"}
     assert "| preflight: 4 of 4 job(s) to send; 2 case(s) x 2 arm(s)" in result.err
     assert "|   total: $8.00 [" in result.err
-    # The catalog is read signed, beside the jobs route; the history from the stack.
+    # The catalog is read with the key, beside the jobs route; the history from the stack.
     catalog_read, history_read = world.preflight_reads
     assert catalog_read.url.path == "/api/benchmark/catalog"
-    assert "AWS4-HMAC-SHA256" in catalog_read.headers["authorization"]
+    assert catalog_read.headers["x-api-key"] == SUITE_KEY
     assert sorted(history_read.url.params.get_list("agent")) == ["claude-opus", "vibe-m5-flash"]
 
 
@@ -179,7 +180,7 @@ def test_an_arm_with_partial_history_says_so(world, suite_file):
 
 
 def test_the_catalog_url_is_on_the_suites_updraft(monkeypatch):
-    suite = types.SimpleNamespace(url=UPDRAFT, region="us-east-1")
+    suite = types.SimpleNamespace(url=UPDRAFT)
     assert bench_preflight.catalog_url(suite) == (
         "https://updraft.example.com/api/benchmark/catalog"
     )
@@ -193,9 +194,7 @@ def test_the_catalog_url_is_on_the_suites_updraft(monkeypatch):
 async def test_an_unreadable_catalog_is_none(world, monkeypatch):
     from nimbus.cli import remote
 
-    suite = types.SimpleNamespace(
-        url="https://x.example.com/jobs", region="us-east-1", api_key=None
-    )
+    suite = types.SimpleNamespace(url="https://x.example.com/jobs", api_key=SUITE_KEY)
     assert await bench_preflight.fetch_catalog(suite) is None
     monkeypatch.setattr(
         remote, "transport", httpx.MockTransport(lambda r: httpx.Response(200, text="nope"))

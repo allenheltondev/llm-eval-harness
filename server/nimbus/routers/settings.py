@@ -35,8 +35,6 @@ def _auth(settings: Settings, stored: StoredKey | None) -> str:
     decides."""
     if settings.updraft_url and stored is not None:
         return "api_key"
-    if settings.updraft_api_url:
-        return "sigv4"
     return "none"
 
 
@@ -44,7 +42,6 @@ def _view(settings: Settings, stored: StoredKey | None) -> dict[str, Any]:
     return {
         "url": settings.updraft_url,
         "auth": _auth(settings, stored),
-        "sigv4_fallback": bool(settings.updraft_api_url),
         "api_key": {
             "configured": stored is not None,
             # A stored value that cannot be a key is never sent, and no part of it is shown.

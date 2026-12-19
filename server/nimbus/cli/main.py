@@ -422,8 +422,8 @@ def build_parser() -> argparse.ArgumentParser:
         parents=[output],
         help="run a paired Updraft benchmark: dispatch, wait, report",
         description=(
-            "Dispatch every case x arm of a benchmark file to Updraft (SigV4-signed, from "
-            "your AWS credentials), wait for the jobs, and print the paired report. The "
+            "Dispatch every case x arm of a benchmark file to Updraft (with its API key), "
+            "wait for the jobs, and print the paired report. The "
             "report is read from the signed-in stack, or here with --local."
         ),
     )

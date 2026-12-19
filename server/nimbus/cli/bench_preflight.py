@@ -2,7 +2,7 @@
 
 The suite, as a bench, goes through the same checks the app's Run does
 (:mod:`nimbus.agentjobs.preflight`): Updraft's catalog for its agents, judge and hidden
-refs (with the same API key, or credentials, as the dispatch), this machine's validation
+refs (with the same API key as the dispatch), this machine's validation
 records, and the stack's stored jobs (``GET /benchmark-cost-history``) for its cost.
 Blockers stop the run; warnings need ``--yes``, or a "yes" at the terminal.
 
@@ -34,10 +34,10 @@ def catalog_url(suite: bench.Suite) -> str:
 
 async def fetch_catalog(suite: bench.Suite) -> dict[str, Any] | None:
     """Updraft's catalog, or ``None`` when it cannot be read: the checks it backs are then
-    reported unchecked, not failed. A keyed call's ``401``/``403`` is raised instead: every
+    reported unchecked, not failed. A ``401``/``403`` (the key's problem) is raised instead: every
     dispatch would be refused the same way."""
     url = catalog_url(suite)
-    headers = bench.updraft_headers(suite, "GET", url, None)
+    headers = bench.updraft_headers(suite, None)
     try:
         async with remote.http_client() as http:
             response = await http.get(url, headers=headers)
@@ -48,7 +48,7 @@ async def fetch_catalog(suite: bench.Suite) -> dict[str, Any] | None:
     except ValueError:
         body = None
     problem = contract.auth_error(response.status_code, contract.CATALOG_PATH, body)
-    if suite.api_key and problem is not None:
+    if problem is not None:
         problem.message += " (NIMBUS_UPDRAFT_API_KEY, or the suite's updraft.api_key)"
         raise problem
     return body if response.status_code == 200 and isinstance(body, dict) else None

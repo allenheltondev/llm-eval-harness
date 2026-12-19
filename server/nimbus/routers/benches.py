@@ -60,13 +60,10 @@ def get_bench_store(settings: Settings = Depends(get_settings)) -> BenchStore:
 
 
 def get_updraft(settings: Settings = Depends(get_settings)) -> UpdraftClient:
-    """Updraft at its URL with this installation's API key; with no key, for one release,
-    SigV4-signed on its execute-api URL (``UpdraftApiId``)."""
+    """Updraft at its URL with this installation's API key."""
     stored = current_key(settings) if settings.updraft_url else None
     if settings.updraft_url and stored is not None:
-        return UpdraftClient(settings.updraft_url, settings.aws_region, api_key=stored.checked())
-    if settings.updraft_api_url:
-        return UpdraftClient(settings.updraft_api_url, settings.aws_region)
+        return UpdraftClient(settings.updraft_url, api_key=stored.checked())
     if settings.updraft_url:
         raise UpdraftUnavailableError(
             "This stack knows Updraft's URL but has no API key: set one under Settings",

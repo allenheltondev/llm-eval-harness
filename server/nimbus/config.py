@@ -158,8 +158,7 @@ class Settings(BaseSettings):
     history_retention_days: int = Field(default=0, ge=0)
     #: Updraft's well-known base URL (``https://updraft.<domain>``), whose API-key
     #: benchmark routes the Benchmarks tab builds and runs benchmarks through
-    #: (nimbus.agentjobs.benches, software-factory-cli #241). ``None``: the tab only reads,
-    #: unless the SigV4 fallback below is set.
+    #: (nimbus.agentjobs.benches, software-factory-cli #241). ``None``: the tab only reads.
     updraft_url: str | None = None
     #: This installation's Updraft API key, sent as ``x-api-key``. A local server's; a
     #: deployed one keeps it in Secrets Manager (``updraft_api_key_secret``). Set, it
@@ -168,10 +167,6 @@ class Settings(BaseSettings):
     #: The Secrets Manager secret (name or ARN) holding the key, set and rotated from the
     #: app's Settings screen (nimbus.agentjobs.updraft_key). The template injects it.
     updraft_api_key_secret: str | None = None
-    #: DEPRECATED, one release: Updraft's execute-api URL
-    #: (``https://{api}.execute-api.{region}.amazonaws.com/{stage}``), called SigV4-signed
-    #: with this server's role, used only when no API key is configured.
-    updraft_api_url: str | None = None
 
     # -- saved MCP servers (nimbus.mcp) ------------------------------------- #
     #: DynamoDB table holding saved MCP server definitions. Unset: they live in

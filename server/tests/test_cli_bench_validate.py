@@ -16,7 +16,6 @@ from typing import Any
 import httpx
 import pytest
 import yaml
-from botocore.credentials import Credentials
 
 from nimbus.cli import bench, bench_preflight, bench_validate, remote
 from tests.test_cli_bench import STACK, SUITE, World, cli
@@ -278,7 +277,6 @@ class TestRunWarning:
         world = World()
         world.refs[HIDDEN_REF] = repo.hidden
         monkeypatch.setattr(remote, "transport", httpx.MockTransport(world.handle))
-        monkeypatch.setattr(bench, "aws_credentials", lambda: Credentials("AKIDEXAMPLE", "secret"))
         monkeypatch.setattr(bench, "ls_remote", world.ls_remote)
         monkeypatch.setattr(bench_preflight, "confirm", lambda question, err: True)
         return world

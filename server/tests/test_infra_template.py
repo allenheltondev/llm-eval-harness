@@ -512,5 +512,8 @@ def test_updraft_is_reached_by_url_with_a_key_kept_in_a_secret(
         "secretsmanager:GetSecretValue",
         "secretsmanager:PutSecretValue",
     ]
-    # The SigV4 fallback stays for one release, only with UpdraftApiId.
-    assert "ServerReachesUpdraft" in template["Conditions"]
+    # The key is the only way in: no SigV4 fallback, its parameters, env or grant (#109).
+    assert "ServerReachesUpdraft" not in template["Conditions"]
+    assert "UpdraftApiId" not in parameters and "UpdraftApiStage" not in parameters
+    assert "NIMBUS_UPDRAFT_API_URL" not in env
+    assert "execute-api" not in str(resources["ServerFunction"])

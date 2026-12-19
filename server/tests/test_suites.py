@@ -670,8 +670,10 @@ def test_without_a_table_or_updraft_the_routes_say_so():
 
     with pytest.raises(benches.BenchesUnavailableError):
         suites.get_suite_store(Settings(eval_table=None))
-    assert suites.get_optional_updraft(Settings(updraft_api_url=None)) is None
-    connected = suites.get_optional_updraft(Settings(updraft_api_url="https://u.example/prod"))
+    assert suites.get_optional_updraft(Settings(updraft_url=None)) is None
+    connected = suites.get_optional_updraft(
+        Settings(updraft_url="https://u.example", updraft_api_key="upd_live_0123456789abcdef")
+    )
     assert connected is not None
     store = suites.get_suite_store(Settings(eval_table="t", aws_region="us-east-1"))
     assert isinstance(store, SuiteStore)
