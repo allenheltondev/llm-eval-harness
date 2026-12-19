@@ -627,9 +627,10 @@ request (`pr.number`) with a recorded verdict gives the verdict, the judge, the 
 rubric together. A review that scored no rubric makes a call without one (`quality.rubric` is not
 used): it counts toward ready/not-ready agreement, but not toward per-dimension bias, tuning or the
 tuned rule's held-out score. A later review there without a verdict leaves the head unverified.
-Events from before steps carried `review` use `loop.verdict` and `quality.rubric`, and
-`pr.headSha` only when the review was the job's last step. A
-job that reviewed another revision is left out. One that doesn't report its reviewed head keeps
+A job with no step `review` (older events, or a review that recorded no verdict) uses
+`loop.verdict` and `quality.rubric` with its head unverified: `pr.headSha` is never taken as the
+reviewed head, since it may be another push's and the verdict another pull request's. A job that
+reviewed another revision is left out. One that doesn't report its reviewed head keeps
 the verdict advisory.
 
 `nimbus bench blind FILE [--out PACKET] [--seed N]` writes what reviewers see. It works before

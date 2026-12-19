@@ -279,8 +279,9 @@ def test_only_a_completed_judge_review_is_an_automated_call():
         "revision": {"repository": judged["repository"], "head_sha": None},
     }
     head = "f" * 40
+    # Without a review step's own record, the pushed head is no reviewed head.
     reported = {**judged, "pr": {**(judged.get("pr") or {}), "head_sha": head}}
-    assert cal.automated_from_job(reported)["revision"]["head_sha"] == head
+    assert cal.automated_from_job(reported)["revision"]["head_sha"] is None
     assert cal.automated_from_job(_with_judge_step(_judged("changes-requested")))["ready"] is False
     # No judge: the job's own readiness (decided by its outcome here) is no judge's call.
     assert cal.automated_from_job({**_judged(), "steps": _builder_steps(_judged())}) is None
@@ -342,13 +343,20 @@ def test_the_rubric_is_the_selected_review_steps_own():
     assert _call([IMPLEMENT, _review("ready-to-merge", head)])["rubric"] is None
 
 
-def test_older_events_keep_the_loop_verdict_and_verify_only_a_last_review():
+def test_without_a_review_record_the_call_keeps_the_loop_verdict_but_no_head():
     pushed = "a" * 40
-    call = _call([IMPLEMENT, _review()], loop="changes-requested", head_sha=pushed)
-    assert call["ready"] is False and call["revision"]["head_sha"] == pushed
+    call = _call([IMPLEMENT, _review()], loop="changes-requested")
+    assert call["ready"] is False and call["revision"]["head_sha"] is None
     assert call["rubric"] == {k: float(v) for k, v in RUBRIC.items()}
-    # A revision after the review moved the pushed head: unverified.
-    assert _call([IMPLEMENT, _review(), REVISION], head_sha=pushed)["revision"]["head_sha"] is None
+    # As #246 sends it: pr.headSha from an earlier push, the final review succeeded but
+    # recorded no verdict (no step.review), and loop.verdict from another pull request.
+    call = _call(
+        [IMPLEMENT, _review(), REVISION, _review(outcome="succeeded")],
+        loop="ready-to-merge",
+        head_sha=pushed,
+    )
+    assert call["ready"] is True and call["revision"]["head_sha"] is None
+    assert _call([IMPLEMENT, _review()], head_sha=pushed)["revision"]["head_sha"] is None
     # Neither head reported.
     assert _call([IMPLEMENT, _review()])["revision"]["head_sha"] is None
 

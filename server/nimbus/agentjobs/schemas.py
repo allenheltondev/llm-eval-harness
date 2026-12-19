@@ -123,8 +123,8 @@ class JobStep(_Lenient):
 class PullRequest(_Lenient):
     url: str | None = Field(default=None, max_length=2048)
     number: int | None = Field(default=None, ge=0)
-    #: The commit the job left its pull request at, where Updraft reports it: the
-    #: revision a judge reviewed (#95).
+    #: The commit the job left its pull request at, where Updraft reports it. Not the
+    #: revision a judge reviewed: that is the review step's own ``review.head_sha`` (#111).
     head_sha: str | None = Field(default=None, alias="headSha", pattern=r"^[0-9a-f]{40}$")
 
 

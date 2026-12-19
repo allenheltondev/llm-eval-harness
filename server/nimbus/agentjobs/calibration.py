@@ -33,8 +33,8 @@ patch names the immutable revision reviewed (``revision: {repository, head_sha}`
 jobs that left the same head are one patch, and the review packet points reviewers at
 that commit, never at a pull request that can still move. A stored job's repository must
 match its patch's revision, and its head too where Updraft reports it
-(the judge's review step's ``review.headSha``; on older events ``pr.headSha`` when the
-review ran last); a head not reported leaves the verdict ``advisory``. The report's
+(the judge's review step's ``review.headSha``, never ``pr.headSha``); a head not
+reported leaves the verdict ``advisory``. The report's
 ``evidence_hash`` covers the
 dataset and every automated call it measured, so a stored job that changes later gives
 another hash.
@@ -409,9 +409,10 @@ def automated_from_job(job: Mapping[str, Any]) -> dict[str, Any] | None:
     step on the job's pull request with a recorded verdict gives the verdict, the judge,
     the head it reviewed and its rubric, together -- a step without a rubric makes a call
     without one (``quality.rubric`` is not used). A later review that may be on that pull
-    request but recorded no verdict leaves the head unverified. Events from before steps
-    carried ``review`` keep ``loop.verdict`` and ``quality.rubric``, and ``pr.headSha``
-    only when the review ran last."""
+    request but recorded no verdict leaves the head unverified. Without any step's
+    ``review`` (older events, or a run that recorded no verdict) the call keeps
+    ``loop.verdict`` and ``quality.rubric`` with an unverified head: ``pr.headSha`` may be
+    another push's, and the loop verdict another pull request's."""
     from nimbus.agentjobs.benchmark import _judge_failed, _judge_step, case_result
 
     steps = [s for s in job.get("steps") or [] if isinstance(s, Mapping)]
@@ -429,8 +430,8 @@ def automated_from_job(job: Mapping[str, Any]) -> dict[str, Any] | None:
         verdict = result["judge_verdict"]
         if step is None or result["judge_failed"] or _judge_failed(job):
             return None
-        # The pushed head is the reviewed one only if nothing ran after the review.
-        head = pr.get("head_sha") if steps[-1] is step else None
+        # No atomic review record: nothing ties pr.headSha to this verdict.
+        head = None
         rubric = (job.get("quality") or {}).get("rubric") or None
     if verdict not in ("ready-to-merge", "changes-requested"):
         return None
