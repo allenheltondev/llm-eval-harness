@@ -33,7 +33,8 @@ patch names the immutable revision reviewed (``revision: {repository, head_sha}`
 jobs that left the same head are one patch, and the review packet points reviewers at
 that commit, never at a pull request that can still move. A stored job's repository must
 match its patch's revision, and its head too where Updraft reports it
-(``pr.headSha``); a head not reported leaves the verdict ``advisory``. The report's
+(the judge's review step's ``review.headSha``, never ``pr.headSha``); a head not
+reported leaves the verdict ``advisory``. The report's
 ``evidence_hash`` covers the
 dataset and every automated call it measured, so a stored job that changes later gives
 another hash.
@@ -402,28 +403,78 @@ def automated_from_job(job: Mapping[str, Any]) -> dict[str, Any] | None:
     """A stored job's judge call: whether its completed review found the patch ready to
     merge, its rubric, and the judge who made it. ``None`` without a completed review --
     no judge, or a judge whose run failed -- however the job's composite readiness went:
-    a failed run, failing hidden tests or failed verification are not a judge's call."""
+    a failed run, failing hidden tests or failed verification are not a judge's call.
+
+    The call is one review step's own record (``step.review``, #111): the last ``review``
+    step on the job's pull request with a recorded verdict gives the verdict, the judge,
+    the head it reviewed and its rubric, together -- a step without a rubric makes a call
+    without one (``quality.rubric`` is not used). A later review that may be on that pull
+    request but recorded no verdict leaves the head unverified. Without any step's
+    ``review`` (older events, or a run that recorded no verdict) the call keeps
+    ``loop.verdict`` and ``quality.rubric`` with an unverified head: ``pr.headSha`` may be
+    another push's, and the loop verdict another pull request's."""
     from nimbus.agentjobs.benchmark import _judge_failed, _judge_step, case_result
 
-    result = case_result(job)
-    step = _judge_step(job)
-    verdict = result["judge_verdict"]
-    # The review step's own outcome, whatever the job's: a failed review made no call.
-    if step is None or result["judge_failed"] or _judge_failed(job):
-        return None
+    steps = [s for s in job.get("steps") or [] if isinstance(s, Mapping)]
+    reviews = [s for s in steps if s.get("kind") == "review"]
+    pr = job.get("pr") or {}
+    if any(isinstance(s.get("review"), Mapping) for s in reviews):
+        found = _recorded_call(reviews, pr.get("number"))
+        if found is None:
+            return None
+        step, verdict, head = found
+        rubric = step["review"].get("rubric") or None
+    else:
+        result = case_result(job)
+        step = _judge_step(job)
+        verdict = result["judge_verdict"]
+        if step is None or result["judge_failed"] or _judge_failed(job):
+            return None
+        # No atomic review record: nothing ties pr.headSha to this verdict.
+        head = None
+        rubric = (job.get("quality") or {}).get("rubric") or None
     if verdict not in ("ready-to-merge", "changes-requested"):
         return None
-    rubric = (job.get("quality") or {}).get("rubric") or None
     return {
         "ready": verdict == "ready-to-merge",
         "rubric": {k: float(v) for k, v in rubric.items() if k in DIMENSIONS} if rubric else None,
         "judge": _judge({"agent": step.get("agent"), "model": step.get("model")}),
         # What the job says it reviewed: checked against the patch's revision.
-        "revision": {
-            "repository": job.get("repository"),
-            "head_sha": (job.get("pr") or {}).get("head_sha"),
-        },
+        "revision": {"repository": job.get("repository"), "head_sha": head},
     }
+
+
+def _recorded_call(
+    reviews: list[Mapping[str, Any]], number: Any
+) -> tuple[Mapping[str, Any], Any, str | None] | None:
+    """The last review step on pull request ``number`` with its own verdict, as (step,
+    verdict, head), or ``None``. The head is ``None`` when a later review may have been
+    on that pull request and recorded no verdict: the latest call there is unknown."""
+    from nimbus.agentjobs.benchmark import STEP_SUCCEEDED
+
+    def own(step: Mapping[str, Any]) -> Mapping[str, Any]:
+        return step.get("review") if isinstance(step.get("review"), Mapping) else {}
+
+    index = next(
+        (
+            i
+            for i in range(len(reviews) - 1, -1, -1)
+            if number is not None
+            and own(reviews[i]).get("pull_request") == number
+            and own(reviews[i]).get("verdict")
+        ),
+        None,
+    )
+    if index is None:
+        return None
+    step = reviews[index]
+    # The review step's own outcome: a failed review made no call.
+    if step.get("outcome") not in (None, STEP_SUCCEEDED):
+        return None
+    unknown_later = any(
+        own(later).get("pull_request") in (None, number) for later in reviews[index + 1 :]
+    )
+    return step, own(step)["verdict"], None if unknown_later else own(step).get("head_sha")
 
 
 # --------------------------------------------------------------------------- #
@@ -613,7 +664,7 @@ def calibration_report(dataset: Mapping[str, Any], automated: Mapping[str, Any])
     if unverified_revision:
         reasons.append(
             f"{len(unverified_revision)} stored job(s) do not report the head they reviewed "
-            "(pr.headSha), so their revision is unverified"
+            "(their review step's headSha), so their revision is unverified"
         )
     if reasons:
         verdict = "advisory"

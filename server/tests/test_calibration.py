@@ -279,14 +279,86 @@ def test_only_a_completed_judge_review_is_an_automated_call():
         "revision": {"repository": judged["repository"], "head_sha": None},
     }
     head = "f" * 40
+    # Without a review step's own record, the pushed head is no reviewed head.
     reported = {**judged, "pr": {**(judged.get("pr") or {}), "head_sha": head}}
-    assert cal.automated_from_job(reported)["revision"]["head_sha"] == head
+    assert cal.automated_from_job(reported)["revision"]["head_sha"] is None
     assert cal.automated_from_job(_with_judge_step(_judged("changes-requested")))["ready"] is False
     # No judge: the job's own readiness (decided by its outcome here) is no judge's call.
     assert cal.automated_from_job({**_judged(), "steps": _builder_steps(_judged())}) is None
     assert cal.automated_from_job(job("case", "a", ok=False)) is None
     # A judge whose run failed made no call.
     assert cal.automated_from_job(_with_judge_step(_judged(), outcome="failed")) is None
+
+
+IMPLEMENT = {"kind": "implement", "agent": "main", "model": "m"}
+REVISION = {"kind": "revision", "agent": "main", "model": "m"}
+
+
+def _review(verdict: str | None = None, head: str | None = None, pr: int = 3, **step: Any):
+    """A review step; with ``verdict``, its own recorded review of ``head`` on ``pr``."""
+    out = {"kind": "review", "agent": "judge", "model": "gpt-5-codex", "outcome": "succeeded"}
+    if verdict:
+        out["review"] = {"pull_request": pr, "head_sha": head, "verdict": verdict}
+    return {**out, **step}
+
+
+def _call(steps: list[dict[str, Any]], loop: str = "ready-to-merge", **pr: Any):
+    stored = {**_judged(loop), "steps": steps, "pr": {"number": 3, **pr}}
+    return cal.automated_from_job(stored)
+
+
+def test_the_call_is_one_review_steps_own_record():
+    pushed, reviewed, earlier = "a" * 40, "b" * 40, "c" * 40
+    ready = "ready-to-merge"
+    # implement -> review: the review's own head.
+    call = _call([IMPLEMENT, _review(ready, reviewed)], head_sha=reviewed)
+    assert call["ready"] is True and call["revision"]["head_sha"] == reviewed
+    # implement -> review -> revision: the reviewed head, never the pushed one.
+    call = _call([IMPLEMENT, _review(ready, reviewed), REVISION], head_sha=pushed)
+    assert call["revision"]["head_sha"] == reviewed
+    # The step's verdict and judge, not loop.verdict's.
+    other = _review("changes-requested", reviewed, model="claude-x")
+    call = _call([IMPLEMENT, other], loop=ready)
+    assert call["ready"] is False and call["judge"]["model"] == "claude-x"
+    # A review on another pull request is ignored, wherever it ran.
+    call = _call([IMPLEMENT, _review(ready, reviewed), _review("changes-requested", pushed, pr=9)])
+    assert call["ready"] is True and call["revision"]["head_sha"] == reviewed
+    assert _call([IMPLEMENT, _review(ready, reviewed, pr=9)]) is None
+    # A later review with no recorded verdict: the latest call is unknown, so no head.
+    call = _call([IMPLEMENT, _review(ready, earlier), REVISION, _review()], head_sha=pushed)
+    assert call["ready"] is True and call["revision"]["head_sha"] is None
+    # A failed review with its own record made no call.
+    assert _call([IMPLEMENT, _review(ready, reviewed, outcome="failed")]) is None
+    # An unknown verdict is no call.
+    assert _call([IMPLEMENT, _review("approve", reviewed)]) is None
+
+
+def test_the_rubric_is_the_selected_review_steps_own():
+    head, scored = "b" * 40, {"implementation": 1, "tests": 2, "security": 3, "conventions": 0}
+    step = _review("ready-to-merge", head)
+    step["review"]["rubric"] = scored
+    # The job's quality.rubric (RUBRIC) is another review's: never the call's.
+    assert _call([IMPLEMENT, step])["rubric"] == {k: float(v) for k, v in scored.items()}
+    # A selected step without a rubric makes a call without one.
+    assert _call([IMPLEMENT, _review("ready-to-merge", head)])["rubric"] is None
+
+
+def test_without_a_review_record_the_call_keeps_the_loop_verdict_but_no_head():
+    pushed = "a" * 40
+    call = _call([IMPLEMENT, _review()], loop="changes-requested")
+    assert call["ready"] is False and call["revision"]["head_sha"] is None
+    assert call["rubric"] == {k: float(v) for k, v in RUBRIC.items()}
+    # As #246 sends it: pr.headSha from an earlier push, the final review succeeded but
+    # recorded no verdict (no step.review), and loop.verdict from another pull request.
+    call = _call(
+        [IMPLEMENT, _review(), REVISION, _review(outcome="succeeded")],
+        loop="ready-to-merge",
+        head_sha=pushed,
+    )
+    assert call["ready"] is True and call["revision"]["head_sha"] is None
+    assert _call([IMPLEMENT, _review()], head_sha=pushed)["revision"]["head_sha"] is None
+    # Neither head reported.
+    assert _call([IMPLEMENT, _review()])["revision"]["head_sha"] is None
 
 
 def test_calls_from_another_judge_or_none_shown_keep_it_advisory():

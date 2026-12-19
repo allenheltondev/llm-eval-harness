@@ -71,6 +71,29 @@ class Usage(_Lenient):
     duration_ms: int | None = Field(default=None, ge=0, alias="durationMs")
 
 
+_Score = Annotated[int, Field(strict=True, ge=0, le=4)]
+
+
+class StepRubric(_Lenient):
+    """A review run's own rubric scores (benchmark rubric v1), for the head it reviewed."""
+
+    implementation: _Score
+    tests: _Score
+    security: _Score
+    conventions: _Score
+
+
+class StepReview(_Lenient):
+    """A review step's own recorded verdict (#111): the pull request and commit that run
+    reviewed, what it concluded, and its rubric when it scored one for that head. Absent
+    when the run recorded no verdict."""
+
+    pull_request: int = Field(ge=1, alias="pullRequest")
+    head_sha: str = Field(alias="headSha", pattern=r"^[0-9a-f]{40}$")
+    verdict: Literal["ready-to-merge", "changes-requested"]
+    rubric: StepRubric | None = None
+
+
 class JobStep(_Lenient):
     """One step of a job: its own work, then reviewer runs and revisions."""
 
@@ -93,13 +116,15 @@ class JobStep(_Lenient):
     outcome: str | None = Field(default=None, max_length=64)
     verification_passed: bool | None = Field(default=None, alias="verificationPassed")
     publication: str | None = Field(default=None, max_length=64)
+    #: A ``review`` step's own verdict and the commit it was for.
+    review: StepReview | None = None
 
 
 class PullRequest(_Lenient):
     url: str | None = Field(default=None, max_length=2048)
     number: int | None = Field(default=None, ge=0)
-    #: The commit the job left its pull request at, where Updraft reports it: the
-    #: revision a judge reviewed (#95).
+    #: The commit the job left its pull request at, where Updraft reports it. Not the
+    #: revision a judge reviewed: that is the review step's own ``review.head_sha`` (#111).
     head_sha: str | None = Field(default=None, alias="headSha", pattern=r"^[0-9a-f]{40}$")
 
 

@@ -11,6 +11,7 @@ from typing import Any
 import httpx
 import pytest
 from fastapi import FastAPI
+from pydantic import ValidationError
 
 from nimbus.agentjobs import compare as cmp
 from nimbus.agentjobs import lambda_app
@@ -735,6 +736,28 @@ def test_each_arm_counts_how_its_model_was_known():
     }
     nameless = cmp.compare_jobs([stored(jobId="n", steps=[{"kind": "implement", "agent": "a"}])])
     assert arm(nameless, "unknown")["model_source"] == {"no_model": 1}
+
+
+def test_a_review_steps_own_verdict_survives_ingestion():
+    head = "a" * 40
+    rubric = {"implementation": 4, "tests": 3, "security": 0, "conventions": 2}
+    review = {"pullRequest": 34, "headSha": head, "verdict": "ready-to-merge"}
+    step = {"kind": "review", "agent": "rev", "model": "reviewer-x"}
+    own = {"pull_request": 34, "head_sha": head, "verdict": "ready-to-merge"}
+    assert stored(steps=[{**step, "review": review}])["steps"][0]["review"] == own
+    scored = stored(steps=[{**step, "review": {**review, "rubric": rubric}}])
+    assert scored["steps"][0]["review"] == {**own, "rubric": rubric}
+    # Older events carry none.
+    assert "review" not in stored()["steps"][1]
+    for bad in (
+        {"headSha": "B" * 40},
+        {"pullRequest": 0},
+        {"verdict": "approve"},
+        {"rubric": {**rubric, "tests": 5}},
+        {"rubric": {"implementation": 4}},
+    ):
+        with pytest.raises(ValidationError):
+            JobFinished.model_validate(detail(steps=[{**step, "review": {**review, **bad}}]))
 
 
 def test_step_usage_and_provenance_survive_ingestion():
