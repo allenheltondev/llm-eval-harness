@@ -30,6 +30,15 @@ class EvalStartEvent(_Event):
     evaluation_id: str
     kind: str
     n: int
+    #: The evaluation's tags. Omitted from the wire form when there are none, so
+    #: an untagged evaluation's stream is what it was before tags existed.
+    tags: list[str] = Field(default_factory=list)
+
+    def as_log_entry(self) -> dict[str, Any]:
+        entry = super().as_log_entry()
+        if not entry.get("tags"):
+            entry.pop("tags", None)
+        return entry
 
 
 class _RunEvent(_Event):

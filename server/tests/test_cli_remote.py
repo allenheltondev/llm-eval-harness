@@ -518,6 +518,37 @@ class TestRemoteEval:
         assert payload["url"] == f"{URL}/#/evals/{payload['evaluation_id']}"
         assert [record.id for record in stored_evaluations()] == [payload["evaluation_id"]]
 
+    def test_tags_reach_the_stack_and_come_back(self, harness, tmp_path):
+        sign_in(harness)
+        suite = tmp_path / "cases.yaml"
+        suite.write_text(
+            "name: smoke\ntags: [nightly]\nrun_config:\n  model_id: m1\n"
+            "cases:\n  - id: a\n    input: hi\n",
+            encoding="utf-8",
+        )
+
+        result = run_cli("eval", "--remote", "--suite", str(suite), "--tag", "team:search")
+
+        assert result.code == 0, result.err
+        assert json.loads(result.out)["tags"] == ["team:search", "suite:smoke", "nightly"]
+        assert "tags=team:search,suite:smoke,nightly" in result.err
+        [stored] = stored_evaluations()
+        assert stored.config["tags"] == ["team:search", "suite:smoke", "nightly"]
+        # Sent as the request's tags alone: an older stack forbids them on a suite.
+        assert "tags" not in stored.config["suite"]
+
+    def test_detach_says_which_tags_it_sent(self, harness):
+        sign_in(harness)
+
+        result = run_cli(
+            "eval", "--remote", "--detach", "-m", "m1", "-p", "hi", "-n", "2", "--tag", "adhoc"
+        )
+
+        assert result.code == 0, result.err
+        assert json.loads(result.out)["tags"] == ["adhoc"]
+        [stored] = stored_evaluations()
+        assert stored.config["tags"] == ["adhoc"]
+
     def test_a_suite_runs_remotely(self, harness, tmp_path):
         sign_in(harness)
         suite = tmp_path / "cases.yaml"
