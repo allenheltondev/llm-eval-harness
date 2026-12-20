@@ -39,7 +39,15 @@ from typing import TextIO
 import yaml
 from pydantic import ValidationError
 
-from nimbus.cli import bench, bench_suite, commands, keys_commands, mcp_commands, remote
+from nimbus.cli import (
+    auto_tags,
+    bench,
+    bench_suite,
+    commands,
+    keys_commands,
+    mcp_commands,
+    remote,
+)
 from nimbus.cli.commands import EXIT_CANCELLED, EXIT_FAILED
 from nimbus.config import Settings
 from nimbus.errors import AppError
@@ -196,6 +204,16 @@ def _score(text: str) -> float:
     return value
 
 
+def _tag(text: str) -> str:
+    """``--tag``'s value: refused here, not by the server after a round trip."""
+    if not auto_tags.valid(text):
+        raise argparse.ArgumentTypeError(
+            f"not a tag: {text!r} (1-100 of A-Z a-z 0-9 . _ : / @ -, starting with a letter "
+            "or digit)"
+        )
+    return text
+
+
 def build_parser() -> argparse.ArgumentParser:
     """The whole command tree."""
     output = _global_options()
@@ -293,6 +311,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="grade this stored run instead of executing new ones; repeatable",
     )
     evaluate.add_argument("--rubric", help="extra rubric text for the judge")
+    evaluate.add_argument(
+        "--tag",
+        action="append",
+        type=_tag,
+        metavar="TAG",
+        help=(
+            "label the evaluation, to find it again with ?tag= (repeatable; e.g. "
+            "team:search). repo:OWNER/NAME and suite:NAME are added on their own"
+        ),
+    )
+    evaluate.add_argument(
+        "--no-auto-tags",
+        action="store_true",
+        help="do not add the repo:OWNER/NAME and suite:NAME tags",
+    )
     evaluate.add_argument(
         "--calibrate",
         action="store_true",

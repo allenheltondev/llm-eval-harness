@@ -201,6 +201,21 @@ export const selectProgressFraction = (state: EvalStateData): number =>
 
 /** Controller for the active event subscription (not serializable → module scope). */
 let controller: AbortController | null = null
+/**
+ * Which list load is current. `loadEvaluations` takes a new one; a response
+ * that comes back under an older one (a filter since changed, a page of the
+ * previous list) is dropped, loading flag and error included, so it can never
+ * replace or extend the list the current filter asked for.
+ */
+let listGeneration = 0
+
+/** A list query as a stable key: the same filters in any order are the same query. */
+function queryKey(params: EvaluationListParams): string {
+  const entries = Object.entries(params)
+    .filter(([, value]) => value !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b))
+  return JSON.stringify(entries)
+}
 
 /** Test/devtool hook: the controller for the current subscription, if any. */
 export function activeEvalController(): AbortController | null {
@@ -317,9 +332,21 @@ export const useEvalStore = create<EvalStore>()((set, get) => ({
   },
 
   loadEvaluations: async (params = {}) => {
-    set({ listLoading: true, listError: null, listParams: params })
+    const generation = ++listGeneration
+    // Rows and a cursor belong to the query that loaded them: under another
+    // query they are dropped at once, so a first page that fails leaves no
+    // stale cursor for Load more to send with the new filter.
+    const changed = queryKey(get().listParams) !== queryKey(params)
+    set({
+      listLoading: true,
+      listError: null,
+      listParams: params,
+      ...(changed ? { evaluations: [], nextCursor: null } : {})
+    })
     try {
       const page: Page<EvaluationDetail> = await api.evaluations.list(params)
+      // A newer load (another filter) owns the list now, loading flag included.
+      if (generation !== listGeneration) return
       set({
         evaluations: page.items,
         nextCursor: page.next_cursor,
@@ -327,6 +354,7 @@ export const useEvalStore = create<EvalStore>()((set, get) => ({
         listLoaded: true
       })
     } catch (error) {
+      if (generation !== listGeneration) return
       if (isAborted(error)) {
         set({ listLoading: false })
         return
@@ -338,18 +366,23 @@ export const useEvalStore = create<EvalStore>()((set, get) => ({
   loadMoreEvaluations: async () => {
     const { nextCursor, listLoading, listParams } = get()
     if (!nextCursor || listLoading) return
+    // Not a new generation: a page of the list already loaded. A load started
+    // meanwhile (another filter) makes this page stale, and it is dropped.
+    const generation = listGeneration
     set({ listLoading: true, listError: null })
     try {
       const page: Page<EvaluationDetail> = await api.evaluations.list({
         ...listParams,
         cursor: nextCursor
       })
+      if (generation !== listGeneration) return
       set(state => ({
         evaluations: [...state.evaluations, ...page.items],
         nextCursor: page.next_cursor,
         listLoading: false
       }))
     } catch (error) {
+      if (generation !== listGeneration) return
       if (isAborted(error)) {
         set({ listLoading: false })
         return

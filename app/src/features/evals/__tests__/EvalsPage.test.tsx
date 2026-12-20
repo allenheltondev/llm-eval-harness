@@ -6,7 +6,7 @@
 
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { StrictMode } from 'react'
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import type { EvaluationDetail } from '../../../api'
 
 const healthMock = vi.fn().mockResolvedValue({
@@ -267,6 +267,82 @@ describe('EvalsPage', () => {
 
     expect(screen.getByTestId('eval-source-eval-completed')).toHaveTextContent('CLI')
     expect(screen.queryByTestId('eval-source-eval-running')).not.toBeInTheDocument()
+  })
+
+  it("shows each row's tags, and a clicked tag narrows the list to it", () => {
+    useEvalStore.setState({
+      evaluations: [
+        { ...rows[0], tags: ['repo:acme/app', 'suite:faq'] },
+        { ...rows[1], tags: [] }
+      ]
+    })
+    render(<EvalsPage />)
+    expect(loadEvaluations).toHaveBeenLastCalledWith({})
+
+    const chips = screen.getByTestId('eval-tags-eval-completed')
+    expect(
+      within(chips)
+        .getAllByRole('button')
+        .map(chip => chip.textContent)
+    ).toEqual(['repo:acme/app', 'suite:faq'])
+    expect(screen.queryByTestId('eval-tags-eval-running')).not.toBeInTheDocument()
+
+    // A key pressed on a chip is the chip's, not the row's.
+    fireEvent.keyDown(within(chips).getByRole('button', { name: 'Filter by tag suite:faq' }), {
+      key: 'Enter'
+    })
+    expect(followEvaluation).not.toHaveBeenCalled()
+    expect(screen.queryByTestId('eval-detail')).not.toBeInTheDocument()
+
+    fireEvent.click(within(chips).getByRole('button', { name: 'Filter by tag repo:acme/app' }))
+
+    expect(loadEvaluations).toHaveBeenLastCalledWith({ tags: ['repo:acme/app'] })
+    // Choosing a tag is not opening the evaluation.
+    expect(followEvaluation).not.toHaveBeenCalled()
+    expect(screen.getByTestId('eval-tag-filter-repo:acme/app')).toBeInTheDocument()
+  })
+
+  it('narrows by every tag chosen, with the lane, and a filter chip removes its tag', () => {
+    useEvalStore.setState({ evaluations: [{ ...rows[0], tags: ['a', 'b'] }] })
+    render(<EvalsPage />)
+
+    fireEvent.click(screen.getByTestId('eval-cloud-filter'))
+    fireEvent.click(screen.getByTestId('eval-tags-eval-completed-a'))
+    fireEvent.click(screen.getByTestId('eval-tags-eval-completed-b'))
+    const calls = loadEvaluations.mock.calls.length
+    fireEvent.click(screen.getByTestId('eval-tags-eval-completed-a'))
+
+    expect(loadEvaluations.mock.calls.length).toBe(calls)
+    expect(loadEvaluations).toHaveBeenLastCalledWith({ execution: 'cloud', tags: ['a', 'b'] })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Stop filtering by tag a' }))
+    expect(loadEvaluations).toHaveBeenLastCalledWith({ execution: 'cloud', tags: ['b'] })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Stop filtering by tag b' }))
+    expect(loadEvaluations).toHaveBeenLastCalledWith({ execution: 'cloud' })
+    expect(screen.queryByTestId('eval-tag-filter')).not.toBeInTheDocument()
+  })
+
+  it('says when no evaluation on the page carries the tags', () => {
+    useEvalStore.setState({ evaluations: [{ ...rows[0], tags: ['a'] }] })
+    render(<EvalsPage />)
+    fireEvent.click(screen.getByTestId('eval-tags-eval-completed-a'))
+
+    act(() => useEvalStore.setState({ evaluations: [], nextCursor: 'c2' }))
+    expect(screen.getByText('No evaluations with these tags')).toBeInTheDocument()
+    expect(screen.getByText('None on this page. Load more to keep looking.')).toBeInTheDocument()
+
+    act(() => useEvalStore.setState({ nextCursor: null }))
+    expect(screen.getByText('Remove a tag above to see more.')).toBeInTheDocument()
+  })
+
+  it('filters by a tag chosen in the open evaluation', () => {
+    useEvalStore.setState({ evaluations: [{ ...rows[0], tags: ['nightly'] }] })
+    render(<EvalsPage evaluationId="eval-completed" />)
+
+    fireEvent.click(screen.getByTestId('eval-detail-tags-nightly'))
+
+    expect(loadEvaluations).toHaveBeenLastCalledWith({ tags: ['nightly'] })
   })
 
   it('opens a linked evaluation from the loaded list without fetching it', () => {

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from typing import Literal
 
@@ -18,6 +19,8 @@ from pydantic import (
 from nimbus import pricing
 from nimbus.engine.schemas import RunRequest
 from nimbus.errors import BadRequestError
+from nimbus.evals import categories as categories_module
+from nimbus.evals import tags as tagging
 from nimbus.evals.assertions import MAX_CASE_ASSERTIONS, Assertion, expand_shorthand
 from nimbus.evals.judge import DEFAULT_JUDGE_MODEL_ID
 from nimbus.evals.readiness import ReadinessBar
@@ -179,6 +182,10 @@ class SuiteCase(BaseModel):
     #: A case a fallback must never regress on: if the baseline passes it and a
     #: candidate does not, the candidate is not ready, whatever its overall rate.
     critical: bool = False
+    #: The kind of work this case is (one of the suite's ``categories``). Set,
+    #: it is never sent to the judge to classify. See
+    #: :mod:`nimbus.evals.categories`.
+    category: str | None = Field(default=None, pattern=categories_module.CATEGORY_PATTERN)
 
     @field_validator("assert_", mode="before")
     @classmethod
@@ -195,9 +202,11 @@ class SuiteCase(BaseModel):
 
     @model_serializer(mode="wrap")
     def _omit_defaults(self, handler: SerializerFunctionWrapHandler) -> dict:
-        """Leave ``assert`` / ``judge`` / ``critical`` out when unset, so a suite
-        without them serializes (and is stored) exactly as it did before they existed."""
+        """Leave ``assert`` / ``judge`` / ``critical`` / ``category`` out when unset, so a
+        suite without them serializes (and is stored) exactly as it did before they existed."""
         data = handler(self)
+        if self.category is None:
+            data.pop("category", None)
         if not self.critical:
             data.pop("critical", None)
         if not self.assert_:
@@ -228,10 +237,21 @@ class Suite(BaseModel):
     #: whether the rubric and judge can tell them apart. Two extra judge calls
     #: per case; never changes a case's verdict. See ``docs/suites.md``.
     calibrate: bool = False
+    #: Labels for the evaluations that run this suite (see :mod:`nimbus.evals.tags`).
+    tags: tagging.Tags = Field(default_factory=list)
+    #: The kinds of work the suite's cases are sorted into, for a per-category
+    #: breakdown of the result. Unset means
+    #: :data:`~nimbus.evals.categories.DEFAULT_CATEGORIES`.
+    categories: list[str] | None = None
+    #: Have the judge classify each case that has no ``category`` of its own:
+    #: one judge call per such case per evaluation. ``False`` makes no calls;
+    #: authors' categories still apply. See ``docs/suites.md``.
+    classify: bool = True
 
     @model_serializer(mode="wrap")
     def _omit_unset_min_pass_rate(self, handler: SerializerFunctionWrapHandler) -> dict:
-        """Leave ``min_pass_rate`` and ``calibrate`` out when they are unset.
+        """Leave ``min_pass_rate``, ``calibrate``, ``tags``, ``categories`` and ``classify``
+        out when they are unset.
 
         ``Suite`` forbids unknown fields, and the CLI sends suites to stacks
         that may run older server code. An unset setting is the old behaviour,
@@ -242,7 +262,59 @@ class Suite(BaseModel):
             data.pop("min_pass_rate", None)
         if isinstance(data, dict) and not data.get("calibrate"):
             data.pop("calibrate", None)
+        if isinstance(data, dict) and not data.get("tags"):
+            data.pop("tags", None)
+        if isinstance(data, dict) and data.get("categories") is None:
+            data.pop("categories", None)
+        # An explicit ``classify: true`` is kept: on a suite with no judged case it
+        # opts in to classification (``categories.to_classify``), which the default
+        # does not, and dropping it would lose that on the server's side.
+        if (
+            isinstance(data, dict)
+            and data.get("classify") is True
+            and "classify" not in self.model_fields_set
+        ):
+            data.pop("classify", None)
         return data
+
+    @model_validator(mode="after")
+    def _categories_are_valid(self) -> Suite:
+        """A category list is 2-30 distinct names, and every case's category is on it."""
+        if self.categories is not None:
+            names = self.categories
+            invalid = [
+                name for name in names if not re.match(categories_module.CATEGORY_PATTERN, name)
+            ]
+            repeated = sorted({name for name in names if names.count(name) > 1})
+            low, high = categories_module.MIN_CATEGORIES, categories_module.MAX_CATEGORIES
+            problem = None
+            if invalid:
+                problem = (
+                    "category names are lowercase letters, digits, '_' and '-' "
+                    f"(at most 40); not: {', '.join(repr(name) for name in invalid)}"
+                )
+            elif repeated:
+                problem = f"categories must be unique; repeated: {', '.join(repeated)}"
+            elif not low <= len(names) <= high:
+                problem = f"a suite lists {low} to {high} categories; this one lists {len(names)}"
+            if problem is not None:
+                raise BadRequestError(
+                    f"Invalid suite categories: {problem}",
+                    detail={"categories": names},
+                    code="suite_invalid_categories",
+                )
+        allowed = categories_module.effective_categories(self)
+        unknown = sorted(
+            {case.category for case in self.cases if case.category and case.category not in allowed}
+        )
+        if unknown:
+            raise BadRequestError(
+                f"Case categories must be among the suite's categories ({', '.join(allowed)}); "
+                f"not: {', '.join(unknown)}",
+                detail={"unknown": unknown, "categories": allowed},
+                code="suite_unknown_category",
+            )
+        return self
 
     @model_validator(mode="after")
     def _cases_are_distinct_and_bounded(self) -> Suite:
@@ -282,6 +354,11 @@ class Suite(BaseModel):
     @property
     def planned_runs(self) -> int:
         return len(self.cases) * self.repeats
+
+    @property
+    def planned_classifications(self) -> int:
+        """Judge calls spent classifying cases: one per case without a ``category``."""
+        return len(categories_module.to_classify(self))
 
     @property
     def planned_checks(self) -> int:
@@ -342,6 +419,9 @@ class EvaluationRequest(BaseModel):
     #: USD; the evaluation still completes, with ``budget_exhausted: true``.
     #: See ``nimbus.evals.budget``.
     max_cost_usd: float | None = Field(default=None, gt=0)
+    #: Labels to slice the history by. After validation this is the evaluation's
+    #: whole set: these, then the suite's own ``tags``. See :mod:`nimbus.evals.tags`.
+    tags: tagging.Tags = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _check_kind_requirements(self) -> EvaluationRequest:
@@ -359,7 +439,22 @@ class EvaluationRequest(BaseModel):
         self._check_panel()
         self._check_arm()
         self._check_budget_is_enforceable()
+        self._merge_suite_tags()
         return self
+
+    def _merge_suite_tags(self) -> None:
+        """The request's tags, then the suite's: the evaluation's whole set."""
+        if self.suite is None or not self.suite.tags:
+            return
+        merged = tagging.dedupe([*self.tags, *self.suite.tags])
+        if len(merged) > tagging.MAX_TAGS:
+            raise BadRequestError(
+                f"An evaluation may have at most {tagging.MAX_TAGS} tags; the request's and "
+                f"the suite's together make {len(merged)}",
+                detail={"tags": len(merged), "max_tags": tagging.MAX_TAGS},
+                code="too_many_tags",
+            )
+        self.tags = merged
 
     def _check_arm(self) -> None:
         """An arm tag and a readiness bar describe suites; nothing else has arms."""
@@ -413,6 +508,8 @@ class EvaluationRequest(BaseModel):
         }
         if self.max_cost_usd is not None:
             config["max_cost_usd"] = self.max_cost_usd
+        if self.tags:
+            config["tags"] = list(self.tags)
         if self.principal is not None:
             config["user"] = self.principal.user
             if self.principal.email:

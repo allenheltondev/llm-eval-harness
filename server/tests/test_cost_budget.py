@@ -646,5 +646,7 @@ async def test_a_suites_judge_spend_is_counted_and_judge_free_cases_cost_nothing
     terminal, _ = await run(request)
 
     cost = terminal["result"]["cost"]
-    assert cost["judge_usd"] == pytest.approx(JUDGE_CALL_USD)  # one judged case, one call
+    # One judged case, one grading call; plus one classification call per case
+    # (the task's kind of work, asked of the same metered judge).
+    assert cost["judge_usd"] == pytest.approx(3 * JUDGE_CALL_USD)
     assert cost["runs_usd"] == pytest.approx(2.0)

@@ -36,7 +36,7 @@ from nimbus import arms as arms_module
 from nimbus import plan as plan_module
 from nimbus import suite_edit
 from nimbus.awscat.catalog import ModelCatalog
-from nimbus.cli import diagnose, gating, remote, render
+from nimbus.cli import auto_tags, diagnose, gating, remote, render
 from nimbus.config import Settings
 from nimbus.engine.events import (
     ErrorEvent,
@@ -260,6 +260,7 @@ def build_suite_request(
     return EvaluationRequest.model_validate(
         {
             "kind": "suite",
+            "tags": cli_tags(args, spec.get("name")),
             "suite": spec,
             "rubric": args.rubric if args.rubric is not None else rubric,
             "grader": grader,
@@ -272,6 +273,22 @@ def build_suite_request(
             "readiness": readiness.model_dump(exclude_none=True) if readiness else None,
         }
     )
+
+
+def cli_tags(args: argparse.Namespace, suite_name: Any = None) -> list[str]:
+    """``--tag`` values, then (unless ``--no-auto-tags``) the automatic ones.
+
+    The automatic ones are ``repo:<owner>/<name>`` and ``suite:<name>``; see
+    :mod:`nimbus.cli.auto_tags`. The repository is looked for from the suite
+    file's directory, else from the working directory.
+    """
+    tags = list(getattr(args, "tag", None) or [])
+    if getattr(args, "no_auto_tags", False):
+        return tags
+    suite_file = getattr(args, "suite", None)
+    directory = Path(suite_file).parent if suite_file else Path.cwd()
+    name = suite_name if isinstance(suite_name, str) else None
+    return [*tags, *auto_tags.automatic(directory, name)]
 
 
 def _panel_entry(text: str) -> dict[str, str]:
@@ -304,6 +321,7 @@ def build_eval_request(args: argparse.Namespace) -> EvaluationRequest:
             rubric=args.rubric,
             grader=grader,
             source="cli",
+            tags=cli_tags(args),
         )
     return EvaluationRequest(
         max_cost_usd=getattr(args, "max_cost", None),
@@ -313,6 +331,7 @@ def build_eval_request(args: argparse.Namespace) -> EvaluationRequest:
         rubric=args.rubric,
         grader=grader,
         source="cli",
+        tags=cli_tags(args),
     )
 
 
@@ -392,6 +411,8 @@ async def evaluate(args: argparse.Namespace, settings: Settings, out: TextIO, er
             # never seen them, so grade them where they are -- and say so.
             _note(err, f"| {missing} on {args.target.url}; grading on this machine instead")
     terminal = await _evaluate_locally(args, request, settings, out, err)
+    if request.tags:
+        terminal["tags"] = list(request.tags)
 
     if not args.json:
         for line in render.eval_result_lines(terminal.get("result")):
@@ -546,7 +567,11 @@ def _estimate_lines(requests: list[EvaluationRequest]) -> list[str]:
         for request in requests
     )
     cost = f"; the runs alone ~{render.usd(prior)} before judging (estimate)" if prior else ""
-    return [f"| {len(requests)} arms, {runs} runs in all{cost}"]
+    classifying = sum(
+        request.suite.planned_classifications for request in requests if request.suite is not None
+    )
+    judged = f"; {classifying} judge calls to classify the cases" if classifying else ""
+    return [f"| {len(requests)} arms, {runs} runs in all{cost}{judged}"]
 
 
 async def compare_arms(
@@ -792,10 +817,17 @@ def _remote_payload(request: EvaluationRequest) -> dict[str, Any]:
     after the result comes back) and never by the server. ``Suite`` forbids
     unknown fields, so a stack running older server code would reject a
     suite that carried it; it is always left out of what is sent.
+
+    The suite's ``tags`` are left out for the same reason: the request's own
+    ``tags`` already hold them (validation merged them in), and the request
+    ignores unknown fields, so an older stack just runs it untagged.
     """
     body = request.model_dump(mode="json")
     if isinstance(body.get("suite"), dict):
         body["suite"].pop("min_pass_rate", None)
+        body["suite"].pop("tags", None)
+    if not body.get("tags"):
+        body.pop("tags", None)
     return body
 
 
@@ -833,7 +865,10 @@ async def evaluate_remote(
         _note(err, f"| {link}")
 
         if args.detach:
-            _write(out, render.dumps({"evaluation_id": evaluation_id, "url": link}) + "\n")
+            detached = {"evaluation_id": evaluation_id, "url": link}
+            if request.tags:
+                detached["tags"] = list(request.tags)
+            _write(out, render.dumps(detached) + "\n")
             return EXIT_OK
 
         try:
@@ -860,6 +895,8 @@ async def evaluate_remote(
         "run_ids": final.get("run_ids") or [],
         "url": link,
     }
+    if request.tags:
+        terminal["tags"] = list(request.tags)
     if not args.json:
         for line in render.eval_result_lines(terminal["result"]):
             _write(err, line + "\n")

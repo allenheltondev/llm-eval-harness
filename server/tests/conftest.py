@@ -92,6 +92,18 @@ def isolated_providers(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_automatic_repo_tag(monkeypatch):
+    """``nimbus eval`` tags an evaluation with the repository it runs in: from
+    ``GITHUB_REPOSITORY`` in CI, from this checkout's ``origin`` elsewhere.
+    Neither may leak into a test, which would then pass or fail by where it ran.
+    ``tests/test_cli_tags.py`` exercises the real lookup."""
+    from nimbus.cli import auto_tags
+
+    monkeypatch.delenv("GITHUB_REPOSITORY", raising=False)
+    monkeypatch.setattr(auto_tags, "git_origin_url", lambda directory: None)
+
+
+@pytest.fixture(autouse=True)
 def isolated_tool_state():
     """Reset the ported tools' module-level "in-memory database" dicts.
 

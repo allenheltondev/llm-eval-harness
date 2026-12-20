@@ -118,10 +118,10 @@ start evaluations, and can never dispatch a benchmark.
 | `list_models` | `runs:read` | Every model this stack can run, across providers. |
 | `list_toolsets` | `runs:read` | The toolsets a run may name, with their tool names. |
 | `start_run` | `runs:write` | One prompt against one model; returns the finished run. Spends money on a model call. Stopped (and recorded `cancelled`) after 25 seconds: use `start_evaluation` for long work. |
-| `start_evaluation` | `evals:write` | An evaluation from a suite file (an object or YAML text), inline cases, or by grading existing runs; returns its id at once. Spends money on model calls. |
+| `start_evaluation` | `evals:write` | An evaluation from a suite file (an object or YAML text), inline cases, or by grading existing runs; returns its id at once. Optional `tags` label it (a suite's own are added). Spends money on model calls. |
 | `get_evaluation` | `evals:read` | Status and progress, and once finished the graded result; with `fail_under`, `fail_on_case_failure` or `gate`, the same verdict `nimbus eval` gates on. |
-| `list_evaluations` | `evals:read` | Evaluations newest first, by kind or status. |
-| `compare_evaluations` | `evals:read` | Suite evaluations of the same suite as different arms, case by case. |
+| `list_evaluations` | `evals:read` | Evaluations newest first, by kind, status or `tags` (every one named). |
+| `compare_evaluations` | `evals:read` | Suite evaluations of the same suite as different arms, case by case and per category of work. |
 | `list_bench_runs` | `bench:read` | Benchmark runs with jobs in a window, plus every bench built in the app. |
 | `get_bench_report` | `bench:read` | One run's paired report, as `nimbus bench report --json` gives it. |
 | `get_bench_production` | `bench:read` | A run's difficulty-tier routes beside production outcomes. |

@@ -114,8 +114,8 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             list[dict[str, Any]] | None,
             Field(
                 description=(
-                    "Inline suite cases ({id, input, expected?, criteria?, assert?}); "
-                    "needs run_config."
+                    "Inline suite cases ({id, input, expected?, criteria?, assert?, "
+                    "category?}); needs run_config."
                 )
             ),
         ] = None,
@@ -150,6 +150,16 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             Literal["local", "cloud"] | None,
             Field(description="Which lane runs it. Default: the one this server offers."),
         ] = None,
+        tags: Annotated[
+            list[str] | None,
+            Field(
+                max_length=20,
+                description=(
+                    "Labels to find it by later (e.g. repo:owner/name, suite:name); "
+                    "a suite's own tags are added."
+                ),
+            ),
+        ] = None,
     ) -> dict[str, Any]:
         sources = [given for given in (suite, cases, run_ids) if given is not None]
         if len(sources) != 1:
@@ -174,7 +184,12 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
         else:
             body = {"kind": "grade", "run_ids": run_ids}
 
-        for key, value in (("rubric", rubric), ("grader", grader), ("max_cost_usd", max_cost_usd)):
+        for key, value in (
+            ("rubric", rubric),
+            ("grader", grader),
+            ("max_cost_usd", max_cost_usd),
+            ("tags", tags),
+        ):
             if value is not None:
                 body[key] = value
         if execution is None:
@@ -188,6 +203,7 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             "status": created["status"],
             "execution": created.get("execution", execution),
             "run_ids": created.get("run_ids", []),
+            "tags": created.get("tags", []),
             "next": "Call get_evaluation with this id until finished is true.",
         }
 
@@ -232,10 +248,20 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             str | None, Field(description="next_cursor from the previous page.")
         ] = None,
         limit: Annotated[int, Field(ge=1, le=100)] = 25,
+        tags: Annotated[
+            list[str] | None,
+            Field(
+                description=(
+                    "Only evaluations carrying every one of these tags. On DynamoDB a "
+                    "page may come back short: follow next_cursor."
+                )
+            ),
+        ] = None,
     ) -> Any:
         query = {
             "kind": kind,
             "status": status,
+            "tag": tags or None,
             "execution": execution,
             "cursor": cursor,
             "limit": limit,
@@ -281,7 +307,9 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
         "list_evaluations",
         list_evaluations,
         title="List evaluations",
-        description="Evaluations newest first, a page at a time, optionally by kind or status.",
+        description=(
+            "Evaluations newest first, a page at a time, optionally by kind, status or tags."
+        ),
         annotations=READ,
     )
     registrar.register(
@@ -290,8 +318,9 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
         title="Compare evaluations",
         description=(
             "Compare suite evaluations that ran the same suite as different arms (models or "
-            "prompts): per-case differences and, with a baseline, what each arm breaks and "
-            "whether it is ready as a fallback. Reads stored results only."
+            "prompts): per-case differences, each arm's pass rate per category of work, and, "
+            "with a baseline, what each arm breaks and whether it is ready as a fallback. "
+            "Reads stored results only."
         ),
         annotations=READ,
     )

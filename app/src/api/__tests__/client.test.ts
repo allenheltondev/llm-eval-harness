@@ -435,6 +435,16 @@ describe('api.evaluations', () => {
     expect(urlOf(spy)).toBe(`${BASE}/evaluations?execution=cloud`)
   })
 
+  it('narrows the evaluation list by every tag with one repeated tag parameter', async () => {
+    const spy = mockFetch(jsonResponse({ items: [], next_cursor: null }))
+
+    await api.evaluations.list({ tags: ['repo:acme/app', 'suite:faq'], execution: 'cloud' })
+
+    expect(urlOf(spy)).toBe(
+      `${BASE}/evaluations?tag=repo%3Aacme%2Fapp&tag=suite%3Afaq&execution=cloud`
+    )
+  })
+
   it('compares evaluations with one repeated ids parameter', async () => {
     const comparison = { arms: [], ranking: [], winner: null, tied: [], cases: [], split_cases: [] }
     const spy = mockFetch(jsonResponse(comparison))

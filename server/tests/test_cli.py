@@ -1451,8 +1451,10 @@ class TestPanel:
         )  # fmt: skip
 
         assert result.code == 0, result.err
+        # The primary judge is built twice: once to grade, once to classify the cases.
         assert sorted(built_judges) == [
             ("gpt-x", "openai"),
+            ("judge-a", "bedrock"),
             ("judge-a", "bedrock"),
             ("judge-b", "bedrock"),
         ]
@@ -1702,6 +1704,17 @@ class TestFallbackArms:
         assert "broke: hours" in result.err
         assert "changes: prompt" in result.err
         assert "2 arms, 4 runs in all" in result.err  # what it is about to do, before doing it
+
+    def test_the_estimate_counts_classification_and_the_output_breaks_down_by_category(
+        self, cli, suite_file, prompted_models
+    ):
+        labelled = ARMS_SUITE.replace("critical: true,", "critical: true, category: data,")
+        result = cli("eval", "--suite", suite_file(labelled + "classify: true\n"), "--all-arms")
+
+        # One uncategorized case, classified once per arm.
+        assert "2 arms, 4 runs in all; 2 judge calls to classify the cases" in result.err
+        assert "by category (pass rate; change from the baseline in points):" in result.err
+        assert "CATEGORY" in result.err
 
     def test_each_arm_is_stored_tagged_with_its_name_and_the_suites_bar(
         self, cli, suite_file, prompted_models
@@ -2245,3 +2258,96 @@ class TestFallbackPlan:
 
         suite.write_text("a: [unclosed", encoding="utf-8")
         assert "cannot read the suite" in cli("plan", "check", str(plan_path)).err
+
+
+# --------------------------------------------------------------------------- #
+# eval: tags
+# --------------------------------------------------------------------------- #
+
+
+class TestEvalTags:
+    @pytest.fixture
+    def suite_file(self, tmp_path):
+        path = tmp_path / "suite.yaml"
+        path.write_text(
+            "name: Order Triage\ntags: [nightly, team:ops]\n"
+            "run_config:\n  model_id: m1\ncases:\n  - id: a\n    input: hi\n    judge: false\n"
+            "    assert: [{contains: fake}]\n",
+            encoding="utf-8",
+        )
+        return path
+
+    @pytest.fixture
+    def in_repo(self, monkeypatch):
+        from nimbus.cli import auto_tags
+
+        seen: list[Path] = []
+
+        def origin(directory: Path) -> str:
+            seen.append(directory)
+            return "git@github.com:acme/orders.git"
+
+        monkeypatch.setattr(auto_tags, "git_origin_url", origin)
+        return seen
+
+    def stored(self, db_path):
+        from nimbus.config import Settings
+
+        records, _ = store_repo.get_history_repo(Settings(db_path=db_path)).list_evaluations()
+        return records
+
+    def test_a_suite_is_tagged_with_its_repo_its_name_and_its_own_tags(
+        self, cli, suite_file, in_repo
+    ):
+        result = cli("eval", "--suite", str(suite_file), "--tag", "adhoc", "--tag", "nightly")
+
+        assert result.code == 0, result.err
+        tags = ["adhoc", "nightly", "repo:acme/orders", "suite:Order-Triage", "team:ops"]
+        assert result.json()["tags"] == tags
+        assert f"tags={','.join(tags)}" in result.err
+        # The repository is looked for where the suite file is.
+        assert set(in_repo) == {suite_file.parent}
+
+    def test_json_mode_carries_the_tags_on_eval_start(self, cli, suite_file, in_repo):
+        result = cli("eval", "--json", "--no-auto-tags", "--suite", str(suite_file))
+
+        start = result.ndjson()[0]
+        assert start["type"] == "eval_start"
+        assert start["tags"] == ["nightly", "team:ops"]
+        assert in_repo == []
+
+    def test_github_repository_wins_over_the_checkout(self, cli, in_repo, monkeypatch):
+        monkeypatch.setenv("GITHUB_REPOSITORY", "acme/from-actions")
+
+        result = cli("eval", "-m", "m1", "-p", "hi", "-n", "2")
+
+        assert result.json()["tags"] == ["repo:acme/from-actions"]
+        assert in_repo == []
+
+    def test_a_determinism_experiment_looks_for_the_repo_where_it_runs(self, cli, in_repo):
+        result = cli("eval", "-m", "m1", "-p", "hi", "-n", "2")
+
+        assert result.json()["tags"] == ["repo:acme/orders"]
+        assert set(in_repo) == {Path.cwd()}
+
+    def test_an_untagged_evaluation_says_nothing_about_tags(self, cli):
+        result = cli("eval", "--json", "-m", "m1", "-p", "hi", "-n", "2")
+
+        assert "tags" not in result.ndjson()[0]
+        assert "tags" not in cli("eval", "-m", "m1", "-p", "hi", "-n", "2").json()
+
+    def test_stored_runs_are_graded_with_their_tags(self, cli, db_path):
+        run_id = cli("run", "--json", "-m", "m1", "-p", "one").ndjson()[0]["run_id"]
+
+        result = cli("eval", "--run", run_id, "--tag", "regrade")
+
+        assert result.json()["tags"] == ["regrade"]
+        assert [record.config["tags"] for record in self.stored(db_path)] == [["regrade"]]
+
+    @pytest.mark.parametrize("bad", ["-x", "two words", "x" * 101])
+    def test_a_bad_tag_is_a_usage_error(self, cli, bad, capsys):
+        with pytest.raises(SystemExit) as exited:
+            cli("eval", "-m", "m1", "-p", "hi", f"--tag={bad}")
+
+        assert exited.value.code == 2
+        assert "not a tag" in capsys.readouterr().err

@@ -399,6 +399,45 @@ def test_list_evaluations_filters_by_kind_and_status(repo):
     assert [record.id for record in by_status] == [graded.id]
 
 
+def test_list_evaluations_filters_by_every_tag_named(repo):
+    both = make_evaluation(repo, ts=BASE_TS, config={"tags": ["repo:acme/app", "suite:faq"]})
+    make_evaluation(repo, ts=BASE_TS + timedelta(seconds=1), config={"tags": ["repo:acme/app"]})
+    make_evaluation(repo, ts=BASE_TS + timedelta(seconds=2), config={"n": 3})
+
+    one, _ = repo.list_evaluations(tags=["repo:acme/app"])
+    every, _ = repo.list_evaluations(tags=["suite:faq", "repo:acme/app"])
+    none, _ = repo.list_evaluations(tags=["repo:acme/other"])
+
+    assert len(one) == 2
+    assert [record.id for record in every] == [both.id]
+    assert none == []
+
+
+def test_an_untagged_evaluation_reads_with_no_tags_and_an_empty_filter_keeps_it(repo):
+    untagged = make_evaluation(repo, ts=BASE_TS)
+
+    items, _ = repo.list_evaluations(tags=[])
+
+    assert [record.id for record in items] == [untagged.id]
+    assert "tags" not in repo.get_evaluation(untagged.id).config
+
+
+def test_a_tag_filtered_walk_reaches_every_match(repo):
+    """Pages may be short on DynamoDB, but the cursor still reaches every match."""
+    wanted = set()
+    for i in range(30):
+        tags = ["wanted"] if i % 3 == 0 else ["other"]
+        record = make_evaluation(repo, ts=BASE_TS + timedelta(seconds=i), config={"tags": tags})
+        if i % 3 == 0:
+            wanted.add(record.id)
+
+    seen, _ = walk(lambda **kw: repo.list_evaluations(tags=["wanted"], **kw), limit=4)
+
+    ids = [record.id for record in seen]
+    assert len(ids) == len(set(ids))
+    assert set(ids) == wanted
+
+
 def test_list_evaluations_limit_is_clamped(repo):
     for i in range(3):
         make_evaluation(repo, ts=BASE_TS + timedelta(seconds=i))

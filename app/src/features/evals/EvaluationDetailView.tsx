@@ -26,7 +26,9 @@ import type {
 } from '../../api'
 import { evaluationHref, runHref } from '../../routing'
 import { useMcpServerStore } from '../../stores'
+import { CategoryBadge } from './CategoryBreakdown'
 import EvaluationCost from './EvaluationCost'
+import EvaluationTags from './EvaluationTags'
 
 const SOURCE_LABELS: Record<string, string> = { cli: 'CLI', ui: 'Web UI', api: 'API' }
 
@@ -328,6 +330,11 @@ function SuiteCases({ cases, suite }: { cases: SuiteCaseResult[]; suite?: Stored
                 >
                   <td className="py-2 pr-3">
                     <span className="font-mono text-xs text-foreground">{result.id}</span>
+                    {result.category && (
+                      <div className="mt-1">
+                        <CategoryBadge category={result.category} source={result.category_source} />
+                      </div>
+                    )}
                     {definition && (
                       <details className="mt-1 text-xs text-muted-foreground">
                         <summary className="cursor-pointer text-muted-foreground">Case</summary>
@@ -477,9 +484,15 @@ interface EvaluationDetailViewProps {
   evaluation: EvaluationDetail
   /** The result to show — the live one while following, else the row's. */
   result: EvaluationResult | null
+  /** Told when a tag chip is clicked, to narrow the list to that tag. */
+  onSelectTag?: (tag: string) => void
 }
 
-export default function EvaluationDetailView({ evaluation, result }: EvaluationDetailViewProps) {
+export default function EvaluationDetailView({
+  evaluation,
+  result,
+  onSelectTag
+}: EvaluationDetailViewProps) {
   const source = sourceLabel(evaluation.source ?? evaluation.config.source)
   const runSlots = result
     ? batchSlots(result.run_ids, result.failed_runs)
@@ -496,6 +509,7 @@ export default function EvaluationDetailView({ evaluation, result }: EvaluationD
               {source}
             </Badge>
           )}
+          <EvaluationTags tags={evaluation.tags} testId="eval-detail-tags" onSelect={onSelectTag} />
           <span className="font-mono text-xs text-muted-foreground">{evaluation.id}</span>
         </div>
         <CopyLinkButton evaluationId={evaluation.id} />

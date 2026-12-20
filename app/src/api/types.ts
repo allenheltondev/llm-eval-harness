@@ -359,6 +359,11 @@ export interface EvaluationDetail {
   execution: EvaluationExecution
   /** Where it was started, from its stored config; `null` on older rows. */
   source?: EvaluationSource | string | null
+  /**
+   * Labels to slice the history by: the request's, then its suite's
+   * (`evals/tags.py`). `[]` on older rows; absent from servers that predate tags.
+   */
+  tags?: string[]
 }
 
 /** Which front door started an evaluation. */
@@ -403,9 +408,15 @@ export interface StoredSuite {
     assert?: SuiteAssertion[]
     /** Present (and `false`) only when the case skips the judge. */
     judge?: boolean
+    /** The kind of work, as the suite's author gave it; absent when unset. */
+    category?: string
   }>
   repeats: number
   pass_threshold: number
+  /** The suite's own category list; absent when it uses the default one. */
+  categories?: string[]
+  /** Present (and `false`) only when the suite opted out of classification. */
+  classify?: boolean
 }
 
 /** How one check came out on one repeat. */
@@ -450,6 +461,40 @@ export interface SuiteCaseResult {
   judged?: boolean
   /** Cases with checks only: every check on every repeat that answered. */
   assertions?: { total: number; passed: number; failed: number }
+  /** The kind of work the case is; `null` when it has none. Absent on older results. */
+  category?: string | null
+  /** Who gave the category: the suite's `author`, or the `judge`; `null` when none. */
+  category_source?: 'author' | 'judge' | null
+}
+
+/** How a suite did on one category of work (`evals/engine.py::_categorize`). */
+export interface CategorySummary {
+  category: string
+  cases: number
+  cases_passed: number
+  /** 0 – 1. */
+  pass_rate: number
+  /** Over the cases that have a score; `null` when none has. */
+  mean_score: number | null
+}
+
+/** Who classified a suite's cases, and what went wrong (`evals/engine.py::_categorize`). */
+export interface ClassificationSummary {
+  /** `false` when the suite set `classify: false`. */
+  enabled: boolean
+  /** The judge that classified; `null` when nothing was sent to one. */
+  model_id: string | null
+  /** The suite's category list, in its order. */
+  categories: string[]
+  /** Cases whose author gave a category. */
+  author: number
+  /** Cases sent to the judge, and how many came back with a category. */
+  requested: number
+  classified: number
+  uncategorized: number
+  errors: Array<{ id: string; message: string }>
+  /** Answers off the list that were counted as `other`. */
+  remapped: Array<{ id: string; answer: string }>
 }
 
 /**
@@ -541,6 +586,8 @@ export interface ComparisonWarning {
   message: string
   /** The arms it concerns; empty when it concerns the whole comparison. */
   arms: string[]
+  /** The cases it concerns, when it is about particular cases. */
+  cases?: string[]
 }
 
 /** The main effect of each axis of a complete models-by-prompts grid. */
@@ -563,6 +610,28 @@ export interface ComparisonCaseRow {
   /** Keyed by arm label; `null` when that arm's result has no such case. */
   results: Record<string, { status: SuiteCaseResult['status']; score: number | null } | null>
   agreement: CaseAgreement
+  /** The one category the case is counted under for every arm; `null` when it has none. */
+  category?: string | null
+}
+
+/** How one arm did on one category's cases (`evals/compare.py::_category_breakdown`). */
+export interface ComparisonCategoryFigures {
+  /** The arm's cases in the category that have a result. */
+  cases: number
+  cases_passed: number
+  pass_rate: number | null
+  mean_score: number | null
+  /** Against a baseline that completed, on every other arm; `null` when a side has no figure. */
+  pass_rate_delta?: number | null
+  score_delta?: number | null
+}
+
+/** One category of work across every arm. */
+export interface ComparisonCategory {
+  category: string
+  cases: number
+  /** Keyed by arm label. */
+  arms: Record<string, ComparisonCategoryFigures>
 }
 
 /** `GET /evaluations/compare` — one suite, several models (`docs/cli.md#comparing-models`). */
@@ -586,6 +655,8 @@ export interface ModelComparison {
   bar?: ComparisonBar
   /** Present when the arms are a complete grid of completed runs. */
   effects?: ComparisonEffects
+  /** Per category with at least one case, in the suite's order. Absent on older servers. */
+  categories?: ComparisonCategory[]
 }
 
 /** Local determinism metrics merged with the judge's metrics (`evals/metrics.py`). */
@@ -632,6 +703,10 @@ export interface EvaluationResult {
   cases?: SuiteCaseResult[]
   /** Suites only. */
   suite?: { name: string | null; repeats: number; pass_threshold: number }
+  /** Suites only: per category with at least one case, in the suite's order. */
+  categories?: CategorySummary[]
+  /** Suites only: who classified the cases. Absent on results from before categories. */
+  classification?: ClassificationSummary
   /** Set when judge prose was shortened to fit the stored result. */
   truncated?: boolean
   /** Present only when the judge itself failed (local metrics still stand). */
@@ -663,6 +738,11 @@ export interface EvaluationListParams {
   cursor?: string
   /** 1 – 100, defaults to 25. */
   limit?: number
+  /**
+   * Only evaluations carrying every one of these tags (`?tag=a&tag=b`). On
+   * DynamoDB a page can be short, or empty, with `next_cursor` still set.
+   */
+  tags?: string[]
   /**
    * `cloud` reads the DynamoDB `EVAL` GSI1 partition instead of SQLite.
    * Omitted (the default) is the existing local/SQLite listing.
@@ -722,6 +802,8 @@ export interface EvaluationRequest {
   execution?: EvaluationExecution
   /** Which front door started it; stored with the evaluation. Defaults to `'api'`. */
   source?: EvaluationSource
+  /** Labels to find it by later; at most 20 (`evals/tags.py`). */
+  tags?: string[]
 }
 
 /* -------------------------------------------------------------------------- */
@@ -742,6 +824,8 @@ export interface EvalStartEvent {
   kind: string
   /** Number of runs this evaluation will report on. */
   n: number
+  /** The evaluation's tags; absent when it has none. */
+  tags?: string[]
 }
 
 export interface EvalRunStartedEvent {

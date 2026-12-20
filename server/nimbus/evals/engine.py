@@ -79,7 +79,7 @@ from nimbus.engine.model_factory import ModelFactory, build_model, classify_erro
 from nimbus.engine.runner import execute_run
 from nimbus.engine.schemas import RunRequest
 from nimbus.errors import AppError
-from nimbus.evals import assertions, budget, grader, jobs, rubrics
+from nimbus.evals import assertions, budget, categories, grader, jobs, rubrics
 from nimbus.evals.events import (
     EvalCompleteEvent,
     EvalEvent,
@@ -614,6 +614,8 @@ def _fit_suite_result(result: dict[str, Any]) -> dict[str, Any]:
                 error["message"] = _clip(error["message"], limit)
         if isinstance(result.get("judge_error"), str):
             result["judge_error"] = _clip(result["judge_error"], limit)
+        for entry in (result.get("classification") or {}).get("errors") or []:
+            entry["message"] = _clip(entry["message"], limit)
         if _serialized_size(result) <= MAX_RESULT_BYTES:
             break
     return result
@@ -784,12 +786,15 @@ def _build_suite_result(
     outcomes: list[RunOutcome],
     judged: grader.SuiteJudgement,
     request: EvaluationRequest,
+    classification: categories.Classification | None = None,
 ) -> dict[str, Any]:
     """The result of ``kind="suite"``: per-case verdicts plus the suite's totals.
 
     The headline ``score`` is the mean over the cases the judge scored; the
     stricter number is ``metrics.pass_rate``, which counts a case that did not
-    run or was not judged as not passed.
+    run or was not judged as not passed. ``classification`` is what the judge
+    said about the uncategorized cases (``None`` when none was asked); see
+    :func:`_categorize`.
     """
     suite = request.suite
     assert suite is not None
@@ -854,9 +859,73 @@ def _build_suite_result(
     }
     if suite.calibrate:
         result["calibration"] = _calibration(cases, judged.calibration, suite.pass_threshold)
+    _categorize(result, suite, request.grader, classification)
     if judged.error is not None:
         result["judge_error"] = judged.error
     return _fit_suite_result(result)
+
+
+def _categorize(
+    result: dict[str, Any],
+    suite: Suite,
+    judge: GraderConfig,
+    classification: categories.Classification | None,
+) -> None:
+    """Give each case its category, and the result a per-category breakdown.
+
+    Each case gains ``category`` (or ``None``) and ``category_source``:
+    ``"author"`` for the suite's own, ``"judge"`` for a classified one, ``None``
+    for neither. ``categories`` holds, per category with at least one case and
+    in the suite's order, ``{category, cases, cases_passed, pass_rate,
+    mean_score}`` (the mean over the cases that have a score). ``classification``
+    says who classified, how many, and what went wrong.
+    """
+    names = categories.effective_categories(suite)
+    by_id = {case.id: case for case in suite.cases}
+    judged = classification.categories if classification is not None else {}
+    for case in result["cases"]:
+        authored = by_id[case["id"]].category
+        if authored is not None:
+            case["category"], case["category_source"] = authored, "author"
+        elif case["id"] in judged:
+            case["category"], case["category_source"] = judged[case["id"]], "judge"
+        else:
+            case["category"], case["category_source"] = None, None
+
+    breakdown: list[dict[str, Any]] = []
+    for name in names:
+        members = [case for case in result["cases"] if case["category"] == name]
+        if not members:
+            continue
+        passed = sum(1 for case in members if case["passed"])
+        scores = [case["score"] for case in members if case["score"] is not None]
+        breakdown.append(
+            {
+                "category": name,
+                "cases": len(members),
+                "cases_passed": passed,
+                "pass_rate": round(passed / len(members), 4),
+                "mean_score": round(sum(scores) / len(scores), 4) if scores else None,
+            }
+        )
+    result["categories"] = breakdown
+    result["classification"] = {
+        "enabled": suite.classify,
+        "model_id": judge.model_id if classification is not None else None,
+        "categories": names,
+        "author": sum(1 for case in suite.cases if case.category is not None),
+        "requested": len(classification.requested) if classification is not None else 0,
+        "classified": len(judged),
+        "uncategorized": sum(1 for case in result["cases"] if case["category"] is None),
+        "errors": [
+            {"id": case_id, "message": _clip(message, MAX_CASE_REASONING_BYTES)}
+            for case_id, message in (classification.errors if classification else {}).items()
+        ],
+        "remapped": [
+            {"id": case_id, "answer": answer}
+            for case_id, answer in (classification.remapped if classification else {}).items()
+        ],
+    }
 
 
 def _calibration(
@@ -966,6 +1035,29 @@ async def _judge_suite(
     )
 
 
+async def _classify_suite(
+    request: EvaluationRequest, seam: _Seam, *, judge_factory: JudgeFactory | None = None
+) -> categories.Classification | None:
+    """Have the primary judge classify the suite's uncategorized cases.
+
+    ``None``, without building a model, when there is nothing to classify: every
+    case has its author's category, or the suite set ``classify: false``. That
+    keeps an assertion-only suite runnable without judge credentials.
+    """
+    suite = request.suite
+    assert suite is not None
+    pending = categories.to_classify(suite)
+    if not pending:
+        return None
+    return await categories.classify_cases(
+        pending,
+        categories=categories.effective_categories(suite),
+        grader=request.grader,
+        judge_factory=judge_factory or seam.deps.judge_factory,
+        concurrency=grader.MAX_SUITE_JUDGE_CONCURRENCY,
+    )
+
+
 def _panel_members(request: EvaluationRequest) -> list[GraderConfig]:
     """The panel's judges, each defaulting to the primary judge's system prompt."""
     return [
@@ -1068,7 +1160,10 @@ async def execute_evaluation_with_seam(
         seam.store.save_evaluation(status="running")
         seam.publish(
             EvalStartEvent(
-                evaluation_id=seam.evaluation_id, kind=request.kind, n=request.planned_runs
+                evaluation_id=seam.evaluation_id,
+                kind=request.kind,
+                n=request.planned_runs,
+                tags=request.tags,
             )
         )
 
@@ -1092,10 +1187,11 @@ async def execute_evaluation_with_seam(
 
         seam.publish(GradingStartedEvent())
         if request.kind == "suite":
-            suite_judgement = await _judge_suite(
-                successes, request, seam, judge_factory=judge_meter.factory
+            suite_judgement, classification = await asyncio.gather(
+                _judge_suite(successes, request, seam, judge_factory=judge_meter.factory),
+                _classify_suite(request, seam, judge_factory=judge_meter.factory),
             )
-            result = _build_suite_result(outcomes, suite_judgement, request)
+            result = _build_suite_result(outcomes, suite_judgement, request, classification)
         else:
             judged = await grader.judge(
                 successes,
