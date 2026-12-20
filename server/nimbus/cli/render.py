@@ -115,9 +115,11 @@ def eval_progress_line(entry: dict[str, Any]) -> str | None:
     """
     match entry.get("type"):
         case "eval_start":
+            tags = entry.get("tags") or []
             return _line(
                 f"evaluation {entry.get('evaluation_id', '')}  "
                 f"kind={entry.get('kind', '')}  n={entry.get('n', 0)}"
+                + (f"  tags={','.join(map(str, tags))}" if tags else "")
             )
         case "run_started":
             return _line(f"{_run_label(entry)} started")

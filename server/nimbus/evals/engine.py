@@ -1068,7 +1068,10 @@ async def execute_evaluation_with_seam(
         seam.store.save_evaluation(status="running")
         seam.publish(
             EvalStartEvent(
-                evaluation_id=seam.evaluation_id, kind=request.kind, n=request.planned_runs
+                evaluation_id=seam.evaluation_id,
+                kind=request.kind,
+                n=request.planned_runs,
+                tags=request.tags,
             )
         )
 

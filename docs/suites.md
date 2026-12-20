@@ -52,6 +52,7 @@ cases:
 | `pass_threshold` | no | A case passes when its score (0–1) reaches this (default 0.7). |
 | `min_pass_rate` | no | The fraction of cases (0–1) that must pass for `nimbus eval --gate` to exit `0`. Unset means every case. Ignored without `--gate`. |
 | `calibrate` | no | `true` also checks the judge itself: see [Calibrating the judge](#calibrating-the-judge). `--calibrate` on the command line does the same. |
+| `tags` | no | Up to 20 labels for every evaluation of this suite, to find them again by (`GET /evaluations?tag=…`): each 1–100 of letters, digits, `.`, `_`, `:`, `/`, `@`, `-`, starting with a letter or digit, e.g. `team:search`. Added after the request's own tags; repeats are dropped. See [Tags](#tags). |
 | `rubric` | no | How every case is judged. Defaults to the built-in suite rubric. |
 | `grader` | no | The judge: `model_id`, `provider`, `system_prompt` — same as any evaluation. |
 | `panel` | no | Up to 3 more judges (each `model_id`, `provider`, `system_prompt`), beside `grader` — see [A judge panel](#a-judge-panel). |
@@ -102,6 +103,24 @@ POST /api/v1/evaluations
 
 It runs on either lane. On the cloud lane the whole request is limited to
 200,000 bytes (see [below](#limits-on-the-cloud-lane)).
+
+### Tags
+
+An evaluation's tags are the request's `tags`, then the suite's `tags`, with
+repeats dropped; at most 20 in all (400 `too_many_tags` beyond that). They are
+stored with the evaluation, returned as `tags` on it (`[]` for evaluations from
+before tags existed), and filter the listing: `GET /evaluations?tag=a&tag=b`
+keeps the evaluations carrying **every** tag named, on either lane
+(`&execution=cloud` for the cloud lane's).
+
+`nimbus eval` adds two of its own, `repo:<owner>/<name>` (the GitHub repository
+the suite file is in) and `suite:<name>`, unless `--no-auto-tags` — see
+[`eval`](cli.md#eval).
+
+On SQLite a filtered page is full. On DynamoDB (the cloud lane, and a deployed
+history) the filter narrows each page after it is read, like a DynamoDB
+`FilterExpression`: a page can come back short, even empty, with `next_cursor`
+still set. Keep following `next_cursor` until it is `null` to see every match.
 
 ## How a case is judged
 

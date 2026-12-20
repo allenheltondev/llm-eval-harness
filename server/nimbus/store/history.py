@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, func, or_
 from sqlmodel import Session, select
 
 from nimbus.errors import BadRequestError, NotFoundError
@@ -389,16 +389,24 @@ def list_evaluations(
     *,
     kind: str | None = None,
     status: str | None = None,
+    tags: list[str] | None = None,
     cursor: str | None = None,
     limit: int = 25,
 ) -> tuple[list[EvaluationRecord], str | None]:
-    """List evaluations newest-first with keyset pagination (same shape as ``list_runs``)."""
+    """List evaluations newest-first with keyset pagination (same shape as ``list_runs``).
+
+    ``tags`` keeps evaluations carrying every one of them. Tags live in the
+    ``config`` JSON (see :mod:`nimbus.evals.tags`), so this filters in SQL with
+    SQLite's ``json_each`` and pages stay full.
+    """
     limit = _clamp_limit(limit)
     stmt = select(Evaluation)
     if kind is not None:
         stmt = stmt.where(Evaluation.kind == kind)
     if status is not None:
         stmt = stmt.where(Evaluation.status == status)
+    for tag in dict.fromkeys(tags or ()):
+        stmt = stmt.where(_has_tag(tag))
     if cursor is not None:
         cursor_ts, cursor_id = _decode_cursor(cursor)
         stmt = stmt.where(
@@ -414,3 +422,9 @@ def list_evaluations(
     rows = rows[:limit]
     next_cursor = _encode_cursor(rows[-1].ts, rows[-1].id) if has_more and rows else None
     return [_evaluation_to_record(e) for e in rows], next_cursor
+
+
+def _has_tag(tag: str) -> Any:
+    """``EXISTS`` one element of ``config.tags`` equal to ``tag``."""
+    element = func.json_each(Evaluation.config, "$.tags").table_valued("value")
+    return select(element.c.value).where(element.c.value == tag).exists()

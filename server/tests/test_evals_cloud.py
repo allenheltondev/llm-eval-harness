@@ -539,6 +539,33 @@ async def test_the_cloud_listing_can_be_narrowed_by_kind_and_status(client, tabl
     assert [item["id"] for item in response.json()["items"]] == ["eval-1"]
 
 
+async def test_the_cloud_listing_can_be_narrowed_by_tags(client, table):
+    tagged = eval_meta("eval-0")
+    tagged["config"] = json.dumps({"kind": "determinism", "tags": ["repo:acme/app", "nightly"]})
+    table.add(tagged)
+    table.add(eval_meta("eval-1", ts=TS + timedelta(minutes=1)))
+
+    both = await client.get("/api/v1/evaluations?execution=cloud&tag=nightly&tag=repo:acme/app")
+    other = await client.get("/api/v1/evaluations?execution=cloud&tag=repo:acme/other")
+    unfiltered = await client.get("/api/v1/evaluations?execution=cloud")
+
+    assert [item["id"] for item in both.json()["items"]] == ["eval-0"]
+    assert both.json()["items"][0]["tags"] == ["repo:acme/app", "nightly"]
+    assert other.json()["items"] == []
+    assert {item["id"]: item["tags"] for item in unfiltered.json()["items"]}["eval-1"] == []
+
+
+async def test_a_cloud_submission_carries_its_tags_to_the_worker(client, invoker):
+    accepted = await client.post(
+        "/api/v1/evaluations", json=determinism_body(tags=["repo:acme/app", "repo:acme/app"])
+    )
+
+    assert accepted.json()["tags"] == ["repo:acme/app"]
+    _, payload = invoker.calls[0]
+    # The worker stores the request as the row's config, which is where tags are read from.
+    assert payload["request"]["tags"] == ["repo:acme/app"]
+
+
 async def test_the_default_listing_stays_local(client, table):
     table.add(eval_meta("eval-1"))
 

@@ -432,12 +432,13 @@ def list_evaluations(
     *,
     kind: str | None = None,
     status: str | None = None,
+    tags: list[str] | None = None,
     cursor: str | None = None,
     limit: int = 25,
 ) -> Page[EvaluationDetail]:
     """Newest-first page of cloud evaluations from the GSI1 ``EVAL`` partition.
 
-    ``kind``/``status`` are applied to the page after it is read (the index is
+    ``kind``/``status``/``tags`` are applied to the page after it is read (the index is
     keyed on time alone), so they narrow a page rather than fill one -- the same
     semantics a DynamoDB ``FilterExpression`` would give.
     """
@@ -447,6 +448,8 @@ def list_evaluations(
         details = [detail for detail in details if detail.kind == kind]
     if status is not None:
         details = [detail for detail in details if detail.status == status]
+    if tags:
+        details = [detail for detail in details if set(tags) <= set(detail.tags)]
     return Page[EvaluationDetail](items=details, next_cursor=next_cursor)
 
 

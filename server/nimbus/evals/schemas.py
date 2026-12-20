@@ -18,6 +18,7 @@ from pydantic import (
 from nimbus import pricing
 from nimbus.engine.schemas import RunRequest
 from nimbus.errors import BadRequestError
+from nimbus.evals import tags as tagging
 from nimbus.evals.assertions import MAX_CASE_ASSERTIONS, Assertion, expand_shorthand
 from nimbus.evals.judge import DEFAULT_JUDGE_MODEL_ID
 from nimbus.evals.readiness import ReadinessBar
@@ -228,10 +229,12 @@ class Suite(BaseModel):
     #: whether the rubric and judge can tell them apart. Two extra judge calls
     #: per case; never changes a case's verdict. See ``docs/suites.md``.
     calibrate: bool = False
+    #: Labels for the evaluations that run this suite (see :mod:`nimbus.evals.tags`).
+    tags: tagging.Tags = Field(default_factory=list)
 
     @model_serializer(mode="wrap")
     def _omit_unset_min_pass_rate(self, handler: SerializerFunctionWrapHandler) -> dict:
-        """Leave ``min_pass_rate`` and ``calibrate`` out when they are unset.
+        """Leave ``min_pass_rate``, ``calibrate`` and ``tags`` out when they are unset.
 
         ``Suite`` forbids unknown fields, and the CLI sends suites to stacks
         that may run older server code. An unset setting is the old behaviour,
@@ -242,6 +245,8 @@ class Suite(BaseModel):
             data.pop("min_pass_rate", None)
         if isinstance(data, dict) and not data.get("calibrate"):
             data.pop("calibrate", None)
+        if isinstance(data, dict) and not data.get("tags"):
+            data.pop("tags", None)
         return data
 
     @model_validator(mode="after")
@@ -342,6 +347,9 @@ class EvaluationRequest(BaseModel):
     #: USD; the evaluation still completes, with ``budget_exhausted: true``.
     #: See ``nimbus.evals.budget``.
     max_cost_usd: float | None = Field(default=None, gt=0)
+    #: Labels to slice the history by. After validation this is the evaluation's
+    #: whole set: these, then the suite's own ``tags``. See :mod:`nimbus.evals.tags`.
+    tags: tagging.Tags = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _check_kind_requirements(self) -> EvaluationRequest:
@@ -359,7 +367,22 @@ class EvaluationRequest(BaseModel):
         self._check_panel()
         self._check_arm()
         self._check_budget_is_enforceable()
+        self._merge_suite_tags()
         return self
+
+    def _merge_suite_tags(self) -> None:
+        """The request's tags, then the suite's: the evaluation's whole set."""
+        if self.suite is None or not self.suite.tags:
+            return
+        merged = tagging.dedupe([*self.tags, *self.suite.tags])
+        if len(merged) > tagging.MAX_TAGS:
+            raise BadRequestError(
+                f"An evaluation may have at most {tagging.MAX_TAGS} tags; the request's and "
+                f"the suite's together make {len(merged)}",
+                detail={"tags": len(merged), "max_tags": tagging.MAX_TAGS},
+                code="too_many_tags",
+            )
+        self.tags = merged
 
     def _check_arm(self) -> None:
         """An arm tag and a readiness bar describe suites; nothing else has arms."""
@@ -413,6 +436,8 @@ class EvaluationRequest(BaseModel):
         }
         if self.max_cost_usd is not None:
             config["max_cost_usd"] = self.max_cost_usd
+        if self.tags:
+            config["tags"] = list(self.tags)
         if self.principal is not None:
             config["user"] = self.principal.user
             if self.principal.email:

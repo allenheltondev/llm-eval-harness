@@ -68,6 +68,9 @@ Reader rules (FastAPI):
 - `GET /evaluations/{id}` / list: read META. Cloud evals appear in `GET /evaluations`
   only when queried with `?execution=cloud` (GSI1 `EVAL` partition, by ts desc,
   cursor = base64url of GSI1SK+pk); default listing remains SQLite/local.
+  `kind`, `status` and `tag` (repeatable; every tag named must be on the
+  evaluation, read from `config.tags`) narrow each page after it is read, like a
+  `FilterExpression`: a page may be short or empty with `next_cursor` still set.
 - `GET /runs/{id}`: SQLite first, then DDB `RUN#{id}/META` fallback.
   `GET /runs?execution=cloud`: GSI1 `RUN` partition listing.
 - `DELETE /evaluations/{id}` on a running cloud eval: put the CANCEL item, return 204

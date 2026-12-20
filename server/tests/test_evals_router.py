@@ -289,6 +289,89 @@ def test_an_evaluation_stored_before_sources_existed_has_none():
     assert detail.model_dump()["source"] is None
 
 
+async def test_an_evaluation_keeps_its_tags_and_its_suites(client):
+    body = suite_body({"contains": "B456"})
+    body["tags"] = ["repo:acme/app", "nightly"]
+    body["suite"]["tags"] = ["nightly", "suite:orders"]
+
+    accepted = await client.post("/api/v1/evaluations", json=body)
+
+    assert accepted.status_code == 202, accepted.text
+    assert accepted.json()["tags"] == ["repo:acme/app", "nightly", "suite:orders"]
+    finished = await wait_for_terminal(client, accepted.json()["id"])
+    assert finished["tags"] == ["repo:acme/app", "nightly", "suite:orders"]
+    assert finished["config"]["suite"]["tags"] == ["nightly", "suite:orders"]
+
+
+async def test_the_listing_is_narrowed_by_every_tag_named(client):
+    tagged = await client.post(
+        "/api/v1/evaluations", json=determinism_body(tags=["repo:acme/app", "nightly"])
+    )
+    await client.post("/api/v1/evaluations", json=determinism_body(tags=["repo:acme/app"]))
+    await client.post("/api/v1/evaluations", json=determinism_body())
+
+    both = await client.get("/api/v1/evaluations?tag=repo:acme/app&tag=nightly")
+    one = await client.get("/api/v1/evaluations", params={"tag": "repo:acme/app"})
+    rows = (await client.get("/api/v1/evaluations")).json()["items"]
+
+    assert [row["id"] for row in both.json()["items"]] == [tagged.json()["id"]]
+    assert len(one.json()["items"]) == 2
+    assert sorted(len(row["tags"]) for row in rows) == [0, 1, 2]
+    for row in rows:
+        await wait_for_terminal(client, row["id"])
+
+
+@pytest.mark.parametrize(
+    "tags", [["-leading-dash"], ["has space"], [""], ["x" * 101], [f"t{i}" for i in range(21)]]
+)
+async def test_a_bad_tag_is_a_422(client, models, tags):
+    response = await client.post("/api/v1/evaluations", json=determinism_body(tags=tags))
+
+    assert response.status_code == 422
+    assert models.call_count == 0
+
+
+async def test_request_and_suite_tags_together_are_held_to_the_limit(client, models):
+    body = suite_body({"contains": "B456"})
+    body["tags"] = [f"request-{i}" for i in range(15)]
+    body["suite"]["tags"] = [f"suite-{i}" for i in range(15)]
+
+    response = await client.post("/api/v1/evaluations", json=body)
+
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "too_many_tags"
+    assert models.call_count == 0
+
+
+def test_an_evaluation_stored_before_tags_existed_has_none():
+    from nimbus.schemas.runs import EvaluationDetail
+
+    detail = EvaluationDetail(
+        id="e",
+        ts="2026-01-01T00:00:00Z",
+        kind="grade",
+        status="completed",
+        config={"kind": "grade", "tags": "not-a-list"},
+        run_ids=[],
+    )
+
+    assert detail.tags == []
+    assert EvaluationDetail.model_validate(
+        {**detail.model_dump(), "config": {"tags": ["a", 7]}}
+    ).tags == ["a"]
+
+
+def test_a_suites_tags_are_left_out_when_it_has_none():
+    """Older stacks forbid unknown suite fields; an unset setting must not be sent."""
+    from nimbus.evals.schemas import EvaluationRequest
+
+    request = EvaluationRequest.model_validate(suite_body({"contains": "x"}))
+
+    assert "tags" not in request.stored_config()["suite"]
+    assert "tags" not in request.stored_config()
+    assert request.model_dump()["tags"] == []
+
+
 async def test_n_is_clamped_into_the_supported_range(client):
     accepted = await client.post("/api/v1/evaluations", json=determinism_body(n=99))
     finished = await wait_for_terminal(client, accepted.json()["id"])

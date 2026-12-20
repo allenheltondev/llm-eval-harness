@@ -406,10 +406,32 @@ async def test_list_evaluations_passes_its_filters():
     assert backend.calls[0].query == {
         "kind": None,
         "status": "running",
+        "tag": None,
         "execution": "cloud",
         "cursor": "c1",
         "limit": 25,
     }
+
+
+async def test_evaluations_are_started_with_tags_and_listed_by_them(server):
+    suite = {
+        "name": "tagged",
+        "tags": ["nightly"],
+        "run_config": {"model_id": MODEL},
+        "cases": [suite_case("only")],
+    }
+    started = await call(
+        server, "start_evaluation", {"suite": suite, "tags": ["repo:acme/app", "nightly"]}
+    )
+    untagged = await call(server, "start_evaluation", {"suite": {**suite, "tags": []}})
+
+    assert started["tags"] == ["repo:acme/app", "nightly"]
+    assert untagged["tags"] == []
+    await poll(server, started["evaluation_id"])
+    await poll(server, untagged["evaluation_id"])
+    listed = await call(server, "list_evaluations", {"tags": ["nightly", "repo:acme/app"]})
+    assert [item["id"] for item in listed["items"]] == [started["evaluation_id"]]
+    assert listed["items"][0]["tags"] == ["repo:acme/app", "nightly"]
 
 
 # -- through the endpoint -------------------------------------------------------- #

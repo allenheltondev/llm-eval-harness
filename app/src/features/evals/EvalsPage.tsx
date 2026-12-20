@@ -28,10 +28,11 @@ import DeterminismLauncher from './DeterminismLauncher'
 import EvalProgress from './EvalProgress'
 import EvalResultView from './EvalResultView'
 import EvaluationDetailView, { sourceLabel } from './EvaluationDetailView'
+import EvaluationTags from './EvaluationTags'
 import ModelComparisonView from './ModelComparisonView'
 import { useEvalStore } from '../../stores'
 import { api } from '../../api'
-import type { EvaluationDetail, EvaluationStatus } from '../../api'
+import type { EvaluationDetail, EvaluationListParams, EvaluationStatus } from '../../api'
 
 const STATUS_LABELS: Record<string, string> = {
   pending: 'Pending',
@@ -95,6 +96,8 @@ export default function EvalsPage({
 
   const [selectedId, setSelectedIdState] = useState<string | null>(evaluationId)
   const [cloudFilter, setCloudFilter] = useState(false)
+  // Tags the list is narrowed to: an evaluation must carry every one.
+  const [tagFilter, setTagFilter] = useState<string[]>([])
   // Suite evaluations ticked for a model comparison.
   const [checkedIds, setCheckedIds] = useState<string[]>([])
   // An evaluation opened by link need not be on the loaded page of the list
@@ -102,14 +105,26 @@ export default function EvalsPage({
   const [linked, setLinked] = useState<EvaluationDetail | null>(null)
   const [linkedError, setLinkedError] = useState<string | null>(null)
   // The filter the list was last loaded under: a change is a switch, a repeat is not.
-  const loadedFilter = useRef(cloudFilter)
+  const filterKey = JSON.stringify([cloudFilter, tagFilter])
+  const loadedFilter = useRef(filterKey)
 
   function setSelectedId(id: string | null) {
     setSelectedIdState(id)
     onSelectEvaluation?.(id)
   }
 
-  const listFilters = cloudFilter ? { execution: 'cloud' as const } : {}
+  const listFilters: EvaluationListParams = {
+    ...(cloudFilter ? { execution: 'cloud' as const } : {}),
+    ...(tagFilter.length > 0 ? { tags: tagFilter } : {})
+  }
+
+  function addTagFilter(tag: string) {
+    setTagFilter(current => (current.includes(tag) ? current : [...current, tag]))
+  }
+
+  function removeTagFilter(tag: string) {
+    setTagFilter(current => current.filter(existing => existing !== tag))
+  }
 
   useEffect(() => {
     void loadEvaluations(listFilters)
@@ -119,12 +134,12 @@ export default function EvalsPage({
     // so neither the page mounting nor React StrictMode's second effect pass
     // in development counts as a switch, and a selection that arrived by
     // link is kept.
-    if (loadedFilter.current !== cloudFilter) {
-      loadedFilter.current = cloudFilter
+    if (loadedFilter.current !== filterKey) {
+      loadedFilter.current = filterKey
       setSelectedId(null)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cloudFilter, loadEvaluations])
+  }, [filterKey, loadEvaluations])
 
   // A link followed while already on this tab (or the back button).
   useEffect(() => {
@@ -251,7 +266,13 @@ export default function EvalsPage({
         </Card>
       </div>
 
-      {selectedRow && <EvaluationDetailView evaluation={selectedRow} result={resultToShow} />}
+      {selectedRow && (
+        <EvaluationDetailView
+          evaluation={selectedRow}
+          result={resultToShow}
+          onSelectTag={addTagFilter}
+        />
+      )}
 
       <Card role="region" aria-labelledby="eval-list-heading">
         <CardHeader className="flex flex-wrap items-center justify-between gap-3">
@@ -259,6 +280,24 @@ export default function EvalsPage({
             Past evaluations
           </h2>
           <div className="flex flex-wrap items-center gap-3">
+            {tagFilter.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1" data-testid="eval-tag-filter">
+                <span className="text-xs font-medium text-muted-foreground">Tagged</span>
+                {tagFilter.map(tag => (
+                  <button
+                    key={tag}
+                    type="button"
+                    className="inline-flex items-center gap-1 rounded-full border border-primary-600 bg-primary-50 px-2 py-0.5 text-xs font-mono text-foreground cursor-pointer"
+                    aria-label={`Stop filtering by tag ${tag}`}
+                    data-testid={`eval-tag-filter-${tag}`}
+                    onClick={() => removeTagFilter(tag)}
+                  >
+                    {tag}
+                    <span aria-hidden="true">×</span>
+                  </button>
+                ))}
+              </div>
+            )}
             {checkedIds.length > 0 && (
               <Button
                 variant="secondary"
@@ -304,8 +343,14 @@ export default function EvalsPage({
 
           {!listLoading && evaluations.length === 0 && !listError && (
             <EmptyState
-              title="No evaluations yet"
-              description="Evaluations started here or from the CLI will be listed here."
+              title={tagFilter.length > 0 ? 'No evaluations with these tags' : 'No evaluations yet'}
+              description={
+                tagFilter.length > 0
+                  ? nextCursor
+                    ? 'None on this page. Load more to keep looking.'
+                    : 'Remove a tag above to see more.'
+                  : 'Evaluations started here or from the CLI will be listed here.'
+              }
             />
           )}
 
@@ -330,7 +375,7 @@ export default function EvalsPage({
                       selectedId === row.id ? 'bg-primary-50' : ''
                     }`}
                   >
-                    <div className="flex items-center gap-2 min-w-0">
+                    <div className="flex flex-wrap items-center gap-2 min-w-0">
                       <span className="text-xs font-medium text-muted-foreground uppercase">
                         {row.kind}
                       </span>
@@ -355,6 +400,11 @@ export default function EvalsPage({
                         {statusLabel(row.status)}
                       </StatusBadge>
                       <span className="text-xs text-muted-foreground">{formatTs(row.ts)}</span>
+                      <EvaluationTags
+                        tags={row.tags}
+                        testId={`eval-tags-${row.id}`}
+                        onSelect={addTagFilter}
+                      />
                     </div>
 
                     <div className="flex items-center gap-2">
