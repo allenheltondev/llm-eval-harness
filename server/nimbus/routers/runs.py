@@ -256,6 +256,7 @@ def delete_run(run_id: str, repo: HistoryRepo = Depends(get_repo)) -> Response:
 def list_evaluations(
     kind: str | None = None,
     status: str | None = None,
+    tag: list[str] | None = Query(default=None),
     cursor: str | None = None,
     limit: int = Query(default=25, ge=1, le=100),
     execution: str | None = None,
@@ -266,17 +267,24 @@ def list_evaluations(
 
     The default listing is SQLite (local evaluations only). ``?execution=cloud``
     reads the DynamoDB GSI1 ``EVAL`` partition instead; the two are never mixed.
+
+    ``?tag=`` (repeatable) keeps evaluations that carry every tag named. On
+    SQLite that is a full page; on DynamoDB (either lane) it narrows each page
+    after it is read, so a page can be short or empty with ``next_cursor`` set.
     """
     if execution == "cloud":
         return evals_cloud.list_evaluations(
             evals_cloud.require_table(table),
             kind=kind,
             status=status,
+            tags=tag,
             cursor=cursor,
             limit=limit,
         )
 
-    items, next_cursor = repo.list_evaluations(kind=kind, status=status, cursor=cursor, limit=limit)
+    items, next_cursor = repo.list_evaluations(
+        kind=kind, status=status, tags=tag, cursor=cursor, limit=limit
+    )
     return Page[EvaluationDetail](
         items=[EvaluationDetail.model_validate(record) for record in items],
         next_cursor=next_cursor,

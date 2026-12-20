@@ -13,6 +13,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, computed_field
 
+from nimbus.evals import tags as tagging
+
 
 class Page[T](BaseModel):
     """A cursor-paginated page: {"items": [...], "next_cursor": str | None}."""
@@ -82,3 +84,13 @@ class EvaluationDetail(BaseModel):
         """
         value = self.config.get("source")
         return value if isinstance(value, str) else None
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def tags(self) -> list[str]:
+        """The evaluation's tags (the request's, then its suite's), from its config.
+
+        Kept in the stored config, like ``source``; ``[]`` for evaluations
+        recorded before tags existed. See :mod:`nimbus.evals.tags`.
+        """
+        return tagging.stored(self.config)

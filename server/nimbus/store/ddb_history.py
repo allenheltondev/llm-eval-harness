@@ -14,7 +14,7 @@ already true of the cloud lane's listings today (``docs/serverless-deploy.md``:
 "Filters apply post-page like the existing cloud listing"):
 
 **Filters narrow a page, they do not fill one.** GSI1 is keyed on time alone, so
-``model_id``/``status``/``since`` (and ``kind``/``status`` for
+``model_id``/``status``/``since`` (and ``kind``/``status``/``tags`` for
 evaluations) are applied to each page *after* it is read -- exactly what a
 DynamoDB ``FilterExpression`` would do. A filtered page can therefore come back
 shorter than ``limit`` while ``next_cursor`` is still set.
@@ -41,6 +41,7 @@ from typing import Any
 from uuid import uuid4
 
 from nimbus.errors import NotFoundError
+from nimbus.evals import tags as tagging
 from nimbus.store import ddb_items
 from nimbus.store.ddb_items import (
     EVAL_PARTITION,
@@ -310,16 +311,23 @@ class DynamoHistoryRepo:
         *,
         kind: str | None = None,
         status: str | None = None,
+        tags: list[str] | None = None,
         cursor: str | None = None,
         limit: int = 25,
     ) -> tuple[list[EvaluationRecord], str | None]:
-        """List evaluations newest-first (same shape as :meth:`list_runs`)."""
+        """List evaluations newest-first (same shape as :meth:`list_runs`).
+
+        ``tags`` (every one must be present) narrows the page like the other
+        filters: a page may come back short, or empty, with ``next_cursor`` set.
+        """
         items, next_cursor = self._page(EVAL_PARTITION, limit=_clamp_limit(limit), cursor=cursor)
         records = [ddb_items.evaluation_record(item) for item in items]
         if kind is not None:
             records = [record for record in records if record.kind == kind]
         if status is not None:
             records = [record for record in records if record.status == status]
+        if tags:
+            records = [record for record in records if tagging.has_all(record.config, tags)]
         return records, next_cursor
 
 
