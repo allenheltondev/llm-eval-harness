@@ -12,7 +12,18 @@ from nimbus.mcpserver.grant import Grant, KeyUser, expand_scopes
 from nimbus.mcpserver.server import ServerDeps, build_server
 from tests.fake_mcp_backend import FakeBackend
 
-DOC = Path(__file__).resolve().parents[2] / "docs" / "mcp-server.md"
+
+def _find_doc(start: Path) -> Path:
+    """The nearest ``docs/mcp-server.md`` above ``start``. Searched for, not counted:
+    mutmut runs these tests from a copy one level deeper (``server/mutants/tests``)."""
+    for directory in start.parents:
+        candidate = directory / "docs" / "mcp-server.md"
+        if candidate.is_file():
+            return candidate
+    raise FileNotFoundError(f"docs/mcp-server.md is not above {start}")
+
+
+DOC = _find_doc(Path(__file__).resolve())
 
 
 def documented() -> dict[str, str]:
@@ -50,3 +61,15 @@ def test_every_tool_is_documented_with_its_scope(monkeypatch):
     assert sorted(set(docs) - set(tools)) == [], "in docs/mcp-server.md but not registered"
     wrong = {name: (docs[name], scope) for name, scope in tools.items() if docs[name] != scope}
     assert wrong == {}, "documented scope differs from the one that reaches the tool"
+
+
+def test_the_doc_is_found_from_where_mutmut_runs_the_tests():
+    repo = DOC.parents[1]
+    for where in ("server/tests", "server/mutants/tests"):
+        assert _find_doc(repo / where / "test_mcpserver_docs.py") == DOC
+    try:
+        _find_doc(Path("/test_mcpserver_docs.py"))
+    except FileNotFoundError as exc:
+        assert "is not above" in str(exc)
+    else:  # pragma: no cover - the assertion is the point
+        raise AssertionError("expected FileNotFoundError")
