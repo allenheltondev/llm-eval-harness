@@ -92,6 +92,28 @@ beforeEach(() => {
 })
 
 describe('ModelComparisonView', () => {
+  it('breaks the arms down by category and names each case’s category', async () => {
+    const base = comparison()
+    await shown({
+      ...base,
+      cases: base.cases.map((row, index) => ({ ...row, category: index === 0 ? 'ui' : null })),
+      categories: [
+        {
+          category: 'ui',
+          cases: 1,
+          arms: {
+            'bedrock:strong': { cases: 1, cases_passed: 1, pass_rate: 1, mean_score: 1 },
+            'bedrock:weak': { cases: 1, cases_passed: 1, pass_rate: 1, mean_score: 1 }
+          }
+        }
+      ]
+    })
+
+    expect(screen.getByTestId('compare-category-ui')).toHaveTextContent('100%')
+    expect(screen.getByTestId('compare-case-category-both-pass')).toHaveTextContent('ui')
+    expect(screen.queryByTestId('compare-case-category-strong-only')).not.toBeInTheDocument()
+  })
+
   it('asks the API to compare the given evaluations, and says it is working', async () => {
     compareMock.mockReturnValue(new Promise(() => {}))
 

@@ -26,6 +26,7 @@ import type {
 } from '../../api'
 import { evaluationHref, runHref } from '../../routing'
 import { useMcpServerStore } from '../../stores'
+import { CategoryBadge } from './CategoryBreakdown'
 import EvaluationCost from './EvaluationCost'
 
 const SOURCE_LABELS: Record<string, string> = { cli: 'CLI', ui: 'Web UI', api: 'API' }
@@ -328,6 +329,11 @@ function SuiteCases({ cases, suite }: { cases: SuiteCaseResult[]; suite?: Stored
                 >
                   <td className="py-2 pr-3">
                     <span className="font-mono text-xs text-foreground">{result.id}</span>
+                    {result.category && (
+                      <div className="mt-1">
+                        <CategoryBadge category={result.category} source={result.category_source} />
+                      </div>
+                    )}
                     {definition && (
                       <details className="mt-1 text-xs text-muted-foreground">
                         <summary className="cursor-pointer text-muted-foreground">Case</summary>

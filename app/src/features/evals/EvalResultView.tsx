@@ -10,6 +10,7 @@
 
 import { Alert, Badge, Card, CardBody, StatTile } from '@readysetcloud/ui'
 import type { EvaluationResult } from '../../api'
+import { CategorySummaryTable } from './CategoryBreakdown'
 
 /** A/B -> success, C/D -> warning, F -> error. Anything else (a stray "Pass"/"Fail" grade) is neutral. */
 const GRADE_COLORS: Record<string, string> = {
@@ -140,6 +141,8 @@ export default function EvalResultView({ result }: EvalResultViewProps) {
             ))}
           </dl>
         )}
+
+        <CategorySummaryTable result={result} />
 
         {result.failed_runs.length > 0 && (
           <div className="mb-4" data-testid="eval-failed-runs">
