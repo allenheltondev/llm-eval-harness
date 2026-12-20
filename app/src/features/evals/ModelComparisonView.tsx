@@ -37,6 +37,7 @@ import type {
 import { COST_ESTIMATE_NOTE, formatUsd } from '../../components/cost'
 import { statusTone } from '../../components/status'
 import { evaluationHref } from '../../routing'
+import { ComparisonCategories } from './CategoryBreakdown'
 import { EffectsPanel, WarningsList } from './ComparisonInsights'
 import { duration, percent } from './comparisonFormat'
 import ReadinessPanel from './ReadinessPanel'
@@ -347,6 +348,14 @@ function CaseGrid({ comparison, onlySplit }: { comparison: ModelComparison; only
                       critical
                     </span>
                   )}
+                  {row.category && (
+                    <span
+                      className="block text-xs font-normal text-muted-foreground"
+                      data-testid={`compare-case-category-${row.id}`}
+                    >
+                      {row.category}
+                    </span>
+                  )}
                 </th>
                 {labels.map(label => {
                   const result = row.results[label] ?? null
@@ -455,6 +464,7 @@ export default function ModelComparisonView({ evaluationIds, onClose }: ModelCom
             <ArmTable comparison={comparison} />
             <ReadinessPanel comparison={comparison} />
             {comparison.effects && <EffectsPanel effects={comparison.effects} />}
+            <ComparisonCategories comparison={comparison} />
 
             <section aria-labelledby="model-compare-cases-heading" className="space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-3">

@@ -251,7 +251,39 @@ def suite_result_lines(result: dict[str, Any]) -> list[str]:
         lines.extend(failed_checks)
     if result.get("judge_error"):
         lines.append(_line(f"judge error: {_one_line(result['judge_error'], 160)}"))
-    return lines + calibration_lines(result) + cost_lines(result)
+    return lines + category_lines(result) + calibration_lines(result) + cost_lines(result)
+
+
+def _score(value: Any) -> str:
+    return f"{value:.2f}" if isinstance(value, int | float) else "-"
+
+
+def category_lines(result: dict[str, Any]) -> list[str]:
+    """A suite's results by kind of work: one row per category, then what went unclassified.
+
+    Nothing for a result from before categories existed, or with no case in any.
+    """
+    breakdown = result.get("categories") or []
+    classification = result.get("classification") or {}
+    lines: list[str] = []
+    if breakdown:
+        rows = []
+        for entry in breakdown:
+            rate = entry.get("pass_rate")
+            passed = f"{entry.get('cases_passed', 0)}/{entry.get('cases', 0)}"
+            if isinstance(rate, int | float):
+                passed += f" ({rate:.0%})"
+            rows.append([str(entry.get("category")), passed, _score(entry.get("mean_score"))])
+        lines += [_line(row) for row in table(rows, ["CATEGORY", "PASSED", "SCORE"]).splitlines()]
+    errors = classification.get("errors") or []
+    if classification.get("uncategorized") and (breakdown or errors):
+        note = f"{classification['uncategorized']} case(s) have no category"
+        if errors:
+            first = errors[0]
+            message = _one_line(first.get("message"), 100)
+            note += f"; classifying failed: {first.get('id')}: {message}"
+        lines.append(_line(note))
+    return lines
 
 
 def calibration_lines(result: dict[str, Any]) -> list[str]:
@@ -415,9 +447,32 @@ def comparison_lines(comparison: dict[str, Any]) -> list[str]:
     if comparison.get("effects"):
         lines.append("")
         lines.append(_effects_line(comparison["effects"]))
+    lines += _comparison_category_lines(comparison, [arm["label"] for arm in ranked + unranked])
     for warning in comparison.get("warnings") or []:
         lines.append(f"warning: {warning['message']}")
     return [_line(line) if line else _line("") for line in lines]
+
+
+def _comparison_category_lines(comparison: dict[str, Any], labels: list[str]) -> list[str]:
+    """Each arm's pass rate per category, with the change from the baseline in points."""
+    breakdown = comparison.get("categories") or []
+    if not breakdown:
+        return []
+    rows = []
+    for entry in breakdown:
+        cells = [str(entry["category"]), str(entry["cases"])]
+        for label in labels:
+            figures = entry["arms"].get(label) or {}
+            rate = figures.get("pass_rate")
+            cell = "-" if rate is None else f"{rate:.0%}"
+            delta = figures.get("pass_rate_delta")
+            if isinstance(delta, int | float):
+                cell += f" ({round(delta * 100):+d})"
+            cells.append(cell)
+        rows.append(cells)
+    return ["", "by category (pass rate; change from the baseline in points):"] + table(
+        rows, ["CATEGORY", "CASES", *labels]
+    ).splitlines()
 
 
 def _bench_rate(value: Any) -> str:

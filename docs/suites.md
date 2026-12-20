@@ -48,11 +48,14 @@ cases:
 | `cases[].assert` | no | Up to 10 deterministic checks every repeat's answer must pass — see [Assertions](#assertions). |
 | `cases[].judge` | no | `false` skips the LLM judge for this case: it is scored from its `assert` checks alone. Default `true`. |
 | `cases[].critical` | no | `true` marks a case a fallback must never break — see [Fallback readiness](#fallback-readiness). Default `false`. |
+| `cases[].category` | no | The kind of work this case is, from the suite's `categories`. Set, the judge never classifies it — see [Categories of work](#categories-of-work). |
 | `repeats` | no | Runs per case, 1–10 (default 1). A case's score is the mean across its repeats, so more than one catches a case that passes only some of the time. |
 | `pass_threshold` | no | A case passes when its score (0–1) reaches this (default 0.7). |
 | `min_pass_rate` | no | The fraction of cases (0–1) that must pass for `nimbus eval --gate` to exit `0`. Unset means every case. Ignored without `--gate`. |
 | `calibrate` | no | `true` also checks the judge itself: see [Calibrating the judge](#calibrating-the-judge). `--calibrate` on the command line does the same. |
 | `tags` | no | Up to 20 labels for every evaluation of this suite, to find them again by (`GET /evaluations?tag=…`): each 1–100 of letters, digits, `.`, `_`, `:`, `/`, `@`, `-`, starting with a letter or digit, e.g. `team:search`. Added after the request's own tags; repeats are dropped. See [Tags](#tags). |
+| `categories` | no | The kinds of work the cases are sorted into: 2–30 unique names of lowercase letters, digits, `_` and `-` (at most 40 characters). Default `ui`, `algorithmic`, `agent`, `api`, `data`, `writing`, `reasoning`, `other`. See [Categories of work](#categories-of-work). |
+| `classify` | no | `false` stops the judge classifying the cases that have no `category` (authors' categories still apply). Default `true`. |
 | `rubric` | no | How every case is judged. Defaults to the built-in suite rubric. |
 | `grader` | no | The judge: `model_id`, `provider`, `system_prompt` — same as any evaluation. |
 | `panel` | no | Up to 3 more judges (each `model_id`, `provider`, `system_prompt`), beside `grader` — see [A judge panel](#a-judge-panel). |
@@ -471,6 +474,83 @@ In the result, each calibrated case carries `calibration: {reference, empty}`
 and the suite carries `calibration: {cases, reference_mean, empty_mean,
 flagged}`, with `flagged` listing `{id, probe, score}`. A suite that does not
 calibrate has neither.
+
+## Categories of work
+
+A pass rate says how good a model is on *these* cases. Broken down by the kind
+of work, it says *where*: "the candidate wins on algorithmic cases but loses on
+UI". Every case ends up with at most one category, and the result has a pass
+rate and mean score per category.
+
+```yaml
+categories: [ui, algorithmic, agent, other]   # optional: the default list has eight
+cases:
+  - id: dark-button
+    input: Style a primary button for a dark theme.
+    category: ui            # the author's word is final
+  - id: merge-intervals
+    input: Merge overlapping intervals in O(n log n).
+                            # no category: the judge classifies it
+```
+
+**Author first.** A case with a `category` keeps it, and is never sent to the
+judge. A case's category must be on the suite's list (`400
+suite_unknown_category` otherwise); an invalid list is `400
+suite_invalid_categories`.
+
+**Classify the task, not the answer.** Every other case is classified by the
+primary judge (`grader`, never the panel) from the case alone: its `input`,
+and its `expected` answer and `criteria` when it has them. The judge never sees
+a model's answer. A category is a property of the question, so every arm of a
+comparison gets the same one and a per-category breakdown compares like with
+like; classifying answers would let a model's output decide which bucket it is
+scored in. The judge must answer from the list; anything else counts as
+`other` when the list has it, and leaves the case without a category when it
+does not (the result says which).
+
+**Cost.** One judge call per uncategorized case per evaluation: not per repeat,
+and not per panel judge. The calls go through the same metered judge as the
+grading, so they are part of `judge_usd`, and a comparison's estimate counts
+them (`2 arms, 40 runs in all; 40 judge calls to classify the cases`). To pay
+nothing, give every case a `category` or set `classify: false`. A suite in which
+every case is `judge: false` is not classified (it needs no judge model or
+credentials at all) unless it sets `classify: true`.
+
+**Failure never fails the evaluation.** A classification call that errors
+leaves that case without a category, and the result records why. A case's
+category never changes its verdict or score.
+
+In the result each case carries `category` (or `null`) and `category_source`:
+`author`, `judge`, or `null`. The result adds:
+
+```json
+"categories": [
+  {"category": "ui", "cases": 4, "cases_passed": 3, "pass_rate": 0.75, "mean_score": 0.81},
+  {"category": "algorithmic", "cases": 6, "cases_passed": 6, "pass_rate": 1.0, "mean_score": 0.93}
+],
+"classification": {
+  "enabled": true, "model_id": "<the grader's model id>",
+  "categories": ["ui", "algorithmic", "agent", "api", "data", "writing", "reasoning", "other"],
+  "author": 2, "requested": 8, "classified": 8, "uncategorized": 0,
+  "errors": [], "remapped": []
+}
+```
+
+`categories` lists only categories with at least one case, in the suite's
+order; `mean_score` is over the cases that were scored (`null` when none was).
+`classification.errors` is `{id, message}` per case the judge could not
+classify; `remapped` is `{id, answer}` per off-list answer counted as `other`.
+`nimbus eval` prints the breakdown as a table under the cases.
+
+In a [comparison](cli.md#comparing-models), each case is counted under one
+category for every arm: the author's, else the baseline arm's judge category,
+else the one most arms got. When the arms' judges disagreed, a
+`category_disagreement` warning lists the cases (give them a `category` to
+settle it). `categories` then gives, per category, every arm's `cases`,
+`cases_passed`, `pass_rate` and `mean_score`, and with a baseline each other
+arm's `pass_rate_delta` and `score_delta`. A case's `category` does not change
+the suite's fingerprint, so labelling cases does not make a [fallback
+plan](#saving-the-result-the-fallback-plan) stale.
 
 ## Reading the result
 

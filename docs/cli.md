@@ -225,7 +225,9 @@ nimbus eval --run 3f2a… --run 9c81… --rubric 'Penalise any tool call.'
 ```
 
 With `--suite` it runs a file of test cases and grades each answer against
-that case's own expectations — see **[suites.md](suites.md)**:
+that case's own expectations — see **[suites.md](suites.md)**. The summary on
+stderr lists every case, then a table of the pass rate and mean score per
+[category of work](suites.md#categories-of-work):
 
 ```bash
 nimbus eval --suite cases.yaml                 # the file's model
@@ -319,6 +321,17 @@ the comparison as JSON (`arms`, `ranking`, `winner`, `cases`, `split_cases`);
 stderr has the table, the winner, and the cases the models disagree on, which
 are the ones worth reading. With `--json`, every arm's events stream first and
 the comparison is the last line (`"type": "comparison"`).
+
+The comparison also breaks every arm's pass rate down by the [category of
+work](suites.md#categories-of-work) of each case, with the change from the
+baseline in points (`categories` in the JSON):
+
+```
+▎ by category (pass rate; change from the baseline in points):
+▎ CATEGORY     CASES  primary  terse
+▎ ui           4      100%     75% (-25)
+▎ algorithmic  6      100%     100% (+0)
+```
 
 Arms rank by pass rate, then mean judge score, then cost. Cost only orders
 models that are equally good; equal quality is reported as a tie, not a win. Only
