@@ -9,12 +9,14 @@ from nimbus import deployment
 from nimbus.auth import require_auth
 from nimbus.config import get_settings
 from nimbus.errors import register_exception_handlers
+from nimbus.mcpserver.endpoint import McpEndpoint
 from nimbus.routers import agent_jobs, benches, guardrails, health, mcp, models, runs, suites, tools
 from nimbus.routers import settings as installation_settings
 from nimbus.store.db import init_db
 from nimbus.store.repo import get_history_repo
 
 API_PREFIX = "/api/v1"
+MCP_PATH = f"{API_PREFIX}/mcp"
 
 
 @asynccontextmanager
@@ -65,6 +67,11 @@ def create_app() -> FastAPI:
     app.include_router(benches.router, prefix=API_PREFIX, dependencies=protected)
     app.include_router(suites.router, prefix=API_PREFIX, dependencies=protected)
     app.include_router(installation_settings.router, prefix=API_PREFIX, dependencies=protected)
+
+    # Nimbus as an MCP server (nimbus.mcpserver). Not behind require_auth: it checks
+    # MCP keys, not Cognito tokens, on every request itself. Under /api/ because
+    # that is the only path CloudFront forwards to this server.
+    app.add_route(MCP_PATH, McpEndpoint(), include_in_schema=False)
 
     return app
 

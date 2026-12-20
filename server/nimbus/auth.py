@@ -62,11 +62,18 @@ from jwt import PyJWK, PyJWTError
 
 from nimbus.config import Settings, get_settings
 from nimbus.errors import AppError, UpstreamError
+from nimbus.mcpserver.grant import Grant, KeyUser
 
 logger = logging.getLogger(__name__)
 
 #: The only signature algorithm Cognito user pools use.
 _ALGORITHMS = ["RS256"]
+
+#: The ASGI scope key an MCP tool's in-process call carries its verified grant under
+#: (:mod:`nimbus.mcpserver.backend`). No ASGI server sets it from a request: uvicorn,
+#: and the Lambda Web Adapter's proxy to it, build the scope from fixed fields, and a
+#: header of the same name lands in ``scope["headers"]``, not here.
+MCP_GRANT_SCOPE_KEY = "nimbus.mcp_grant"
 
 #: The ``token_use`` values a Cognito pool mints, and the claim each one
 #: carries the app client id in.
@@ -264,10 +271,19 @@ async def require_auth(request: Request, settings: Settings = Depends(get_settin
     whose ``cognito:groups`` lacks it is ``403`` -- signed in, but not granted
     this stack. On success the verified claims are left on
     ``request.state.user`` for any handler that wants the caller's identity
-    (nothing does yet -- the harness is single-tenant).
+    (spend is counted per ``sub``).
+
+    An MCP tool's in-process call (:mod:`nimbus.mcpserver.backend`) is already
+    authenticated: the endpoint verified its key and checked its user against the
+    directory before any tool ran. It carries that grant in the ASGI scope, and is
+    accepted as the grant's user, with claims shaped like a token's.
     """
     config = auth_config(settings)
     if config is None:
+        return
+    grant = request.scope.get(MCP_GRANT_SCOPE_KEY)
+    if isinstance(grant, Grant) and grant.user is not None:
+        request.state.user = mcp_claims(grant, grant.user)
         return
     token = bearer_token(request)
     if token is None:
@@ -282,3 +298,17 @@ async def require_auth(request: Request, settings: Settings = Depends(get_settin
                 detail={"required_group": config.required_group},
             )
     request.state.user = claims
+
+
+def mcp_claims(grant: Grant, user: KeyUser) -> dict[str, Any]:
+    """Token-shaped claims for an MCP key's user, so whatever reads ``request.state.user``
+    (spend, for one) treats a tool's call as that person's."""
+    claims: dict[str, Any] = {
+        "sub": user.sub,
+        "cognito:username": user.username,
+        "token_use": "mcp_key",
+        "nimbus:mcp_key_id": grant.key_id,
+    }
+    if user.email:
+        claims["email"] = user.email
+    return claims
