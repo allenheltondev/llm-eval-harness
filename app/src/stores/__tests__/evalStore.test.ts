@@ -669,6 +669,90 @@ describe('list ops', () => {
     expect(useEvalStore.getState().evaluations.map(row => row.id)).toEqual(['e2'])
   })
 
+  it('keeps the latest filter\'s rows when an older load resolves after it', async () => {
+    // Pick a tag, then remove it before the filtered request answers.
+    let answerFiltered!: (page: Page<EvaluationDetail>) => void
+    listMock
+      .mockReturnValueOnce(new Promise(resolve => (answerFiltered = resolve)))
+      .mockResolvedValueOnce({ items: rows(['all']), next_cursor: null } as Page<EvaluationDetail>)
+
+    const filtered = useEvalStore.getState().loadEvaluations({ tags: ['repo:acme/app'] })
+    await useEvalStore.getState().loadEvaluations({})
+    answerFiltered({ items: rows(['tagged']), next_cursor: 'stale' } as Page<EvaluationDetail>)
+    await filtered
+
+    const state = useEvalStore.getState()
+    expect(state.evaluations.map(row => row.id)).toEqual(['all'])
+    expect(state.nextCursor).toBeNull()
+    expect(state.listParams).toEqual({})
+    expect(state.listLoading).toBe(false)
+  })
+
+  it('leaves loading to the newer load while an older one is still out', async () => {
+    let answerFirst!: (page: Page<EvaluationDetail>) => void
+    let answerSecond!: (page: Page<EvaluationDetail>) => void
+    listMock
+      .mockReturnValueOnce(new Promise(resolve => (answerFirst = resolve)))
+      .mockReturnValueOnce(new Promise(resolve => (answerSecond = resolve)))
+
+    const first = useEvalStore.getState().loadEvaluations({ tags: ['a'] })
+    const second = useEvalStore.getState().loadEvaluations({ tags: ['b'] })
+    answerFirst({ items: rows(['a1']), next_cursor: null } as Page<EvaluationDetail>)
+    await first
+    // The older answer neither lands nor ends the newer load's loading state.
+    expect(useEvalStore.getState().listLoading).toBe(true)
+    expect(useEvalStore.getState().evaluations.map(row => row.id)).not.toContain('a1')
+
+    answerSecond({ items: rows(['b1']), next_cursor: null } as Page<EvaluationDetail>)
+    await second
+    expect(useEvalStore.getState().evaluations.map(row => row.id)).toEqual(['b1'])
+    expect(useEvalStore.getState().listLoading).toBe(false)
+  })
+
+  it('drops an older load\'s failure once a newer load has started', async () => {
+    let failFirst!: (error: unknown) => void
+    listMock
+      .mockReturnValueOnce(new Promise((_resolve, reject) => (failFirst = reject)))
+      .mockResolvedValueOnce({ items: rows(['b1']), next_cursor: null } as Page<EvaluationDetail>)
+
+    const first = useEvalStore.getState().loadEvaluations({ tags: ['a'] })
+    await useEvalStore.getState().loadEvaluations({ tags: ['b'] })
+    failFirst(new ApiError('boom', { code: 'internal', status: 500 }))
+    await first
+
+    expect(useEvalStore.getState().listError).toBeNull()
+    expect(useEvalStore.getState().evaluations.map(row => row.id)).toEqual(['b1'])
+  })
+
+  it('drops a page of the previous filter that arrives after the filter changed', async () => {
+    let answerPage!: (page: Page<EvaluationDetail>) => void
+    let failPage!: (error: unknown) => void
+    listMock
+      .mockResolvedValueOnce({ items: rows(['t1']), next_cursor: 'c1' } as Page<EvaluationDetail>)
+      .mockReturnValueOnce(new Promise(resolve => (answerPage = resolve)))
+      .mockResolvedValueOnce({ items: rows(['all']), next_cursor: 'c9' } as Page<EvaluationDetail>)
+      .mockResolvedValueOnce({ items: rows(['t1']), next_cursor: 'c1' } as Page<EvaluationDetail>)
+      .mockReturnValueOnce(new Promise((_resolve, reject) => (failPage = reject)))
+      .mockResolvedValueOnce({ items: rows(['all']), next_cursor: null } as Page<EvaluationDetail>)
+
+    await useEvalStore.getState().loadEvaluations({ tags: ['a'] })
+    const more = useEvalStore.getState().loadMoreEvaluations()
+    await useEvalStore.getState().loadEvaluations({})
+    answerPage({ items: rows(['t2']), next_cursor: null } as Page<EvaluationDetail>)
+    await more
+    expect(useEvalStore.getState().evaluations.map(row => row.id)).toEqual(['all'])
+    expect(useEvalStore.getState().nextCursor).toBe('c9')
+
+    // A failed page of the previous filter is dropped too.
+    await useEvalStore.getState().loadEvaluations({ tags: ['a'] })
+    const failing = useEvalStore.getState().loadMoreEvaluations()
+    await useEvalStore.getState().loadEvaluations({})
+    failPage(new ApiError('boom', { code: 'internal', status: 500 }))
+    await failing
+    expect(useEvalStore.getState().listError).toBeNull()
+    expect(useEvalStore.getState().evaluations.map(row => row.id)).toEqual(['all'])
+  })
+
   it('refreshEvaluation replaces the row in place', async () => {
     listMock.mockResolvedValueOnce({
       items: rows(['e1']),
