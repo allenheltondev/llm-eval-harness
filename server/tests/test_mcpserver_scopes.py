@@ -23,6 +23,7 @@ from nimbus.mcpserver.server import (
     build_server,
 )
 from nimbus.mcpserver.shared import DESTRUCTIVE, READ, WRITE
+from nimbus.mcpserver.tools.bench_dispatch import SPENDING_TOOLS
 from tests.fake_mcp_backend import FakeBackend, tool_context
 
 USER = KeyUser(sub="sub-1", username="ada", email="ada@example.com")
@@ -84,18 +85,28 @@ def test_every_area_module_is_in_a_known_area():
         assert callable(module.register)
 
 
-#: A stack with every dependency a tool may require: the deployed table and Updraft.
-EVERYTHING = Settings(
-    eval_table="t",
-    aws_region="us-east-1",
-    updraft_url="https://updraft.example.com",
-    updraft_api_key="upd_live_0123456789abcdef",
-)
-
-
 def test_local_registers_every_available_tool(monkeypatch):
-    local = set(tools_of(build_server(local_grant(), deps(EVERYTHING))))
-    assert local == set(every_tool(monkeypatch)) | {"whoami"}
+    catalog = set(every_tool(monkeypatch))
+    local = set(tools_of(build_server(local_grant(), deps())))
+    assert local == catalog | {"whoami"}
+
+
+def test_only_bench_write_reaches_a_tool_that_makes_updraft_spend(monkeypatch):
+    """A dispatch or a validation runs jobs on Updraft: no scope but ``bench:write``
+    (alone or in ``all:write``) registers any of them."""
+    catalog = every_tool(monkeypatch)
+    assert set(SPENDING_TOOLS) <= set(catalog)
+    for name in SPENDING_TOOLS:
+        assert catalog[name] == ("bench", WRITE), name
+    for scope in SCOPES:
+        seen = set(tools_of(build_server(key_grant(scope), deps())))
+        if scope == "bench:write":
+            assert set(SPENDING_TOOLS) <= seen
+        else:
+            assert not seen & set(SPENDING_TOOLS), scope
+    everything_else = [s for s in SCOPES if s != "bench:write"]
+    seen = set(tools_of(build_server(key_grant(*everything_else), deps())))
+    assert not seen & set(SPENDING_TOOLS)
 
 
 # -- the registrar, with a demonstration area ----------------------------------- #

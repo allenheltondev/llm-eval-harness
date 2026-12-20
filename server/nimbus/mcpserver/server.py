@@ -32,7 +32,7 @@ from nimbus.config import Settings
 from nimbus.mcpserver.backend import Backend
 from nimbus.mcpserver.grant import AREAS, Grant
 from nimbus.mcpserver.shared import READ, ToolContext, guarded
-from nimbus.mcpserver.tools import bench_reports, history, suites
+from nimbus.mcpserver.tools import bench_dispatch, bench_reports, history, suites
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +56,7 @@ INSTRUCTIONS = (
 TOOL_MODULES: list[tuple[str, ModuleType]] = [
     ("history", history),
     ("bench", bench_reports),
+    ("bench", bench_dispatch),
     ("suites", suites),
 ]
 
