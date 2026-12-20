@@ -506,6 +506,10 @@ def empty_page(call) -> dict:
 async def test_whats_running_says_what_it_could_not_read_or_did_not_check(monkeypatch, settings):
     monkeypatch.setattr(history, "MAX_BENCH_RUNS_CHECKED", 2)
     now = datetime.now(UTC)
+    # Naive timestamps (no offset), a day ago: read as UTC, and newer than "old".
+    naive_start = (now - timedelta(days=1)).replace(tzinfo=None, microsecond=0)
+    naive_first = naive_start.isoformat()
+    naive_last = (naive_start + timedelta(hours=1)).isoformat()
     listed = {
         "items": [
             {"run_id": "old", "case_count": 1, "created_at": (now - timedelta(days=9)).isoformat()},
@@ -514,8 +518,8 @@ async def test_whats_running_says_what_it_could_not_read_or_did_not_check(monkey
             {
                 "run_id": "naive",
                 "case_count": 1,
-                "first_finished_at": "2026-12-19T00:00:00",
-                "last_finished_at": "2026-12-19T01:00:00",
+                "first_finished_at": naive_first,
+                "last_finished_at": naive_last,
             },
         ],
         "truncated": True,
@@ -540,7 +544,7 @@ async def test_whats_running_says_what_it_could_not_read_or_did_not_check(monkey
     }
     assert body["benchmarks"]["in_progress"][0]["awaiting"] == 1
     assert body["waiting_longest"] == [
-        {"kind": "benchmark_run", "id": "naive", "started_at": "2026-12-19T00:00:00"}
+        {"kind": "benchmark_run", "id": "naive", "started_at": naive_first}
     ]
     notes = body["notes"]
     assert "Benchmark run broken: its report could not be read: table on fire" in notes
