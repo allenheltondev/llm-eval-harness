@@ -19,8 +19,8 @@ from pydantic import (
 from nimbus import pricing
 from nimbus.engine.schemas import RunRequest
 from nimbus.errors import BadRequestError
-from nimbus.evals import tags as tagging
 from nimbus.evals import categories as categories_module
+from nimbus.evals import tags as tagging
 from nimbus.evals.assertions import MAX_CASE_ASSERTIONS, Assertion, expand_shorthand
 from nimbus.evals.judge import DEFAULT_JUDGE_MODEL_ID
 from nimbus.evals.readiness import ReadinessBar
