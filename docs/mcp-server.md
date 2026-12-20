@@ -111,7 +111,7 @@ start evaluations, and can never dispatch a benchmark.
 
 | Tool | Scope | What it does |
 |---|---|---|
-| `whoami` | every key | This key's label, scopes, expiry and the user it acts as. |
+| `whoami` | every key | This key's label, scopes, expiry and the user it acts as, and what this stack has (its table, Updraft) with the tools that lack means are not offered. |
 | `whats_running` | `history:read` | Start here. Benchmark runs with cells not yet dispatched or not finished, evaluations in flight, the few waiting longest; says which parts it skipped (scope, stack) or could not read. |
 | `list_runs` | `history:read` | Stored runs, newest first, as compact rows; pages with `next_cursor`. |
 | `show` | `history:read` | One run or evaluation by id, in full, as `nimbus show` gives it. |
@@ -126,6 +126,9 @@ start evaluations, and can never dispatch a benchmark.
 | `get_bench_report` | `bench:read` | One run's paired report, as `nimbus bench report --json` gives it. |
 | `get_bench_production` | `bench:read` | A run's difficulty-tier routes beside production outcomes. |
 | `list_benches` / `get_bench` | `bench:read` | Benches built in the app; one in full (arms, cases, validations, progress). |
+| `get_agent_job` | `bench:read` | One finished Updraft job as Nimbus stored it, by Updraft's `stack` and `jobId`: model, tier and how its route was chosen, cost, duration, outcome, hidden tests, merge. |
+| `list_agent_jobs` | `bench:read` | Finished Updraft jobs, newest first; pages with `next_cursor`. |
+| `compare_agent_jobs` | `bench:read` | Production jobs in a window compared by model (or effort, agent, adapter). Compare the windows before and after a routing change to measure it. |
 | `get_benchmark_catalog` | `bench:read` | What Updraft can benchmark here: workflows, agents, judges, issues, hidden-test refs. |
 | `preflight_bench` | `bench:read` | What a dispatch now would send and may cost, its blockers and warnings, and the `plan` (and `acknowledge`) a dispatch must name. Dispatches nothing. |
 | `create_bench` / `add_bench_arm` / `add_bench_cases` | `bench:write` | Build a bench. Dispatch nothing, but change its plan. |
@@ -136,6 +139,16 @@ start evaluations, and can never dispatch a benchmark.
 | `dispatch_bench_suite` | `bench:write` | Dispatch a launched suite run, exactly as its manifest planned. Spends on Updraft. |
 | `list_bench_suites` / `get_bench_suite` | `suites:read` | Stored benchmark suites; one suite's revisions, or one version whole. |
 | `compare_bench_suites` | `suites:read` | Whether stored benchmark runs can be compared: same suite hash and grading identity. |
+| `list_suite_runs` | `suites:read` | The runs launched from a suite version, each with its grading identity. |
+| `save_bench_suite` | `suites:write` | A new suite version from a stored bench, an earlier version (next revision or clone) or an exported document. Never changes a version; spends nothing. |
+
+### Alongside Updraft's server
+
+Nimbus measures Updraft and never configures it. An assistant connected to both changes
+agents, workflows and label routing with Updraft's own tools, and measures here: a job
+Updraft ran is `get_agent_job` with the same `stack` and `jobId`, and a routing change is
+`compare_agent_jobs` over the window before it beside the window after it (or a
+benchmark run, for curated cases). The server's instructions tell the model the same.
 
 Results come back as `structuredContent` plus the same JSON as text. A route's refusal
 (`4xx`) reaches the model as an `isError` result with the route's own message, so it can

@@ -28,7 +28,9 @@ from nimbus.mcpserver.backend import InProcessBackend
 from nimbus.mcpserver.grant import Grant, KeyUser, expand_scopes, local_grant
 from nimbus.mcpserver.server import ServerDeps, build_server
 from nimbus.mcpserver.shared import ToolError
+from nimbus.mcpserver.tools import agent_jobs as agent_job_tools
 from nimbus.mcpserver.tools import bench_reports, history
+from nimbus.mcpserver.tools import suites as suites_tools
 from nimbus.mcpserver.tools._reads import segment
 from nimbus.routers import agent_jobs, benches, suites
 from nimbus.store import db, ddb_items
@@ -315,6 +317,11 @@ def test_without_a_table_or_updraft_the_bench_and_suite_tools_are_not_offered(ap
         "list_bench_suites",
         "get_bench_suite",
         "compare_bench_suites",
+        "list_suite_runs",
+        "save_bench_suite",
+        "get_agent_job",
+        "list_agent_jobs",
+        "compare_agent_jobs",
     }
     assert {"whats_running", "list_runs", "show"} <= names
 
@@ -591,3 +598,162 @@ async def test_whats_running_still_answers_when_a_part_cannot_be_read(settings):
     assert {"part": "benchmarks", "reason": "Not read: table on fire"} in body["skipped"]
     cloud = [s["part"] for s in body["skipped"] if s["part"].startswith("cloud")]
     assert cloud == ["cloud evaluations (pending)", "cloud evaluations (running)"]
+
+
+# --------------------------------------------------------------------------- #
+# Agent jobs
+# --------------------------------------------------------------------------- #
+
+
+async def test_agent_job_tools_answer_as_the_agent_job_routes_do(stack, settings, table, api):
+    finish(table, "c1", "flash", run="run-1")
+    finish(table, "c2", "flash", run="run-1", ok=False)
+    server = server_on(stack, settings)
+
+    listed = await call(server, "list_agent_jobs")
+    assert listed == await route(api, "/agent-jobs")
+    assert len(listed["items"]) == 2
+    first = await call(server, "list_agent_jobs", {"limit": 1})
+    assert first == await route(api, "/agent-jobs", {"limit": 1})
+    rest = await call(server, "list_agent_jobs", {"limit": 1, "cursor": first["next_cursor"]})
+    assert rest == await route(api, "/agent-jobs", {"limit": 1, "cursor": first["next_cursor"]})
+    assert rest["items"] != first["items"]
+
+    # A listed job's id is Updraft's stack and jobId: the tool takes them apart.
+    job = listed["items"][0]
+    stack_name, job_id = job["id"].split("#", 1)
+    shown = await call(server, "get_agent_job", {"stack": stack_name, "job_id": job_id})
+    assert shown == await route(api, f"/agent-jobs/{segment(job['id'])}")
+    assert shown["id"] == job["id"]
+    missing = await refused(server, "get_agent_job", {"stack": stack_name, "job_id": "nope"})
+    assert missing == "Agent job not found"
+
+    window = {"since": (datetime.now(UTC) - timedelta(days=1)).isoformat(), "until": UNTIL}
+    compared = await call(server, "compare_agent_jobs", window)
+    assert compared == await route(api, "/agent-jobs/compare", window)
+    asked = {**window, "group_by": "agent", "kind": "all", "include_benchmarks": True}
+    compared = await call(server, "compare_agent_jobs", asked)
+    assert compared == await route(
+        api, "/agent-jobs/compare", {**asked, "include_benchmarks": "true"}
+    )
+
+
+def test_a_job_is_one_path_segment():
+    assert agent_job_tools.job_path("prod", "j 1") == "/api/v1/agent-jobs/prod%23j%201"
+
+
+@pytest.mark.parametrize("bad", ["a#b", "a/b", ".."])
+async def test_a_stack_or_job_id_is_one_segment_part(stack, settings, bad):
+    server = server_on(stack, settings)
+    with pytest.raises(SdkToolError, match="job_id"):
+        await server.call_tool("get_agent_job", {"stack": "prod", "job_id": bad})
+
+
+# --------------------------------------------------------------------------- #
+# Saving suites and their runs
+# --------------------------------------------------------------------------- #
+
+
+async def test_save_bench_suite_saves_as_the_suite_route_does(stack, settings, table, api):
+    BenchStore(table).create(stored_bench("pilot"))
+    server = server_on(stack, settings)
+
+    first = await call(server, "save_bench_suite", {"suite_id": "core", "bench": "pilot"})
+    assert first["created"] is True and first["revision"] == 1
+    assert first["source"] == "bench"
+    again = await call(server, "save_bench_suite", {"suite_id": "core", "bench": "pilot"})
+    assert again["created"] is False and again["revision"] == 1
+
+    case = first["cases"][0]["id"]
+    revised = await call(
+        server,
+        "save_bench_suite",
+        {
+            "suite_id": "core",
+            "from_suite_id": "core",
+            "difficulty": {case: "hard"},
+            "tags": {case: ["flaky"]},
+            "description": "harder",
+        },
+    )
+    assert revised["created"] is True and revised["revision"] == 2
+    assert revised == {**await route(api, "/suites/core/revisions/2"), "created": True}
+    changed = next(c for c in revised["cases"] if c["id"] == case)
+    assert changed["difficulty"] == "hard" and changed["tags"] == ["flaky"]
+
+    clone = await call(
+        server,
+        "save_bench_suite",
+        {"suite_id": "copy", "from_suite_id": "core", "from_revision": 1},
+    )
+    assert clone["hash"] == first["hash"] and clone["source"] == "clone"
+
+    document = await route(api, "/suites/core/revisions/2")
+    imported = await call(server, "save_bench_suite", {"suite_id": "imp", "document": document})
+    assert imported["hash"] == revised["hash"]
+
+    message = await refused(
+        server, "save_bench_suite", {"suite_id": "core", "from_suite_id": "core", "drop": ["x"]}
+    )
+    assert "x" in message
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {},
+        {"bench": "pilot", "from_suite_id": "core"},
+        {"bench": "pilot", "document": {"cases": []}},
+    ],
+)
+async def test_save_bench_suite_takes_exactly_one_source(stack, settings, arguments):
+    server = server_on(stack, settings)
+    message = await refused(server, "save_bench_suite", {"suite_id": "core", **arguments})
+    assert "exactly one source" in message
+
+
+async def test_a_revision_without_its_suite_is_refused(stack, settings):
+    server = server_on(stack, settings)
+    message = await refused(
+        server, "save_bench_suite", {"suite_id": "core", "bench": "pilot", "from_revision": 2}
+    )
+    assert message == "from_revision needs from_suite_id."
+
+
+def test_the_save_body_keeps_a_named_revision_and_leaves_out_empty_changes():
+    body = suites_tools.save_body(
+        "core",
+        bench=None,
+        from_suite_id="core",
+        from_revision=0,
+        document=None,
+        description=None,
+        difficulty={},
+        tags=None,
+        drop=[],
+    )
+    assert body == {"suite_id": "core", "from": {"suite_id": "core", "revision": 0}}
+
+
+async def test_list_suite_runs_answers_as_the_route_does(stack, settings, table, api):
+    BenchStore(table).create(stored_bench("pilot"))
+    server = server_on(stack, settings)
+    await call(server, "save_bench_suite", {"suite_id": "core", "bench": "pilot"})
+    spec = {"run_id": "run-a", "workflow": "build", "judge": "judge", "arms": {"a": "flash"}}
+    launched = await api.post("/api/v1/suites/core/revisions/1/launch", json=spec)
+    assert launched.status_code == 201
+
+    for revision in (1, "latest"):
+        runs = await call(server, "list_suite_runs", {"suite_id": "core", "revision": revision})
+        assert runs == await route(api, "/suites/core/revisions/1/runs")
+    assert "run-a" in {run["run_id"] for run in runs["items"]}
+    missing = await refused(server, "list_suite_runs", {"suite_id": "none", "revision": 1})
+    assert missing == "No such suite version"
+
+
+def test_suite_saving_is_the_suites_write_and_job_reads_are_bench_reads(stack, settings):
+    reads = {t.name for t in server_on(stack, settings, key_grant("all:read")).list_tools()}
+    assert {"get_agent_job", "list_agent_jobs", "compare_agent_jobs", "list_suite_runs"} <= reads
+    assert "save_bench_suite" not in reads
+    writes = {t.name for t in server_on(stack, settings, key_grant("suites:write")).list_tools()}
+    assert "save_bench_suite" in writes and "get_agent_job" not in writes
