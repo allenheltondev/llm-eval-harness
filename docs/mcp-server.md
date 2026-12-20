@@ -156,8 +156,12 @@ follow the same ones:
    With warnings, it is refused unless `acknowledge` names them as they are now.
 3. Cells go out in budgeted batches inside one tool call, which stops well inside the
    deployed request limit. If cells remain, the answer says to call `dispatch_bench`
-   again with the same `run_id`, `plan` and `pass`: that is safe to repeat and never sends
-   a cell twice. Pass an `idempotency_key` and a retried call continues the same pass.
+   again with the same `run_id` and `plan` and `pass_id` set to the returned `pass`: that
+   is safe to repeat and never sends a cell twice. Pass an `idempotency_key` and a retried
+   call continues the same pass.
+4. A pass tries each cell once. To retry cells Updraft refused, once the cause is fixed,
+   start a new pass: leave out `pass_id`, and leave out `idempotency_key` or use a new
+   one. Reusing the old key names the finished pass again, which sends nothing.
 
 The Updraft key is the stack's configuration (Settings → Updraft), never a tool argument.
 

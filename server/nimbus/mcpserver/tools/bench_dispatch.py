@@ -405,13 +405,17 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
         if remaining:
             result["next"] = (
                 f"{remaining} cells remain in this pass: call this tool again with run_id "
-                f"{run_id!r}, plan {plan!r} and pass {pass_id!r}. It is safe to repeat and "
-                "never sends a cell twice."
+                f"{run_id!r}, plan {plan!r} and pass_id {pass_id!r} (this result's pass). It "
+                "is safe to repeat and never sends a cell twice."
             )
         elif refused:
             result["next"] = (
                 "Updraft refused some cells (see each one's disposition). Once the cause is "
-                "fixed, call again with the same plan and without pass to retry only them."
+                f"fixed, retry only them in a new pass: call this tool again with run_id "
+                f"{run_id!r} and plan {plan!r}, without pass_id, and without idempotency_key "
+                "or with a new one. Do not reuse this call's idempotency_key: it names this "
+                "finished pass, which sends nothing. If the new pass is refused as changed or "
+                "for its warnings, run preflight_bench again."
             )
         return result
 
@@ -445,9 +449,11 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             "cells, cost and warnings. Needs the preflight's plan, and its acknowledge when "
             "it had warnings. Sends batches until nothing remains or this request's time is "
             "nearly spent, then returns what was sent and refused and how many cells remain; "
-            "while any remain, call again with the same run_id, plan and the returned pass. "
-            "Repeating is safe: a dispatched cell is never sent again, and a finished pass "
-            "sends nothing." + dispatch_guidance
+            "while any remain, call again with the same run_id and plan and pass_id set to "
+            "the returned pass. Repeating is safe: a dispatched cell is never sent again, "
+            "and a finished pass sends nothing. To retry refused cells, start a new pass: "
+            "omit pass_id, and omit idempotency_key or use a new one (the old key continues "
+            "the finished pass)." + dispatch_guidance
         ),
         annotations=WRITE,
         requires=_requires_bench_stack,
@@ -554,9 +560,10 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
         description=(
             "Dispatch a run launched from a suite version (launch_bench_suite), exactly as "
             "its manifest planned. Spends money: only after preflight_bench and the user's "
-            "confirmation. Works as dispatch_bench (plan, acknowledge, pass, call again "
-            "while cells remain), and also refuses a run whose issues changed since the "
-            "suite captured them unless accept_issue_drift." + dispatch_guidance
+            "confirmation. Works as dispatch_bench (plan, acknowledge, pass_id set to the "
+            "returned pass while cells remain, a new pass to retry refused cells), and also "
+            "refuses a run whose issues changed since the suite captured them unless "
+            "accept_issue_drift." + dispatch_guidance
         ),
         annotations=WRITE,
         requires=_requires_bench_stack,

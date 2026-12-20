@@ -4,7 +4,9 @@
  *
  * A minted key is held here only until the page dismisses it: the server shows it once and
  * keeps its hash, so `minted` is the only copy there will ever be in the app. Nothing
- * persists it.
+ * persists it. Dismissing (the page does on leaving Settings, and so on sign-out) and
+ * `clear` also void any mint still in flight: its answer, arriving later, is dropped
+ * rather than putting the key back for the page to show on return.
  */
 
 import { create } from 'zustand'
@@ -33,7 +35,8 @@ export interface McpKeyStateData {
 export interface McpKeyActions {
   /** `GET /mcp-keys`. */
   load(): Promise<void>
-  /** `POST /mcp-keys`. Resolves `true` when a key was minted (it is then in `minted`). */
+  /** `POST /mcp-keys`. Resolves `true` when a key was minted and is held in `minted`;
+   *  `false` on failure, or when the page dismissed it before the answer came. */
   create(body: McpKeyCreate): Promise<boolean>
   /** `DELETE /mcp-keys/{id}`, then reload. */
   revoke(keyId: string): Promise<boolean>
@@ -59,6 +62,9 @@ export const INITIAL_MCP_KEY_STATE: McpKeyStateData = {
 
 const UNAVAILABLE = 'keys_unavailable'
 const REAUTH = 'reauth_required'
+
+/** Bumped by every dismissal and `clear`: a mint answered under an older value is void. */
+let mintGeneration = 0
 
 export const useMcpKeyStore = create<McpKeyStore>()((set, get) => ({
   ...INITIAL_MCP_KEY_STATE,
@@ -88,13 +94,24 @@ export const useMcpKeyStore = create<McpKeyStore>()((set, get) => ({
   },
 
   create: async body => {
+    const generation = mintGeneration
     set({ creating: true, createError: null })
     try {
       const minted = await api.mcpKeys.create(body)
+      if (generation !== mintGeneration) {
+        // Dismissed while in flight: the key exists (and is listed, so it can be revoked)
+        // but is never shown, as if the page had shown and dismissed it.
+        set({ creating: false })
+        return false
+      }
       set({ creating: false, minted })
       await get().load()
       return true
     } catch (error) {
+      if (generation !== mintGeneration) {
+        set({ creating: false })
+        return false
+      }
       const failure = toStoreError(error)
       if (failure.code === REAUTH) {
         set({ creating: false, reauthRequired: true })
@@ -125,7 +142,13 @@ export const useMcpKeyStore = create<McpKeyStore>()((set, get) => ({
     }
   },
 
-  dismissMinted: () => set({ minted: null }),
+  dismissMinted: () => {
+    mintGeneration += 1
+    set({ minted: null })
+  },
 
-  clear: () => set({ ...INITIAL_MCP_KEY_STATE })
+  clear: () => {
+    mintGeneration += 1
+    set({ ...INITIAL_MCP_KEY_STATE })
+  }
 }))

@@ -325,4 +325,23 @@ describe('McpKeysSection', () => {
     unmount()
     expect(useMcpKeyStore.getState().minted).toBeNull()
   })
+
+  it('never shows a key whose mint answered after the page was left', async () => {
+    listMock.mockResolvedValue(list())
+    let answer!: (value: unknown) => void
+    createMock.mockReturnValue(new Promise(resolve => (answer = resolve)))
+    const { unmount } = renderSection()
+    fireEvent.change(await screen.findByLabelText('Name'), { target: { value: 'laptop' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Create key' }))
+    await waitFor(() => expect(createMock).toHaveBeenCalled())
+    unmount()
+
+    await act(async () => answer({ key: KEY, info: key('n') }))
+    expect(useMcpKeyStore.getState().minted).toBeNull()
+
+    renderSection()
+    expect(await screen.findByLabelText('Name')).toBeInTheDocument()
+    expect(screen.queryByTestId('mcp-key-minted')).not.toBeInTheDocument()
+    expect(document.body.textContent).not.toContain(KEY)
+  })
 })

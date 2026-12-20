@@ -115,6 +115,39 @@ describe('create', () => {
     expect(useMcpKeyStore.getState()).toMatchObject({ reauthRequired: true, createError: null })
   })
 
+  it('drops a key answered after the page dismissed it, so it is never shown', async () => {
+    let answer!: (value: unknown) => void
+    createMock.mockReturnValue(new Promise(resolve => (answer = resolve)))
+    const pending = useMcpKeyStore.getState().create({ label: 'x', scopes: [], days: 1 })
+    expect(useMcpKeyStore.getState().creating).toBe(true)
+    useMcpKeyStore.getState().dismissMinted()
+    answer({ key: 'nimbusmcp_late', info: key('late') })
+    expect(await pending).toBe(false)
+    expect(useMcpKeyStore.getState()).toMatchObject({ minted: null, creating: false })
+    expect(JSON.stringify(useMcpKeyStore.getState())).not.toContain('nimbusmcp_late')
+    expect(listMock).not.toHaveBeenCalled()
+  })
+
+  it('drops a key answered after clear', async () => {
+    let answer!: (value: unknown) => void
+    createMock.mockReturnValue(new Promise(resolve => (answer = resolve)))
+    const pending = useMcpKeyStore.getState().create({ label: 'x', scopes: [], days: 1 })
+    useMcpKeyStore.getState().clear()
+    answer({ key: 'nimbusmcp_late', info: key('late') })
+    expect(await pending).toBe(false)
+    expect(useMcpKeyStore.getState()).toEqual(expect.objectContaining(INITIAL_MCP_KEY_STATE))
+  })
+
+  it('drops a failure answered after the page dismissed the mint', async () => {
+    let fail!: (reason: unknown) => void
+    createMock.mockReturnValue(new Promise((_, reject) => (fail = reject)))
+    const pending = useMcpKeyStore.getState().create({ label: 'x', scopes: [], days: 1 })
+    useMcpKeyStore.getState().dismissMinted()
+    fail(new ApiError('too many', { code: 'key_limit', status: 409 }))
+    expect(await pending).toBe(false)
+    expect(useMcpKeyStore.getState()).toMatchObject({ createError: null, creating: false })
+  })
+
   it('keeps other failures as the create error', async () => {
     createMock.mockRejectedValue(new ApiError('too many', { code: 'key_limit', status: 409 }))
     expect(await useMcpKeyStore.getState().create({ label: 'x', scopes: [], days: 1 })).toBe(false)

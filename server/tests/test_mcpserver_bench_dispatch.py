@@ -244,7 +244,8 @@ async def test_a_budget_spent_mid_run_resumes_with_the_same_pass_and_never_resen
         {"run_id": "b1", "plan": checked["plan"], "acknowledge": checked["acknowledge"]},
     )
     assert first["remaining"] > 0 and not first["done"] and first["calls"] == 1
-    assert f"pass {first['pass']!r}" in first["next"]
+    # The continuation names the argument the tool takes, set to the returned pass.
+    assert f"pass_id {first['pass']!r} (this result's pass)" in first["next"]
 
     results = [first]
     while results[-1]["remaining"]:
@@ -315,7 +316,8 @@ async def test_updraft_refusing_a_cell_is_listed_and_retried_by_a_new_pass(serve
     first = await call(server, "dispatch_bench", arguments)
     assert first["refused"][0]["status"] == 409
     assert first["refused"][0]["disposition"] == "issue_not_labeled"
-    assert "without pass" in first["next"]
+    assert "without pass_id" in first["next"]
+    assert "without idempotency_key or with a new one" in first["next"]
     same_pass = await call(server, "dispatch_bench", {**arguments, "pass_id": first["pass"]})
     assert same_pass["sent"] == [] and len(jobs_sent(updraft)) == 1
     checked = await call(server, "preflight_bench", {"run_id": "b1"})
@@ -325,6 +327,49 @@ async def test_updraft_refusing_a_cell_is_listed_and_retried_by_a_new_pass(serve
         {"run_id": "b1", "plan": checked["plan"], "acknowledge": checked["acknowledge"]},
     )
     assert len(retried["sent"]) == 1 and len(jobs_sent(updraft)) == 2
+
+
+async def test_retrying_refused_cells_follows_the_next_instructions_with_a_key(server, updraft):
+    """The trap the instructions steer around: the same idempotency_key names the finished
+    pass, so reusing it sends nothing; a new pass (a new key) retries the refused cell."""
+    await build(server)
+    updraft.answers.append(httpx.Response(409, json={"disposition": "issue_not_labeled"}))
+    checked = await call(server, "preflight_bench", {"run_id": "b1"})
+    arguments = {"run_id": "b1", "plan": checked["plan"], "acknowledge": checked["acknowledge"]}
+    first = await call(server, "dispatch_bench", {**arguments, "idempotency_key": "attempt-0001"})
+    assert len(first["refused"]) == 1 and first["done"]
+    assert "Do not reuse this call's idempotency_key" in first["next"]
+
+    reused = await call(server, "dispatch_bench", {**arguments, "idempotency_key": "attempt-0001"})
+    assert reused["pass"] == first["pass"] and reused["sent"] == []
+    assert len(jobs_sent(updraft)) == 1
+
+    checked = await call(server, "preflight_bench", {"run_id": "b1"})
+    rotated = await call(
+        server,
+        "dispatch_bench",
+        {
+            "run_id": "b1",
+            "plan": checked["plan"],
+            "acknowledge": checked["acknowledge"],
+            "idempotency_key": "attempt-0002",
+        },
+    )
+    assert rotated["pass"] != first["pass"] and len(rotated["sent"]) == 1
+    assert len(jobs_sent(updraft)) == 2
+
+
+def test_both_dispatch_tools_name_the_arguments_their_answers_ask_for():
+    tools = {
+        t.name: t
+        for t in build_server(
+            local_grant(), ServerDeps(Settings(), FakeBackend(), "cid")
+        ).list_tools()
+    }
+    for name in ("dispatch_bench", "dispatch_bench_suite"):
+        assert "pass_id" in tools[name].inputSchema["properties"]
+        assert "pass_id set to the" in tools[name].description, name
+        assert "retry refused cells" in tools[name].description, name
 
 
 @pytest.mark.parametrize(
