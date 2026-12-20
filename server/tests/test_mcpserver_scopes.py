@@ -84,8 +84,17 @@ def test_every_area_module_is_in_a_known_area():
         assert callable(module.register)
 
 
+#: A stack with every dependency a tool may require: the deployed table and Updraft.
+EVERYTHING = Settings(
+    eval_table="t",
+    aws_region="us-east-1",
+    updraft_url="https://updraft.example.com",
+    updraft_api_key="upd_live_0123456789abcdef",
+)
+
+
 def test_local_registers_every_available_tool(monkeypatch):
-    local = set(tools_of(build_server(local_grant(), deps())))
+    local = set(tools_of(build_server(local_grant(), deps(EVERYTHING))))
     assert local == set(every_tool(monkeypatch)) | {"whoami"}
 
 
