@@ -82,7 +82,7 @@ same API route the web app uses, with its validation and records, as that person
 
 | Status | When |
 |---|---|
-| `401` | No key, or one that is malformed, unknown, revoked, expired or wrong (all alike). |
+| `401` | No key, or one that is malformed, unknown, revoked, expired or wrong (all alike). The challenge is `WWW-Authenticate: Bearer`; through the Lambda Function URL it arrives as `x-amzn-remapped-www-authenticate`, which clients that are given a key up front do not need. |
 | `403` | The key's user is disabled or no longer in the access group; or a browser `Origin` not in `NIMBUS_MCP_ALLOWED_ORIGINS`. |
 | `503` | The user pool or the key store could not answer, or the stack has no table or user pool for keys. |
 
