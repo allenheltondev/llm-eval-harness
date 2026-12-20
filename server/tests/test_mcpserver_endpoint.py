@@ -255,11 +255,39 @@ def bearer(key: str = KEY) -> dict[str, str]:
     return {"authorization": f"Bearer {key}"}
 
 
-async def test_the_providers_have_nothing_until_keys_exist():
+async def test_the_providers_are_the_stacks_keys_and_user_pool():
     from nimbus.config import Settings
+    from nimbus.mcpserver.directory import CognitoUserDirectory
+    from nimbus.mcpserver.keys import StoreKeyVerifier
 
     assert providers.get_key_verifier(Settings()) is None
     assert providers.get_user_directory(Settings()) is None
+    deployed = Settings(eval_table="nimbus-table", auth_user_pool_id=POOL_ID, aws_region=REGION)
+    assert isinstance(providers.get_key_verifier(deployed), StoreKeyVerifier)
+    assert isinstance(providers.get_user_directory(deployed), CognitoUserDirectory)
+
+
+@pytest.mark.usefixtures("auth_on")
+async def test_a_minted_key_works_until_it_is_revoked(client, monkeypatch):
+    """The keys (#130) and the endpoint (#129) together: a real key, store and verifier."""
+    from nimbus.mcpserver.key_store import MemoryKeyStore
+    from nimbus.mcpserver.keys import StoreKeyVerifier, mint_key, revoke_key
+
+    store = MemoryKeyStore()
+    user = KeyUser(sub="8c1f4e2a-0b7d-4e55-9a31-2f6d0c9b7e14", username="ada", email=USER.email)
+    minted = mint_key(store, label="laptop claude", scopes=["all:read"], user=user)
+    directory = FakeDirectory()
+    monkeypatch.setattr(providers, "get_key_verifier", lambda settings: StoreKeyVerifier(store))
+    monkeypatch.setattr(providers, "get_user_directory", lambda settings: directory)
+
+    result = await call_tool(client, "whoami", **bearer(minted.key))
+    assert result["structuredContent"]["label"] == "laptop claude"
+    assert "runs:read" in result["structuredContent"]["scopes"]
+    assert directory.seen == ["ada"]
+
+    revoke_key(store, minted.record.id)
+    response = await post(client, rpc("tools/list"), **bearer(minted.key))
+    assert response.status_code == 401
 
 
 @pytest.mark.usefixtures("auth_on")
