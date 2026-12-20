@@ -178,6 +178,13 @@ class Settings(BaseSettings):
     #: is set. The deployed template sets it to ``/nimbus/{stack}/mcp``.
     mcp_ssm_prefix: str = "/nimbus/mcp"
 
+    # -- the Nimbus MCP server (nimbus.mcpserver) --------------------------- #
+    #: Browser origins (``https://app.example.com``) allowed to call the MCP
+    #: endpoint. Empty by default: AI assistants call it from a process, which
+    #: sends no ``Origin``, so any request that carries one is a web page -- and
+    #: with auth off, a page on another site reaching a localhost server.
+    mcp_allowed_origins: list[str] = []
+
     # -- per-user spend (nimbus.spend) -------------------------------------- #
     #: Ceiling, in USD, on what one signed-in user may spend per window; over it,
     #: new evaluations and runs are refused with ``402 spend_limit_reached``.
