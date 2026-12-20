@@ -546,7 +546,11 @@ def _estimate_lines(requests: list[EvaluationRequest]) -> list[str]:
         for request in requests
     )
     cost = f"; the runs alone ~{render.usd(prior)} before judging (estimate)" if prior else ""
-    return [f"| {len(requests)} arms, {runs} runs in all{cost}"]
+    classifying = sum(
+        request.suite.planned_classifications for request in requests if request.suite is not None
+    )
+    judged = f"; {classifying} judge calls to classify the cases" if classifying else ""
+    return [f"| {len(requests)} arms, {runs} runs in all{cost}{judged}"]
 
 
 async def compare_arms(

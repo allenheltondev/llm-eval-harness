@@ -121,7 +121,7 @@ start evaluations, and can never dispatch a benchmark.
 | `start_evaluation` | `evals:write` | An evaluation from a suite file (an object or YAML text), inline cases, or by grading existing runs; returns its id at once. Spends money on model calls. |
 | `get_evaluation` | `evals:read` | Status and progress, and once finished the graded result; with `fail_under`, `fail_on_case_failure` or `gate`, the same verdict `nimbus eval` gates on. |
 | `list_evaluations` | `evals:read` | Evaluations newest first, by kind or status. |
-| `compare_evaluations` | `evals:read` | Suite evaluations of the same suite as different arms, case by case. |
+| `compare_evaluations` | `evals:read` | Suite evaluations of the same suite as different arms, case by case and per category of work. |
 | `list_bench_runs` | `bench:read` | Benchmark runs with jobs in a window, plus every bench built in the app. |
 | `get_bench_report` | `bench:read` | One run's paired report, as `nimbus bench report --json` gives it. |
 | `get_bench_production` | `bench:read` | A run's difficulty-tier routes beside production outcomes. |

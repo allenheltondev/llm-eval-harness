@@ -1705,6 +1705,17 @@ class TestFallbackArms:
         assert "changes: prompt" in result.err
         assert "2 arms, 4 runs in all" in result.err  # what it is about to do, before doing it
 
+    def test_the_estimate_counts_classification_and_the_output_breaks_down_by_category(
+        self, cli, suite_file, prompted_models
+    ):
+        labelled = ARMS_SUITE.replace("critical: true,", "critical: true, category: data,")
+        result = cli("eval", "--suite", suite_file(labelled + "classify: true\n"), "--all-arms")
+
+        # One uncategorized case, classified once per arm.
+        assert "2 arms, 4 runs in all; 2 judge calls to classify the cases" in result.err
+        assert "by category (pass rate; change from the baseline in points):" in result.err
+        assert "CATEGORY" in result.err
+
     def test_each_arm_is_stored_tagged_with_its_name_and_the_suites_bar(
         self, cli, suite_file, prompted_models
     ):

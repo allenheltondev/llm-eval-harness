@@ -46,6 +46,7 @@ from typing import Any
 
 from nimbus.errors import AppError
 from nimbus.evals import readiness
+from nimbus.evals.categories import DEFAULT_CATEGORIES
 from nimbus.evals.readiness import ReadinessBar
 from nimbus.providers import PROVIDERS
 
@@ -144,6 +145,10 @@ class Arm:
     uses_tools: bool = False
     #: Some case asserts something about tool calls.
     asserts_tools: bool = False
+    #: The suite's category list, in its order (the default list when it set none).
+    category_names: tuple[str, ...] = DEFAULT_CATEGORIES
+    #: Per case id, the category the suite's author gave it.
+    authored: dict[str, str] = field(default_factory=dict)
 
     @property
     def label(self) -> str:
@@ -172,6 +177,10 @@ def compare(
     ``vs_baseline``: regressions, improvements, bounds and the verdict. ``effects``
     appears when the arms form a complete models-by-prompts grid, and
     ``warnings`` lists the ways the result could mislead.
+
+    Each case row carries one ``category`` for every arm (see
+    :func:`_settle_categories`), and ``categories`` breaks each arm's results
+    down by it (see :func:`_category_breakdown`).
     """
     labels = [arm.label for arm in arms]
     if len(set(labels)) != len(labels):
@@ -210,6 +219,7 @@ def compare(
             winner, tied = tied[0], []
 
     cases = _case_rows(arms)
+    disagreed = _settle_categories(arms, baseline_arm, cases)
     effects = _effects(arms, by_label)
     comparison: dict[str, Any] = {
         "arms": summaries,
@@ -220,7 +230,22 @@ def compare(
         "split_cases": [case["id"] for case in cases if case["agreement"] == "split"],
         "baseline": baseline_arm.label if baseline_arm else None,
         "warnings": _warnings(arms, by_label, baseline_arm, effects is not None),
+        "categories": _category_breakdown(arms, baseline_arm, cases),
     }
+    if disagreed:
+        comparison["warnings"].append(
+            {
+                "code": "category_disagreement",
+                "message": (
+                    "The judge put these cases in different categories for different arms; "
+                    "each is counted once, under the author's category, else the baseline's, "
+                    "else the most common: " + ", ".join(disagreed) + ". Give them a "
+                    "`category` in the suite to settle it."
+                ),
+                "arms": [],
+                "cases": disagreed,
+            }
+        )
     if baseline_arm is not None:
         comparison["bar"] = {**used_bar.model_dump(), "source": bar_source}
     if effects is not None:
@@ -557,6 +582,105 @@ def _agreement(results: dict[str, dict[str, Any] | None]) -> str:
 
 
 # --------------------------------------------------------------------------- #
+# Kinds of work
+# --------------------------------------------------------------------------- #
+
+
+def _settle_categories(
+    arms: list[Arm], baseline_arm: Arm | None, rows: list[dict[str, Any]]
+) -> list[str]:
+    """Give each case row one ``category`` across the arms; the ids the arms disagreed on.
+
+    Every arm classified the same task, so they normally agree; a judge that
+    does not is settled, in order, by the suite's author, the baseline arm's
+    judge, then the category most arms got (the earlier in the suite's list on
+    a tie). A case no arm has a category for gets ``None``.
+    """
+    order = _category_order(arms, baseline_arm)
+    disagreed: list[str] = []
+    for row in rows:
+        case_id = row["id"]
+        given = [category for arm in arms if (category := _case_category(arm, case_id))]
+        if len(set(given)) > 1:
+            disagreed.append(case_id)
+        authored = next((arm.authored[case_id] for arm in arms if case_id in arm.authored), None)
+        from_baseline = _case_category(baseline_arm, case_id) if baseline_arm else None
+        if authored is not None:
+            row["category"] = authored
+        elif from_baseline is not None:
+            row["category"] = from_baseline
+        elif given:
+            counts = {category: given.count(category) for category in given}
+            rank = {name: index for index, name in enumerate(order)}
+            row["category"] = min(
+                counts, key=lambda name: (-counts[name], rank.get(name, len(rank)))
+            )
+        else:
+            row["category"] = None
+    return disagreed
+
+
+def _case_category(arm: Arm, case_id: str) -> str | None:
+    for case in (arm.result or {}).get("cases") or []:
+        if case.get("id") == case_id:
+            return case.get("category")
+    return None
+
+
+def _category_order(arms: list[Arm], baseline_arm: Arm | None) -> list[str]:
+    """The categories in the suite's order: the baseline's list (else the first arm's) first."""
+    ordered = ([baseline_arm] if baseline_arm else []) + arms
+    return list(dict.fromkeys(name for arm in ordered for name in arm.category_names))
+
+
+def _category_breakdown(
+    arms: list[Arm], baseline_arm: Arm | None, rows: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Per category with at least one case: how each arm did on its cases.
+
+    ``{category, cases, arms: {label: {cases, cases_passed, pass_rate,
+    mean_score}}}`` in the suite's order. ``cases`` counts the arm's cases with a
+    result; ``mean_score`` is over those the judge scored. Against a baseline
+    that completed, every other arm also gets ``pass_rate_delta`` and
+    ``score_delta`` (``None`` when either side has no figure).
+    """
+    order = _category_order(arms, baseline_arm)
+    present = {row["category"] for row in rows if row["category"] is not None}
+    names = [name for name in order if name in present] + sorted(present - set(order))
+    measure_baseline = baseline_arm is not None and baseline_arm.status == "completed"
+    breakdown: list[dict[str, Any]] = []
+    for name in names:
+        members = [row for row in rows if row["category"] == name]
+        per_arm: dict[str, dict[str, Any]] = {}
+        for arm in arms:
+            results = [row["results"][arm.label] for row in members]
+            results = [result for result in results if result is not None]
+            passed = sum(1 for result in results if result["status"] == "passed")
+            scores = [result["score"] for result in results if result["score"] is not None]
+            per_arm[arm.label] = {
+                "cases": len(results),
+                "cases_passed": passed,
+                "pass_rate": round(passed / len(results), 4) if results else None,
+                "mean_score": round(sum(scores) / len(scores), 4) if scores else None,
+            }
+        if measure_baseline:
+            assert baseline_arm is not None
+            base = per_arm[baseline_arm.label]
+            for arm in arms:
+                if arm is baseline_arm:
+                    continue
+                entry = per_arm[arm.label]
+                entry["pass_rate_delta"] = _rounded(_delta(entry["pass_rate"], base["pass_rate"]))
+                entry["score_delta"] = _rounded(_delta(entry["mean_score"], base["mean_score"]))
+        breakdown.append({"category": name, "cases": len(members), "arms": per_arm})
+    return breakdown
+
+
+def _rounded(value: float | None) -> float | None:
+    return None if value is None else round(value, 4)
+
+
+# --------------------------------------------------------------------------- #
 # From stored evaluations
 # --------------------------------------------------------------------------- #
 
@@ -581,6 +705,7 @@ def arm_from_evaluation(evaluation: dict[str, Any]) -> Arm:
     )
     judges += list(judge.get("panel") or [])
     bar = config.get("readiness")
+    names = suite.get("categories")
     return Arm(
         provider=str(run_config.get("provider") or "bedrock"),
         model_id=str(run_config.get("model_id") or "unknown"),
@@ -594,6 +719,8 @@ def arm_from_evaluation(evaluation: dict[str, Any]) -> Arm:
         readiness=ReadinessBar.model_validate(bar) if bar else None,
         critical=frozenset(str(case["id"]) for case in cases if case.get("critical")),
         judges=tuple(judges),
+        category_names=tuple(names) if names else DEFAULT_CATEGORIES,
+        authored={str(case["id"]): case["category"] for case in cases if case.get("category")},
         uses_tools=bool(run_config.get("toolset") or run_config.get("mcp_servers")),
         asserts_tools=any(
             str(check.get("type", "")).startswith("tool_")
@@ -625,9 +752,16 @@ def suite_fingerprint(suite: dict[str, Any]) -> str:
 
     Two suites with the same fingerprint pose the same questions with the same
     checks, so results on one say something about the other. Changing a case,
-    its expected answer, its checks or its ``critical`` flag changes it.
+    its expected answer, its checks or its ``critical`` flag changes it. A
+    case's ``category`` does not: it labels the question without changing it.
     """
-    cases = json.dumps(suite.get("cases") or [], sort_keys=True, default=str)
+    asked = [
+        {key: value for key, value in case.items() if key != "category"}
+        if isinstance(case, dict)
+        else case
+        for case in suite.get("cases") or []
+    ]
+    cases = json.dumps(asked, sort_keys=True, default=str)
     return hashlib.sha256(cases.encode("utf-8")).hexdigest()[:16]
 
 

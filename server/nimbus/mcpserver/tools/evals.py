@@ -114,8 +114,8 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             list[dict[str, Any]] | None,
             Field(
                 description=(
-                    "Inline suite cases ({id, input, expected?, criteria?, assert?}); "
-                    "needs run_config."
+                    "Inline suite cases ({id, input, expected?, criteria?, assert?, "
+                    "category?}); needs run_config."
                 )
             ),
         ] = None,
@@ -290,8 +290,9 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
         title="Compare evaluations",
         description=(
             "Compare suite evaluations that ran the same suite as different arms (models or "
-            "prompts): per-case differences and, with a baseline, what each arm breaks and "
-            "whether it is ready as a fallback. Reads stored results only."
+            "prompts): per-case differences, each arm's pass rate per category of work, and, "
+            "with a baseline, what each arm breaks and whether it is ready as a fallback. "
+            "Reads stored results only."
         ),
         annotations=READ,
     )
