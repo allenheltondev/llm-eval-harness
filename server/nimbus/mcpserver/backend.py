@@ -33,6 +33,11 @@ _BASE_URL = "http://nimbus.in-process"
 #: Validation problems listed in a tool error; the model needs the first few, not all.
 _MAX_PROBLEMS = 5
 
+#: 5xx answers whose message is relayed: Updraft refusing this stack's API key is a 502
+#: (the upstream's fault, not the caller's), but retrying never helps and the route's
+#: message says what does. Their messages name no secret.
+RELAYED_UPSTREAM_CODES = frozenset({"updraft_key_rejected", "updraft_scope_missing"})
+
 
 class Backend(Protocol):
     async def request(
@@ -66,14 +71,19 @@ def error_message(response: httpx.Response, method: str, path: str) -> str:
     """What the model is told when a route refuses: the route's own message.
 
     4xx answers are the caller's to fix and say how (``nimbus.errors``' envelope);
-    5xx answers are the server's, and their detail stays in the server's log.
+    5xx answers are the server's, and their detail stays in the server's log, except
+    the few in :data:`RELAYED_UPSTREAM_CODES`.
     """
-    if response.status_code >= 500:
-        return f"{method} {path} failed ({response.status_code}). Try again later."
     try:
         error = response.json().get("error") or {}
     except (ValueError, AttributeError):
         error = {}
+    if response.status_code >= 500:
+        code = error.get("code") if isinstance(error, dict) else None
+        message = error.get("message") if isinstance(error, dict) else None
+        if code in RELAYED_UPSTREAM_CODES and isinstance(message, str) and message:
+            return message
+        return f"{method} {path} failed ({response.status_code}). Try again later."
     message = error.get("message") if isinstance(error, dict) else None
     if not isinstance(message, str) or not message:
         return f"{method} {path} was refused ({response.status_code})."
