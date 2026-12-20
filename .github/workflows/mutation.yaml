@@ -37,7 +37,9 @@ jobs:
     name: Server (mutmut)
     runs-on: ubuntu-latest
     continue-on-error: true
-    timeout-minutes: 30
+    # A full mutmut run of the server takes about 29 minutes on main: 30 cut it off
+    # before it reported.
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: server
