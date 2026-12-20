@@ -55,6 +55,15 @@ export function apiUrl(path: string, params?: QueryParams): string {
   return `${baseUrl()}${API_PREFIX}${suffix}${buildQuery(params)}`
 }
 
+/**
+ * Where this stack's MCP server answers (#128): the API's own `/api/v1/mcp`, on the
+ * same base every other call uses. The one place the app derives it; the Settings
+ * page's AI assistant keys show it in their connection steps.
+ */
+export function mcpServerUrl(): string {
+  return apiUrl('/mcp')
+}
+
 /* -------------------------------------------------------------------------- */
 /* Bearer tokens                                                              */
 /* -------------------------------------------------------------------------- */
@@ -102,10 +111,16 @@ export async function withAuthHeader(
   return token ? { ...headers, authorization: `Bearer ${token}` } : headers
 }
 
+/**
+ * A 403 that is not about the account: `reauth_required` asks a signed-in, granted user
+ * to sign in again before one action (minting an MCP key), so it must not lock them out.
+ */
+const NOT_ABOUT_THE_ACCOUNT = new Set(['reauth_required'])
+
 /** Let the auth layer know the server rejected the session, or the account. */
-export function noteResponseStatus(status: number): void {
+export function noteResponseStatus(status: number, code?: string): void {
   if (status === 401) tokenProvider?.onUnauthorized?.()
-  if (status === 403) tokenProvider?.onForbidden?.()
+  if (status === 403 && !(code && NOT_ABOUT_THE_ACCOUNT.has(code))) tokenProvider?.onForbidden?.()
 }
 
 export interface RequestOptions {
@@ -149,8 +164,9 @@ export async function request<T>(
   }
 
   if (!response.ok) {
-    noteResponseStatus(response.status)
-    throw ApiError.fromBody(response.status, response.statusText, await readText(response))
+    const error = ApiError.fromBody(response.status, response.statusText, await readText(response))
+    noteResponseStatus(response.status, error.code)
+    throw error
   }
 
   return (await readJson<T>(response)) as T

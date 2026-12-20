@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { ApiError, StreamAbortedError, isErrorEnvelope } from '../errors'
-import { apiUrl, baseUrl, buildQuery, http, request } from '../http'
+import { apiUrl, baseUrl, buildQuery, http, mcpServerUrl, request } from '../http'
 import { bodyOf, fakeResponse, headersOf, jsonResponse, mockFetch, urlOf } from './helpers'
 
 afterEach(() => {
@@ -11,6 +11,12 @@ afterEach(() => {
 })
 
 describe('url building', () => {
+  it('puts the MCP server under the API base, wherever that is', () => {
+    expect(mcpServerUrl()).toBe('http://localhost:8000/api/v1/mcp')
+    vi.stubEnv('VITE_API_URL', 'https://api.example.com/api/v1/')
+    expect(mcpServerUrl()).toBe('https://api.example.com/api/v1/mcp')
+  })
+
   it('defaults to localhost:8000 and mounts the /api/v1 prefix', () => {
     expect(baseUrl()).toBe('http://localhost:8000')
     expect(apiUrl('/runs')).toBe('http://localhost:8000/api/v1/runs')

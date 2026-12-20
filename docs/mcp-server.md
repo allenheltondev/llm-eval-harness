@@ -1,0 +1,197 @@
+# MCP server
+
+Nimbus is a [Model Context Protocol](https://modelcontextprotocol.io) server, so an AI
+assistant (Claude Code, Claude Desktop, any MCP client) can operate it in conversation:
+see what is running, build, preflight and dispatch a benchmark, read its paired report,
+start runs and evaluations, and look through history. It is the other direction from
+[`nimbus mcp`](cli.md#mcp), which manages the MCP servers a *run* connects to.
+
+- **Endpoint:** `POST <api>/api/v1/mcp`: `http://localhost:8000/api/v1/mcp` with
+  `make dev` or `nimbus serve`, and `https://<your-stack>/api/v1/mcp` on a deployed stack.
+  It is under `/api/` because that is the only path CloudFront forwards to the server.
+- **Transport:** Streamable HTTP, served statelessly by the official `mcp` Python SDK
+  with plain JSON answers. Every request builds a fresh server for its caller, and a
+  client may skip `initialize`.
+- **Auth:** none locally. On a deployed stack, `Authorization: Bearer nimbusmcp_…`, a
+  [personal key](#keys).
+- **Code:** `server/nimbus/mcpserver/`: `endpoint.py` (the key, user and origin checks,
+  the SDK), `server.py` (assembly, scopes, instructions), `tools/*.py` (one module per
+  area), `backend.py` (how tools reach the API), `keys.py`, `key_store.py` and
+  `directory.py` (keys and the user pool), `grant.py` (what a caller may do).
+
+## Connecting a client
+
+**Claude Code in this repository** picks the server up from the checked-in
+[`.mcp.json`](../.mcp.json) as `nimbus`. It holds no key and points at
+`http://localhost:8000/api/v1/mcp` unless you set otherwise: start `make dev`, approve
+the project server when asked, and ask *"whoami"*.
+
+For a deployed stack, set the URL and your key in the environment before starting
+Claude Code:
+
+```bash
+# macOS / Linux, in your shell profile
+export NIMBUS_MCP_URL='https://<your-stack>/api/v1/mcp'
+export NIMBUS_MCP_KEY='nimbusmcp_…'
+```
+
+```powershell
+# Windows, once, as user environment variables. Paste the key at the prompt so it stays
+# out of your command history, then restart Claude (the desktop app too).
+[Environment]::SetEnvironmentVariable('NIMBUS_MCP_URL', 'https://<your-stack>/api/v1/mcp', 'User')
+[Environment]::SetEnvironmentVariable('NIMBUS_MCP_KEY', (Read-Host 'Paste your MCP key'), 'User')
+```
+
+**Anywhere else**, add it yourself:
+
+```bash
+# Claude Code, outside this repository (the same in PowerShell)
+claude mcp add --transport http --scope user nimbus https://<your-stack>/api/v1/mcp \
+  --header 'Authorization: Bearer ${NIMBUS_MCP_KEY}'
+```
+
+Keep the single quotes. The shell does not expand `${NIMBUS_MCP_KEY}` inside them, so the
+key is never a process argument and is never written to `~/.claude.json`; Claude Code
+expands it from the environment each time it connects. The web app's **Settings → AI
+assistant keys** shows these steps right after it creates a key.
+
+Any client that speaks Streamable HTTP and can send a header works the same way. Then
+ask, for example: *"What's running?"*, *"Preflight bench release-12 and tell me what it
+would cost"*, *"Show me the paired report for bench-20261219-a1b2c3"*, *"Run the support
+suite against Sonnet and tell me if it clears 90"*.
+
+## Keys
+
+A deployed stack only answers a key. A key is `nimbusmcp_<id>.<secret>`, shown once
+when it is made and never stored: its row in the stack's table keeps the SHA-256 of the
+secret, a label, its scopes, the user it acts as, when it expires (90 days by default,
+at most 366) and when it was last used. One user may hold at most 5 live keys, a limit
+held atomically.
+
+Make one in the web app (**Settings → AI assistant keys**, as yourself, within 15
+minutes of signing in) or with your AWS credentials (`nimbus keys create`; see
+[`nimbus keys`](cli.md#keys)). No MCP tool can make, list or revoke a key, and a key
+cannot reach the key routes: those take only a Cognito session.
+
+**A key acts as a person.** On every request the server checks the key's row (so a
+revoked key is refused at once) and then asks the user pool whether that person is
+still enabled and in the stack's access group (`NIMBUS_AUTH_REQUIRED_GROUP`), so taking
+someone out of the group switches off every key they hold. If the user pool cannot
+answer, the request is refused (fail closed). Every change a tool makes goes through the
+same API route the web app uses, with its validation and records, as that person.
+
+| Status | When |
+|---|---|
+| `401` | No key, or one that is malformed, unknown, revoked, expired or wrong (all alike). The challenge is `WWW-Authenticate: Bearer`; through the Lambda Function URL it arrives as `x-amzn-remapped-www-authenticate`, which clients that are given a key up front do not need. |
+| `403` | The key's user is disabled or no longer in the access group; or a browser `Origin` not in `NIMBUS_MCP_ALLOWED_ORIGINS`. |
+| `503` | The user pool or the key store could not answer, or the stack has no table or user pool for keys. |
+
+Every response carries `x-correlation-id` (yours, if you sent a sensible one), which
+the server's logs use for every request and tool failure.
+
+**Locally** (`make dev`, `nimbus serve`, sign-in off), there are no keys: the endpoint
+is open on localhost with every scope, as the rest of the local API is.
+
+## Scopes
+
+A key is granted per area: `runs`, `evals`, `bench`, `suites` and `history`, each
+`:read` or `:write` (`all:read` / `all:write` grant every area). With `<area>:write` a
+key gets every tool in that area; with `<area>:read` only the tools annotated
+`readOnlyHint`, and that annotation is the single source of truth. A tool a key may not
+use is never registered: it is absent from `tools/list`, and calling it is an
+unknown-tool error. A tool whose dependency this stack lacks (the deployed table,
+Updraft) is not registered either.
+
+**`bench:write` is the only scope that reaches anything Updraft charges for**
+(`dispatch_bench`, `dispatch_bench_suite`, `validate_bench_case`), and a test holds it
+there. So `all:read` plus `evals:write` is an assistant that can read everything and
+start evaluations, and can never dispatch a benchmark.
+
+## Tools
+
+| Tool | Scope | What it does |
+|---|---|---|
+| `whoami` | every key | This key's label, scopes, expiry and the user it acts as. |
+| `whats_running` | `history:read` | Start here. Benchmark runs with cells not yet dispatched or not finished, evaluations in flight, the few waiting longest; says which parts it skipped (scope, stack) or could not read. |
+| `list_runs` | `history:read` | Stored runs, newest first, as compact rows; pages with `next_cursor`. |
+| `show` | `history:read` | One run or evaluation by id, in full, as `nimbus show` gives it. |
+| `list_models` | `runs:read` | Every model this stack can run, across providers. |
+| `list_toolsets` | `runs:read` | The toolsets a run may name, with their tool names. |
+| `start_run` | `runs:write` | One prompt against one model; returns the finished run. Spends money on a model call. Stopped (and recorded `cancelled`) after 25 seconds: use `start_evaluation` for long work. |
+| `start_evaluation` | `evals:write` | An evaluation from a suite file (an object or YAML text), inline cases, or by grading existing runs; returns its id at once. Spends money on model calls. |
+| `get_evaluation` | `evals:read` | Status and progress, and once finished the graded result; with `fail_under`, `fail_on_case_failure` or `gate`, the same verdict `nimbus eval` gates on. |
+| `list_evaluations` | `evals:read` | Evaluations newest first, by kind or status. |
+| `compare_evaluations` | `evals:read` | Suite evaluations of the same suite as different arms, case by case. |
+| `list_bench_runs` | `bench:read` | Benchmark runs with jobs in a window, plus every bench built in the app. |
+| `get_bench_report` | `bench:read` | One run's paired report, as `nimbus bench report --json` gives it. |
+| `get_bench_production` | `bench:read` | A run's difficulty-tier routes beside production outcomes. |
+| `list_benches` / `get_bench` | `bench:read` | Benches built in the app; one in full (arms, cases, validations, progress). |
+| `get_benchmark_catalog` | `bench:read` | What Updraft can benchmark here: workflows, agents, judges, issues, hidden-test refs. |
+| `preflight_bench` | `bench:read` | What a dispatch now would send and may cost, its blockers and warnings, and the `plan` (and `acknowledge`) a dispatch must name. Dispatches nothing. |
+| `create_bench` / `add_bench_arm` / `add_bench_cases` | `bench:write` | Build a bench. Dispatch nothing, but change its plan. |
+| `validate_bench_case` | `bench:write` | Run a case's hidden tests on Updraft at base and reference, with no agent. Spends on Updraft. |
+| `refresh_bench_case_validation` | `bench:write` | Read a validation from Updraft again. Starts nothing. |
+| `dispatch_bench` | `bench:write` | Send the cells not yet dispatched, under the preflight's `plan`. Spends on Updraft. See [Dispatching](#dispatching). |
+| `launch_bench_suite` | `bench:write` | A new run of a stored suite version with the given arms. Dispatches nothing. |
+| `dispatch_bench_suite` | `bench:write` | Dispatch a launched suite run, exactly as its manifest planned. Spends on Updraft. |
+| `list_bench_suites` / `get_bench_suite` | `suites:read` | Stored benchmark suites; one suite's revisions, or one version whole. |
+| `compare_bench_suites` | `suites:read` | Whether stored benchmark runs can be compared: same suite hash and grading identity. |
+
+Results come back as `structuredContent` plus the same JSON as text. A route's refusal
+(`4xx`) reaches the model as an `isError` result with the route's own message, so it can
+correct itself; anything unexpected is logged with the correlation id and the model sees
+only "Internal error".
+
+## Dispatching
+
+The safety rules are the `/benches` routes' own, so the app, the API and an assistant
+follow the same ones:
+
+1. `preflight_bench` returns what would be sent, the cost estimate from past jobs, any
+   blockers, any warnings, a `plan` hash and, with warnings, an `acknowledge` value. The
+   tool's description tells the assistant to show you the cost and warnings and wait for
+   your confirmation.
+2. `dispatch_bench` requires that `plan`. If the bench changed since (an arm or case
+   added, a base pinned), it is refused with `preflight_plan_changed`: preflight again.
+   With warnings, it is refused unless `acknowledge` names them as they are now.
+3. Cells go out in budgeted batches inside one tool call, which stops well inside the
+   deployed request limit. If cells remain, the answer says to call `dispatch_bench`
+   again with the same `run_id` and `plan` and `pass_id` set to the returned `pass`: that
+   is safe to repeat and never sends a cell twice. Pass an `idempotency_key` and a retried
+   call continues the same pass.
+4. A pass tries each cell once. To retry cells Updraft refused, once the cause is fixed,
+   start a new pass: leave out `pass_id`, and leave out `idempotency_key` or use a new
+   one. Reusing the old key names the finished pass again, which sends nothing.
+
+The Updraft key is the stack's configuration (Settings → Updraft), never a tool argument.
+
+## Long work
+
+On a deployed stack CloudFront waits at most 60 seconds for the server's answer, and
+the tools that do work stop well inside that (a run after 25 seconds, a dispatch call
+after about 27), so no tool holds a request for long work: evaluations return their id and are polled with
+`get_evaluation`; dispatches resume by `pass`; `whats_running` and `get_bench_report`
+follow a benchmark to the end.
+
+## Configuration
+
+| Setting | Default | |
+|---|---|---|
+| `NIMBUS_MCP_ALLOWED_ORIGINS` | `[]` | Browser origins allowed to call the endpoint, as a JSON list. Agents send no `Origin`, so the default refuses browsers only. |
+| `NIMBUS_AUTH_USER_POOL_ID`, `NIMBUS_AUTH_CLIENT_ID`, `NIMBUS_AUTH_REQUIRED_GROUP` | | Sign-in, as for the rest of the API. With them set, the endpoint requires a key. |
+| `NIMBUS_EVAL_TABLE` | | The deployed table: where keys live, and what bench, suite and cloud evaluation tools need. |
+| `NIMBUS_UPDRAFT_URL` (+ the key under Settings) | | What the Updraft tools need. |
+
+The server's role may read and write its keys in the table and ask the user pool about
+a user (`cognito-idp:AdminGetUser`, `cognito-idp:AdminListGroupsForUser`).
+
+## Checking a deployed stack
+
+```bash
+NIMBUS_MCP_URL=https://<your-stack>/api/v1/mcp NIMBUS_MCP_KEY=nimbusmcp_… \
+  uv run --project server python scripts/mcp_smoke.py
+```
+
+connects with the official client, calls `whoami` and `whats_running`, lists the tools
+and checks that none that spends is offered to a read-only key. Use a short-lived
+`all:read` key (`nimbus keys create ... --scope all:read --days 1`) and revoke it after.

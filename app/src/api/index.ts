@@ -9,6 +9,7 @@ export {
   baseUrl,
   buildQuery,
   http,
+  mcpServerUrl,
   request,
   setAuthTokenProvider,
   type AuthTokenProvider,

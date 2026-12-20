@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "nimbus": {
+      "type": "http",
+      "url": "${NIMBUS_MCP_URL:-http://localhost:8000/api/v1/mcp}",
+      "headers": {
+        "Authorization": "Bearer ${NIMBUS_MCP_KEY:-}"
+      }
+    }
+  }
+}

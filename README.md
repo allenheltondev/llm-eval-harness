@@ -130,6 +130,15 @@ Two conventions worth knowing up front:
   exit `3` when the evaluation ran but missed the bar, and `--junit PATH` writes a report CI can
   show. See [docs/cli.md](docs/cli.md#exit-codes).
 
+## AI assistants (MCP)
+
+Nimbus is also an MCP server, so Claude Code or any MCP client can operate it: see what is
+running, build, preflight and dispatch a benchmark, read its report, and start evaluations.
+With `make dev` running, Claude Code in this checkout finds it through `.mcp.json`; on a
+deployed stack it takes a personal key from **Settings → AI assistant keys** or
+`nimbus keys create`, scoped so that only `bench:write` can dispatch anything to Updraft.
+See **[docs/mcp-server.md](docs/mcp-server.md)**.
+
 ## Runs and toolsets
 
 `POST /api/v1/runs` executes one prompt (`system_prompt`, `user_prompt`, `model_id`, `provider`,

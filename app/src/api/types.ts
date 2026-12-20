@@ -1821,3 +1821,51 @@ export interface UpdraftSettings {
   /** The scopes Nimbus needs on the key. */
   scopes: string[]
 }
+
+/* -------------------------------------------------------------------------- */
+/* AI assistant keys (#131)                                                   */
+/* -------------------------------------------------------------------------- */
+
+/** One MCP key as `GET /mcp-keys` shows it: never the key, nor anyone's Cognito ids. */
+export interface McpKey {
+  id: string
+  /** Who holds it, e.g. `laptop claude`. */
+  label: string
+  scopes: string[]
+  /** The email of the person it acts as; `null` when the pool had none. */
+  owner_email: string | null
+  /** Whether it acts as the signed-in user. */
+  mine: boolean
+  created_at: string
+  expires_at: string
+  last_used_at: string | null
+  expired: boolean
+}
+
+/** `GET /mcp-keys`: every key (newest first) and what it takes to make one. */
+export interface McpKeyList {
+  keys: McpKey[]
+  /** The server's own idea of its MCP address (the app derives it: `mcpServerUrl`). */
+  server_url: string
+  /** Tool areas: each takes `<area>:read` or `<area>:write`. */
+  areas: string[]
+  /** Live keys one person may hold. */
+  max_live_keys: number
+  default_days: number
+  max_days: number
+  /** Until when this session may mint; `null` when it must sign in again first. */
+  mint_allowed_until: string | null
+}
+
+/** `POST /mcp-keys`. The key always acts as the signed-in user. */
+export interface McpKeyCreate {
+  label: string
+  scopes: string[]
+  days: number
+}
+
+/** `201` from `POST /mcp-keys`: `key` is in this response and nowhere else, ever. */
+export interface MintedMcpKey {
+  key: string
+  info: McpKey
+}

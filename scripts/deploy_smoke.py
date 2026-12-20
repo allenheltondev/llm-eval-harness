@@ -23,6 +23,8 @@ What it proves
 * A protected route refuses an anonymous caller with the API's own 401
   envelope -- so the request reached the application, rather than being
   bounced by CloudFront or dying in a 5xx.
+* The MCP endpoint (``POST /api/v1/mcp``) is reachable through CloudFront and refuses
+  an anonymous caller with its own JSON-RPC 401, not the SPA bucket's 403.
 * The SPA is served at ``/`` and deep links resolve, so CloudFront's routing to
   ``index.html`` works rather than returning S3's 403/404.
 
@@ -106,9 +108,16 @@ class Unreachable(Exception):
     """
 
 
-def fetch(url: str, *, headers: dict[str, str] | None = None) -> Response:
-    """GET ``url``. An HTTP error status is a response here, not an exception."""
-    request = urllib.request.Request(url, headers=headers or {}, method="GET")
+def fetch(
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    method: str = "GET",
+    body: bytes | None = None,
+) -> Response:
+    """Request ``url`` (GET by default). An HTTP error status is a response here, not
+    an exception."""
+    request = urllib.request.Request(url, data=body, headers=headers or {}, method=method)
     try:
         with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as raw:
             return Response(raw.status, raw.read(), _lower_keys(raw.headers))
@@ -223,6 +232,53 @@ def check_protected_route_rejects(base: str, results: Results) -> None:
     results.ok(name)
 
 
+def check_mcp_refuses_anonymous(base: str, results: Results) -> None:
+    """The MCP endpoint (docs/mcp-server.md) answers an anonymous POST with its own 401.
+
+    Its own: a JSON-RPC error carrying the endpoint's ``x-correlation-id``, and a Bearer
+    challenge. A CloudFront error page, S3's 403 (the SPA bucket takes only GET), a 405 or
+    a 5xx would each mean MCP clients cannot reach the endpoint through this front door.
+
+    The Lambda Function URL renames the challenge header to
+    ``x-amzn-remapped-www-authenticate`` on its way out, so either name is accepted; the
+    body and the correlation id are what show the answer is the endpoint's.
+    """
+    name = "MCP endpoint refuses anonymous callers"
+    message = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode()
+    try:
+        response = fetch(
+            f"{base}{API_PREFIX}/mcp",
+            method="POST",
+            body=message,
+            headers={
+                "content-type": "application/json",
+                "accept": "application/json, text/event-stream",
+            },
+        )
+    except Unreachable as exc:
+        results.fail(name, str(exc))
+        return
+    if response.status != 401:
+        results.fail(name, f"expected 401, got {response.status}: {response.body[:200]!r}")
+        return
+    try:
+        body = response.json()
+        code = body["error"]["code"]
+    except (ValueError, KeyError, TypeError):
+        results.fail(name, f"401 but not a JSON-RPC error: {response.body[:200]!r}")
+        return
+    challenge = response.headers.get("www-authenticate") or response.headers.get(
+        "x-amzn-remapped-www-authenticate", ""
+    )
+    if body.get("jsonrpc") != "2.0" or not response.headers.get("x-correlation-id"):
+        results.fail(name, f"401 without the endpoint's own refusal: {response.headers!r}")
+        return
+    if challenge.lower() != "bearer":
+        results.fail(name, f"401 without a Bearer challenge: {response.headers!r}")
+        return
+    results.ok(name, f"JSON-RPC {code}")
+
+
 def check_spa(base: str, results: Results) -> None:
     """The SPA is served at the root and deep links resolve to it."""
     for name, path in (("SPA is served at /", "/"), ("SPA deep link resolves", "/runs")):
@@ -276,6 +332,7 @@ def main(argv: list[str] | None = None) -> int:
     if payload is not None:
         check_auth_published(payload, results)
         check_protected_route_rejects(base, results)
+        check_mcp_refuses_anonymous(base, results)
     check_spa(base, results)
 
     print(f"\n{len(results.passed)} passed, {len(results.failed)} failed", flush=True)

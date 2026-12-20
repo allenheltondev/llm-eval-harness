@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -421,7 +422,20 @@ async def client(table) -> AsyncIterator[httpx.AsyncClient]:
         yield ac
 
 
+#: The end of the window these fixtures' jobs finished in (2026-11-20 and 21).
+END_OF_NOVEMBER = datetime(2026, 11, 30, tzinfo=UTC)
+
+
 async def test_the_api_compares_a_run_with_production_in_its_window(client, table, monkeypatch):
+    # The run's own jobs are read over its report's default window, the 30 days up to
+    # now. Read against the real clock, the run fell out of it a month after these
+    # fixtures were written: "now" is the end of their November instead.
+    window_until_now = agent_jobs._window
+    monkeypatch.setattr(
+        agent_jobs,
+        "_window",
+        lambda since, until: window_until_now(since, until or END_OF_NOVEMBER),
+    )
     store = AgentJobStore(table)
     for job in tier_run(n=20):
         # Re-store each benchmark job through the same path the ingest takes.

@@ -819,6 +819,45 @@ set or remove. Tools are named `mcp-<server slug>_<tool>`
 (`mcp-github_search_issues`), so they never collide with built-in tools. On a deployed stack, only public `https` URLs are
 accepted.
 
+## `keys`
+
+Personal keys an AI assistant presents to a deployed stack's MCP server (the
+other direction from `mcp` above, which is servers a *run* connects to). A key
+acts as one user of the stack, with the scopes it was given, until it expires
+or is revoked. `keys` runs with your AWS credentials straight against the
+stack's table and user pool, not through its API: no key, and no MCP tool, can
+mint another.
+
+```bash
+nimbus keys create --stack llm-eval-harness --label 'laptop claude' \
+  --user you@example.com --scope all:read --scope bench:write [--days 90]
+nimbus keys list --stack llm-eval-harness       # ID, LABEL, USER, SCOPES, EXPIRES, LAST USED
+nimbus keys revoke <id> --stack llm-eval-harness # its next request is refused
+```
+
+Scopes are `<area>:read` or `<area>:write` for `runs`, `evals`, `bench`,
+`suites` and `history`; `all:read` and `all:write` name every area. A key lives
+90 days unless `--days` says otherwise (1 to 366), and one user may hold at
+most 5 live keys at once. `create` refuses a user who is disabled or not in the
+stack's access group, the same check the server makes on every request.
+
+`create` prints the key alone on stdout (with `--json`, inside the key's
+record), once: it is stored nowhere but your MCP client, so `key=$(nimbus keys
+create ...)` works and nothing else ever shows it. The stack is found from
+`--table`, `--user-pool-id` and `--group`; else from `--stack NAME`'s outputs
+(`TableName`, `UserPoolId`, `AccessGroupName`); else from `NIMBUS_EVAL_TABLE`,
+`NIMBUS_AUTH_USER_POOL_ID` and `NIMBUS_AUTH_REQUIRED_GROUP`. The region is
+`--region`, else the pool's, else `NIMBUS_AWS_REGION`.
+
+The web app's **Settings → AI assistant keys** does the same on a deployed stack, as the
+signed-in user, with no AWS credentials: it lists every key, mints one that acts as you
+(only within 15 minutes of signing in; otherwise it offers to sign in again), revokes any,
+and shows a new key once with the steps to connect Claude Code that keep it in
+`NIMBUS_MCP_KEY`. It calls `GET`/`POST /api/v1/mcp-keys` and `DELETE /api/v1/mcp-keys/{id}`,
+which take only a Cognito session, never an MCP key. Locally, with sign-in off, there are
+no keys: the MCP server is open on localhost. What a key reaches, and how to connect a
+client with one, is in [docs/mcp-server.md](mcp-server.md).
+
 ## `runs`, `show`
 
 ```bash
@@ -857,7 +896,8 @@ nimbus serve --port 8000 --reload
 ```
 
 Starts the FastAPI app the SPA talks to. The UI is one way to use the harness,
-so starting it is a subcommand rather than a separate thing to learn.
+so starting it is a subcommand rather than a separate thing to learn. The same app
+serves the [MCP server](mcp-server.md) at `/api/v1/mcp`, open on localhost.
 
 ## Configuration
 

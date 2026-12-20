@@ -367,6 +367,51 @@ def test_saved_mcp_servers_reach_both_runners(resources: dict) -> None:
         assert ssm == {(action, True) for action in actions}, function
 
 
+def test_the_server_can_keep_and_check_mcp_keys(resources: dict) -> None:
+    """MCP keys (nimbus.mcpserver): rows and slots in the table, users in the pool.
+
+    Minting and revoking are TransactWriteItems, which IAM authorizes as the Put,
+    Update and Delete it contains; verifying reads the key and records its use; the
+    CLI lists keys through GSI1. Every request then asks the pool -- this stack's,
+    and nothing wider -- whether the key's user may still use the stack, read-only.
+    """
+    statements = _statements(resources, "ServerFunction")
+    table = {
+        action
+        for statement in statements
+        if statement.get("Resource") == {"Fn::GetAtt": "EvalTable.Arn"}
+        for action in _actions(statement)
+    }
+    assert {
+        "dynamodb:GetItem",
+        "dynamodb:PutItem",
+        "dynamodb:UpdateItem",
+        "dynamodb:DeleteItem",
+        "dynamodb:Query",
+    } <= table
+    assert any(
+        statement.get("Resource") == {"Fn::Sub": "${EvalTable.Arn}/index/GSI1"}
+        and "dynamodb:Query" in _actions(statement)
+        for statement in statements
+    )
+    cognito = [s for s in statements if any(a.startswith("cognito-idp:") for a in _actions(s))]
+    assert len(cognito) == 1
+    assert _actions(cognito[0]) == {
+        "cognito-idp:AdminGetUser",
+        "cognito-idp:AdminListGroupsForUser",
+    }
+    assert cognito[0]["Resource"] == {
+        "Fn::Sub": "arn:${AWS::Partition}:cognito-idp:${AWS::Region}:${AWS::AccountId}"
+        ":userpool/${AuthUserPoolId}"
+    }
+    # The pool is the one the server verifies tokens against, and the group the one
+    # the web app requires: a key is refused exactly when its user would be.
+    env = _env(resources, "ServerFunction")
+    assert env["NIMBUS_AUTH_USER_POOL_ID"] == {"Fn::Ref": "AuthUserPoolId"}
+    assert env["NIMBUS_AUTH_REQUIRED_GROUP"] == {"Fn::Ref": "AccessGroup"}
+    assert env["NIMBUS_EVAL_TABLE"] == {"Fn::Ref": "EvalTable"}
+
+
 # --------------------------------------------------------------------------- #
 # Agent jobs (docs/agent-jobs.md)
 # --------------------------------------------------------------------------- #

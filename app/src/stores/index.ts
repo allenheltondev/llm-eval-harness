@@ -15,6 +15,7 @@
  *   productionStore  the open run's tier routes beside production outcomes
  *   suiteStore       immutable benchmark suite versions + runs launched from them
  *   installationStore  installation settings: the Updraft connection and its key
+ *   mcpKeyStore      AI assistant keys for this stack's MCP server
  *
  * Stores never import React and never import each other's hooks for reading —
  * the only cross-store traffic is an action calling another store's
@@ -170,3 +171,11 @@ export {
   type InstallationActions,
   type InstallationStore
 } from './installationStore'
+
+export {
+  useMcpKeyStore,
+  INITIAL_MCP_KEY_STATE,
+  type McpKeyStateData,
+  type McpKeyActions,
+  type McpKeyStore
+} from './mcpKeyStore'

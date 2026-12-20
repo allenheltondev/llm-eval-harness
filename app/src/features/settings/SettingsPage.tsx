@@ -6,6 +6,9 @@
  * The key is write-only, like an MCP server's header values: it is typed once, sent, and
  * never shown again — only its first characters and when it was set are. Setting a new
  * one rotates it (revoke the old one in Updraft afterwards).
+ *
+ * Below it, AI assistant keys (#131): personal keys for this stack's MCP server
+ * (`McpKeysSection`).
  */
 
 import { useEffect, useState, type FormEvent } from 'react'
@@ -22,6 +25,7 @@ import {
 import { useNotify } from '../../components/notify'
 import { useInstallationStore } from '../../stores'
 import type { UpdraftSettings } from '../../api'
+import McpKeysSection from './McpKeysSection'
 
 const AUTH_LABELS: Record<UpdraftSettings['auth'], string> = {
   api_key: 'API key',
@@ -187,6 +191,7 @@ export default function SettingsPage() {
           </p>
         )
       )}
+      <McpKeysSection />
     </div>
   )
 }

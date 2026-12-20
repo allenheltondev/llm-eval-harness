@@ -673,6 +673,10 @@ Resources:
             # History + cloud-eval reads. Unlike the worker this side DOES
             # query: listing runs/evaluations walks the GSI1 RUN/EVAL
             # partitions, and DELETE /runs/{id} is a real endpoint.
+            # The MCP server's keys (MCPKEY#/MCPKEYSLOT# items, nimbus.mcpserver)
+            # are written and revoked with TransactWriteItems, which IAM
+            # authorizes item by item as these same Put/Update/Delete actions:
+            # there is no separate transaction action to grant.
             - Effect: Allow
               Action:
                 - dynamodb:Query
@@ -684,6 +688,14 @@ Resources:
             - Effect: Allow
               Action: dynamodb:Query
               Resource: !Sub ${EvalTable.Arn}/index/GSI1
+            # An MCP key acts as a user of this stack: every request asks the
+            # pool whether that user is still enabled and in AccessGroup
+            # (nimbus.mcpserver.directory). Read-only, and only this pool.
+            - Effect: Allow
+              Action:
+                - cognito-idp:AdminGetUser
+                - cognito-idp:AdminListGroupsForUser
+              Resource: !Sub arn:${AWS::Partition}:cognito-idp:${AWS::Region}:${AWS::AccountId}:userpool/${AuthUserPoolId}
             # Saving, using and deleting MCP server auth headers (SecureString
             # under aws/ssm; see the worker's matching statement).
             - Effect: Allow
