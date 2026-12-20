@@ -655,6 +655,20 @@ describe('list ops', () => {
     expect(useEvalStore.getState().evaluations.map(row => row.id)).toEqual(['e1', 'e2'])
   })
 
+  it('pages a tag-filtered list with its tags carried through', async () => {
+    // A filtered page from DynamoDB can be empty and still have a next page.
+    listMock
+      .mockResolvedValueOnce({ items: [], next_cursor: 'c1' } as Page<EvaluationDetail>)
+      .mockResolvedValueOnce({ items: rows(['e2']), next_cursor: null } as Page<EvaluationDetail>)
+
+    await useEvalStore.getState().loadEvaluations({ tags: ['repo:acme/app'] })
+    expect(useEvalStore.getState().nextCursor).toBe('c1')
+
+    await useEvalStore.getState().loadMoreEvaluations()
+    expect(listMock).toHaveBeenLastCalledWith({ tags: ['repo:acme/app'], cursor: 'c1' })
+    expect(useEvalStore.getState().evaluations.map(row => row.id)).toEqual(['e2'])
+  })
+
   it('refreshEvaluation replaces the row in place', async () => {
     listMock.mockResolvedValueOnce({
       items: rows(['e1']),

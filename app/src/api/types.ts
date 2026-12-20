@@ -359,6 +359,11 @@ export interface EvaluationDetail {
   execution: EvaluationExecution
   /** Where it was started, from its stored config; `null` on older rows. */
   source?: EvaluationSource | string | null
+  /**
+   * Labels to slice the history by: the request's, then its suite's
+   * (`evals/tags.py`). `[]` on older rows; absent from servers that predate tags.
+   */
+  tags?: string[]
 }
 
 /** Which front door started an evaluation. */
@@ -664,6 +669,11 @@ export interface EvaluationListParams {
   /** 1 – 100, defaults to 25. */
   limit?: number
   /**
+   * Only evaluations carrying every one of these tags (`?tag=a&tag=b`). On
+   * DynamoDB a page can be short, or empty, with `next_cursor` still set.
+   */
+  tags?: string[]
+  /**
    * `cloud` reads the DynamoDB `EVAL` GSI1 partition instead of SQLite.
    * Omitted (the default) is the existing local/SQLite listing.
    *
@@ -722,6 +732,8 @@ export interface EvaluationRequest {
   execution?: EvaluationExecution
   /** Which front door started it; stored with the evaluation. Defaults to `'api'`. */
   source?: EvaluationSource
+  /** Labels to find it by later; at most 20 (`evals/tags.py`). */
+  tags?: string[]
 }
 
 /* -------------------------------------------------------------------------- */
@@ -742,6 +754,8 @@ export interface EvalStartEvent {
   kind: string
   /** Number of runs this evaluation will report on. */
   n: number
+  /** The evaluation's tags; absent when it has none. */
+  tags?: string[]
 }
 
 export interface EvalRunStartedEvent {

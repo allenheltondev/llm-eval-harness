@@ -212,6 +212,7 @@ const evaluations = {
       query: {
         kind: params.kind,
         status: params.status,
+        tag: params.tags,
         cursor: params.cursor,
         limit: params.limit,
         execution: params.execution

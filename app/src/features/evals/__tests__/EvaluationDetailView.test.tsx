@@ -183,6 +183,37 @@ describe('EvaluationDetailView', () => {
     expect(within(config).queryByText('User prompt')).not.toBeInTheDocument()
   })
 
+  it('shows its tags, and a clicked tag is handed up to filter by', () => {
+    const onSelectTag = vi.fn()
+    render(
+      <EvaluationDetailView
+        evaluation={{ ...suiteEvaluation, tags: ['repo:acme/app', 'suite:support'] }}
+        result={suiteResult}
+        onSelectTag={onSelectTag}
+      />
+    )
+
+    const tags = screen.getByTestId('eval-detail-tags')
+    expect(
+      within(tags)
+        .getAllByRole('button')
+        .map(chip => chip.textContent)
+    ).toEqual(['repo:acme/app', 'suite:support'])
+    fireEvent.click(screen.getByRole('button', { name: 'Filter by tag suite:support' }))
+    expect(onSelectTag).toHaveBeenCalledWith('suite:support')
+  })
+
+  it('shows tags as plain labels when nothing filters by them, and nothing when untagged', () => {
+    const { rerender } = render(
+      <EvaluationDetailView evaluation={{ ...suiteEvaluation, tags: ['nightly'] }} result={null} />
+    )
+    expect(screen.getByTestId('eval-detail-tags-nightly')).toHaveTextContent('nightly')
+    expect(screen.queryByRole('button', { name: /Filter by tag/ })).not.toBeInTheDocument()
+
+    rerender(<EvaluationDetailView evaluation={{ ...suiteEvaluation, tags: [] }} result={null} />)
+    expect(screen.queryByTestId('eval-detail-tags')).not.toBeInTheDocument()
+  })
+
   it('names the MCP servers the evaluated run config used', () => {
     useMcpServerStore.setState({
       ...INITIAL_MCP_SERVER_STATE,
