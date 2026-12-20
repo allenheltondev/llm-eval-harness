@@ -564,3 +564,26 @@ def test_a_time_that_is_not_one_sorts_as_never():
         )
         == []
     )
+
+
+async def test_whats_running_still_answers_when_a_part_cannot_be_read(settings):
+    """The tool an assistant starts with: a listing that fails is skipped with its
+    reason, and the rest is still answered."""
+
+    def cloud_fails(call) -> dict:
+        if call.query and call.query.get("execution") == "cloud":
+            raise ToolError("GET /api/v1/evaluations failed (500). Try again later.")
+        return {"items": [], "next_cursor": None}
+
+    backend = (
+        FakeBackend()
+        .on("GET", "/api/v1/agent-jobs/benchmarks", ToolError("table on fire"))
+        .on("GET", "/api/v1/evaluations", cloud_fails)
+    )
+    body = await call(faked(backend, settings), "whats_running")
+
+    assert "benchmarks" not in body
+    assert body["evaluations"] == {"in_flight": []}
+    assert {"part": "benchmarks", "reason": "Not read: table on fire"} in body["skipped"]
+    cloud = [s["part"] for s in body["skipped"] if s["part"].startswith("cloud")]
+    assert cloud == ["cloud evaluations (pending)", "cloud evaluations (running)"]

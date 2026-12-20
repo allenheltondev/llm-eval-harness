@@ -41,14 +41,18 @@ SERVER_VERSION = "1.0.0"
 
 INSTRUCTIONS = (
     "Operate Nimbus, an LLM evaluation harness, as this key's user. "
-    "Start with whats_running for what is running now and what finished recently. "
-    "Run tools read single runs and their history; evaluation tools read evaluations and "
-    "compare them; bench tools validate and preflight a bench file and dispatch benchmarks "
-    "through Updraft, which spends money, so check the preflight's estimate first; suite "
-    "tools read and edit test suites; history tools read past results. Every change goes "
-    "through the same API the Nimbus app uses, with its validation and records, as this "
-    "key's user. Long work is resumable: when a tool says to call again, repeating it is "
-    "safe. whoami says who this key is and what it may do."
+    "Start with whats_running for benchmark runs and evaluations still in flight. "
+    "Run tools list models and toolsets and run one prompt; evaluation tools start an "
+    "evaluation (a suite, inline cases, or grading existing runs) and read and compare "
+    "results; history tools list and show past runs and evaluations. Bench tools build a "
+    "bench (arms and cases), validate its hidden tests, preflight it and dispatch it to "
+    "Updraft, and read its paired report; suite tools read stored benchmark suites. "
+    "Dispatching and validating spend money on Updraft: run preflight_bench first, show the "
+    "user its cost and warnings, and dispatch only with their confirmation, passing the "
+    "preflight's plan. Starting runs and evaluations spends money on model calls. Every "
+    "change goes through the same API the Nimbus app uses, as this key's user. Long work is "
+    "resumable: when a tool says to call again, repeating it is safe. whoami says who this "
+    "key is and what it may do."
 )
 
 #: The tool modules, by area: ``(area, module)``, each module with a

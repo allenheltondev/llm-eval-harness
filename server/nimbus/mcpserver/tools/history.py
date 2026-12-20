@@ -159,11 +159,19 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
         found: list[dict[str, Any]] = []
         for execution in lanes:
             for status in IN_FLIGHT_STATUSES:
-                page = await backend.request(
-                    "GET",
-                    f"{API}/evaluations",
-                    query={"status": status, "execution": execution, "limit": EVALUATION_PAGE},
-                )
+                try:
+                    page = await backend.request(
+                        "GET",
+                        f"{API}/evaluations",
+                        query={"status": status, "execution": execution, "limit": EVALUATION_PAGE},
+                    )
+                except ToolError as exc:
+                    # The starting point stays usable when one lane cannot be read.
+                    lane = execution or "local"
+                    skipped.append(
+                        {"part": f"{lane} evaluations ({status})", "reason": f"Not read: {exc}"}
+                    )
+                    continue
                 found.extend(evaluation_row(e) for e in page.get("items") or [])
                 if page.get("next_cursor"):
                     lane = execution or "local"
@@ -190,7 +198,10 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
                 }
             )
         else:
-            body["benchmarks"] = await bench_part(notes)
+            try:
+                body["benchmarks"] = await bench_part(notes)
+            except ToolError as exc:
+                skipped.append({"part": "benchmarks", "reason": f"Not read: {exc}"})
         if grant.allows("evals", read_only=True):
             body["evaluations"] = {"in_flight": await evaluations_part(skipped, notes)}
         else:

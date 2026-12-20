@@ -855,7 +855,8 @@ signed-in user, with no AWS credentials: it lists every key, mints one that acts
 and shows a new key once with the steps to connect Claude Code that keep it in
 `NIMBUS_MCP_KEY`. It calls `GET`/`POST /api/v1/mcp-keys` and `DELETE /api/v1/mcp-keys/{id}`,
 which take only a Cognito session, never an MCP key. Locally, with sign-in off, there are
-no keys: the MCP server is open on localhost.
+no keys: the MCP server is open on localhost. What a key reaches, and how to connect a
+client with one, is in [docs/mcp-server.md](mcp-server.md).
 
 ## `runs`, `show`
 
@@ -895,7 +896,8 @@ nimbus serve --port 8000 --reload
 ```
 
 Starts the FastAPI app the SPA talks to. The UI is one way to use the harness,
-so starting it is a subcommand rather than a separate thing to learn.
+so starting it is a subcommand rather than a separate thing to learn. The same app
+serves the [MCP server](mcp-server.md) at `/api/v1/mcp`, open on localhost.
 
 ## Configuration
 
