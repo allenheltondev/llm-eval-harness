@@ -213,6 +213,26 @@ async def test_whoami_says_who_the_key_is_and_what_it_may_do():
         "scopes": ["runs:read", "bench:write"],
         "expires_at": "2027-01-01T00:00:00Z",
         "user": {"email": "ada@example.com"},
+        "stack": {
+            "deployed_table": False,
+            "updraft_connected": False,
+            "not_offered": [
+                "No deployed table: the bench, suite and agent job tools and cloud "
+                "evaluations are not offered.",
+                "Updraft is not connected (no URL or API key): the tools that read its "
+                "catalog, validate or dispatch are not offered.",
+            ],
+        },
+    }
+
+
+async def test_whoami_says_when_the_stack_has_everything(monkeypatch):
+    monkeypatch.setattr(server_module, "requirement_met", lambda requires, ctx: True)
+    result = await build_server(key_grant("all:read"), deps()).call_tool("whoami", {})
+    assert result.structuredContent["stack"] == {
+        "deployed_table": True,
+        "updraft_connected": True,
+        "not_offered": [],
     }
 
 
@@ -233,6 +253,8 @@ async def test_whoami_for_a_grant_without_a_user():
 
 def test_the_instructions_name_the_first_tool_and_end_with_the_scopes():
     assert "whats_running" in INSTRUCTIONS
+    # Beside Updraft's own server: configure there, measure here.
+    assert "Updraft's own tools" in INSTRUCTIONS and "compare_agent_jobs" in INSTRUCTIONS
     server = build_server(key_grant("runs:read", "bench:write"), deps())
     assert server.lowlevel.instructions.endswith("This key may: runs:read, bench:write.")
     nothing = build_server(key_grant(), deps())

@@ -303,7 +303,9 @@ async def test_a_stack_without_keys_refuses_every_request(client):
 
 async def test_a_live_key_is_served_as_its_user(client, keys):
     result = await call_tool(client, "whoami", **bearer())
-    assert result["structuredContent"] == {
+    body = result["structuredContent"]
+    assert set(body.pop("stack")) == {"deployed_table", "updraft_connected", "not_offered"}
+    assert body == {
         "label": "laptop",
         "scopes": ["runs:read"],
         "expires_at": "2027-01-01T00:00:00Z",

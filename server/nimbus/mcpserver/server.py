@@ -31,8 +31,22 @@ from mcp.types import CallToolResult, Tool, ToolAnnotations
 from nimbus.config import Settings
 from nimbus.mcpserver.backend import Backend
 from nimbus.mcpserver.grant import AREAS, Grant
-from nimbus.mcpserver.shared import READ, ToolContext, guarded
-from nimbus.mcpserver.tools import bench_dispatch, bench_reports, evals, history, runs, suites
+from nimbus.mcpserver.shared import (
+    READ,
+    ToolContext,
+    deployed_table,
+    guarded,
+    updraft_connected,
+)
+from nimbus.mcpserver.tools import (
+    agent_jobs,
+    bench_dispatch,
+    bench_reports,
+    evals,
+    history,
+    runs,
+    suites,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -46,13 +60,18 @@ INSTRUCTIONS = (
     "evaluation (a suite, inline cases, or grading existing runs) and read and compare "
     "results; history tools list and show past runs and evaluations. Bench tools build a "
     "bench (arms and cases), validate its hidden tests, preflight it and dispatch it to "
-    "Updraft, and read its paired report; suite tools read stored benchmark suites. "
+    "Updraft, and read its paired report; suite tools save and read benchmark suite "
+    "versions and their runs. Agent job tools read the finished Updraft jobs this stack "
+    "stored, one by Updraft's stack and jobId, or compared by model over a window. Nimbus "
+    "measures and never configures Updraft: change agents, workflows and routing with "
+    "Updraft's own tools, then measure the change here, with compare_agent_jobs over the "
+    "windows before and after it or a benchmark run. "
     "Dispatching and validating spend money on Updraft: run preflight_bench first, show the "
     "user its cost and warnings, and dispatch only with their confirmation, passing the "
     "preflight's plan. Starting runs and evaluations spends money on model calls. Every "
     "change goes through the same API the Nimbus app uses, as this key's user. Long work is "
     "resumable: when a tool says to call again, repeating it is safe. whoami says who this "
-    "key is and what it may do."
+    "key is and what it may do, and what this stack has."
 )
 
 #: The tool modules, by area: ``(area, module)``, each module with a
@@ -63,6 +82,7 @@ TOOL_MODULES: list[tuple[str, ModuleType]] = [
     ("history", history),
     ("bench", bench_reports),
     ("bench", bench_dispatch),
+    ("bench", agent_jobs),
     ("suites", suites),
 ]
 
@@ -215,6 +235,25 @@ def whoami_body(grant: Grant) -> dict[str, Any]:
     }
 
 
+def stack_body(ctx: ToolContext) -> dict[str, Any]:
+    """What this stack has, so a missing tool's reason is known: the deployed table
+    (benches, suites, agent jobs, cloud evaluations) and a connection to Updraft."""
+    table = requirement_met(deployed_table, ctx)
+    updraft = requirement_met(updraft_connected, ctx)
+    missing = []
+    if not table:
+        missing.append(
+            "No deployed table: the bench, suite and agent job tools and cloud evaluations "
+            "are not offered."
+        )
+    if not updraft:
+        missing.append(
+            "Updraft is not connected (no URL or API key): the tools that read its catalog, "
+            "validate or dispatch are not offered."
+        )
+    return {"deployed_table": table, "updraft_connected": updraft, "not_offered": missing}
+
+
 def build_server(grant: Grant, deps: ServerDeps) -> NimbusServer:
     """The server for one request: whoami, and every tool ``grant`` reaches."""
     scopes = ", ".join(grant.scopes) or "nothing"
@@ -228,13 +267,16 @@ def build_server(grant: Grant, deps: ServerDeps) -> NimbusServer:
 
     def whoami() -> dict[str, Any]:
         """This key's label, scopes, expiry, and the user it acts as."""
-        return whoami_body(grant)
+        return {**whoami_body(grant), "stack": stack_body(ctx)}
 
     server.add_tool(
         "whoami",
         guarded(whoami, correlation_id=deps.correlation_id),
         title="Who am I",
-        description="This key's label, scopes, expiry, and the user it acts as.",
+        description=(
+            "This key's label, scopes, expiry and the user it acts as, and what this stack "
+            "has (its table, Updraft), which decides the tools offered."
+        ),
         annotations=READ,
     )
     for area, module in TOOL_MODULES:
