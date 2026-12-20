@@ -238,6 +238,8 @@ nimbus eval --suite cases.yaml -m <other>      # same cases, another model
 | `--suite FILE` | Run a test suite from a YAML or JSON file. Run options given on the command line override the file's `run_config`; `-p`, `-n` and `--run` are errors with it. |
 | `--run RUN_ID` | Grade this stored run instead of executing new ones; repeatable. |
 | `--rubric` | Extra rubric text for the judge. |
+| `--tag TAG` | Label the evaluation, to find it again by (`GET /evaluations?tag=TAG`, `list_evaluations` over MCP); repeatable. 1–100 of letters, digits, `.`, `_`, `:`, `/`, `@`, `-`, starting with a letter or digit. A suite file's own `tags` are added after these. See [Tags](suites.md#tags). |
+| `--no-auto-tags` | Don't add the automatic `repo:` and `suite:` tags (below). |
 | `--calibrate` | Suites only: also have the judge score each case's `expected` answer and an empty one, and flag cases where it can't tell them apart. See [Calibrating the judge](suites.md#calibrating-the-judge). |
 | `--max-cost USD` | Stop starting new runs once the estimated spend would pass this many dollars; the evaluation still completes, graded on the runs it made, with `budget_exhausted: true`. Overrides a suite file's `max_cost_usd`. Costs are estimates — see [Cost and budgets](suites.md#cost-and-budgets). |
 | `--arm MODEL` | With `--suite`: run the suite on this model and compare the models — see [Comparing models](#comparing-models). Repeatable; `PROVIDER=MODEL` picks the provider. |
@@ -253,6 +255,21 @@ nimbus eval --suite cases.yaml -m <other>      # same cases, another model
 | `--grader-model`, `--grader-provider`, `--grader-system` | The judge. Independent of the graded runs — an OpenAI judge grading Bedrock runs is a reasonable setup. A non-Bedrock `--grader-provider` **requires** `--grader-model`: the built-in default is a Bedrock model id, and no default is invented for the other providers. |
 
 Plus every `run` option above, which describes the repeats.
+
+**Automatic tags.** Unless `--no-auto-tags`, `eval` also tags the evaluation
+with:
+
+- `repo:<owner>/<name>`: from `GITHUB_REPOSITORY` when it is set (GitHub Actions
+  sets it), else from `git remote get-url origin` in the suite file's directory
+  (the working directory, without `--suite`). `https://github.com/…`,
+  `ssh://git@github.com/…` and `git@github.com:…` remotes count, with `.git`
+  dropped; anything else — another host, no `origin`, not a checkout, no `git` —
+  adds no tag, and is never an error.
+- `suite:<name>`: the suite's `name`, with anything a tag can't hold turned into
+  `-` (`Order Triage` is `suite:Order-Triage`).
+
+The tags show on the `evaluation …` progress line, in the `eval_start` event with
+`--json`, and as `tags` in the result printed on stdout (and with `--detach`).
 
 The API answers `202` and runs evaluations in the background, because a request
 cannot wait fifteen minutes. A CLI invocation *is* the job: it runs in the
