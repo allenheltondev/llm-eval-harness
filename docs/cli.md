@@ -849,6 +849,14 @@ create ...)` works and nothing else ever shows it. The stack is found from
 `NIMBUS_AUTH_USER_POOL_ID` and `NIMBUS_AUTH_REQUIRED_GROUP`. The region is
 `--region`, else the pool's, else `NIMBUS_AWS_REGION`.
 
+The web app's **Settings → AI assistant keys** does the same on a deployed stack, as the
+signed-in user, with no AWS credentials: it lists every key, mints one that acts as you
+(only within 15 minutes of signing in; otherwise it offers to sign in again), revokes any,
+and shows a new key once with the steps to connect Claude Code that keep it in
+`NIMBUS_MCP_KEY`. It calls `GET`/`POST /api/v1/mcp-keys` and `DELETE /api/v1/mcp-keys/{id}`,
+which take only a Cognito session, never an MCP key. Locally, with sign-in off, there are
+no keys: the MCP server is open on localhost.
+
 ## `runs`, `show`
 
 ```bash

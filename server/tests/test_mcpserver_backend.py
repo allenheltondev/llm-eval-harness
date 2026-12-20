@@ -199,3 +199,21 @@ async def test_only_a_grant_object_in_the_scope_counts(app):
 async def test_with_auth_off_an_in_process_call_is_anonymous_like_any_local_call(app):
     answer = await backend(app).request("GET", "/api/v1/_test/caller")
     assert answer["user"] is None
+
+
+@pytest.mark.usefixtures("auth_on")
+@pytest.mark.parametrize(
+    ("method", "path", "body"),
+    [
+        ("GET", "/api/v1/mcp-keys", None),
+        ("POST", "/api/v1/mcp-keys", {"label": "more", "scopes": ["all:write"]}),
+        ("DELETE", "/api/v1/mcp-keys/0123456789abcdef", None),
+    ],
+)
+async def test_a_key_can_never_reach_the_key_endpoints(app, method, path, body):
+    """The in-process path (#129) meets the key routes (#131): a tool call made as a
+    key's user is refused there, so no MCP key can mint, list or revoke keys."""
+    with pytest.raises(ToolError, match="An MCP key cannot list, create or revoke MCP keys"):
+        await backend(app, Grant(key_id="k1", label="x", scopes=("all:write",), user=USER)).request(
+            method, path, json=body
+        )
