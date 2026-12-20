@@ -84,6 +84,19 @@ describe('JSON requests', () => {
     expect(onUnauthorized).not.toHaveBeenCalled()
   })
 
+  it('do not report a 403 reauth_required: the account is fine, the sign-in is old', async () => {
+    const onForbidden = vi.fn()
+    setAuthTokenProvider({ getToken: async () => 'tok', onForbidden })
+    mockFetch(
+      jsonResponse({ error: { code: 'reauth_required', message: 'again', detail: null } }, 403)
+    )
+    await expect(http.post('/mcp-keys', {})).rejects.toMatchObject({
+      status: 403,
+      code: 'reauth_required'
+    })
+    expect(onForbidden).not.toHaveBeenCalled()
+  })
+
   it('tolerate a provider without an onForbidden hook', async () => {
     setAuthTokenProvider({ getToken: async () => 'tok' })
     mockFetch(jsonResponse({}, 403))

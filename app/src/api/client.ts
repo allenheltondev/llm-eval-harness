@@ -35,7 +35,11 @@ import type {
   GuardrailVersionListResponse,
   GuardrailVersionSummary,
   HealthResponse,
+  McpKey,
+  McpKeyCreate,
+  McpKeyList,
   McpServer,
+  MintedMcpKey,
   McpServerCreate,
   McpServerListResponse,
   McpServerUpdate,
@@ -492,6 +496,28 @@ const settings = {
 }
 
 /* -------------------------------------------------------------------------- */
+/* AI assistant keys (#131)                                                   */
+/* -------------------------------------------------------------------------- */
+
+const mcpKeys = {
+  /** `GET /mcp-keys` -> every key (never the key itself) and what minting takes. */
+  list: (options: CallOptions = {}): Promise<McpKeyList> =>
+    http.get<McpKeyList>('/mcp-keys', { signal: options.signal }),
+
+  /**
+   * `POST /mcp-keys` -> 201 `{key, info}`, the key's only appearance. 403
+   * `reauth_required` past 15 minutes from sign-in, 409 `key_limit`, 400 for a bad
+   * label, scope or lifetime, 400 `keys_unavailable` where sign-in is off.
+   */
+  create: (body: McpKeyCreate, options: CallOptions = {}): Promise<MintedMcpKey> =>
+    http.post<MintedMcpKey>('/mcp-keys', body, { signal: options.signal }),
+
+  /** `DELETE /mcp-keys/{id}` -> 204, also when it was already gone. */
+  revoke: (keyId: McpKey['id'], options: CallOptions = {}): Promise<void> =>
+    http.delete<void>(`/mcp-keys/${encode(keyId)}`, { signal: options.signal })
+}
+
+/* -------------------------------------------------------------------------- */
 
 /** `GET /health` — never raises server-side. */
 const health = (options: CallOptions = {}): Promise<HealthResponse> =>
@@ -502,6 +528,7 @@ export const api = {
   models,
   tools,
   mcpServers,
+  mcpKeys,
   runs,
   evaluations,
   guardrails,

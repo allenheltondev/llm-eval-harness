@@ -646,3 +646,27 @@ describe('api.settings (#105)', () => {
     expect(bodyOf(spy, 1)).toEqual({ api_key: 'upd_live_x' })
   })
 })
+
+describe('api.mcpKeys (#131)', () => {
+  it('lists, mints and revokes keys', async () => {
+    const list = {
+      keys: [],
+      server_url: 'http://localhost:8000/api/v1/mcp',
+      areas: ['runs'],
+      max_live_keys: 5,
+      default_days: 90,
+      max_days: 366,
+      mint_allowed_until: null
+    }
+    const minted = { key: 'nimbusmcp_x', info: { id: 'abc' } }
+    const spy = mockFetch(jsonResponse(list), jsonResponse(minted, 201), fakeResponse({ status: 204 }))
+    expect(await api.mcpKeys.list()).toEqual(list)
+    expect(await api.mcpKeys.create({ label: 'laptop', scopes: ['all:read'], days: 30 })).toEqual(
+      minted
+    )
+    expect(await api.mcpKeys.revoke('a/b')).toBeUndefined()
+    expect(urlsOf(spy)).toEqual([`${BASE}/mcp-keys`, `${BASE}/mcp-keys`, `${BASE}/mcp-keys/a%2Fb`])
+    expect(methodsOf(spy)).toEqual(['GET', 'POST', 'DELETE'])
+    expect(bodyOf(spy, 1)).toEqual({ label: 'laptop', scopes: ['all:read'], days: 30 })
+  })
+})
