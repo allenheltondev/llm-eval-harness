@@ -266,7 +266,14 @@ class Suite(BaseModel):
             data.pop("tags", None)
         if isinstance(data, dict) and data.get("categories") is None:
             data.pop("categories", None)
-        if isinstance(data, dict) and data.get("classify") is True:
+        # An explicit ``classify: true`` is kept: on a suite with no judged case it
+        # opts in to classification (``categories.to_classify``), which the default
+        # does not, and dropping it would lose that on the server's side.
+        if (
+            isinstance(data, dict)
+            and data.get("classify") is True
+            and "classify" not in self.model_fields_set
+        ):
             data.pop("classify", None)
         return data
 

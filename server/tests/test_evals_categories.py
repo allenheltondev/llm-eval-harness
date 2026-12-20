@@ -13,11 +13,11 @@ from typing import Any
 
 import pytest
 
-from nimbus.cli import render
+from nimbus.cli import commands, render
 from nimbus.config import Settings
 from nimbus.engine.fake_model import FakeModel, Text, ToolUseStep
 from nimbus.errors import BadRequestError
-from nimbus.evals import categories, compare, judge
+from nimbus.evals import categories, cloud, compare, judge
 from nimbus.evals import engine as evals_engine
 from nimbus.evals.compare import Arm, build_comparison, suite_fingerprint
 from nimbus.evals.judge import FakeJudgeModel, build_judge_model
@@ -154,6 +154,25 @@ def test_an_assertion_only_suite_is_not_classified_unless_it_asks():
     checked = {**BUTTON, "judge": False, "assert": [{"contains": "css"}]}
     assert suite_request([checked]).suite.planned_classifications == 0
     assert suite_request([checked], classify=True).suite.planned_classifications == 1
+
+
+@pytest.mark.parametrize(("fields", "planned"), [({"classify": True}, 1), ({}, 0)])
+def test_an_assertion_only_suites_choice_survives_being_sent(fields, planned):
+    """The CLI (``_remote_payload``) and the cloud lane (``worker_payload``) send
+    ``model_dump()``; validated again on the other side, an explicit opt-in must
+    still classify and the default must still not."""
+    checked = {**BUTTON, "judge": False, "assert": [{"contains": "css"}]}
+    request = suite_request([checked], **fields)
+    assert request.suite.planned_classifications == planned
+    sent = [
+        request.model_dump(mode="json"),
+        commands._remote_payload(request),
+        cloud.worker_payload("eval-1", request)["request"],
+    ]
+    for body in sent:
+        assert ("classify" in body["suite"]) is bool(fields)
+        again = EvaluationRequest.model_validate(body)
+        assert again.suite.planned_classifications == planned
 
 
 def test_the_classification_tool_name_matches_the_answer_model():
