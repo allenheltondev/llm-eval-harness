@@ -1451,8 +1451,10 @@ class TestPanel:
         )  # fmt: skip
 
         assert result.code == 0, result.err
+        # The primary judge is built twice: once to grade, once to classify the cases.
         assert sorted(built_judges) == [
             ("gpt-x", "openai"),
+            ("judge-a", "bedrock"),
             ("judge-a", "bedrock"),
             ("judge-b", "bedrock"),
         ]

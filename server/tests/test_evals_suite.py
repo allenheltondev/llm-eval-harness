@@ -19,7 +19,7 @@ from nimbus.engine.fake_model import FakeModel, Text
 from nimbus.errors import BadRequestError
 from nimbus.evals import engine as evals_engine
 from nimbus.evals import grader, rubrics
-from nimbus.evals.judge import FakeJudgeModel
+from nimbus.evals.judge import FakeJudgeModel, is_classification_call
 from nimbus.evals.schemas import (
     MAX_SUITE_CASES,
     MAX_SUITE_RUNS,
@@ -66,6 +66,9 @@ class RoutingJudge(FakeJudgeModel):
         self.system_prompts_seen: list[str | None] = []
 
     def stream(self, messages, *args, **kwargs):  # type: ignore[override]
+        tool_specs = args[0] if args else kwargs.get("tool_specs")
+        if is_classification_call(tool_specs):  # not a verdict: answered, not recorded
+            return super().stream(messages, *args, **kwargs)
         text = "".join(
             block.get("text", "")
             for message in messages

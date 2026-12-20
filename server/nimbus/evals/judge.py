@@ -49,6 +49,12 @@ JudgeFactory = Callable[..., Model]
 
 # Strands names the structured-output tool after the pydantic model class.
 STRUCTURED_OUTPUT_TOOL_NAME = EvaluationOutput.__name__
+#: The tool a case-classification call asks for: the name of
+#: :class:`nimbus.evals.categories.CaseCategory` (a test pins the two together;
+#: importing it here would be circular).
+CLASSIFICATION_TOOL_NAME = "CaseCategory"
+#: What the fake judge classifies every case as, unless told otherwise.
+FAKE_CATEGORY = "other"
 
 DEFAULT_JUDGE_MODEL_ID = "amazon.nova-pro-v1:0"
 
@@ -69,12 +75,23 @@ def judge_verdict_script(
     ]
 
 
+def is_classification_call(tool_specs: list[Any] | None) -> bool:
+    """Whether a model call offering ``tool_specs`` is a case classification."""
+    return any(spec.get("name") == CLASSIFICATION_TOOL_NAME for spec in tool_specs or [])
+
+
 class FakeJudgeModel(FakeModel):
     """A scripted judge: always answers with the same structured verdict.
 
     Unlike a plain :class:`FakeModel`, the script is rewound at the start of
     every ``stream()`` call, so the same instance can judge every case in an
     experiment (a normal ``FakeModel`` would run out of script after the first).
+
+    A *classification* call (one offering the :data:`CLASSIFICATION_TOOL_NAME`
+    tool, see :mod:`nimbus.evals.categories`) is answered with ``category``
+    instead -- a fixed name, or a function of the call's prompt -- and recorded
+    on ``classification_calls`` rather than ``calls``, so ``calls`` and
+    ``prompts`` stay the grading calls alone.
     """
 
     def __init__(
@@ -86,6 +103,7 @@ class FakeJudgeModel(FakeModel):
         label: str | None = "A",
         model_id: str = DEFAULT_JUDGE_MODEL_ID,
         script: list[Any] | None = None,
+        category: str | Callable[[str], str] = FAKE_CATEGORY,
         **model_config: Any,
     ) -> None:
         super().__init__(
@@ -94,10 +112,30 @@ class FakeJudgeModel(FakeModel):
             model_id=model_id,
             **model_config,
         )
+        self.category = category
+        #: The user text of every classification call, in order.
+        self.classification_calls: list[str] = []
 
-    def stream(self, *args: Any, **kwargs: Any):  # type: ignore[override]
+    def stream(self, messages: Any, tool_specs: Any = None, *args: Any, **kwargs: Any):  # type: ignore[override]
+        if is_classification_call(tool_specs):
+            return self._classify(messages)
         self._cursor = 0
-        return super().stream(*args, **kwargs)
+        return super().stream(messages, tool_specs, *args, **kwargs)
+
+    def _classify(self, messages: Any):
+        prompt = "".join(
+            block.get("text", "")
+            for message in messages
+            if message.get("role") == "user"
+            for block in message.get("content", [])
+        )
+        self.classification_calls.append(prompt)
+        category = self.category(prompt) if callable(self.category) else self.category
+        step = ToolUseStep(
+            name=CLASSIFICATION_TOOL_NAME,
+            input={"category": category, "reason": "[fake-judge] classified"},
+        )
+        return FakeModel(script=[step], usage_per_turn=self.usage_per_turn)._stream_turn()
 
     @property
     def prompts(self) -> list[str]:
