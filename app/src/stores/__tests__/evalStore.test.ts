@@ -753,6 +753,39 @@ describe('list ops', () => {
     expect(useEvalStore.getState().evaluations.map(row => row.id)).toEqual(['all'])
   })
 
+  it('drops the previous query\'s rows and cursor when a new filter\'s first page fails', async () => {
+    listMock
+      .mockResolvedValueOnce({ items: rows(['e1']), next_cursor: 'c-all' } as Page<EvaluationDetail>)
+      .mockRejectedValueOnce(new ApiError('boom', { code: 'internal', status: 500 }))
+
+    await useEvalStore.getState().loadEvaluations({})
+    await useEvalStore.getState().loadEvaluations({ tags: ['repo:acme/app'] })
+
+    const state = useEvalStore.getState()
+    expect(state.listError).not.toBeNull()
+    expect(state.evaluations).toEqual([])
+    expect(state.nextCursor).toBeNull()
+
+    // Load more has nothing to send: the old cursor never goes out with the new tag.
+    await useEvalStore.getState().loadMoreEvaluations()
+    expect(listMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps the rows while the same query is loaded again', async () => {
+    let answer!: (page: Page<EvaluationDetail>) => void
+    listMock
+      .mockResolvedValueOnce({ items: rows(['e1']), next_cursor: 'c1' } as Page<EvaluationDetail>)
+      .mockReturnValueOnce(new Promise(resolve => (answer = resolve)))
+
+    await useEvalStore.getState().loadEvaluations({ tags: ['a'], execution: 'cloud' })
+    const again = useEvalStore.getState().loadEvaluations({ execution: 'cloud', tags: ['a'] })
+    expect(useEvalStore.getState().evaluations.map(row => row.id)).toEqual(['e1'])
+    expect(useEvalStore.getState().nextCursor).toBe('c1')
+    answer({ items: rows(['e1', 'e2']), next_cursor: null } as Page<EvaluationDetail>)
+    await again
+    expect(useEvalStore.getState().evaluations.map(row => row.id)).toEqual(['e1', 'e2'])
+  })
+
   it('refreshEvaluation replaces the row in place', async () => {
     listMock.mockResolvedValueOnce({
       items: rows(['e1']),

@@ -209,6 +209,14 @@ let controller: AbortController | null = null
  */
 let listGeneration = 0
 
+/** A list query as a stable key: the same filters in any order are the same query. */
+function queryKey(params: EvaluationListParams): string {
+  const entries = Object.entries(params)
+    .filter(([, value]) => value !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b))
+  return JSON.stringify(entries)
+}
+
 /** Test/devtool hook: the controller for the current subscription, if any. */
 export function activeEvalController(): AbortController | null {
   return controller
@@ -325,7 +333,16 @@ export const useEvalStore = create<EvalStore>()((set, get) => ({
 
   loadEvaluations: async (params = {}) => {
     const generation = ++listGeneration
-    set({ listLoading: true, listError: null, listParams: params })
+    // Rows and a cursor belong to the query that loaded them: under another
+    // query they are dropped at once, so a first page that fails leaves no
+    // stale cursor for Load more to send with the new filter.
+    const changed = queryKey(get().listParams) !== queryKey(params)
+    set({
+      listLoading: true,
+      listError: null,
+      listParams: params,
+      ...(changed ? { evaluations: [], nextCursor: null } : {})
+    })
     try {
       const page: Page<EvaluationDetail> = await api.evaluations.list(params)
       // A newer load (another filter) owns the list now, loading flag included.
