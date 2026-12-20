@@ -39,7 +39,7 @@ from typing import TextIO
 import yaml
 from pydantic import ValidationError
 
-from nimbus.cli import bench, bench_suite, commands, mcp_commands, remote
+from nimbus.cli import bench, bench_suite, commands, keys_commands, mcp_commands, remote
 from nimbus.cli.commands import EXIT_CANCELLED, EXIT_FAILED
 from nimbus.config import Settings
 from nimbus.errors import AppError
@@ -62,6 +62,7 @@ COMMANDS: dict[str, Command] = {
     "models": commands.models,
     "tools": commands.tools,
     "mcp": mcp_commands.mcp,
+    "keys": keys_commands.keys,
     "bench": bench.bench,
     "runs": commands.runs,
     "show": commands.show,
@@ -416,6 +417,8 @@ def build_parser() -> argparse.ArgumentParser:
         "test", parents=[output], help="connect with the saved headers and list the server's tools"
     )
     mcp_test.add_argument("id", help="the server's id")
+
+    keys_commands.add_parser(subparsers, output)
 
     bench_parser = subparsers.add_parser(
         "bench",
