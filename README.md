@@ -134,10 +134,23 @@ Two conventions worth knowing up front:
 
 Nimbus is also an MCP server, so Claude Code or any MCP client can operate it: see what is
 running, build, preflight and dispatch a benchmark, read its report, and start evaluations.
-With `make dev` running, Claude Code in this checkout finds it through `.mcp.json`; on a
-deployed stack it takes a personal key from **Settings → AI assistant keys** or
-`nimbus keys create`, scoped so that only `bench:write` can dispatch anything to Updraft.
-See **[docs/mcp-server.md](docs/mcp-server.md)**.
+
+**Server address:**
+
+| Where Nimbus runs | Connect to |
+|---|---|
+| `make dev` or `nimbus serve` | `http://localhost:8000/api/v1/mcp` |
+| A deployed stack | `https://<your-stack>/api/v1/mcp`: the web app's address plus `/api/v1/mcp` |
+
+On a deployed stack, the web app shows the exact address at the top of **Settings → AI assistant
+keys**, with a copy button. It is also the stack's `McpServerUrl` output.
+
+**Connecting:**
+- **Transport:** Streamable HTTP (in Claude Code, `--transport http`).
+- **Locally:** with `make dev` running, Claude Code in this checkout finds the server through `.mcp.json`, and no key is needed.
+- **Deployed:** send `Authorization: Bearer <key>` with a personal key from **Settings → AI assistant keys** or `nimbus keys create`. Keys are scoped so that only `bench:write` can dispatch anything to Updraft. The server doesn't use OAuth.
+
+See **[docs/mcp-server.md](docs/mcp-server.md#where-to-connect)**.
 
 ## Runs and toolsets
 

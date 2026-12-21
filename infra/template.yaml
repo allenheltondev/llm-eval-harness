@@ -1136,6 +1136,16 @@ Outputs:
       - DeployCustomDomain
       - !Sub https://${AppDomainName}
       - !Sub https://${AppDistribution.DomainName}
+  McpServerUrl:
+    Condition: DeployServer
+    Description: >
+      Where an AI assistant connects to this stack's MCP server (Streamable HTTP, a
+      personal key as Authorization: Bearer). AppUrl plus /api/v1/mcp; see
+      docs/mcp-server.md.
+    Value: !If
+      - DeployCustomDomain
+      - !Sub https://${AppDomainName}/api/v1/mcp
+      - !Sub https://${AppDistribution.DomainName}/api/v1/mcp
   AppBucket:
     Condition: DeployServer
     Description: S3 bucket the built SPA is synced into (private; read only via CloudFront OAC)

@@ -7,8 +7,9 @@ start runs and evaluations, and look through history. It is the other direction 
 [`nimbus mcp`](cli.md#mcp), which manages the MCP servers a *run* connects to.
 
 - **Endpoint:** `POST <api>/api/v1/mcp`: `http://localhost:8000/api/v1/mcp` with
-  `make dev` or `nimbus serve`, and `https://<your-stack>/api/v1/mcp` on a deployed stack.
-  It is under `/api/` because that is the only path CloudFront forwards to the server.
+  `make dev` or `nimbus serve`, and `https://<your-stack>/api/v1/mcp` on a deployed stack,
+  where `<your-stack>` is the address you open the web app at. It is under `/api/` because
+  that is the only path CloudFront forwards to the server. See [Where to connect](#where-to-connect).
 - **Transport:** Streamable HTTP, served statelessly by the official `mcp` Python SDK
   with plain JSON answers. Every request builds a fresh server for its caller, and a
   client may skip `initialize`.
@@ -20,6 +21,27 @@ start runs and evaluations, and look through history. It is the other direction 
   `directory.py` (keys and the user pool), `grant.py` (what a caller may do).
 
 ## Connecting a client
+
+### Where to connect
+
+| Where Nimbus runs | MCP server address |
+|---|---|
+| `make dev` or `nimbus serve` on this machine | `http://localhost:8000/api/v1/mcp` |
+| A deployed stack | `https://<your-stack>/api/v1/mcp`: the web app's address with `/api/v1/mcp` after it |
+
+On a deployed stack, three places show the address:
+- **The web app:** at the top of **Settings → AI assistant keys**, with a copy button. It's there before you have a key.
+- **The stack's outputs:** the `McpServerUrl` output, next to `AppUrl`:
+
+  ```bash
+  aws cloudformation describe-stacks --stack-name <stack> \
+    --query "Stacks[0].Outputs[?OutputKey=='McpServerUrl'].OutputValue" --output text
+  ```
+- **The CLI:** `nimbus whoami` shows the stack you are signed in to. Add `/api/v1/mcp` to it.
+
+The transport is Streamable HTTP, so in Claude Code use `--transport http`. The server doesn't use OAuth and has
+no callback URLs: a client connects by sending the key as `Authorization: Bearer <key>`. A
+client that can only connect through an OAuth sign-in can't connect yet.
 
 **Claude Code in this repository** picks the server up from the checked-in
 [`.mcp.json`](../.mcp.json) as `nimbus`. It holds no key and points at
@@ -53,7 +75,7 @@ claude mcp add --transport http --scope user nimbus https://<your-stack>/api/v1/
 Keep the single quotes. The shell does not expand `${NIMBUS_MCP_KEY}` inside them, so the
 key is never a process argument and is never written to `~/.claude.json`; Claude Code
 expands it from the environment each time it connects. The web app's **Settings → AI
-assistant keys** shows these steps right after it creates a key.
+assistant keys** shows the server address at the top, and these steps right after it creates a key.
 
 Any client that speaks Streamable HTTP and can send a header works the same way. Then
 ask, for example: *"What's running?"*, *"Preflight bench release-12 and tell me what it
