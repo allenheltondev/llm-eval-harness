@@ -3,19 +3,21 @@
 Pure functions over stored jobs, like :mod:`nimbus.agentjobs.compare`: the router reads the
 jobs and hands them here.
 
-**What a benchmark job is.** An ordinary Updraft job started with tags
-(``POST /api/benchmark/jobs``): ``benchmarkId``, ``taskId``, ``arm`` and ``trial``. It gets
-the normal review, revisions and CI. Its Job Finished event echoes the tags and adds
-``ran``: the commit it started from (``baseSha``), a digest of the issue body the agent was
-given (``issueBodySha256``), the config version, the agent and model, and the reviewer.
-Jobs are grouped benchmark -> task -> arm -> trial by those tags alone.
+**What a benchmark job is.** An ordinary Updraft job of a team run
+(``POST /api/benchmark/runs``), tagged ``benchmarkId``, ``taskId``, ``team`` and ``trial``.
+An arm is a team: an Updraft pool. Jobs of Updraft's older per-agent dispatch carry ``arm``
+in place of ``team`` and are read the same way. Each job gets the normal review, revisions
+and CI. Its Job Finished event echoes the tags and adds ``ran``: the commit it started from
+(``baseSha``) and a fingerprint of the issue's title and body as its agent was given them
+(``issueFingerprint``). Which agents and models wrote and reviewed the code are in
+``steps``. Jobs are grouped benchmark -> task -> arm -> trial by the tags alone.
 
 **Comparability is decided after the run, from ``ran``.** The arms of a task are
-comparable when every job of it ran the same ``baseSha`` and ``issueBodySha256``. A task
+comparable when every job of it ran the same ``baseSha`` and ``issueFingerprint``. A task
 whose jobs differ, or that has a job that did not report both, is shown but left out of
 the pairs and of every tier's recommendation. Two benchmarks compare
-(:func:`comparability`) when their tasks' ``(baseSha, issueBodySha256)`` and their
-reviewer match.
+(:func:`comparability`) when their tasks' ``(baseSha, issueFingerprint)`` and their
+reviewer (the review steps' agent and model) match.
 
 **Outcomes** follow :func:`nimbus.agentjobs.compare.outcome_class` exactly. A
 ``success`` or ``failure`` is *decided*; a ``not_attributable`` or ``unresolved`` job is
@@ -202,6 +204,12 @@ def _tags(job: Mapping[str, Any] | None) -> Mapping[str, Any]:
     return (job or {}).get("tags") or {}
 
 
+def arm_of(job: Mapping[str, Any] | None) -> str | None:
+    """A job's arm: its team, or the ``arm`` of Updraft's older per-agent dispatch."""
+    tags = _tags(job)
+    return tags.get("team") or tags.get("arm")
+
+
 def _ran(job: Mapping[str, Any] | None) -> Mapping[str, Any]:
     return (job or {}).get("ran") or {}
 
@@ -214,8 +222,8 @@ def _in_scope(job: Mapping[str, Any], stack: str | None) -> bool:
 
 
 def reviewer_label(reviewer: Any) -> str | None:
-    """The reviewer ``ran`` names, as one comparable string: its name, or ``agent (model)``
-    when Updraft describes it."""
+    """A reviewer as one comparable string: its name, or ``agent (model)`` from a review
+    step."""
     if isinstance(reviewer, str):
         return reviewer or None
     if isinstance(reviewer, Mapping):
@@ -229,18 +237,25 @@ def reviewer_label(reviewer: Any) -> str | None:
     return None
 
 
-def _review_models(job: Mapping[str, Any] | None) -> list[str]:
-    """The models that reviewed a job: its review steps', else the one ``ran`` names."""
-    steps = (job or {}).get("steps") or []
-    models = [
-        str(s["model"])
-        for s in steps
-        if isinstance(s, Mapping) and s.get("kind") == "review" and s.get("model")
+def _review_steps(job: Mapping[str, Any] | None) -> list[Mapping[str, Any]]:
+    return [
+        s
+        for s in (job or {}).get("steps") or []
+        if isinstance(s, Mapping) and s.get("kind") == "review"
     ]
-    reviewer = _ran(job).get("reviewer")
-    if not models and isinstance(reviewer, Mapping) and reviewer.get("model"):
-        models.append(str(reviewer["model"]))
-    return models
+
+
+def job_reviewer(job: Mapping[str, Any] | None) -> str | None:
+    """Who reviewed a job, from its review steps: one ``agent (model)``, or several joined
+    by `` + `` when its rounds were reviewed by different ones; ``None`` with no review step
+    that names one."""
+    labels = sorted({label for s in _review_steps(job) if (label := reviewer_label(s))})
+    return " + ".join(labels) or None
+
+
+def _review_models(job: Mapping[str, Any] | None) -> list[str]:
+    """The models that reviewed a job: its review steps'."""
+    return [str(s["model"]) for s in _review_steps(job) if s.get("model")]
 
 
 def _acceptance_met(job: Mapping[str, Any]) -> bool | None:
@@ -301,7 +316,8 @@ def _pending() -> dict[str, Any]:
         "merge_ready": None,
         "reviewer": None,
         "base_sha": None,
-        "issue_body_sha256": None,
+        "issue_fingerprint": None,
+        "merged": None,
         "rounds": None,
         "cost_usd": None,
         "duration_ms": None,
@@ -344,9 +360,10 @@ def task_result(job: Mapping[str, Any] | None) -> dict[str, Any]:
         )
         if decided
         else None,
-        "reviewer": reviewer_label(ran.get("reviewer")),
+        "reviewer": job_reviewer(job),
         "base_sha": ran.get("base_sha"),
-        "issue_body_sha256": ran.get("issue_body_sha256"),
+        "issue_fingerprint": ran.get("issue_fingerprint"),
+        "merged": loop.get("merged"),
         "rounds": loop.get("rounds"),
         "cost_usd": (job.get("telemetry") or {}).get("cost_usd"),
         "duration_ms": _duration_ms(job),
@@ -390,11 +407,11 @@ def cell_result(trials: Cell) -> dict[str, Any]:
 def task_ran(row: Mapping[str, Cell]) -> dict[str, Any]:
     """What a task's jobs ran with, and whether its arms are comparable.
 
-    ``status``: ``comparable`` (every job reported one ``baseSha`` and ``issueBodySha256``),
+    ``status``: ``comparable`` (every job reported one ``baseSha`` and ``issueFingerprint``),
     ``differs`` (they did not all run the same), ``unreported`` (some job reported neither or
     one of them), or ``pending`` (no job yet)."""
     jobs = [job for cell in row.values() for _, job in cell if job is not None]
-    seen = {(_ran(j).get("base_sha"), _ran(j).get("issue_body_sha256")) for j in jobs}
+    seen = {(_ran(j).get("base_sha"), _ran(j).get("issue_fingerprint")) for j in jobs}
     bases = sorted({b for b, _ in seen if b})
     issues = sorted({i for _, i in seen if i})
     if not jobs:
@@ -409,9 +426,9 @@ def task_ran(row: Mapping[str, Cell]) -> dict[str, Any]:
     return {
         "status": status,
         "base_sha": bases[0] if single else None,
-        "issue_body_sha256": issues[0] if single else None,
+        "issue_fingerprint": issues[0] if single else None,
         "base_shas": bases,
-        "issue_body_sha256s": issues,
+        "issue_fingerprints": issues,
     }
 
 
@@ -488,7 +505,7 @@ def _input_size(decided: list[Trial]) -> dict[str, Any]:
 
 
 def _reviewers(decided: list[Trial]) -> dict[str, Any]:
-    """Who reviewed an arm's decided jobs, as ``ran.reviewer`` names them."""
+    """Who reviewed an arm's decided jobs, as their review steps name them."""
     labels = [r["reviewer"] for r, _ in decided]
     named = sorted({label for label in labels if label})
     models = sorted({m for _, job in decided for m in _review_models(job)})
@@ -720,7 +737,7 @@ def _recommend(
     """The arm to route a tier to (module docstring), or ``None`` with under two arms."""
     if len(arm_names) < 2:
         return None
-    metric = "hidden_tests" if primary == "hidden_test_pass_rate" else "success"
+    metric = next(m for m, field in HEADLINES.items() if field == primary)
     rates = {arm: (arms[arm].get(primary) or {}).get("rate") for arm in arm_names}
     rated = [arm for arm in arm_names if rates[arm] is not None]
     # The highest rate; of equal rates, the arm listed first.
@@ -979,12 +996,12 @@ def _grading_issues(
     for job in jobs:
         builder = primary_step(job) or {}
         identity = tuple(builder.get(key) for key in ("agent", "model", "adapter", "effort"))
-        builders.setdefault(_tags(job).get("arm"), set()).add(identity)
+        builders.setdefault(arm_of(job), set()).add(identity)
     if any(len(ids) != 1 or not all(identity[1] for identity in ids) for ids in builders.values()):
         issues.append("Builder configuration varies or its model is unknown within an arm.")
-    reviewers = {reviewer_label(_ran(job).get("reviewer")) for job in jobs}
+    reviewers = {job_reviewer(job) for job in jobs}
     if None in reviewers:
-        issues.append("Some jobs report no reviewer (ran.reviewer).")
+        issues.append("Some jobs report no review step naming its reviewer.")
     if len(reviewers - {None}) > 1:
         issues.append("Reviewer varies within the benchmark.")
     if any(r["outcome"] == "excluded" for row in table for cell in row.values() for r, _ in cell):
@@ -1025,7 +1042,7 @@ def benchmark_report(
         tags = _tags(job)
         if not _in_scope(job, stack) or tags.get("benchmark_id") != benchmark_id:
             continue
-        task_id, arm = tags.get("task_id"), tags.get("arm")
+        task_id, arm = tags.get("task_id"), arm_of(job)
         if not task_id or not arm:
             unlabelled += 1
             continue
@@ -1270,8 +1287,8 @@ def list_runs(
             {"arms": set(), "tasks": set(), "trials": 1, "jobs": 0, "finished": []},
         )
         run["trials"] = max(run["trials"], tags.get("trial") or 1)
-        if tags.get("arm"):
-            run["arms"].add(tags["arm"])
+        if arm_of(job):
+            run["arms"].add(arm_of(job))
         if tags.get("task_id"):
             run["tasks"].add(tags["task_id"])
         run["jobs"] += 1
@@ -1294,7 +1311,7 @@ def list_runs(
 
 def run_identity(report: Mapping[str, Any]) -> dict[str, Any]:
     """What a benchmark ran, for comparing it with another: each task's
-    ``(baseSha, issueBodySha256)`` (``None`` unless its arms are comparable) and its
+    ``(baseSha, issueFingerprint)`` (``None`` unless its arms are comparable) and its
     reviewer (``None`` unless one reviewer reviewed every decided job)."""
     reviews = [(s.get("review") or {}) for s in (report.get("summary") or {}).values()]
     named = {r for review in reviews for r in review.get("reviewers") or []}
@@ -1302,7 +1319,7 @@ def run_identity(report: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "benchmark_id": report.get("benchmark_id"),
         "tasks": {
-            t["task_id"]: [t["ran"]["base_sha"], t["ran"]["issue_body_sha256"]]
+            t["task_id"]: [t["ran"]["base_sha"], t["ran"]["issue_fingerprint"]]
             if t["ran"]["status"] == "comparable"
             else None
             for t in report.get("tasks") or []

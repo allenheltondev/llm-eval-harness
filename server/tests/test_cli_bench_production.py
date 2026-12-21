@@ -25,7 +25,7 @@ def test_production_prints_the_comparison_and_never_applies_it(world):  # noqa: 
     assert asked.url.params["since"] == "2026-11-01"
     assert asked.url.params["kind"] == "implement"
     assert "until" not in asked.url.params
-    assert json.loads(result.out)["run_id"] == "run-1"
+    assert json.loads(result.out)["benchmark_id"] == "run-1"
     assert "Observational, not causal" in result.err
     assert "routine / m-cheap * [benchmark_only]" in result.err
     assert "production: -" in result.err
@@ -43,17 +43,17 @@ def test_production_json_is_typed(world):  # noqa: F811
     assert all(p["applied"] is False for p in printed["proposals"])
 
 
-def test_an_unknown_run_is_an_error(world):  # noqa: F811
+def test_an_unknown_benchmark_is_an_error(world):  # noqa: F811
     world.reports = [404]
     result = cli("bench", "production", "nope")
     assert result.code != 0
-    assert "no benchmark run 'nope'" in result.err
+    assert "no benchmark 'nope'" in result.err
 
 
 def test_lines_handle_an_empty_comparison():
     lines = bench_production.production_lines(
         {
-            "run_id": "r",
+            "benchmark_id": "b",
             "kind": "implement",
             "caveat": "c",
             "coverage": {"rate": None},

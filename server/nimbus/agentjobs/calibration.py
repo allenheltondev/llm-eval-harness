@@ -451,6 +451,7 @@ def _recorded_call(
     """The last review step on pull request ``number`` with its own verdict, as (step,
     verdict, head), or ``None``. The head is ``None`` when a later review may have been
     on that pull request and recorded no verdict: the latest call there is unknown."""
+
     def own(step: Mapping[str, Any]) -> Mapping[str, Any]:
         return step.get("review") if isinstance(step.get("review"), Mapping) else {}
 

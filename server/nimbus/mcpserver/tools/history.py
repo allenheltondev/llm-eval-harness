@@ -20,9 +20,9 @@ from nimbus.mcpserver.tools._reads import API, RecordId, segment
 if TYPE_CHECKING:
     from nimbus.mcpserver.server import ScopedRegistrar
 
-#: Benchmark runs whose report ``whats_running`` reads, most recently active first. Each
-#: is one report; the rest are counted, and ``list_bench_runs`` lists them.
-MAX_BENCH_RUNS_CHECKED = 10
+#: Benchmarks whose report ``whats_running`` reads, most recently active first. Each
+#: is one report; the rest are counted, and ``list_benchmarks`` lists them.
+MAX_BENCHMARKS_CHECKED = 10
 #: Evaluations read per lane and status: one page, the route's largest.
 EVALUATION_PAGE = 100
 #: Statuses of an evaluation that has not finished, in either lane.
@@ -31,7 +31,7 @@ IN_FLIGHT_STATUSES = ("pending", "running")
 WAITING_LONGEST = 3
 
 NOT_BUILT_IN_APP_NOTE = (
-    "Benchmark runs dispatched outside the app (nimbus bench run) show only their finished "
+    "Benchmarks dispatched outside the app (nimbus bench run) show only their finished "
     "jobs here, so they never look in progress; nimbus bench report on the machine that "
     "dispatched one knows its whole grid."
 )
@@ -56,8 +56,8 @@ def _latest(*values: Any) -> datetime:
     return max((t for v in values if (t := _when(v)) is not None), default=_NEVER)
 
 
-def bench_run_row(listed: dict[str, Any], report: dict[str, Any]) -> dict[str, Any]:
-    """A benchmark run in progress, from its listing row and its report.
+def benchmark_row(listed: dict[str, Any], report: dict[str, Any]) -> dict[str, Any]:
+    """A benchmark in progress, from its listing row and its report.
 
     ``pending`` is the report's: cells with no finished job. For a bench built in the
     app the report's ``progress`` splits them: ``unsent`` (not dispatched yet),
@@ -68,10 +68,10 @@ def bench_run_row(listed: dict[str, Any], report: dict[str, Any]) -> dict[str, A
     unsent = int(progress.get("unsent") or 0)
     refused = int(progress.get("refused") or 0)
     return {
-        "run_id": listed["run_id"],
+        "benchmark_id": listed["benchmark_id"],
         "stored": bool(report.get("stored")),
         "arms": len(report.get("arms") or []),
-        "cases": len(report.get("cases") or []),
+        "tasks": len(report.get("tasks") or []),
         "trials": report.get("trials"),
         "pending": pending,
         "unsent": unsent,
@@ -97,12 +97,12 @@ def evaluation_row(evaluation: dict[str, Any]) -> dict[str, Any]:
 
 
 def waiting_longest(
-    bench_runs: list[dict[str, Any]], evaluations: list[dict[str, Any]]
+    benchmarks: list[dict[str, Any]], evaluations: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
     """The in-flight items that started longest ago, oldest first."""
     items = [
-        {"kind": "benchmark_run", "id": r["run_id"], "started_at": r["started_at"]}
-        for r in bench_runs
+        {"kind": "benchmark", "id": r["benchmark_id"], "started_at": r["started_at"]}
+        for r in benchmarks
     ] + [{"kind": "evaluation", "id": e["id"], "started_at": e["started_at"]} for e in evaluations]
     dated = [item for item in items if _when(item["started_at"]) is not None]
     dated.sort(key=lambda item: _when(item["started_at"]))  # type: ignore[arg-type,return-value]
@@ -115,29 +115,31 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
 
     async def bench_part(notes: list[str]) -> dict[str, Any]:
         listed = await backend.request("GET", f"{API}/agent-jobs/benchmarks")
-        runs = [r for r in listed.get("items") or [] if r.get("case_count")]
+        runs = [r for r in listed.get("items") or [] if r.get("task_count")]
         runs.sort(
             key=lambda r: _latest(r.get("created_at"), r.get("last_finished_at")), reverse=True
         )
-        checked = runs[:MAX_BENCH_RUNS_CHECKED]
+        checked = runs[:MAX_BENCHMARKS_CHECKED]
         in_progress = []
         for run in checked:
             try:
                 report = await backend.request(
-                    "GET", f"{API}/agent-jobs/benchmarks/{segment(run['run_id'])}"
+                    "GET", f"{API}/agent-jobs/benchmarks/{segment(run['benchmark_id'])}"
                 )
             except ToolError as exc:
-                notes.append(f"Benchmark run {run['run_id']}: its report could not be read: {exc}")
+                notes.append(
+                    f"Benchmark {run['benchmark_id']}: its report could not be read: {exc}"
+                )
                 continue
             if not report.get("complete") and report.get("pending"):
-                in_progress.append(bench_run_row(run, report))
+                in_progress.append(benchmark_row(run, report))
         if len(runs) > len(checked):
             notes.append(
-                f"Checked the {len(checked)} most recently active of {len(runs)} benchmark "
-                "runs; list_bench_runs lists the rest and get_bench_report reads one."
+                f"Checked the {len(checked)} most recently active of {len(runs)} "
+                "benchmarks; list_benchmarks lists the rest and get_bench_report reads one."
             )
         if listed.get("truncated"):
-            notes.append("The benchmark run listing was truncated; some runs may be missing.")
+            notes.append("The benchmark listing was truncated; some benchmarks may be missing.")
         notes.append(NOT_BUILT_IN_APP_NOTE)
         return {
             "in_progress": in_progress,
@@ -273,7 +275,7 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
         whats_running,
         title="What's running",
         description=(
-            "Start here. Benchmark runs with cells not yet dispatched or not finished, "
+            "Start here. Benchmarks with cells not yet dispatched or not finished, "
             "evaluations in flight, and the few waiting longest; says which parts this key "
             "or stack cannot show. Use get_bench_report or show for one item."
         ),

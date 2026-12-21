@@ -251,10 +251,7 @@ def _judged(verdict: str = "ready-to-merge", **extra: Any) -> dict[str, Any]:
         "a",
         quality={
             **QUALITY,
-            "caseFingerprint": "a" * 64,
-            "hiddenTests": {**QUALITY["hiddenTests"], "expectedTotal": 10},
             "acceptance": {"met": 5, "total": 5},
-            "rubric": RUBRIC,
         },
         loop={"verdict": verdict, "reviews": 1},
         **extra,
@@ -272,9 +269,10 @@ def _with_judge_step(stored: dict[str, Any], outcome: str = "succeeded") -> dict
 
 def test_only_a_completed_judge_review_is_an_automated_call():
     judged = _with_judge_step(_judged())
+    # Without the review step's own record there is no rubric to tie to the verdict.
     assert cal.automated_from_job(judged) == {
         "ready": True,
-        "rubric": {k: float(v) for k, v in RUBRIC.items()},
+        "rubric": None,
         "judge": JUDGE,
         "revision": {"repository": judged["repository"], "head_sha": None},
     }
@@ -347,7 +345,7 @@ def test_without_a_review_record_the_call_keeps_the_loop_verdict_but_no_head():
     pushed = "a" * 40
     call = _call([IMPLEMENT, _review()], loop="changes-requested")
     assert call["ready"] is False and call["revision"]["head_sha"] is None
-    assert call["rubric"] == {k: float(v) for k, v in RUBRIC.items()}
+    assert call["rubric"] is None
     # As #246 sends it: pr.headSha from an earlier push, the final review succeeded but
     # recorded no verdict (no step.review), and loop.verdict from another pull request.
     call = _call(

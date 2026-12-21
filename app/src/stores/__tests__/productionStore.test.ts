@@ -1,4 +1,4 @@
-/** productionStore: loading a run's comparison with production, stale responses, errors. */
+/** productionStore: loading a benchmark's comparison with production, stale responses, errors. */
 
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ProductionComparison } from '../../api'
@@ -16,8 +16,13 @@ vi.mock('../../api', async importOriginal => {
 const { ApiError } = await import('../../api')
 const { useProductionStore, INITIAL_PRODUCTION_STATE } = await import('../productionStore')
 
-function comparison(runId: string): ProductionComparison {
-  return { run_id: runId, rows: [], proposals: [], warnings: [] } as unknown as ProductionComparison
+function comparison(benchmarkId: string): ProductionComparison {
+  return {
+    benchmark_id: benchmarkId,
+    rows: [],
+    proposals: [],
+    warnings: []
+  } as unknown as ProductionComparison
 }
 
 function deferred<T>() {
@@ -36,12 +41,12 @@ beforeEach(() => {
 })
 
 describe('productionStore', () => {
-  it('loads a run and keeps its comparison', async () => {
+  it('loads a benchmark and keeps its comparison', async () => {
     productionMock.mockResolvedValueOnce(comparison('pilot'))
     await useProductionStore.getState().load('pilot')
     const state = useProductionStore.getState()
     expect(productionMock).toHaveBeenCalledWith('pilot', { signal: expect.any(AbortSignal) })
-    expect(state.comparison?.run_id).toBe('pilot')
+    expect(state.comparison?.benchmark_id).toBe('pilot')
     expect(state.loading).toBe(false)
     expect(state.error).toBeNull()
   })
@@ -58,7 +63,7 @@ describe('productionStore', () => {
     expect(useProductionStore.getState().loading).toBe(false)
   })
 
-  it('keeps only the run asked for last, and drops the old run at once', async () => {
+  it('keeps only the benchmark asked for last, and drops the old one at once', async () => {
     productionMock.mockResolvedValueOnce(comparison('a'))
     await useProductionStore.getState().load('a')
     const slow = deferred<ProductionComparison>()
@@ -71,11 +76,11 @@ describe('productionStore', () => {
     await second
     slow.reject(new ApiError('late', { code: 'x', status: 500 }))
     await first
-    expect(useProductionStore.getState().comparison?.run_id).toBe('c')
+    expect(useProductionStore.getState().comparison?.benchmark_id).toBe('c')
     expect(useProductionStore.getState().error).toBeNull()
   })
 
-  it('ignores a late answer for a run it was cleared from', async () => {
+  it('ignores a late answer for a benchmark it was cleared from', async () => {
     const slow = deferred<ProductionComparison>()
     productionMock.mockReturnValueOnce(slow.promise)
     const loading = useProductionStore.getState().load('a')
@@ -91,13 +96,13 @@ describe('productionStore', () => {
     expect(useProductionStore.getState().error).toBeNull()
   })
 
-  it('reloading the same run keeps its comparison while it loads', async () => {
+  it('reloading the same benchmark keeps its comparison while it loads', async () => {
     productionMock.mockResolvedValueOnce(comparison('a'))
     await useProductionStore.getState().load('a')
     const again = deferred<ProductionComparison>()
     productionMock.mockReturnValueOnce(again.promise)
     const loading = useProductionStore.getState().load('a')
-    expect(useProductionStore.getState().comparison?.run_id).toBe('a')
+    expect(useProductionStore.getState().comparison?.benchmark_id).toBe('a')
     again.resolve(comparison('a'))
     await loading
   })

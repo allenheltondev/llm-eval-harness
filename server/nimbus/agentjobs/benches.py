@@ -1,25 +1,28 @@
 """Benchmarks defined on the stack: created, appended to and dispatched from the app.
 
-A *bench* says what a benchmark dispatches: one repository and workflow, its arms (each an
-Updraft agent, or Updraft's own routing with none), its tasks (each an issue) and how many
-trials of each. It is kept in the shared table so the Benchmarks tab can build one, add to
-it and run it from any device, and the report knows every cell dispatched::
+A *bench* says what a benchmark dispatches: one repository, workflow and actor, its teams
+(each an Updraft pool: a one-agent team is a fixed model), its tasks (each an issue) and how
+many trials of each. It is kept in the shared table so the Benchmarks tab can build one,
+add to it and run it from any device, and the report knows every cell dispatched::
 
-    pk  BENCHMARK#{benchmark_id}   sk  META                        the bench, GSI1 BENCHMARK
-    pk  BENCHMARK#{benchmark_id}   sk  CELL#{task}#{arm}#{trial}   how dispatching one cell went
+    pk  BENCHMARK#{benchmark_id}   sk  META                         the bench, GSI1 BENCHMARK
+    pk  BENCHMARK#{benchmark_id}   sk  CELL#{task}#{team}#{trial}   how dispatching one went
 
-Each cell is an ordinary Updraft job, started by ``POST /api/benchmark/jobs`` with this
-installation's API key (:mod:`nimbus.agentjobs.updraft`) and tagged
-``{benchmarkId, taskId, arm, trial}``. Its ``idempotencyKey`` is built from those four, so
-sending a cell twice starts one job. Nothing is pinned or checked before dispatch: whether
-the arms of a task ran the same work is read from each job's ``ran`` once it finishes
-(:mod:`nimbus.agentjobs.benchmark`).
+Each task x trial is one Updraft team run, ``POST /api/benchmark/runs`` with this
+installation's API key (:mod:`nimbus.agentjobs.updraft`): one ordinary job per team, tagged
+``{benchmarkId, taskId, team, trial}``. Updraft starts each team's job once per those four, so
+sending a request again starts only the teams that have not started (the rest answer
+``duplicate``). The first request of a task that Updraft answers names the commit its teams
+start from (``baseSha``); every later request of that task -- another trial, a team appended,
+a retry -- sends that commit, so all of the task's jobs start from it. Nothing else is
+checked before dispatch: whether the arms of a task ran the same work is read from each
+job's ``ran`` once it finishes (:mod:`nimbus.agentjobs.benchmark`).
 
-Appending may add arms and tasks and change a task's tags (they only group tasks in the
-report). An arm's agent and a task's issue may not change: the cells already sent under
-those names would mean something else.
+Appending may add teams and tasks and change a task's tags (they only group tasks in the
+report). A task's issue may not change: the cells already sent under its id would mean
+something else.
 
-One dispatch call sends at most :data:`DISPATCH_BATCH` cells and starts none after
+One dispatch call sends at most :data:`DISPATCH_BATCH` requests and starts none after
 :data:`DISPATCH_BUDGET_SECONDS`, each result stored as soon as it is known, so it returns
 inside the API's timeout; the app calls again, with the same *pass*, until nothing is left.
 A pass tries each cell at most once, so cells Updraft refuses never hold back the rest.
@@ -31,7 +34,7 @@ import json
 import re
 import secrets
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from typing import Any
@@ -53,7 +56,7 @@ CELL_PREFIX = "CELL#"
 ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 #: The most tags one task may carry.
 MAX_TASK_TAGS = 16
-#: The most cells one dispatch call sends.
+#: The most team runs (one task and trial, its teams together) one dispatch call sends.
 DISPATCH_BATCH = 40
 #: How many cells are sent at once.
 DISPATCH_CONCURRENCY = 6
@@ -92,14 +95,8 @@ def bench_key(benchmark_id: str) -> str:
     return f"{BENCH_PARTITION}#{benchmark_id}"
 
 
-def cell_key(task_id: str, arm: str, trial: int) -> str:
-    return f"{CELL_PREFIX}{task_id}#{arm}#{trial}"
-
-
-def idempotency_key(benchmark_id: str, task_id: str, arm: str, trial: int) -> str:
-    """One cell's key at Updraft: the same cell always starts the same one job. The ids
-    hold no ``/``, so the key is unambiguous."""
-    return f"{benchmark_id}/{task_id}/{arm}/{trial}"
+def cell_key(task_id: str, team: str, trial: int) -> str:
+    return f"{CELL_PREFIX}{task_id}#{team}#{trial}"
 
 
 def _now() -> str:
@@ -131,13 +128,23 @@ def _workflow(catalog: Mapping[str, Any], workflow: str) -> Mapping[str, Any]:
     )
 
 
-def _names(agents: Iterable[Mapping[str, Any]]) -> set[str]:
-    return {str(agent.get("name")) for agent in agents}
-
-
 # --------------------------------------------------------------------------- #
 # Creating and appending
 # --------------------------------------------------------------------------- #
+
+
+def _actor(workflow: Mapping[str, Any], actor: Any) -> str:
+    """The login the workflow's runs are dispatched as: the one asked for, if the catalog
+    allows it, else the workflow's only allowed actor."""
+    allowed = [str(a) for a in workflow.get("actors") or []]
+    if actor is None and len(allowed) == 1:
+        return allowed[0]
+    if actor is None or actor not in allowed:
+        raise BadRequestError(
+            "actor must be one of the logins allowed to dispatch this workflow",
+            detail={"actors": allowed},
+        )
+    return str(actor)
 
 
 def new_bench(spec: Mapping[str, Any], catalog: Mapping[str, Any]) -> dict[str, Any]:
@@ -155,8 +162,9 @@ def new_bench(spec: Mapping[str, Any], catalog: Mapping[str, Any]) -> dict[str, 
         "benchmark_id": benchmark_id,
         "repository": catalog["repository"],
         "workflow": workflow["id"],
+        "actor": _actor(workflow, spec.get("actor")),
         "trials": trials,
-        "arms": {},
+        "teams": [],
         "tasks": [],
         "created_at": now,
         "updated_at": now,
@@ -164,43 +172,25 @@ def new_bench(spec: Mapping[str, Any], catalog: Mapping[str, Any]) -> dict[str, 
     }
 
 
-def _check_cells(arms: int, tasks: int, trials: int) -> None:
-    if arms * tasks * trials > MAX_CELLS:
+def _check_cells(teams: int, tasks: int, trials: int) -> None:
+    if teams * tasks * trials > MAX_CELLS:
         raise BadRequestError(
-            f"That would be {arms * tasks * trials} jobs; one benchmark holds at most {MAX_CELLS}"
+            f"That would be {teams * tasks * trials} jobs; one benchmark holds at most {MAX_CELLS}"
         )
 
 
-def add_arm(
-    bench: dict[str, Any], name: Any, agent: Any, catalog: Mapping[str, Any] | None
-) -> dict[str, Any]:
-    """The bench with arm ``name`` running ``agent`` (``None``: Updraft's own routing).
-    Adding an arm that is already there with the same agent changes nothing; with another
-    agent it is refused. With a ``catalog`` the agent must be one of the workflow's
-    builders."""
-    _id(name, "arm")
-    if agent is not None and (not isinstance(agent, str) or not agent.strip()):
-        raise BadRequestError("agent must be an Updraft agent's name, or null")
-    arms: dict[str, str | None] = dict(bench["arms"])
-    if name in arms:
-        if arms[name] != agent:
-            raise ConflictError(
-                "That arm already runs another agent; name a new arm instead",
-                detail={"arm": name, "agent": arms[name]},
-            )
+def add_team(bench: dict[str, Any], name: Any) -> dict[str, Any]:
+    """The bench with team ``name`` (an Updraft pool) as an arm. A team already there
+    changes nothing. Updraft's catalog does not list pools, so the name is checked when the
+    first run is sent (``400 invalid_team``), not here."""
+    _id(name, "team")
+    teams = list(bench["teams"])
+    if name in teams:
         return bench
-    if catalog is not None and agent is not None:
-        builders = _names(_workflow(catalog, bench["workflow"]).get("builders") or [])
-        if agent not in builders:
-            raise BadRequestError(
-                "That agent cannot build for this workflow in Updraft's published config",
-                detail={"agent": agent},
-            )
-    if len(arms) >= MAX_ARMS:
-        raise BadRequestError(f"One benchmark holds at most {MAX_ARMS} arms")
-    _check_cells(len(arms) + 1, len(bench["tasks"]), bench["trials"])
-    arms[name] = agent
-    return {**bench, "arms": arms}
+    if len(teams) >= MAX_ARMS:
+        raise BadRequestError(f"One benchmark holds at most {MAX_ARMS} teams")
+    _check_cells(len(teams) + 1, len(bench["tasks"]), bench["trials"])
+    return {**bench, "teams": [*teams, name]}
 
 
 def _task_tags(raw: Any) -> list[str]:
@@ -236,7 +226,7 @@ def add_task(bench: dict[str, Any], raw: Mapping[str, Any]) -> dict[str, Any]:
         return {**bench, "tasks": tasks}
     if len(tasks) >= MAX_TASKS:
         raise BadRequestError(f"One benchmark holds at most {MAX_TASKS} tasks")
-    _check_cells(len(bench["arms"]), len(tasks) + 1, bench["trials"])
+    _check_cells(len(bench["teams"]), len(tasks) + 1, bench["trials"])
     tasks.append({"id": task_id, "issue": issue, "tags": tags})
     return {**bench, "tasks": tasks}
 
@@ -247,38 +237,38 @@ def add_task(bench: dict[str, Any], raw: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def cells(bench: Mapping[str, Any]) -> list[tuple[dict[str, Any], str, int]]:
-    """Every task x arm x trial."""
+    """Every task x team x trial."""
     return [
-        (task, arm, trial)
+        (task, team, trial)
         for task in bench["tasks"]
-        for arm in bench["arms"]
         for trial in range(1, bench["trials"] + 1)
+        for team in bench["teams"]
     ]
 
 
 def dispatch_body(
-    bench: Mapping[str, Any], task: Mapping[str, Any], arm: str, trial: int
+    bench: Mapping[str, Any],
+    task: Mapping[str, Any],
+    teams: list[str],
+    trial: int,
+    base_sha: str | None = None,
 ) -> dict[str, Any]:
-    """The ``POST /api/benchmark/jobs`` body for one cell."""
+    """The ``POST /api/benchmark/runs`` body for some teams of one task and trial."""
     body: dict[str, Any] = {
         "repository": bench["repository"],
         "issue": task["issue"],
         "workflow": bench["workflow"],
-        "idempotencyKey": idempotency_key(bench["benchmark_id"], task["id"], arm, trial),
-        "tags": {
-            "benchmarkId": bench["benchmark_id"],
-            "taskId": task["id"],
-            "arm": arm,
-            "trial": trial,
-        },
+        "actor": bench["actor"],
+        "teams": list(teams),
+        "tags": {"benchmarkId": bench["benchmark_id"], "taskId": task["id"], "trial": trial},
     }
-    agent = bench["arms"][arm]
-    if agent:
-        body["agent"] = agent
+    if base_sha:
+        body["baseSha"] = base_sha
     return body
 
 
 def dispatched(result: Mapping[str, Any]) -> bool:
+    """Whether a cell's job started (``launched``) or already had (``duplicate``)."""
     status = result.get("status")
     return isinstance(status, int) and 200 <= status < 300
 
@@ -343,10 +333,9 @@ class UpdraftClient:
             )
         return body
 
-    def dispatch(self, body: Mapping[str, Any], *, deadline: float | None = None) -> dict[str, Any]:
-        """One cell; a throttle, a 5xx or no answer is retried, but never past ``deadline``
-        (on :attr:`clock`). A ``401``/``403`` about the key stops the pass."""
-        url = f"{self._base}{contract.JOBS_PATH}"
+    def _post_runs(self, body: Mapping[str, Any], deadline: float | None) -> dict[str, Any]:
+        """One request; a throttle, a 5xx or no answer is retried, never past ``deadline``."""
+        url = f"{self._base}{contract.RUNS_PATH}"
         payload = json.dumps(body).encode()
         result: dict[str, Any] = {}
         for attempt in range(len(DISPATCH_RETRY_SECONDS) + 1):
@@ -360,7 +349,7 @@ class UpdraftClient:
             except httpx.HTTPError as exc:
                 result = {"status": None, "disposition": "unreachable", "message": str(exc)}
             else:
-                self._check_auth(response, contract.JOBS_PATH)
+                self._check_auth(response, contract.RUNS_PATH)
                 try:
                     answer = response.json()
                 except ValueError:
@@ -369,17 +358,56 @@ class UpdraftClient:
                 result = {
                     "status": response.status_code,
                     "disposition": answer.get("disposition") or answer.get("message"),
-                    "job_id": answer.get("jobId"),
+                    "team": answer.get("team"),
+                    "base_sha": answer.get("baseSha"),
+                    "runs": [
+                        {
+                            "team": run.get("team"),
+                            "status": run.get("status"),
+                            "disposition": run.get("disposition"),
+                            "job_id": run.get("jobId"),
+                        }
+                        for run in answer.get("runs") or []
+                        if isinstance(run, dict)
+                    ],
                 }
                 if response.status_code != 429 and response.status_code < 500:
                     return result
-            if attempt == len(DISPATCH_RETRY_SECONDS):
+            if not self._wait(attempt, deadline):
                 break
-            wait = DISPATCH_RETRY_SECONDS[attempt]
-            if deadline is not None and self.clock() + wait + 1.0 > deadline:
-                break
-            self._sleep(wait)
         return result
+
+    def _wait(self, attempt: int, deadline: float | None) -> bool:
+        """Sleep before retry ``attempt + 1``; ``False`` when there is none left in time."""
+        if attempt >= len(DISPATCH_RETRY_SECONDS):
+            return False
+        wait = DISPATCH_RETRY_SECONDS[attempt]
+        if deadline is not None and self.clock() + wait + 1.0 > deadline:
+            return False
+        self._sleep(wait)
+        return True
+
+    def dispatch(self, body: Mapping[str, Any], *, deadline: float | None = None) -> dict[str, Any]:
+        """One team run. The answer's ``runs`` say how each team went; teams Updraft
+        throttled (429) are sent again, alone, with the same tags and base, while retries
+        and ``deadline`` (on :attr:`clock`) allow. A ``401``/``403`` about the key stops
+        the pass."""
+        result = self._post_runs(body, deadline)
+        if result.get("status") != 200:
+            return result
+        runs = {run["team"]: run for run in result["runs"]}
+        base = result.get("base_sha")
+        for attempt in range(len(DISPATCH_RETRY_SECONDS)):
+            throttled = [team for team, run in runs.items() if run.get("status") == 429]
+            if not throttled or not self._wait(attempt, deadline):
+                break
+            again = self._post_runs(
+                {**body, "teams": throttled, **({"baseSha": base} if base else {})}, deadline
+            )
+            if again.get("status") != 200:
+                break
+            runs.update({run["team"]: run for run in again["runs"] if run["team"] in runs})
+        return {**result, "runs": [runs[team] for team in runs]}
 
 
 # --------------------------------------------------------------------------- #
@@ -402,9 +430,7 @@ class BenchStore:
     def require(self, benchmark_id: str) -> dict[str, Any]:
         bench = self.get(benchmark_id)
         if bench is None:
-            raise NotFoundError(
-                "No benchmark with that id", detail={"benchmark_id": benchmark_id}
-            )
+            raise NotFoundError("No benchmark with that id", detail={"benchmark_id": benchmark_id})
         return bench
 
     def list(self) -> list[dict[str, Any]]:
@@ -494,6 +520,15 @@ class BenchStore:
 # --------------------------------------------------------------------------- #
 
 
+def _task_base(done: Mapping[str, Mapping[str, Any]], bench: Mapping[str, Any], task_id: str):
+    """The commit a task's teams start from: the first Updraft named for it, if any."""
+    for _, team, trial in (c for c in cells(bench) if c[0]["id"] == task_id):
+        base = (done.get(cell_key(task_id, team, trial)) or {}).get("base_sha")
+        if base:
+            return base
+    return None
+
+
 def run_bench(
     bench: Mapping[str, Any],
     store: BenchStore,
@@ -503,43 +538,82 @@ def run_bench(
     pass_id: str | None = None,
     budget: float = DISPATCH_BUDGET_SECONDS,
 ) -> dict[str, Any]:
-    """Dispatch up to ``batch`` of the cells not yet dispatched; record how each went.
+    """Send up to ``batch`` team runs, one per task and trial, of the teams not yet
+    dispatched there; record how each team went.
 
-    A cell Updraft refused (a 4xx) is recorded and tried again later: the refusal may have
-    been fixed meanwhile. Within one *pass* (``pass_id``, one press of Run) a cell is tried
-    once. Cells never sent come before refused ones. No cell starts after ``budget``
-    seconds; those left count in ``remaining``.
+    A cell Updraft refused is recorded and tried again later: the refusal may have been
+    fixed meanwhile. Within one *pass* (``pass_id``, one press of Run) a cell is tried once.
+    Requests with a cell never sent come before those that only retry refused ones. The
+    requests of one task are sent in turn, so each carries the commit the first answer
+    named. No request starts after ``budget`` seconds; the cells left count in
+    ``remaining``.
     """
-    if not bench["arms"] or not bench["tasks"]:
-        raise BadRequestError("Add at least one arm and one task before running")
+    if not bench["teams"] or not bench["tasks"]:
+        raise BadRequestError("Add at least one team and one task before running")
     deadline = updraft.clock() + budget
     done = store.cells(bench["benchmark_id"])
-    unsent: list[tuple[dict[str, Any], str, int]] = []
-    refused: list[tuple[dict[str, Any], str, int]] = []
-    for cell in cells(bench):
-        result = done.get(cell_key(cell[0]["id"], cell[1], cell[2]))
-        if result is None:
-            unsent.append(cell)
-        elif not dispatched(result) and (pass_id is None or result.get("pass") != pass_id):
-            refused.append(cell)
-    todo = unsent + refused
+    fresh: list[tuple[dict[str, Any], int, list[str]]] = []
+    retry: list[tuple[dict[str, Any], int, list[str]]] = []
+    for task in bench["tasks"]:
+        for trial in range(1, bench["trials"] + 1):
+            teams, unsent = [], False
+            for team in bench["teams"]:
+                result = done.get(cell_key(task["id"], team, trial))
+                if result is None:
+                    teams.append(team)
+                    unsent = True
+                elif not dispatched(result) and (pass_id is None or result.get("pass") != pass_id):
+                    teams.append(team)
+            if teams:
+                (fresh if unsent else retry).append((task, trial, teams))
+    todo = fresh + retry
+    chosen = todo[:batch]
+    by_task: dict[str, list[tuple[dict[str, Any], int, list[str]]]] = {}
+    for request in chosen:
+        by_task.setdefault(request[0]["id"], []).append(request)
 
-    def one(cell: tuple[dict[str, Any], str, int]) -> dict[str, Any] | None:
-        if updraft.clock() >= deadline:
-            return None
-        task, arm, trial = cell
-        result = updraft.dispatch(dispatch_body(bench, task, arm, trial), deadline=deadline)
-        recorded = {**result, "pass": pass_id} if pass_id else dict(result)
-        store.put_cell(bench["benchmark_id"], cell_key(task["id"], arm, trial), recorded)
-        return {"task_id": task["id"], "arm": arm, "trial": trial, **result}
+    def one_task(requests: list[tuple[dict[str, Any], int, list[str]]]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        base = _task_base(done, bench, requests[0][0]["id"])
+        for task, trial, teams in requests:
+            if updraft.clock() >= deadline:
+                break
+            answer = updraft.dispatch(
+                dispatch_body(bench, task, teams, trial, base), deadline=deadline
+            )
+            base = base or answer.get("base_sha")
+            runs = {run["team"]: run for run in answer.get("runs") or []}
+            for team in teams:
+                if answer.get("status") == 200:
+                    run = runs.get(team) or {"status": None, "disposition": "not_answered"}
+                    result = {
+                        "status": run.get("status"),
+                        "disposition": run.get("disposition"),
+                        "job_id": run.get("job_id"),
+                        "base_sha": answer.get("base_sha"),
+                    }
+                else:
+                    result = {
+                        "status": answer.get("status"),
+                        "disposition": answer.get("disposition"),
+                        "job_id": None,
+                        **({"team": answer["team"]} if answer.get("team") else {}),
+                    }
+                if pass_id:
+                    result["pass"] = pass_id
+                store.put_cell(bench["benchmark_id"], cell_key(task["id"], team, trial), result)
+                out.append({"task_id": task["id"], "team": team, "trial": trial, **result})
+        return out
 
     with ThreadPoolExecutor(max_workers=DISPATCH_CONCURRENCY) as pool:
-        results = [r for r in pool.map(one, todo[:batch]) if r is not None]
+        results = [r for rs in pool.map(one_task, by_task.values()) for r in rs]
+    results = [{k: v for k, v in r.items() if k != "pass"} for r in results]
+    left = sum(len(teams) for _, _, teams in todo) - len(results)
     return {
         "benchmark_id": bench["benchmark_id"],
         "sent": [r for r in results if dispatched(r)],
         "refused": [r for r in results if not dispatched(r)],
-        "remaining": len(todo) - len(results),
+        "remaining": left,
         "total": len(cells(bench)),
     }
 
@@ -548,8 +622,8 @@ def progress(bench: Mapping[str, Any], store: BenchStore) -> dict[str, int]:
     """How many of the bench's cells have been dispatched, refused, or not sent yet."""
     done = store.cells(bench["benchmark_id"])
     counts = {"dispatched": 0, "refused": 0, "unsent": 0}
-    for task, arm, trial in cells(bench):
-        result = done.get(cell_key(task["id"], arm, trial))
+    for task, team, trial in cells(bench):
+        result = done.get(cell_key(task["id"], team, trial))
         key = "unsent" if result is None else "dispatched" if dispatched(result) else "refused"
         counts[key] += 1
     return counts

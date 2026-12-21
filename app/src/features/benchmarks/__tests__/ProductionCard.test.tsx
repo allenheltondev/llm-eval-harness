@@ -37,7 +37,7 @@ beforeEach(() => {
 describe('ProductionCard', () => {
   it('loads on request and shows both populations, flags and proposals', async () => {
     productionMock.mockResolvedValueOnce(comparison())
-    render(<ProductionCard runId="pilot" />)
+    render(<ProductionCard benchmarkId="pilot" />)
     expect(productionMock).not.toHaveBeenCalled()
     fireEvent.click(screen.getByTestId('production-load'))
 
@@ -69,7 +69,7 @@ describe('ProductionCard', () => {
 
   it('says when there is nothing to compare', async () => {
     productionMock.mockResolvedValueOnce(comparison({ rows: [], proposals: [], warnings: [] }))
-    render(<ProductionCard runId="pilot" />)
+    render(<ProductionCard benchmarkId="pilot" />)
     fireEvent.click(screen.getByTestId('production-load'))
     expect(await screen.findByTestId('production-empty')).toBeInTheDocument()
     expect(screen.queryByTestId('production-proposals')).not.toBeInTheDocument()
@@ -83,25 +83,25 @@ describe('ProductionCard', () => {
         status: 400
       })
     )
-    render(<ProductionCard runId="pilot" />)
+    render(<ProductionCard benchmarkId="pilot" />)
     fireEvent.click(screen.getByTestId('production-load'))
     expect(await screen.findByTestId('production-error')).toHaveTextContent('deployed table')
   })
 
-  it('shows nothing of another run', async () => {
+  it('shows nothing of another benchmark', async () => {
     productionMock.mockResolvedValueOnce(comparison())
     await useProductionStore.getState().load('other')
-    render(<ProductionCard runId="pilot" />)
+    render(<ProductionCard benchmarkId="pilot" />)
     expect(screen.queryByTestId('production-caveat')).not.toBeInTheDocument()
   })
 
-  it('appears on the page for a run with difficulty tiers', async () => {
+  it('appears on the page for a benchmark with difficulty tiers', async () => {
     listMock.mockResolvedValueOnce({
       items: [
         {
-          run_id: 'pilot',
+          benchmark_id: 'pilot',
           arms: ['baseline'],
-          case_count: 1,
+          task_count: 1,
           trials: 1,
           jobs: 1,
           first_finished_at: null,
@@ -112,7 +112,7 @@ describe('ProductionCard', () => {
       truncated: false
     })
     getMock.mockResolvedValueOnce(report())
-    render(<BenchmarksPage runId={null} onSelectRun={vi.fn()} />)
+    render(<BenchmarksPage benchmarkId={null} onSelectBenchmark={vi.fn()} />)
     expect(await screen.findByTestId('card-production')).toBeInTheDocument()
   })
 })

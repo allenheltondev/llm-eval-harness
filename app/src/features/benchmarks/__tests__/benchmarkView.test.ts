@@ -1,10 +1,10 @@
 /** benchmarkView: the report reshaped for charts, without deciding anything new. */
 
 import { describe, expect, it } from 'vitest'
+import type { BenchmarkTrialResult } from '../../../api'
 import {
   armRows,
   basisText,
-  caseRows,
   cellStatus,
   duration,
   familySlots,
@@ -15,24 +15,25 @@ import {
   pairMetric,
   pct,
   signedPoints,
-  tagMatrix,
-  baseLabel,
+  ranLabel,
   shortSha,
+  tagMatrix,
+  taskRows,
   tierView,
   ticks,
   usd,
   versusBaseline,
   type ArmRow
 } from '../benchmarkView'
-import { arm, cell, rate, report } from './fixtures'
+import { arm, cell, ran, rate, report } from './fixtures'
 
 describe('headline', () => {
-  it('is hidden tests unless the report says success', () => {
-    expect(headlineOf(report())).toBe('hidden_test_pass_rate')
+  it('is merge readiness when the report says so, else success', () => {
+    expect(headlineOf(report())).toBe('merge_ready_rate')
     expect(headlineOf(report({ primary_metric: 'success_rate' }))).toBe('success_rate')
-    expect(headlineLabel('hidden_test_pass_rate')).toBe('Hidden-test pass rate')
+    expect(headlineLabel('merge_ready_rate')).toBe('Merge-ready rate')
     expect(headlineLabel('success_rate')).toBe('Success rate')
-    expect(pairMetric('hidden_test_pass_rate')).toBe('hidden_tests')
+    expect(pairMetric('merge_ready_rate')).toBe('merge_ready')
     expect(pairMetric('success_rate')).toBe('success')
   })
 })
@@ -71,6 +72,8 @@ describe('armRows', () => {
       rate: 0.8,
       successes: 8,
       trials: 10,
+      acceptanceRate: 0.7,
+      ciPassRate: 1,
       costPerSuccess: 0.5,
       stepCost: 0.4,
       p50: 240_000,
@@ -114,6 +117,8 @@ describe('armRows', () => {
       high: null,
       successes: 0,
       trials: 0,
+      acceptanceRate: null,
+      ciPassRate: null,
       costPerSuccess: null,
       p50: null,
       toolErrorRate: null,
@@ -125,7 +130,7 @@ describe('armRows', () => {
   })
 
   it('leaves an interval the server could not give empty, keeping the rate', () => {
-    const summary = { baseline: arm({ hidden_test_pass_rate: { ...rate(1, 1), interval: null } }) }
+    const summary = { baseline: arm({ merge_ready_rate: { ...rate(1, 1), interval: null } }) }
     expect(armRows(report({ arms: ['baseline'], summary }))[0]).toMatchObject({
       rate: 1,
       low: null,
@@ -146,7 +151,7 @@ describe('versusBaseline', () => {
       baselineOnly: 5,
       distinguishable: true,
       adjustedP: 0.01,
-      cases: 10
+      tasks: 10
     })
 
     const fromNano = versusBaseline(report(), 'nano')
@@ -263,7 +268,7 @@ describe('tierView', () => {
   it('orders tiers easiest first, with each arm’s rate and the tier’s recommendation', () => {
     const view = tierView(report())!
     expect(view.columns).toEqual(['routine', 'complex'])
-    expect(view.cases).toEqual([1, 1])
+    expect(view.tasks).toEqual([1, 1])
     expect(view.rows[0].cells[1]).toEqual({ rate: 1, successes: 1, trials: 1 })
     expect(view.rows[1].cells[1]).toEqual({ rate: 0, successes: 0, trials: 1 })
     // An arm the tier does not describe has an empty cell.
@@ -278,14 +283,14 @@ describe('tierView', () => {
     expect(tierView(report({ tiers: undefined }))).toBeNull()
     expect(tierView(report({ tiers: {} }))).toBeNull()
     expect(
-      tierView(report({ tiers: { mystery: { cases: 1, arms: {}, recommendation: null } } }))
+      tierView(report({ tiers: { mystery: { tasks: 1, arms: {}, recommendation: null } } }))
     ).toBeNull()
   })
 })
 
 describe('basisText', () => {
   const rec = (basis: string, extra = {}) => ({
-    metric: 'hidden_tests',
+    metric: 'merge_ready' as const,
     margin: 0.05,
     best: 'baseline',
     arm: 'baseline',
@@ -297,12 +302,10 @@ describe('basisText', () => {
   it.each([
     ['cheapest_noninferior', 'cheapest arm within 5 points of baseline'],
     ['best_none_noninferior', 'best arm; no cheaper arm shown within 5 points of it'],
-    ['best_too_few_cases', 'best arm; too few cases to show a cheaper arm within 5 points'],
+    ['best_too_few_cases', 'best arm; too few tasks to show a cheaper arm within 5 points'],
     ['best_unpriced', 'best arm; a cheaper arm is within 5 points but not every step was priced'],
     ['descriptive_only', 'none: descriptive only'],
     ['no_results', 'no results yet'],
-    ['cheapest_not_distinguishable', 'cheapest arm not distinguishable from baseline'],
-    ['best_distinguishable', 'best arm; every other arm is distinguishably worse'],
     ['something_new', 'something new']
   ])('%s', (basis, text) => {
     expect(basisText(rec(basis))).toBe(text)
@@ -323,31 +326,21 @@ describe('cellStatus', () => {
     total: 1
   })
 
-  it('reads the hidden-test result the server counts, never the raw status', () => {
-    expect(cellStatus(cell('passed'), 'hidden_test_pass_rate')).toEqual(one('pass'))
-    expect(cellStatus(cell('failed'), 'hidden_test_pass_rate')).toEqual(one('fail'))
-    expect(cellStatus(cell('error'), 'hidden_test_pass_rate')).toEqual(one('error'))
-    // A "passed" whose counts the server rejected is not a pass.
-    const malformed = { ...cell('passed'), hidden_test_passed: null }
-    expect(cellStatus(malformed, 'hidden_test_pass_rate').status).toBe('error')
-    // A server too old to say grades nothing.
-    expect(
-      cellStatus(
-        { outcome: 'success', hidden_tests: { status: 'passed' } },
-        'hidden_test_pass_rate'
-      ).status
-    ).toBe('error')
+  it('reads the merge readiness the server decided, and grades an unknown one as nothing', () => {
+    expect(cellStatus(cell(true), 'merge_ready_rate')).toEqual(one('pass'))
+    expect(cellStatus(cell(false), 'merge_ready_rate')).toEqual(one('fail'))
+    expect(cellStatus(cell(null), 'merge_ready_rate')).toEqual(one('error'))
+    expect(cellStatus({ outcome: 'success' }, 'merge_ready_rate').status).toBe('error')
   })
 
   it('reads the outcome for the success headline', () => {
-    expect(cellStatus(cell('failed', 'success'), 'success_rate').status).toBe('pass')
-    expect(cellStatus(cell('passed', 'failure'), 'success_rate').status).toBe('fail')
-    expect(cellStatus({ outcome: 'odd' }, 'success_rate').status).toBe('error')
+    expect(cellStatus(cell(false, 'success'), 'success_rate').status).toBe('pass')
+    expect(cellStatus(cell(true, 'failure'), 'success_rate').status).toBe('fail')
   })
 
   it('shows pending, excluded and missing as such', () => {
     expect(cellStatus({ outcome: 'pending' }, 'success_rate')).toEqual(one('pending'))
-    expect(cellStatus({ outcome: 'excluded' }, 'hidden_test_pass_rate')).toEqual(one('excluded'))
+    expect(cellStatus({ outcome: 'excluded' }, 'merge_ready_rate')).toEqual(one('excluded'))
     expect(cellStatus(undefined, 'success_rate')).toEqual({
       status: 'missing',
       label: null,
@@ -362,8 +355,8 @@ describe('cellStatus', () => {
     ).toBe('fail')
   })
 
-  const trials = (...outcomes: string[]) => ({
-    outcome: 'success',
+  const trials = (...outcomes: BenchmarkTrialResult['outcome'][]) => ({
+    outcome: 'success' as const,
     trials: outcomes.map(outcome => ({ outcome }))
   })
 
@@ -390,11 +383,11 @@ describe('cellStatus', () => {
   })
 
   it('says how many trials were graded, so one pass among errors is not a clean pass', () => {
-    const cellOf = (...passed: (boolean | null)[]) => ({
-      outcome: 'success',
-      trials: passed.map(p => ({ outcome: 'success', hidden_test_passed: p }))
+    const cellOf = (...ready: (boolean | null)[]) => ({
+      outcome: 'success' as const,
+      trials: ready.map(r => ({ outcome: 'success' as const, merge_ready: r }))
     })
-    expect(cellStatus(cellOf(true, null, null, null), 'hidden_test_pass_rate')).toEqual({
+    expect(cellStatus(cellOf(true, null, null, null), 'merge_ready_rate')).toEqual({
       status: 'pass',
       label: '1/1',
       graded: 1,
@@ -419,7 +412,14 @@ describe('cellStatus', () => {
       status: 'excluded',
       label: null
     })
-    expect(cellStatus(trials('excluded', 'odd'), 'success_rate')).toMatchObject({
+    const ungraded = {
+      outcome: 'success' as const,
+      trials: [
+        { outcome: 'success' as const, merge_ready: null },
+        { outcome: 'failure' as const, merge_ready: null }
+      ]
+    }
+    expect(cellStatus(ungraded, 'merge_ready_rate')).toMatchObject({
       status: 'error',
       label: null,
       graded: 0
@@ -427,17 +427,18 @@ describe('cellStatus', () => {
   })
 })
 
-describe('caseRows', () => {
-  it('orders cases by tier, easiest first, untiered last, then by id', () => {
+describe('taskRows', () => {
+  it('orders tasks by tier, easiest first, untiered last, then by id', () => {
     const base = report()
-    const cases = [
-      ...base.cases,
-      { case_id: 'a-untiered', results: {} },
-      { case_id: 'b-routine', tier: 'routine', results: {} },
-      { case_id: 'weird', tier: 'unknown-tier', results: {} }
+    const tasks = [
+      ...base.tasks,
+      { task_id: 'a-untiered', ran: ran({ status: 'pending' }), results: {} },
+      { task_id: 'b-routine', tier: 'routine', ran: ran(), results: {} },
+      { task_id: 'weird', tier: 'unknown-tier', ran: ran(), results: {} }
     ]
-    const rows = caseRows({ ...base, cases })
-    expect(rows.map(row => row.caseId)).toEqual(['b-routine', 'c-1', 'c-2', 'a-untiered', 'weird'])
+    const rows = taskRows({ ...base, tasks })
+    expect(rows.map(row => row.taskId)).toEqual(['b-routine', 't-1', 't-2', 'a-untiered', 'weird'])
+    expect(rows[1].ran?.status).toBe('unreported')
     expect(rows[1].cells).toEqual([
       { arm: 'baseline', status: 'pass', label: null, graded: 1, total: 1 },
       { arm: 'flash', status: 'pass', label: null, graded: 1, total: 1 },
@@ -500,14 +501,14 @@ describe('tagMatrix', () => {
   it('has a column per tag, sorted, with each arm’s headline rate', () => {
     const tags = {
       ui: {
-        cases: 2,
-        arms: { baseline: { success_rate: rate(2, 2), hidden_test_pass_rate: rate(1, 2) } }
+        tasks: 2,
+        arms: { baseline: { success_rate: rate(2, 2), merge_ready_rate: rate(1, 2) } }
       },
-      auth: { cases: 1, arms: { flash: { success_rate: rate(1, 1), hidden_test_pass_rate: null } } }
+      auth: { tasks: 1, arms: { flash: { success_rate: rate(1, 1), merge_ready_rate: null } } }
     }
     const matrix = tagMatrix(report({ tags }))!
     expect(matrix.columns).toEqual(['auth', 'ui'])
-    expect(matrix.cases).toEqual([1, 2])
+    expect(matrix.tasks).toEqual([1, 2])
     expect(matrix.rows[0].cells[1]).toEqual({ rate: 0.5, successes: 1, trials: 2 })
     expect(matrix.rows[1].cells[0]).toEqual({ rate: null, successes: 0, trials: 0 })
     expect(tagMatrix(report({ tags, primary_metric: 'success_rate' }))!.rows[0].cells[1].rate).toBe(
@@ -521,25 +522,21 @@ describe('tagMatrix', () => {
   })
 })
 
-describe('baseLabel (#94)', () => {
+describe('ranLabel', () => {
   const a = 'a'.repeat(40)
-  it('names a pinned case by its short commit, and flags the others', () => {
-    expect(baseLabel(null)).toBeNull()
-    expect(baseLabel({ planned: a, observed: [a], status: 'pinned' })).toEqual({
-      text: 'aaaaaaa',
-      tone: 'muted',
-      title: `Every arm and trial started from ${a}`
-    })
-    expect(baseLabel({ planned: null, observed: [], status: 'unpinned' })).toMatchObject({
-      text: 'unpinned',
+  it('names a comparable task by its short commit, and flags the others', () => {
+    expect(ranLabel(null)).toBeNull()
+    expect(ranLabel(ran())).toMatchObject({ text: 'aaaaaaa', tone: 'muted' })
+    const differs = ranLabel(
+      ran({ status: 'differs', base_sha: null, base_shas: [a, 'c'.repeat(40)] })
+    )
+    expect(differs).toMatchObject({ text: 'differs', tone: 'error' })
+    expect(differs!.title).toContain('aaaaaaa, ccccccc')
+    expect(ranLabel(ran({ status: 'unreported' }))).toMatchObject({
+      text: 'unreported',
       tone: 'warning'
     })
-    const off = baseLabel({ planned: a, observed: [a, 'b'.repeat(40)], status: 'mismatch' })
-    expect(off).toMatchObject({ text: 'base mismatch', tone: 'error' })
-    expect(off!.title).toContain('jobs started from aaaaaaa, bbbbbbb')
-    expect(baseLabel({ planned: a, observed: [], status: 'mismatch' })!.title).toContain(
-      'not reported'
-    )
+    expect(ranLabel(ran({ status: 'pending' }))).toMatchObject({ text: 'pending', tone: 'muted' })
     expect(shortSha(null)).toBe('—')
   })
 })

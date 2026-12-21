@@ -353,22 +353,22 @@ a signed-in stack: add `--local`.
 
 ## `nimbus bench`
 
-A paired benchmark runs every case of a file on every arm (an Updraft agent) — once, or
-`trials` times — so the arms are compared on exactly the same work. `nimbus bench` does it end to end: dispatch each case x arm
-to Updraft, wait for the jobs, print the paired report
-([`GET /agent-jobs/benchmarks/{run_id}`](agent-jobs.md)).
+A paired benchmark runs every task of a file on every Updraft team (a pool; a one-agent team
+is a fixed model) — once, or `trials` times — so the teams, the report's arms, are compared
+on the same work. Each cell is an ordinary Updraft job (normal review, revisions and CI)
+tagged with the benchmark, task, team and trial. `nimbus bench` does it end to end: dispatch, wait for the jobs, print the paired
+report ([`GET /agent-jobs/benchmarks/{benchmark_id}`](agent-jobs.md#benchmarks)).
 
 ```bash
 nimbus bench init                          # write a commented starter bench.yaml
-nimbus bench run --suite bench.yaml        # dispatch, wait, report (the run id is printed first)
-nimbus bench run --suite bench.yaml --no-wait            # dispatch, print the run id, return
-nimbus bench run --suite bench.yaml --run-id <run-id>    # resume: safe to repeat
-nimbus bench run --suite bench.yaml --preflight          # what would run and cost; dispatch nothing
-nimbus bench run --suite bench.yaml --yes                # dispatch despite the preflight's warnings
-nimbus bench validate --suite bench.yaml [--case ID]     # check the hidden tests locally first
-nimbus bench report <run-id> [--json]      # the paired report, any time later
-nimbus bench runs                          # recent benchmark runs
-nimbus bench production <run-id>           # its tier routes beside production outcomes
+nimbus bench run --suite bench.yaml        # dispatch, wait, report (the id is printed first)
+nimbus bench run --suite bench.yaml --no-wait                   # dispatch, print the id, return
+nimbus bench run --suite bench.yaml --benchmark-id <id>         # resume: safe to repeat
+nimbus bench run --suite bench.yaml --preflight                 # what would run and cost; dispatch nothing
+nimbus bench run --suite bench.yaml --yes                       # dispatch despite the preflight's warnings
+nimbus bench report <benchmark-id> [--json]  # the paired report, any time later
+nimbus bench runs                          # recent benchmarks
+nimbus bench production <benchmark-id>     # its tier routes beside production outcomes
 ```
 
 The file:
@@ -377,255 +377,84 @@ The file:
 updraft:
   url: https://updraft.example.com   # Updraft's URL; the key comes from NIMBUS_UPDRAFT_API_KEY
 repository: owner/benchmark-repo
-workflow: implement            # a published workflow id in the benchmark installation
-actor: allenheltondev          # the GitHub login the jobs run as (Updraft's config must allow it)
-config_version: 12             # optional; pins the tenant config version
-arms:
-  flash:    { agent: vibe-m5-flash }
-  baseline: { agent: claude-opus }
-cases:
+workflow: implement            # a published benchmark workflow
+actor: octocat                 # the login runs are dispatched as: one of the workflow's actors
+teams: [flash, baseline]       # Updraft teams (pools) to compare
+tasks:
   - id: add-retry-backoff
     issue: 14
     tags: [domain-payments, long-context]   # optional; the report prints a table per tag
-    hidden_tests: { ref: refs/updraft/hidden/add-retry-backoff, paths: [tests/hidden/], command: "npm test -- tests/hidden" }
   - id: fix-pagination
     issue: 15
 timeout_minutes: 180           # optional; how long `run` waits (default 180)
-trials: 3                      # optional; run every case x arm this many times (1-10, default 1)
-judge: { agent: gpt-judge }    # optional; one agent that reviews every arm's final head
+trials: 3                      # optional; run every task x team this many times (1-20, default 1)
 ```
 
-The whole file is checked before anything is dispatched: unknown keys, missing fields, duplicate
-case ids, and ids outside Updraft's pattern (`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`) are all
-reported at once, exit 2. `hidden_tests` is optional and passed to Updraft as `hiddenTests`:
-tests the agent never sees, run against its final head. It is checked by Updraft's own rules, so
-no case is dispatched from a file Updraft would refuse part of: `ref` is a full ref outside
-`refs/heads`, `refs/tags` and `refs/pull`; `paths` holds 1–50 relative paths (no `.`, `..`,
-`.git`, leading `-` or wildcards, 256 characters each); `command` is one line of at most 1000
-characters; `sha`, if given, is a full 40-character lowercase commit SHA.
+The whole file is checked before anything is dispatched: unknown keys, missing fields,
+duplicate task or team ids and ids outside `^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$` are all
+reported at once, exit 2. One benchmark holds at most 16 teams, 500 tasks and 8,000 jobs.
+Until Updraft retires benchmark mode, each issue must carry the `updraft:benchmark` label.
 
-For ranked comparisons, set `expectedTotal` in each `hidden_tests` mapping to
-the known suite size (integer 1–10,000,000). Unpinned suites remain descriptive.
-Changing or removing the count requires a new run ID and invalidates cached validation.
-The pinned command must use a trusted launcher from the hidden ref that sends
-its summary to file descriptor 3 (`>&3`) and closes it for submission code
-(`3>&-`). Normal stdout and stderr are diagnostic only on the runner.
+Each task × trial is one `POST {updraft.url}/api/benchmark/runs` with body `{repository,
+issue, workflow, actor, teams, tags: {benchmarkId, taskId, trial}, baseSha?}`; the answer
+says how each team went. Updraft starts each (benchmark, task, team, trial) once and answers
+`duplicate` after, so `--benchmark-id` resumes safely; throttled teams are sent again. Every
+request of a task after the first sends the `baseSha` Updraft answered for it (kept in the
+local record, so a resume uses it too), so all its jobs start from one commit. A resume may
+add teams and tasks and change tags; it may not change the repository, workflow, trials or a
+task's issue (exit 2). Whether the teams of a task ran the same base commit and issue text is
+read afterwards from each job's `ran`.
 
-`trials: N` dispatches every case x arm N times, each as its own job (`benchmark.trial` 1…N in
-the request; with `trials: 1` no trial is sent, so the request and the job ids are what they
-always were). One run holds at most 16 arms, 500 cases and 8,000 jobs in all, so
-cases × arms × trials past that is refused with the rest, before anything is dispatched. The
-report then counts trials in each arm's rates and compares arms by each case's majority outcome
-and by the mean per-case difference in pass rate (see [Trials](agent-jobs.md#trials)). The
-number of trials is recorded with the run, and a resume that changes it is refused, exit 2.
-
-`judge: { agent }` names one Updraft agent that reviews every arm's final head once, graded as
-written: no revision follows. It is sent with every dispatch (`judge: {agent}`), and it is
-what gives a benchmark job acceptance criteria at all. The agent must be enabled in Updraft's
-config with an explicit model, and must not be any arm's agent (refused here, as Updraft would
-refuse that arm). Pick a judge from a model family no arm is in: the report warns when it
-isn't, when arms were judged by different models, and when some decided jobs carry no judge
-review; with a judge, the arm table says who judged each arm and how many of its jobs
-(see [The judge](agent-jobs.md#the-judge)). The judge is recorded with the run, and a resume
-that changes, adds or drops it is refused, exit 2 (Updraft would answer `409` for each arm
-already dispatched). A judge's verdict never changes an arm's outcome, and a job whose judge's
-run failed loses only its acceptance: its hidden tests, cost and usage still count, and its
-outcome is the arm's own verification. Run those again under a new run id to have them judged. If the run named a judge and no decided job
-carries a review, `run` and `report` add a warning of their own: Updraft's dispatch may not
-support `judge` yet.
-
-A case's `tags` (up to 16, each in the id pattern) group cases in the report: domain, size,
-whatever you want a rate for. They are recorded with the run on this machine and never sent to
-Updraft. They don't change how a case is graded, so a resume may change them; the latest file
-wins.
-
-Updraft runs a case's hidden tests at one commit, and that commit is part of each arm's identity,
-so every arm of a case must get the same one. Without `sha`, `run` resolves each `ref` once with
-`git ls-remote https://github.com/<repository> <ref>` (your own git credentials: the benchmark
-repository is usually private) before dispatching anything; a ref that resolves to nothing is
-an error, exit 2, and nothing is dispatched. The SHA used for each case is recorded with the run
-(below), and a `--run-id` resume reuses it rather than resolving again, so a ref that moved in
-between does not split a case across commits. A resume whose file names a different `sha` or
-`ref` for a case than the run recorded is refused, exit 2.
-
-Every arm and trial of a case starts from one commit too, the case's **base**
-(software-factory-cli #239). A case may name `base` (a branch, tag, full ref or commit SHA, on
-any case); without it, the default branch. `run` resolves each base to its commit once with `git
-ls-remote` before dispatching anything, and sends it with every arm and trial as `baseSha`. A
-full SHA is used as written. The commit is recorded with the run, and a `--run-id` resume
-reuses it, so a branch that moved in between cannot move the experiment. A resume whose file
-names a different commit is refused, exit 2. A base that resolves to nothing is an error, exit
-2, and nothing is dispatched.
-
-Each job reports the commit it actually started from (`quality.startingSha`, with Updraft's verdict in `benchmarkBase.status`). The report
-checks it against the case's base: a job that started elsewhere, or did not say, is excluded
-(`base_mismatch`, `base_unverified`), and the run gets no quality ranking or tier
-recommendation. A run from before bases were pinned is descriptive only. `report` adds a
-`start:` line for each case that is not clean (see [The starting
-commit](agent-jobs.md#the-starting-commit)). A validation counts only at the pinned base.
+The key is this installation's Updraft API key (scopes `benchmark:read` and
+`benchmark:dispatch`), sent as `x-api-key`. It is read from `NIMBUS_UPDRAFT_API_KEY` when the
+file's `updraft.url` is the Updraft named by `NIMBUS_UPDRAFT_URL` (same scheme, host, port and
+base path) — a suite file can name any host, and a reusable key never goes to one it was not
+configured for — else from the file's `updraft.api_key` (keep it out of a file you commit). It
+is never printed. With no key, `run` stops: `not connected to Updraft: no API key`. A cell
+refused for the key is reported as `401 updraft_key_rejected` or `403 updraft_scope_missing`;
+any other refusal (`invalid_team`, `actor_not_allowed`, `issue_needs_benchmark_label`,
+`base_unavailable`, ...) is reported for the request's teams, the rest go on, and the
+command exits 1.
 
 ### The preflight
 
-After the file is checked and its hidden tests and bases are pinned, and before anything is
-dispatched or recorded, `run` prints its preflight on stderr (the same checks as the app's,
-see [The preflight](agent-jobs.md#the-preflight)): the jobs to send, validation coverage, the
-config version, each arm's agent availability, estimated cost with its interval and how many
-stored jobs it rests on, and job time; then any blockers and warnings.
+Before anything is dispatched or recorded, `run` prints its preflight on stderr (the server's
+own, see [Benchmarks](agent-jobs.md#benchmarks)): the jobs to send per team, each team's
+estimated cost with its interval from the stack's stored jobs of that team
+(`GET /benchmark-cost-history`), and job time; then any blockers and warnings. Updraft's
+catalog (read with the same key) checks the repository, workflow and actor; it does not list
+teams, so Updraft checks a team name when the first run is sent. A blocker (another
+repository, a workflow gone, an actor no longer allowed, too many cells) stops `run`, exit 2; warnings (catalog unreadable, small sample, unknown cost) need a `y` at the terminal
+or `--yes`. If Updraft rejects the key for the catalog, `run` stops, exit 1. `--preflight`
+prints it and returns (exit 0, or 1 with a blocker). A resume counts as sent only the cells
+its record says Updraft took.
 
-- Agent, judge and hidden-ref availability come from Updraft's catalog, read with the same
-  key (or signature) as the dispatch at `{updraft.url}/api/benchmark/catalog`. If it cannot be
-  read, that is a `catalog_unavailable` warning and those checks are skipped; if Updraft
-  rejects the key (`401`) or it lacks `benchmark:read` (`403`), `run` stops there, exit 1,
-  before anything is dispatched.
-- Cost history comes from the signed-in stack (`GET /benchmark-cost-history`, or this
-  machine's API with `--local`). Without stored jobs every arm's cost is unknown, a warning;
-  a missing cost is never counted as zero.
-- Validation is this machine's `bench validate` record. Every outcome but `error` is also kept
-  by the exact base and hidden commit it ran on, so tests that already passed at a case's
-  pinned base (`passes_on_base`) are an incompatible base: a blocker, as in the app.
-- A `--run-id` resume counts as already dispatched only the cells the run's record says
-  Updraft took. A cell it refused, could not be reached for, or never attempted (an
-  interrupted run) is still to send, and in the estimate.
+### Waiting and the report
 
-A blocker stops the run, exit 2, even with `--yes`. Warnings need a `y` at the terminal, or
-`--yes`; without either (a script, CI) nothing is dispatched, exit 2. `--preflight` prints the
-preflight and returns (exit 0, or 1 with a blocker; `--json` prints it on stdout) and
-dispatches and records nothing.
+Waiting polls the report on the signed-in stack (or with `--local`, this machine's API),
+naming every team, task and the trial count so unfinished cells show as pending. When nothing
+dispatched is pending the report prints: the table on stderr — merge-ready, success,
+acceptance and CI rates (from each job's review and CI checks), rounds, cost per success,
+median time — then what ran and reviewed each arm, rates by model family, input size, tag and
+difficulty tier with each tier's route, each pair of arms on `success` and `merge_ready` with
+McNemar's test, a `ran:` line for each task whose arms did not run the same base commit and
+issue text (left out of the pairs), and the warnings. stdout is the report as JSON (`--json`:
+one `"type": "benchmark_report"` document). On timeout it exits 1, lists what is pending and
+prints the command that resumes.
 
-### `nimbus bench validate`
-
-A hidden test that passes before the fix, or fails on a correct solution, grades noise.
-`nimbus bench validate --suite bench.yaml [--case ID] [--timeout-seconds N] [--json]` checks
-that on this machine, with your own git credentials, before any paid run; nothing is dispatched.
-A case with `hidden_tests` may name two more keys. `reference` is read only by `validate`; `base`
-is also where `run` starts every arm (above):
-
-```yaml
-cases:
-  - id: add-retry-backoff
-    issue: 14
-    base: main                                            # optional; default: the default branch
-    reference: refs/updraft/reference/add-retry-backoff   # optional; a known-good solution
-    hidden_tests: { ref: refs/updraft/hidden/add-retry-backoff, paths: [tests/hidden/], command: "npm test -- tests/hidden" }
-```
-
-`base` is what the agent starts from and `reference` holds a solution known to be correct; each
-is a branch, tag, full ref or commit SHA. For every case with `hidden_tests` (or only `--case
-ID`, repeatable), in a scratch repository that is removed afterwards, `validate` fetches `base`,
-`reference` and the hidden ref from `https://github.com/<repository>`, checks out `base`, checks
-out exactly the hidden `paths` from the hidden commit over it — as Updraft's runner does with a
-job's final head — and runs `command` (`sh -c`, in the checkout, with your environment): it must
-**fail**. Then the same on `reference`: it must **pass**. With `sha` in the file the hidden ref
-must be at that commit; without it the ref's current commit is used.
-
-With `expectedTotal`, local validation reads only the grader's descriptor 3.
-A passing reference must exit zero and report exactly that many passed tests.
-An empty, skipped or short passing report, or a nonzero exit with an all-passing
-summary, is a grader error on either checkout. A nonzero build failure with
-no summary still counts as a failure. Revalidate pinned cases cached before
-report checking was introduced.
-
-| status | meaning |
-| --- | --- |
-| `ok` | fails on `base`, passes on `reference` |
-| `passes_on_base` | the hidden tests pass before the fix: they would pass anything |
-| `fails_on_reference` | the hidden tests fail on the known-good solution |
-| `no_reference` | fails on `base`, but the case names no `reference`: only half checked |
-| `error` | a git step failed, the hidden ref is not at its pinned `sha`, or the command timed out or could not start (exit 125, 126, 127) |
-
-Each run of a command has `--timeout-seconds` (default 600). A line per case goes to stderr, with
-the tail of the command's output for a case that is not `ok`; stdout is a table, or with `--json`
-one document: `{"type": "benchmark_validation", "suite", "repository", "ok", "cases": [{"case_id",
-"status", "ok", "ref", "sha", "base", "base_sha", "reference", "reference_sha", "base_run",
-"reference_run", "error"}]}`, where each run is `{"outcome": "passed" | "failed" | "error",
-"exit_code", "timed_out", "duration_ms"}` or `null` when it did not happen. Exit 0 only if every
-checked case is `ok`, otherwise 1 (2 for a bad file or an unknown `--case`).
-
-An `ok` case is recorded in `$XDG_DATA_HOME/nimbus/benchmarks/.validated.json`, beside the run
-records, for exactly what was checked: the repository, the hidden `ref`, commit, `paths` and
-`command`, and the case's `base` and `reference` with the commits they named. `bench run` prints
-one warning line naming the cases whose hidden tests have no such record at the SHA it pinned, and
-dispatches anyway. A record counts only while `base` and `reference` still name those commits:
-`run` looks each one up once (`git ls-remote`; a full SHA needs no lookup), and a ref that has
-moved — the default branch taking the fix, say — or cannot be looked up leaves the case unvalidated.
-
-`run` sends each `POST` to `{updraft.url}/api/benchmark/jobs` with this installation's Updraft
-API key as `x-api-key` (software-factory-cli #241). The key needs the scopes `benchmark:read`
-and `benchmark:dispatch`. It is read from `NIMBUS_UPDRAFT_API_KEY`, else from the file's
-`updraft.api_key` (keep it out of a file you commit). The environment's key is sent only
-when the file's `updraft.url` is the Updraft named by `NIMBUS_UPDRAFT_URL` (same scheme, host,
-port and base path) -- a suite file can name any host, and a reusable key never goes to one
-it was not configured for; there it wins over the file's key. Otherwise only the file's own
-key is used, and `run` says the environment's was not sent. It is never printed. `updraft.url` is Updraft's base URL (`https://updraft.<domain>`); a file written
-before API keys, naming the full `.../api/benchmark/jobs` route, still works. A cell refused
-for the key is reported as such: `401 updraft_key_rejected` (missing, unknown or revoked key)
-or `403 updraft_scope_missing` (the key lacks `benchmark:dispatch`).
-
-With no key, `run` stops: `not connected to Updraft: no API key`. The key is the only way in
-(#109): AWS credentials are not used, and `updraft.region` -- the old SigV4 fallback's -- is
-now an unknown key.
-
-Dispatch runs a few cells at a time and retries a throttled or failed request. Updraft makes it
-idempotent — a repeat answers `duplicate` — so `--run-id` resumes a run without starting
-anything twice. A cell Updraft refuses (`409 benchmark_identity_conflict`, `403`, any other
-`4xx`) is reported and the rest go on; the command then exits 1.
-
-Waiting polls the report on the signed-in stack (or with `--local`, this machine's API, in
-process), naming every dispatched arm and case so unfinished ones show as pending, with a
-progress line of done/pending per arm. When nothing dispatched is pending the report prints:
-the table on stderr — success rate, hidden-test pass rate where hidden tests ran, acceptance,
-rounds, cost per success, median time — and each pair of arms with McNemar's test (and, with
-trials, the ties and the mean pass-rate difference with its interval), then the
-report's warnings; stdout is the report as JSON (`--json`: one `"type": "benchmark_report"`
-document). On timeout it exits 1, lists what is still pending, and prints the command that
-resumes. `--stack` filters on Updraft's stack. Per-arm cost per success is shown only when every decided
-job was costed (otherwise how many were, e.g. `- (1/10 costed)`); each pair also shows both arms'
-cost per success over the cases both costed.
-
-Under the arm table the report prints, where the stack's report has them:
-
-- what ran each arm (model, model family, adapter, effort) and what its own step used: tool
-  errors over tool calls, mean input/output/cached tokens, mean cost per job, p50 and p90 time;
-- the same, rolled up by model family;
-- success and hidden-test rate by input size (`<50k`, `50-200k`, `>200k` input tokens), for the
-  sizes an arm has jobs in;
-- success and hidden-test rate per tag and arm. This table is worked out here, from the
-  report's case results and the run's recorded tags, and added to the JSON as `tags`:
-  `{<tag>: {cases, arms: {<arm>: {success_rate, hidden_test_pass_rate}}}}`, each rate in the
-  report's own `{rate, interval, successes, trials}` shape. A run read without its record has
-  no tags;
-- success, hidden-test rate and cost per success by **difficulty tier** and arm, then the arm
-  each tier would route to. Updraft records on every job the tier its router gives the issue
-  (`routine`, `standard`, `complex`, `high-risk`; label, classifier or triage), a benchmark
-  job's too, so a case's tier is its jobs'. A case is put in a tier with a `tier:<name>` label
-  on its issue, or left to the factory's classifier. A tier gets a routing `recommendation`
-  only on the evidence a quality ranking needs: its jobs pass the report's grading checks
-  (hidden tests on every job, pinned suites, case fingerprints, one judge, nothing excluded),
-  nothing is pending and the run has no duplicate or unlabelled jobs; otherwise it is
-  `descriptive_only`, with the `issues` that stopped it. Then the route is the tier's best
-  arm, unless a cheaper arm is *noninferior*: over at least 20 paired cases, a conservative
-  one-sided upper bound on how far its per-case pass rate is below the best's (exact binomial
-  over the cases the best did better on with one trial a case, Hoeffding's with more;
-  Bonferroni-adjusted over every ordered pair of arms, since the best is picked from the same
-  data) is within 5 points. Even with no case worse, two arms at one trial a case need 72
-  cases in the tier; repeated trials need far more. Arms are priced by their own step's
-  cost, and only when every decided job of every candidate reported it. In the JSON as
-  `tiers` (`{<tier>: {cases, arms, recommendation}}`), and each case carries its `tier`.
-
-Before dispatching, `run` records the run's arms, cases, tags, trials, judge, stack, start time and hidden-test SHAs in
-`$XDG_DATA_HOME/nimbus/benchmarks/<run-id>.json` (default `~/.local/share/nimbus/...`), beside
-the history. `bench report` and a resumed `run` read it, so the report holds every arm and case
-dispatched, pending until it finishes, and its window starts at the first dispatch. A run with no
-record on this machine is still reported, from what has finished alone: it is marked
-`"observation_only": true`, never `complete`, with a warning on stderr. `--since` sets its window.
+Before dispatching, `run` records the benchmark's teams, actor, tasks, issues, tags, trials,
+stack and start time (and, as answers come, each task's base commit) in `$XDG_DATA_HOME/nimbus/benchmarks/<benchmark-id>.json`. `bench report`
+and a resume read it, so the report holds every cell dispatched and its window starts at the
+first dispatch. A benchmark with no record here and not stored on the stack is reported from
+what has finished alone, marked `"observation_only": true` and never `complete`.
 
 ### `nimbus bench calibrate` and `nimbus bench blind`
 
-A benchmark's judge decides which patches are merge-ready and scores them on the rubric. Until
+The reviewer (the judge) decides which patches are merge-ready and scores them on the rubric. Until
 those calls are shown to agree with people reviewing the same patches, every quality ranking
 and routing recommendation built on them is advisory (see [Calibrating the
 judge](agent-jobs.md#calibrating-the-judge)). Measure it with a calibration dataset: 30–50
-representative patches, including hidden-test passes with poor engineering, failures and
+representative patches, including CI passes with poor engineering, failures and
 borderline cases.
 
 ```yaml
@@ -646,7 +475,7 @@ Instead of `job`, a patch may give its automated calls itself:
 `automated: { ready: true, rubric: {...}, judge: { agent, model } }`.
 
 Only a judge's completed review counts as its call. A job with no judge, or whose review
-failed, has none, however the job's own readiness went: a failed run, failing hidden tests
+failed, has none, however the job's own readiness went: a failed run, failing CI
 or failed verification aren't the judge's call. A call from another judge than the one named
 is left out, and a call that doesn't show its judge counts but keeps the verdict advisory.
 Each patch must be a different job and a different revision: two jobs that left the same head
@@ -695,8 +524,8 @@ number pinned in `tests/test_calibration.py`.
 
 ### `nimbus bench production`
 
-`nimbus bench production RUN_ID [--since ISO] [--until ISO] [--stack S] [--repository OWNER/NAME]
-[--kind implement|revision|review] [--json]` sets the run's difficulty-tier routes beside
+`nimbus bench production BENCHMARK_ID [--since ISO] [--until ISO] [--stack S] [--repository OWNER/NAME]
+[--kind implement|revision|review] [--json]` sets the benchmark's difficulty-tier routes beside
 production outcomes in the window (default: the last 30 days), from the signed-in stack or
 `--local`. The table goes to stderr and the JSON to stdout. Each tier × model row shows
 both populations' sample sizes, success rates with intervals, cost, median time and flags
@@ -706,9 +535,8 @@ See [Benchmark vs production](agent-jobs.md#benchmark-vs-production) for what ea
 
 ### `nimbus bench suite`
 
-Immutable suite versions on the stack, and runs launched from them (see [Suite versions and
-repeatable experiments](agent-jobs.md#suite-versions-and-repeatable-experiments)). Each
-command goes to the signed-in stack, or this machine's API with `--local`. `REF` is
+Immutable suite versions (hashed sets of tasks) on the stack, and benchmarks launched from
+them. Each command goes to the signed-in stack, or this machine's API with `--local`. `REF` is
 `SUITE_ID` (the latest revision) or `SUITE_ID@REVISION`.
 
 ```sh
@@ -716,34 +544,22 @@ nimbus bench suite snapshot pilot --suite-id core --difficulty retry=hard   # co
 nimbus bench suite list
 nimbus bench suite show core@1
 nimbus bench suite clone core@1 --to core --tags docs=docs,api --drop flaky  # core@2
-nimbus bench suite clone core --to core-copy                                 # same hash
 nimbus bench suite export core@1 --out core-1.json
 nimbus bench suite import core-1.json --suite-id core-import
-nimbus bench suite launch core@2 --workflow build --judge judge \
-  --arm flash=flash --arm baseline=sonnet --trials 3 --run-id release-12
+nimbus bench suite launch core@2 --workflow build \
+  --team flash --team baseline --trials 3 --benchmark-id release-12
 nimbus bench suite dispatch release-12        # resume: send what was not dispatched
 nimbus bench suite compare release-11 release-12
 ```
 
-- `snapshot` saves a stored bench's pinned cases as a new version.
-- `clone` copies a version under another id, or, with `--to` the same id, makes the suite's
-  next revision.
-- Saving cases identical to the latest revision changes nothing and says so.
-- `import` refuses an export edited after it was made. Remove its `hash` to import the edit
-  as a new revision.
-- `launch` creates the run with its experiment manifest frozen, then dispatches every cell
-  once. `launch` and `dispatch` first show the run's preflight, as `bench run` does (see
-  [The preflight](#the-preflight)): a blocker stops them with exit 2, and warnings need a `y`
-  at the terminal or `--yes`. Each batch then names the plan the preflight checked, and the
-  warnings it confirmed. `--no-dispatch` leaves dispatching to a later `dispatch`. It exits 1 when Updraft
-  refused a cell or some were left; run `dispatch` again to retry them.
-- `launch` and `dispatch` refuse a run whose issues changed since their cases were captured.
-  `--accept-issue-drift` runs it anyway, recorded as not comparable.
-- `launch` and `dispatch` warn when they can't verify a case's task text (the catalog
-  doesn't show the issue body, or doesn't list the issue). The run then stays descriptive
-  only.
-- `compare` exits 0 only when every run was launched from a suite version with the same suite
-  hash and grading identity, and says why not otherwise.
+- `snapshot` saves a stored benchmark's tasks as a new version; `clone` copies a version, or
+  with `--to` the same id makes its next revision. Identical content changes nothing.
+- `launch` creates a benchmark of the version's tasks on the `--team`s (`--actor`: the login
+  runs are dispatched as, default the workflow's only one), then shows its preflight as `bench run` does and dispatches every cell once (`--no-dispatch`
+  leaves it to `dispatch`). It exits 1 when Updraft refused a cell or some were left.
+- `compare` reads `GET /agent-jobs/benchmark-comparison` and exits 0 only when the benchmarks
+  are comparable: the same tasks, each run on the same base commit and issue text in every
+  benchmark, under one reviewer. Otherwise it says why.
 
 ## Running on a deployed stack
 

@@ -1,5 +1,5 @@
 /**
- * Benchmark vs production (#98): the run's difficulty-tier routes beside what real
+ * Benchmark vs production (#98): the benchmark's difficulty-tier routes beside what real
  * software factory jobs did with the same model at the same tier.
  *
  * Loaded on request (it reads every job in the production window). Two populations,
@@ -58,10 +58,14 @@ export function minutes(measure: ProductionMeasure | undefined): string {
   return `${(measure.median / 60).toFixed(1)}m`
 }
 
-export default function ProductionCard({ runId }: { runId: string }) {
-  const comparison = useProductionStore(state => (state.runId === runId ? state.comparison : null))
-  const loading = useProductionStore(state => state.runId === runId && state.loading)
-  const error = useProductionStore(state => (state.runId === runId ? state.error : null))
+export default function ProductionCard({ benchmarkId }: { benchmarkId: string }) {
+  const comparison = useProductionStore(state =>
+    state.benchmarkId === benchmarkId ? state.comparison : null
+  )
+  const loading = useProductionStore(state => state.benchmarkId === benchmarkId && state.loading)
+  const error = useProductionStore(state =>
+    state.benchmarkId === benchmarkId ? state.error : null
+  )
   const load = useProductionStore(state => state.load)
 
   return (
@@ -80,7 +84,7 @@ export default function ProductionCard({ runId }: { runId: string }) {
           size="sm"
           variant="secondary"
           loading={loading}
-          onClick={() => void load(runId)}
+          onClick={() => void load(benchmarkId)}
           data-testid="production-load"
         >
           {comparison ? 'Compare again' : 'Compare with production'}

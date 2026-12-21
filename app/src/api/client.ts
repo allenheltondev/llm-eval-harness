@@ -9,13 +9,13 @@
 import { http } from './http'
 import { getNdjson, streamNdjson, type StreamOptions } from './stream'
 import type {
-  BenchCaseCreate,
-  BenchClearance,
   BenchCreate,
   BenchDispatchResult,
   BenchmarkCatalog,
+  BenchmarkComparison,
+  BenchmarkList,
   BenchmarkReport,
-  BenchmarkRunList,
+  BenchTaskCreate,
   ProductionComparison,
   BenchPreflight,
   StoredBench,
@@ -337,22 +337,32 @@ const guardrails = {
 /* -------------------------------------------------------------------------- */
 
 const benchmarks = {
-  /** `GET /agent-jobs/benchmarks` -> the runs with jobs finished in the window (30 days). */
-  list: (options: CallOptions = {}): Promise<BenchmarkRunList> =>
-    http.get<BenchmarkRunList>('/agent-jobs/benchmarks', { signal: options.signal }),
+  /** `GET /agent-jobs/benchmarks` -> the benchmarks with jobs finished in the window (30 days). */
+  list: (options: CallOptions = {}): Promise<BenchmarkList> =>
+    http.get<BenchmarkList>('/agent-jobs/benchmarks', { signal: options.signal }),
 
-  /** `GET /agent-jobs/benchmarks/{run_id}` -> the run's paired report. */
-  get: (runId: string, options: CallOptions = {}): Promise<BenchmarkReport> =>
-    http.get<BenchmarkReport>(`/agent-jobs/benchmarks/${encode(runId)}`, {
+  /** `GET /agent-jobs/benchmarks/{benchmark_id}` -> the benchmark's paired report. */
+  get: (benchmarkId: string, options: CallOptions = {}): Promise<BenchmarkReport> =>
+    http.get<BenchmarkReport>(`/agent-jobs/benchmarks/${encode(benchmarkId)}`, {
       signal: options.signal
     }),
 
   /**
-   * `GET /agent-jobs/benchmarks/{run_id}/production` -> the run's tier routes beside production
+   * `GET /agent-jobs/benchmark-comparison?benchmark=A&benchmark=B` -> whether the benchmarks
+   * compare: the same tasks, run on the same base and issue text, under one reviewer.
+   */
+  compare: (benchmarkIds: string[], options: CallOptions = {}): Promise<BenchmarkComparison> =>
+    http.get<BenchmarkComparison>(
+      `/agent-jobs/benchmark-comparison?${benchmarkIds.map(id => `benchmark=${encode(id)}`).join('&')}`,
+      { signal: options.signal }
+    ),
+
+  /**
+   * `GET /agent-jobs/benchmarks/{benchmark_id}/production` -> its tier routes beside production
    * outcomes in the window (default: the last 30 days). Read-only: proposals are never applied.
    */
-  production: (runId: string, options: CallOptions = {}): Promise<ProductionComparison> =>
-    http.get<ProductionComparison>(`/agent-jobs/benchmarks/${encode(runId)}/production`, {
+  production: (benchmarkId: string, options: CallOptions = {}): Promise<ProductionComparison> =>
+    http.get<ProductionComparison>(`/agent-jobs/benchmarks/${encode(benchmarkId)}/production`, {
       signal: options.signal
     })
 }
@@ -366,66 +376,52 @@ const benches = {
   catalog: (options: CallOptions = {}): Promise<BenchmarkCatalog> =>
     http.get<BenchmarkCatalog>('/benchmark-catalog', { signal: options.signal }),
 
-  /** `GET /benches/{run_id}` -> the stored bench (404 for a run not built in the app). */
-  get: (runId: string, options: CallOptions = {}): Promise<StoredBench> =>
-    http.get<StoredBench>(`/benches/${encode(runId)}`, { signal: options.signal }),
+  /** `GET /benches/{benchmark_id}` -> the stored bench (404 for a benchmark not built in the app). */
+  get: (benchmarkId: string, options: CallOptions = {}): Promise<StoredBench> =>
+    http.get<StoredBench>(`/benches/${encode(benchmarkId)}`, { signal: options.signal }),
 
-  /** `POST /benches` -> 201, the new empty bench (409 when the run id is taken). */
+  /** `POST /benches` -> 201, the new empty bench (409 when the benchmark id is taken). */
   create: (body: BenchCreate, options: CallOptions = {}): Promise<StoredBench> =>
     http.post<StoredBench>('/benches', body, { signal: options.signal }),
 
-  /** `POST /benches/{run_id}/arms` -> the bench with the arm added. */
-  addArm: (
-    runId: string,
-    body: { name: string; agent: string },
+  /** `POST /benches/{benchmark_id}/teams` -> the bench with the Updraft team (pool) added. */
+  addTeam: (
+    benchmarkId: string,
+    body: { name: string },
     options: CallOptions = {}
   ): Promise<StoredBench> =>
-    http.post<StoredBench>(`/benches/${encode(runId)}/arms`, body, { signal: options.signal }),
-
-  /** `POST /benches/{run_id}/cases` -> the bench with the case added (or its tags changed). */
-  addCase: (runId: string, body: BenchCaseCreate, options: CallOptions = {}): Promise<StoredBench> =>
-    http.post<StoredBench>(`/benches/${encode(runId)}/cases`, body, { signal: options.signal }),
-
-  /** `POST /benches/{run_id}/cases/{case_id}/validate` -> the bench, the case's validation started. */
-  validateCase: (
-    runId: string,
-    caseId: string,
-    body: { base: string; reference: string },
-    options: CallOptions = {}
-  ): Promise<StoredBench> =>
-    http.post<StoredBench>(`/benches/${encode(runId)}/cases/${encode(caseId)}/validate`, body, {
+    http.post<StoredBench>(`/benches/${encode(benchmarkId)}/teams`, body, {
       signal: options.signal
     }),
 
-  /** `POST /benches/{run_id}/cases/{case_id}/validation/refresh` -> the bench, as Updraft says now. */
-  refreshValidation: (runId: string, caseId: string, options: CallOptions = {}): Promise<StoredBench> =>
-    http.post<StoredBench>(
-      `/benches/${encode(runId)}/cases/${encode(caseId)}/validation/refresh`,
-      undefined,
-      { signal: options.signal }
-    ),
+  /** `POST /benches/{benchmark_id}/tasks` -> the bench with the task added (or its tags changed). */
+  addTask: (
+    benchmarkId: string,
+    body: BenchTaskCreate,
+    options: CallOptions = {}
+  ): Promise<StoredBench> =>
+    http.post<StoredBench>(`/benches/${encode(benchmarkId)}/tasks`, body, {
+      signal: options.signal
+    }),
 
-  /** `POST /benches/{run_id}/preflight` -> what a dispatch now would do; writes nothing. */
-  preflight: (runId: string, options: CallOptions = {}): Promise<BenchPreflight> =>
-    http.post<BenchPreflight>(`/benches/${encode(runId)}/preflight`, undefined, {
+  /** `POST /benches/{benchmark_id}/preflight` -> what a dispatch now would do; writes nothing. */
+  preflight: (benchmarkId: string, options: CallOptions = {}): Promise<BenchPreflight> =>
+    http.post<BenchPreflight>(`/benches/${encode(benchmarkId)}/preflight`, undefined, {
       signal: options.signal
     }),
 
   /**
-   * `POST /benches/{run_id}/dispatch` -> one batch of cells sent. Call again with the same
-   * `pass` while `remaining`: a pass tries each cell once. A pass starts only if its preflight
-   * has no blocker and `acknowledge` names its warnings, and every call is refused once the
-   * bench is no longer the `plan` the preflight checked (409 `preflight_*` otherwise).
+   * `POST /benches/{benchmark_id}/dispatch` -> one batch of cells sent. Call again with the same
+   * `pass` while `remaining`: a pass tries each cell once.
    */
   dispatch: (
-    runId: string,
+    benchmarkId: string,
     pass: string,
-    clearance: BenchClearance | null = null,
     options: CallOptions = {}
   ): Promise<BenchDispatchResult> =>
     http.post<BenchDispatchResult>(
-      `/benches/${encode(runId)}/dispatch`,
-      { pass, ...(clearance?.plan ? { plan: clearance.plan } : {}), ...(clearance?.acknowledge ? { acknowledge: clearance.acknowledge } : {}) },
+      `/benches/${encode(benchmarkId)}/dispatch`,
+      { pass },
       { signal: options.signal }
     )
 }
@@ -435,7 +431,7 @@ const benches = {
 /* -------------------------------------------------------------------------- */
 
 const suites = {
-  /** `GET /suites` -> each suite's latest version, without cases. */
+  /** `GET /suites` -> each suite's latest version, without tasks. */
   list: (options: CallOptions = {}): Promise<{ items: SuiteSummary[] }> =>
     http.get<{ items: SuiteSummary[] }>('/suites', { signal: options.signal }),
 
@@ -449,7 +445,7 @@ const suites = {
   save: (body: SuiteSave, options: CallOptions = {}): Promise<SuiteVersion> =>
     http.post<SuiteVersion>('/suites', body, { signal: options.signal }),
 
-  /** `GET /suites/{id}/revisions/{rev}/runs` -> the runs launched from its cases. */
+  /** `GET /suites/{id}/revisions/{rev}/runs` -> the benchmarks launched from its tasks. */
   runs: (
     suiteId: string,
     revision: number,
@@ -460,18 +456,16 @@ const suites = {
       { signal: options.signal }
     ),
 
-  /** `POST /suites/{id}/revisions/{rev}/launch` -> 201, the new run (a bench, plan frozen). */
+  /** `POST /suites/{id}/revisions/{rev}/launch` -> 201, the new benchmark (a bench). */
   launch: (
     suiteId: string,
     revision: number,
     body: SuiteLaunch,
     options: CallOptions = {}
-  ): Promise<StoredBench & { warnings: string[] }> =>
-    http.post<StoredBench & { warnings: string[] }>(
-      `/suites/${encode(suiteId)}/revisions/${revision}/launch`,
-      body,
-      { signal: options.signal }
-    )
+  ): Promise<StoredBench> =>
+    http.post<StoredBench>(`/suites/${encode(suiteId)}/revisions/${revision}/launch`, body, {
+      signal: options.signal
+    })
 }
 
 /* -------------------------------------------------------------------------- */

@@ -162,8 +162,8 @@ def benchmark_context(
 ) -> dict[str, Any]:
     """What the run ran under: its config versions, repositories and job kind.
 
-    The config versions are what each job ran (``ran.configVersion``, else the job's own);
-    a stored bench adds its repository.
+    The config versions are what each job reports it ran; a stored bench adds its
+    repository.
     """
     run_jobs = [
         job
@@ -171,12 +171,7 @@ def benchmark_context(
         if (job.get("tags") or {}).get("benchmark_id") == report.get("benchmark_id")
         and not is_synthetic(job.get("stack"))
     ]
-    configs = {
-        version
-        for j in run_jobs
-        if (version := (j.get("ran") or {}).get("config_version", j.get("config_version")))
-        is not None
-    }
+    configs = {v for j in run_jobs if (v := j.get("config_version")) is not None}
     repositories = {j["repository"] for j in run_jobs if j.get("repository")}
     if bench is not None and bench.get("repository"):
         repositories.add(bench["repository"])

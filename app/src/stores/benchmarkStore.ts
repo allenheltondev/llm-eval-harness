@@ -1,45 +1,46 @@
 /**
- * The Benchmarks tab: Updraft benchmark runs and the report of the one open.
+ * The Benchmarks tab: Updraft benchmarks and the report of the one open.
  *
- * Read-only. `loadRuns` lists the runs with jobs finished in the server's
- * default window (30 days); `openRun` fetches one run's paired report,
- * cancelling a report still loading for another run so a slow response never
- * overwrites the one the reader asked for last. `baseline` is the arm every
- * "versus" chart compares against: the reader's pick while that arm is in the
- * report, else the report's first arm.
+ * `loadBenchmarks` lists the benchmarks with jobs finished in the server's default
+ * window (30 days); `openBenchmark` fetches one benchmark's paired report, cancelling a
+ * report still loading for another so a slow response never overwrites the one the
+ * reader asked for last. `baseline` is the arm every "versus" chart compares against:
+ * the reader's pick while that arm is in the report, else the report's first arm.
  *
- * A run built in the app also has a stored *bench* (`GET /benches/{run}`): its arms,
- * cases and dispatch progress. `createBench`, `addArm`, `addCase` and `dispatch`
- * build and run one from Updraft's catalog (`loadCatalog`); each refreshes the bench
- * and the report, so what was appended shows as pending at once. Before a dispatch,
- * `checkPreflight` reads what it would send, its blockers and warnings, and its estimated
- * cost (writing nothing); `dispatch` then names the warnings it confirms.
+ * A benchmark built in the app also has a stored *bench* (`GET /benches/{id}`): its Updraft
+ * teams (the report's arms), tasks and dispatch progress. `createBench`, `addTeam`, `addTask`
+ * and `dispatch` build and run one from Updraft's catalog (`loadCatalog`); each refreshes the
+ * bench and the report, so what was appended shows as pending at once. `checkPreflight` reads
+ * what a dispatch would send and its estimated cost (writing nothing); it informs, it does not
+ * gate.
+ * `compare` asks whether two or more benchmarks compare (same tasks, base and issue text,
+ * one reviewer).
  */
 
 import { create } from 'zustand'
 import { api } from '../api'
 import type {
-  BenchCaseCreate,
   BenchCellResult,
-  BenchClearance,
   BenchCreate,
   BenchmarkCatalog,
+  BenchmarkComparison,
   BenchmarkReport,
-  BenchmarkRunSummary,
+  BenchmarkSummary,
   BenchPreflight,
+  BenchTaskCreate,
   StoredBench
 } from '../api'
 import { isAborted, toStoreError, type StoreError } from './errors'
 
 export interface BenchmarkStateData {
-  runs: BenchmarkRunSummary[]
-  runsLoaded: boolean
-  runsLoading: boolean
-  runsError: StoreError | null
-  /** The server read more jobs than one listing holds: older runs may be missing. */
+  benchmarks: BenchmarkSummary[]
+  benchmarksLoaded: boolean
+  benchmarksLoading: boolean
+  benchmarksError: StoreError | null
+  /** The server read more jobs than one listing holds: older benchmarks may be missing. */
   truncated: boolean
-  /** The run open, whether or not its report has arrived. */
-  runId: string | null
+  /** The benchmark open, whether or not its report has arrived. */
+  benchmarkId: string | null
   report: BenchmarkReport | null
   reportLoading: boolean
   reportError: StoreError | null
@@ -50,7 +51,7 @@ export interface BenchmarkStateData {
   catalogLoading: boolean
   /** Why the catalog could not be read (`updraft_unavailable`: this stack cannot build). */
   catalogError: StoreError | null
-  /** The open run's stored bench, or `null` for a run not built in the app. */
+  /** The open benchmark's stored bench, or `null` for one not built in the app. */
   bench: StoredBench | null
   /** A create, append or dispatch in flight. */
   saving: boolean
@@ -63,40 +64,40 @@ export interface BenchmarkStateData {
    * had no time left for any); 0 when it tried them all. Pressing Run again continues.
    */
   unfinished: number
-  /** The open bench's preflight, shown for confirming before a dispatch; `null` when closed. */
+  /** The open bench's preflight, shown before a dispatch; `null` when closed. */
   preflight: BenchPreflight | null
   preflightLoading: boolean
+  /** Whether the benchmarks last named compare; `null` until asked. */
+  comparison: BenchmarkComparison | null
+  comparing: boolean
+  comparisonError: StoreError | null
 }
 
 export interface BenchmarkActions {
-  /** Fetch the run list. */
-  loadRuns(): Promise<void>
-  /** Open `runId` and fetch its report; `null` closes the run. */
-  openRun(runId: string | null): Promise<void>
-  /** Refetch the open run's report (a run still in progress fills in). */
+  /** Fetch the benchmark list. */
+  loadBenchmarks(): Promise<void>
+  /** Open `benchmarkId` and fetch its report; `null` closes it. */
+  openBenchmark(benchmarkId: string | null): Promise<void>
+  /** Refetch the open benchmark's report (one still in progress fills in). */
   refresh(): Promise<void>
   setBaseline(arm: string): void
   loadCatalog(): Promise<void>
-  /** Create a bench; resolves to its run id, or `null` when it was refused (`editError`). */
+  /** Create a bench; resolves to its benchmark id, or `null` when it was refused (`editError`). */
   createBench(spec: BenchCreate): Promise<string | null>
-  addArm(name: string, agent: string): Promise<boolean>
-  addCase(spec: BenchCaseCreate): Promise<boolean>
-  /** Run a case's hidden tests at `base` and `reference`, with no agent. */
-  validateCase(caseId: string, base: string, reference: string): Promise<boolean>
-  /**
-   * Read the pending validations of the open bench again. Quiet: a failure leaves the bench as
-   * it was and shows no error, as it runs on a timer.
-   */
-  refreshValidations(): Promise<void>
+  /** Add an Updraft team (pool): each is an arm of the report. Updraft checks the name on dispatch. */
+  addTeam(name: string): Promise<boolean>
+  addTask(spec: BenchTaskCreate): Promise<boolean>
   /**
    * Send every cell not yet dispatched, a batch at a time. Resolves `true` only when every
    * cell was tried; `false` on an error or when it stopped early (`unfinished`).
    */
-  dispatch(clearance?: BenchClearance | null): Promise<boolean>
+  dispatch(): Promise<boolean>
   /** Read the open bench's preflight (it dispatches nothing); `false` when it could not be read. */
   checkPreflight(): Promise<boolean>
   /** Close the preflight without dispatching. */
   dismissPreflight(): void
+  /** Ask whether these benchmarks compare. */
+  compare(benchmarkIds: string[]): Promise<void>
   clearEditError(): void
   clear(): void
 }
@@ -104,12 +105,12 @@ export interface BenchmarkActions {
 export type BenchmarkStore = BenchmarkStateData & BenchmarkActions
 
 export const INITIAL_BENCHMARK_STATE: BenchmarkStateData = {
-  runs: [],
-  runsLoaded: false,
-  runsLoading: false,
-  runsError: null,
+  benchmarks: [],
+  benchmarksLoaded: false,
+  benchmarksLoading: false,
+  benchmarksError: null,
   truncated: false,
-  runId: null,
+  benchmarkId: null,
   report: null,
   reportLoading: false,
   reportError: null,
@@ -123,7 +124,10 @@ export const INITIAL_BENCHMARK_STATE: BenchmarkStateData = {
   refused: [],
   unfinished: 0,
   preflight: null,
-  preflightLoading: false
+  preflightLoading: false,
+  comparison: null,
+  comparing: false,
+  comparisonError: null
 }
 
 /** Batches one `dispatch` sends at most before it stops (40 cells a batch). */
@@ -135,40 +139,38 @@ function newPass(): string {
 }
 
 let reportRequest: AbortController | null = null
-/** A read of pending validations is out (`refreshValidations`). */
-let polling = false
 
 export const useBenchmarkStore = create<BenchmarkStore>()((set, get) => {
-  /** The open run's stored bench; a run not built in the app has none. */
-  async function fetchBench(runId: string): Promise<void> {
+  /** The open benchmark's stored bench; one not built in the app has none. */
+  async function fetchBench(benchmarkId: string): Promise<void> {
     try {
-      const bench = await api.benches.get(runId)
-      if (get().runId === runId) set({ bench })
+      const bench = await api.benches.get(benchmarkId)
+      if (get().benchmarkId === benchmarkId) set({ bench })
     } catch {
       // Not a bench (404), or a server too old or without a table: nothing to build on.
       // The report says the rest, so a failure here is not a second error to show.
-      if (get().runId === runId) set({ bench: null })
+      if (get().benchmarkId === benchmarkId) set({ bench: null })
     }
   }
 
   /**
-   * Run `change` on run `runId`, keep the bench it returns, and refresh the report and the
-   * run list. If the reader has moved to another run meanwhile, the answer is not that
-   * run's: only the run list is refreshed.
+   * Run `change` on benchmark `benchmarkId`, keep the bench it returns, and refresh the report
+   * and the benchmark list. If the reader has moved to another benchmark meanwhile, the answer
+   * is not that one's: only the list is refreshed.
    */
-  async function edit(runId: string, change: () => Promise<StoredBench>): Promise<boolean> {
+  async function edit(benchmarkId: string, change: () => Promise<StoredBench>): Promise<boolean> {
     set({ saving: true, editError: null })
     try {
       const bench = await change()
-      const current = get().runId === runId
+      const current = get().benchmarkId === benchmarkId
       set(current ? { bench, saving: false } : { saving: false })
-      // The run list counts arms and cases; the report shows what was added as pending.
+      // The benchmark list counts arms and tasks; the report shows what was added as pending.
       if (current) void get().refresh()
-      void get().loadRuns()
+      void get().loadBenchmarks()
       return true
     } catch (error) {
       set(
-        get().runId === runId
+        get().benchmarkId === benchmarkId
           ? { saving: false, editError: toStoreError(error) }
           : { saving: false }
       )
@@ -176,13 +178,13 @@ export const useBenchmarkStore = create<BenchmarkStore>()((set, get) => {
     }
   }
 
-  async function fetchReport(runId: string): Promise<void> {
+  async function fetchReport(benchmarkId: string): Promise<void> {
     reportRequest?.abort()
     const controller = new AbortController()
     reportRequest = controller
     set({ reportLoading: true, reportError: null })
     try {
-      const report = await api.benchmarks.get(runId, { signal: controller.signal })
+      const report = await api.benchmarks.get(benchmarkId, { signal: controller.signal })
       if (reportRequest !== controller) return
       set({ report, reportLoading: false })
     } catch (error) {
@@ -196,32 +198,36 @@ export const useBenchmarkStore = create<BenchmarkStore>()((set, get) => {
   return {
     ...INITIAL_BENCHMARK_STATE,
 
-    async loadRuns() {
-      set({ runsLoading: true, runsError: null })
+    async loadBenchmarks() {
+      set({ benchmarksLoading: true, benchmarksError: null })
       try {
         const listed = await api.benchmarks.list()
         set({
-          runs: listed.items,
+          benchmarks: listed.items,
           truncated: listed.truncated,
-          runsLoaded: true,
-          runsLoading: false
+          benchmarksLoaded: true,
+          benchmarksLoading: false
         })
       } catch (error) {
-        set({ runsLoading: false, runsLoaded: true, runsError: toStoreError(error) })
+        set({
+          benchmarksLoading: false,
+          benchmarksLoaded: true,
+          benchmarksError: toStoreError(error)
+        })
       }
     },
 
-    async openRun(runId) {
-      if (runId === get().runId && (get().report || get().reportLoading)) return
-      if (runId === null) {
+    async openBenchmark(benchmarkId) {
+      if (benchmarkId === get().benchmarkId && (get().report || get().reportLoading)) return
+      if (benchmarkId === null) {
         reportRequest?.abort()
         reportRequest = null
-        set({ runId: null, report: null, reportLoading: false, reportError: null })
+        set({ benchmarkId: null, report: null, reportLoading: false, reportError: null })
         return
       }
-      // A different run's report would be wrong for a moment: drop it now.
+      // A different benchmark's report would be wrong for a moment: drop it now.
       set({
-        runId,
+        benchmarkId,
         report: null,
         bench: null,
         refused: [],
@@ -229,12 +235,12 @@ export const useBenchmarkStore = create<BenchmarkStore>()((set, get) => {
         editError: null,
         preflight: null
       })
-      await Promise.all([fetchReport(runId), fetchBench(runId)])
+      await Promise.all([fetchReport(benchmarkId), fetchBench(benchmarkId)])
     },
 
     async refresh() {
-      const runId = get().runId
-      if (runId) await fetchReport(runId)
+      const benchmarkId = get().benchmarkId
+      if (benchmarkId) await fetchReport(benchmarkId)
     },
 
     setBaseline(arm) {
@@ -255,67 +261,36 @@ export const useBenchmarkStore = create<BenchmarkStore>()((set, get) => {
       try {
         const bench = await api.benches.create(spec)
         set({ saving: false })
-        await get().loadRuns()
-        return bench.run_id
+        await get().loadBenchmarks()
+        return bench.benchmark_id
       } catch (error) {
         set({ saving: false, editError: toStoreError(error) })
         return null
       }
     },
 
-    async addArm(name, agent) {
-      const runId = get().runId
-      if (!runId) return false
-      return edit(runId, () => api.benches.addArm(runId, { name, agent }))
+    async addTeam(name) {
+      const benchmarkId = get().benchmarkId
+      if (!benchmarkId) return false
+      return edit(benchmarkId, () => api.benches.addTeam(benchmarkId, { name }))
     },
 
-    async addCase(spec) {
-      const runId = get().runId
-      if (!runId) return false
-      return edit(runId, () => api.benches.addCase(runId, spec))
-    },
-
-    async validateCase(caseId, base, reference) {
-      const runId = get().runId
-      if (!runId) return false
-      return edit(runId, () => api.benches.validateCase(runId, caseId, { base, reference }))
-    },
-
-    async refreshValidations() {
-      // One read at a time: a timer tick while one is out does nothing.
-      if (polling) return
-      const runId = get().runId
-      const pending = (get().bench?.cases ?? []).filter(c => c.validation?.state === 'pending')
-      if (!runId) return
-      polling = true
-      try {
-        for (const c of pending) {
-          try {
-            const bench = await api.benches.refreshValidation(runId, c.id)
-            const current = get().bench
-            if (get().runId !== runId) return
-            // An append or validation answered while this was out is newer: keep it.
-            if (current && bench.version < current.version) continue
-            set({ bench })
-          } catch {
-            // Tried again on the next tick.
-          }
-        }
-      } finally {
-        polling = false
-      }
+    async addTask(spec) {
+      const benchmarkId = get().benchmarkId
+      if (!benchmarkId) return false
+      return edit(benchmarkId, () => api.benches.addTask(benchmarkId, spec))
     },
 
     async checkPreflight() {
-      const runId = get().runId
-      if (!runId) return false
+      const benchmarkId = get().benchmarkId
+      if (!benchmarkId) return false
       set({ preflightLoading: true, editError: null })
       try {
-        const preflight = await api.benches.preflight(runId)
-        if (get().runId === runId) set({ preflight, preflightLoading: false })
+        const preflight = await api.benches.preflight(benchmarkId)
+        if (get().benchmarkId === benchmarkId) set({ preflight, preflightLoading: false })
         return true
       } catch (error) {
-        if (get().runId === runId) {
+        if (get().benchmarkId === benchmarkId) {
           set({ preflightLoading: false, preflight: null, editError: toStoreError(error) })
         }
         return false
@@ -326,20 +301,19 @@ export const useBenchmarkStore = create<BenchmarkStore>()((set, get) => {
       set({ preflight: null })
     },
 
-    async dispatch(clearance = null) {
-      const runId = get().runId
-      if (!runId) return false
+    async dispatch() {
+      const benchmarkId = get().benchmarkId
+      if (!benchmarkId) return false
       set({ saving: true, editError: null, refused: [], unfinished: 0 })
-      let recheck = false
       const pass = newPass()
       const refused: BenchCellResult[] = []
-      // Results for this run only: the reader may move to another run while it sends.
+      // Results for this benchmark only: the reader may move to another while it sends.
       const settle = (state: Partial<BenchmarkStateData>) =>
-        set(get().runId === runId ? { saving: false, ...state } : { saving: false })
+        set(get().benchmarkId === benchmarkId ? { saving: false, ...state } : { saving: false })
       try {
         let left = 0
         for (let round = 0; round < MAX_DISPATCH_ROUNDS; round += 1) {
-          const result = await api.benches.dispatch(runId, pass, clearance)
+          const result = await api.benches.dispatch(benchmarkId, pass)
           refused.push(...result.refused)
           left = result.remaining
           // Done, or a call that tried nothing (the server ran out of time before a cell).
@@ -348,22 +322,21 @@ export const useBenchmarkStore = create<BenchmarkStore>()((set, get) => {
         settle({ refused, unfinished: left, preflight: null })
         return left === 0
       } catch (error) {
-        const failed = toStoreError(error)
-        // The preflight changed since it was confirmed: show it as it is now.
-        recheck = failed.code.startsWith('preflight_')
-        settle(
-          recheck ? { refused, editError: failed } : { refused, editError: failed, preflight: null }
-        )
+        settle({ refused, editError: toStoreError(error), preflight: null })
         return false
       } finally {
-        if (get().runId === runId) {
-          await Promise.all([fetchBench(runId), get().refresh(), get().loadRuns()])
-          if (recheck) {
-            const editError = get().editError
-            await get().checkPreflight()
-            if (get().runId === runId) set({ editError })
-          }
+        if (get().benchmarkId === benchmarkId) {
+          await Promise.all([fetchBench(benchmarkId), get().refresh(), get().loadBenchmarks()])
         }
+      }
+    },
+
+    async compare(benchmarkIds) {
+      set({ comparing: true, comparisonError: null })
+      try {
+        set({ comparison: await api.benchmarks.compare(benchmarkIds), comparing: false })
+      } catch (error) {
+        set({ comparison: null, comparing: false, comparisonError: toStoreError(error) })
       }
     },
 

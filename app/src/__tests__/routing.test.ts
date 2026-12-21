@@ -24,18 +24,18 @@ describe('routing', () => {
     expect(parseRoute('#/runs')).toEqual({ tab: 'history' })
   })
 
-  it('opens a benchmark run on the Benchmarks tab, its id escaped', () => {
+  it('opens a benchmark on the Benchmarks tab, its id escaped', () => {
     expect(parseRoute('#/benchmarks/mistral-pilot')).toEqual({
       tab: 'benchmarks',
-      benchmarkRunId: 'mistral-pilot'
+      benchmarkId: 'mistral-pilot'
     })
     expect(parseRoute('#/benchmarks')).toEqual({ tab: 'benchmarks' })
     expect(benchmarkHref('a b/c')).toBe('#/benchmarks/a%20b%2Fc')
     expect(parseRoute(benchmarkHref('a b/c'))).toEqual({
       tab: 'benchmarks',
-      benchmarkRunId: 'a b/c'
+      benchmarkId: 'a b/c'
     })
-    expect(routeHash({ tab: 'benchmarks', benchmarkRunId: 'r1' })).toBe('#/benchmarks/r1')
+    expect(routeHash({ tab: 'benchmarks', benchmarkId: 'r1' })).toBe('#/benchmarks/r1')
     expect(routeHash({ tab: 'benchmarks' })).toBe('#/benchmarks')
     expect(parseRoute('#/benchmarks/%E0%A4%A')).toEqual({ tab: 'benchmarks' })
   })

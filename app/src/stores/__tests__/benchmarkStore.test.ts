@@ -1,7 +1,7 @@
-/** benchmarkStore: the run list, opening a run, stale responses, the baseline. */
+/** benchmarkStore: the benchmark list, opening one, stale responses, the baseline, building. */
 
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import type { BenchmarkReport, BenchmarkRunList, StoredBench } from '../../api'
+import type { BenchmarkList, BenchmarkReport, StoredBench } from '../../api'
 
 const listMock = vi.fn()
 const getMock = vi.fn()
@@ -9,19 +9,22 @@ const benches = {
   catalog: vi.fn(),
   get: vi.fn(),
   create: vi.fn(),
-  addArm: vi.fn(),
-  addCase: vi.fn(),
+  addTeam: vi.fn(),
+  addTask: vi.fn(),
   dispatch: vi.fn(),
-  preflight: vi.fn(),
-  validateCase: vi.fn(),
-  refreshValidation: vi.fn()
+  preflight: vi.fn()
 }
+const compareMock = vi.fn()
 
 vi.mock('../../api', async importOriginal => {
   const actual = await importOriginal<typeof import('../../api')>()
   return {
     ...actual,
-    api: { ...actual.api, benchmarks: { list: listMock, get: getMock }, benches }
+    api: {
+      ...actual.api,
+      benchmarks: { list: listMock, get: getMock, compare: compareMock },
+      benches
+    }
   }
 })
 
@@ -30,13 +33,13 @@ const { preflight } = await import('../../features/benchmarks/__tests__/fixtures
 const { useBenchmarkStore, selectBaseline, INITIAL_BENCHMARK_STATE, MAX_DISPATCH_ROUNDS } =
   await import('../benchmarkStore')
 
-function report(runId: string, arms = ['baseline', 'flash']): BenchmarkReport {
+function report(benchmarkId: string, arms = ['baseline', 'flash']): BenchmarkReport {
   return {
-    run_id: runId,
-    primary_metric: 'hidden_test_pass_rate',
+    benchmark_id: benchmarkId,
+    primary_metric: 'merge_ready_rate',
     arms,
     trials: 1,
-    cases: [],
+    tasks: [],
     summary: {},
     pairs: [],
     pending: 0,
@@ -45,12 +48,12 @@ function report(runId: string, arms = ['baseline', 'flash']): BenchmarkReport {
   }
 }
 
-function listing(...ids: string[]): BenchmarkRunList {
+function listing(...ids: string[]): BenchmarkList {
   return {
-    items: ids.map(run_id => ({
-      run_id,
+    items: ids.map(benchmark_id => ({
+      benchmark_id,
       arms: ['a'],
-      case_count: 1,
+      task_count: 1,
       trials: 1,
       jobs: 1,
       first_finished_at: null,
@@ -75,83 +78,84 @@ function deferred<T>() {
 beforeEach(() => {
   listMock.mockReset()
   getMock.mockReset()
+  compareMock.mockReset()
   for (const mock of Object.values(benches)) mock.mockReset()
-  // A run not built in the app has no stored bench.
+  // A benchmark not built in the app has no stored bench.
   benches.get.mockRejectedValue(new ApiError('no bench', { code: 'not_found', status: 404 }))
   useBenchmarkStore.getState().clear()
 })
 
-describe('runs', () => {
-  it('loads the run list and whether it was cut short', async () => {
+describe('the benchmark list', () => {
+  it('loads the benchmark list and whether it was cut short', async () => {
     listMock.mockResolvedValueOnce({ ...listing('r1', 'r2'), truncated: true })
 
-    const loading = useBenchmarkStore.getState().loadRuns()
-    expect(useBenchmarkStore.getState().runsLoading).toBe(true)
+    const loading = useBenchmarkStore.getState().loadBenchmarks()
+    expect(useBenchmarkStore.getState().benchmarksLoading).toBe(true)
     await loading
 
     const state = useBenchmarkStore.getState()
-    expect(state.runs.map(run => run.run_id)).toEqual(['r1', 'r2'])
+    expect(state.benchmarks.map(b => b.benchmark_id)).toEqual(['r1', 'r2'])
     expect(state.truncated).toBe(true)
-    expect(state.runsLoaded).toBe(true)
-    expect(state.runsLoading).toBe(false)
-    expect(state.runsError).toBeNull()
+    expect(state.benchmarksLoaded).toBe(true)
+    expect(state.benchmarksLoading).toBe(false)
+    expect(state.benchmarksError).toBeNull()
   })
 
   it('records a failed listing as an error, and clears it on the next try', async () => {
     listMock.mockRejectedValueOnce(
       new ApiError('no table', { code: 'agent_jobs_unavailable', status: 503 })
     )
-    await useBenchmarkStore.getState().loadRuns()
-    expect(useBenchmarkStore.getState().runsError).toEqual({
+    await useBenchmarkStore.getState().loadBenchmarks()
+    expect(useBenchmarkStore.getState().benchmarksError).toEqual({
       code: 'agent_jobs_unavailable',
       message: 'no table'
     })
-    expect(useBenchmarkStore.getState().runsLoaded).toBe(true)
-    expect(useBenchmarkStore.getState().runsLoading).toBe(false)
+    expect(useBenchmarkStore.getState().benchmarksLoaded).toBe(true)
+    expect(useBenchmarkStore.getState().benchmarksLoading).toBe(false)
 
     listMock.mockResolvedValueOnce(listing('r1'))
-    await useBenchmarkStore.getState().loadRuns()
-    expect(useBenchmarkStore.getState().runsError).toBeNull()
+    await useBenchmarkStore.getState().loadBenchmarks()
+    expect(useBenchmarkStore.getState().benchmarksError).toBeNull()
   })
 })
 
-describe('opening a run', () => {
-  it('fetches the report of the run opened', async () => {
+describe('opening a benchmark', () => {
+  it('fetches the report of the benchmark opened', async () => {
     getMock.mockResolvedValueOnce(report('r1'))
 
-    const opening = useBenchmarkStore.getState().openRun('r1')
-    expect(useBenchmarkStore.getState()).toMatchObject({ runId: 'r1', reportLoading: true })
+    const opening = useBenchmarkStore.getState().openBenchmark('r1')
+    expect(useBenchmarkStore.getState()).toMatchObject({ benchmarkId: 'r1', reportLoading: true })
     await opening
 
     expect(getMock).toHaveBeenCalledWith('r1', { signal: expect.any(AbortSignal) })
     expect(useBenchmarkStore.getState()).toMatchObject({
-      runId: 'r1',
+      benchmarkId: 'r1',
       reportLoading: false,
       reportError: null
     })
-    expect(useBenchmarkStore.getState().report?.run_id).toBe('r1')
+    expect(useBenchmarkStore.getState().report?.benchmark_id).toBe('r1')
   })
 
-  it('does not refetch the run already open', async () => {
+  it('does not refetch the benchmark already open', async () => {
     getMock.mockResolvedValueOnce(report('r1'))
-    await useBenchmarkStore.getState().openRun('r1')
-    await useBenchmarkStore.getState().openRun('r1')
+    await useBenchmarkStore.getState().openBenchmark('r1')
+    await useBenchmarkStore.getState().openBenchmark('r1')
     expect(getMock).toHaveBeenCalledTimes(1)
   })
 
-  it('keeps the last run asked for when an earlier report arrives late', async () => {
+  it('keeps the last benchmark asked for when an earlier report arrives late', async () => {
     const slow = deferred<BenchmarkReport>()
     getMock.mockReturnValueOnce(slow.promise).mockResolvedValueOnce(report('r2'))
 
-    const first = useBenchmarkStore.getState().openRun('r1')
+    const first = useBenchmarkStore.getState().openBenchmark('r1')
     const firstSignal: AbortSignal = getMock.mock.calls[0][1].signal
-    await useBenchmarkStore.getState().openRun('r2')
+    await useBenchmarkStore.getState().openBenchmark('r2')
     expect(firstSignal.aborted).toBe(true)
     slow.resolve(report('r1'))
     await first
 
-    expect(useBenchmarkStore.getState().runId).toBe('r2')
-    expect(useBenchmarkStore.getState().report?.run_id).toBe('r2')
+    expect(useBenchmarkStore.getState().benchmarkId).toBe('r2')
+    expect(useBenchmarkStore.getState().report?.benchmark_id).toBe('r2')
     expect(useBenchmarkStore.getState().reportLoading).toBe(false)
   })
 
@@ -159,22 +163,22 @@ describe('opening a run', () => {
     const slow = deferred<BenchmarkReport>()
     getMock.mockReturnValueOnce(slow.promise).mockResolvedValueOnce(report('r2'))
 
-    const first = useBenchmarkStore.getState().openRun('r1')
-    await useBenchmarkStore.getState().openRun('r2')
+    const first = useBenchmarkStore.getState().openBenchmark('r1')
+    await useBenchmarkStore.getState().openBenchmark('r2')
     slow.reject(new ApiError('boom', { code: 'internal_error', status: 500 }))
     await first
 
     expect(useBenchmarkStore.getState().reportError).toBeNull()
-    expect(useBenchmarkStore.getState().report?.run_id).toBe('r2')
+    expect(useBenchmarkStore.getState().report?.benchmark_id).toBe('r2')
   })
 
-  it('drops the previous run’s report at once when another opens', async () => {
+  it('drops the previous benchmark’s report at once when another opens', async () => {
     getMock.mockResolvedValueOnce(report('r1'))
-    await useBenchmarkStore.getState().openRun('r1')
+    await useBenchmarkStore.getState().openBenchmark('r1')
     const pending = deferred<BenchmarkReport>()
     getMock.mockReturnValueOnce(pending.promise)
 
-    const opening = useBenchmarkStore.getState().openRun('r2')
+    const opening = useBenchmarkStore.getState().openBenchmark('r2')
     expect(useBenchmarkStore.getState().report).toBeNull()
     pending.resolve(report('r2'))
     await opening
@@ -182,49 +186,49 @@ describe('opening a run', () => {
 
   it('records a failed report as an error', async () => {
     getMock.mockRejectedValueOnce(
-      new ApiError('no such run', { code: 'benchmark_run_not_found', status: 404 })
+      new ApiError('no such benchmark', { code: 'not_found', status: 404 })
     )
 
-    await useBenchmarkStore.getState().openRun('nope')
+    await useBenchmarkStore.getState().openBenchmark('nope')
 
     expect(useBenchmarkStore.getState()).toMatchObject({
-      runId: 'nope',
+      benchmarkId: 'nope',
       report: null,
       reportLoading: false,
-      reportError: { code: 'benchmark_run_not_found', message: 'no such run' }
+      reportError: { code: 'not_found', message: 'no such benchmark' }
     })
   })
 
   it('treats an abort as no error', async () => {
     getMock.mockRejectedValueOnce(new DOMException('gone', 'AbortError'))
-    await useBenchmarkStore.getState().openRun('r1')
+    await useBenchmarkStore.getState().openBenchmark('r1')
     expect(useBenchmarkStore.getState().reportError).toBeNull()
   })
 
-  it('closes the run with null, cancelling its report', async () => {
+  it('closes the benchmark with null, cancelling its report', async () => {
     const pending = deferred<BenchmarkReport>()
     getMock.mockReturnValueOnce(pending.promise)
-    const opening = useBenchmarkStore.getState().openRun('r1')
+    const opening = useBenchmarkStore.getState().openBenchmark('r1')
     const signal: AbortSignal = getMock.mock.calls[0][1].signal
 
-    await useBenchmarkStore.getState().openRun(null)
+    await useBenchmarkStore.getState().openBenchmark(null)
     pending.resolve(report('r1'))
     await opening
 
     expect(signal.aborted).toBe(true)
     expect(useBenchmarkStore.getState()).toMatchObject({
-      runId: null,
+      benchmarkId: null,
       report: null,
       reportLoading: false
     })
   })
 
-  it('refresh refetches the open run, and does nothing with none open', async () => {
+  it('refresh refetches the open benchmark, and does nothing with none open', async () => {
     await useBenchmarkStore.getState().refresh()
     expect(getMock).not.toHaveBeenCalled()
 
     getMock.mockResolvedValueOnce(report('r1')).mockResolvedValueOnce(report('r1', ['x']))
-    await useBenchmarkStore.getState().openRun('r1')
+    await useBenchmarkStore.getState().openBenchmark('r1')
     await useBenchmarkStore.getState().refresh()
 
     expect(getMock).toHaveBeenCalledTimes(2)
@@ -236,7 +240,7 @@ describe('baseline', () => {
   it('is the report’s first arm until the reader picks one it has', async () => {
     expect(selectBaseline(useBenchmarkStore.getState())).toBeNull()
     getMock.mockResolvedValueOnce(report('r1', ['baseline', 'flash']))
-    await useBenchmarkStore.getState().openRun('r1')
+    await useBenchmarkStore.getState().openBenchmark('r1')
     expect(selectBaseline(useBenchmarkStore.getState())).toBe('baseline')
 
     useBenchmarkStore.getState().setBaseline('flash')
@@ -249,15 +253,15 @@ describe('baseline', () => {
 
 it('clear resets everything', async () => {
   listMock.mockResolvedValueOnce(listing('r1'))
-  await useBenchmarkStore.getState().loadRuns()
+  await useBenchmarkStore.getState().loadBenchmarks()
   useBenchmarkStore.getState().setBaseline('x')
   useBenchmarkStore.getState().clear()
-  const { runs, runsLoaded, baseline, runId } = useBenchmarkStore.getState()
-  expect({ runs, runsLoaded, baseline, runId }).toEqual({
-    runs: INITIAL_BENCHMARK_STATE.runs,
-    runsLoaded: false,
+  const { benchmarks, benchmarksLoaded, baseline, benchmarkId } = useBenchmarkStore.getState()
+  expect({ benchmarks, benchmarksLoaded, baseline, benchmarkId }).toEqual({
+    benchmarks: INITIAL_BENCHMARK_STATE.benchmarks,
+    benchmarksLoaded: false,
     baseline: null,
-    runId: null
+    benchmarkId: null
   })
 })
 
@@ -267,15 +271,13 @@ it('clear resets everything', async () => {
 
 function stored(overrides: Partial<StoredBench> = {}): StoredBench {
   return {
-    run_id: 'pilot',
+    benchmark_id: 'pilot',
     repository: 'acme/sandbox',
     workflow: 'build',
-    actor: 'allen',
-    config_version: 7,
     trials: 1,
-    judge: null,
-    arms: {},
-    cases: [],
+    actor: 'allen',
+    teams: [],
+    tasks: [],
     created_at: 'c',
     updated_at: 'u',
     version: 0,
@@ -288,17 +290,17 @@ async function openStored(bench = stored()) {
   benches.get.mockReset().mockResolvedValue(bench)
   getMock.mockResolvedValue(report('pilot'))
   listMock.mockResolvedValue(listing('pilot'))
-  await useBenchmarkStore.getState().openRun('pilot')
+  await useBenchmarkStore.getState().openBenchmark('pilot')
 }
 
 describe('a stored bench', () => {
-  it('is fetched with the run, and is null for a run not built in the app', async () => {
-    await openStored(stored({ arms: { a: 'flash' } }))
-    expect(useBenchmarkStore.getState().bench?.arms).toEqual({ a: 'flash' })
+  it('is fetched with the benchmark, and is null for one not built in the app', async () => {
+    await openStored(stored({ teams: ['flash'] }))
+    expect(useBenchmarkStore.getState().bench?.teams).toEqual(['flash'])
 
     getMock.mockResolvedValueOnce(report('other'))
     benches.get.mockRejectedValueOnce(new ApiError('nope', { code: 'not_found', status: 404 }))
-    await useBenchmarkStore.getState().openRun('other')
+    await useBenchmarkStore.getState().openBenchmark('other')
     expect(useBenchmarkStore.getState().bench).toBeNull()
   })
 
@@ -316,11 +318,11 @@ describe('a stored bench', () => {
   })
 
   it('creates a bench and lists it, or keeps why it was refused', async () => {
-    benches.create.mockResolvedValueOnce(stored({ run_id: 'new-one' }))
+    benches.create.mockResolvedValueOnce(stored({ benchmark_id: 'new-one' }))
     listMock.mockResolvedValueOnce(listing('new-one'))
     expect(await useBenchmarkStore.getState().createBench({ workflow: 'build' })).toBe('new-one')
     expect(benches.create).toHaveBeenCalledWith({ workflow: 'build' })
-    expect(useBenchmarkStore.getState().runs.map(r => r.run_id)).toEqual(['new-one'])
+    expect(useBenchmarkStore.getState().benchmarks.map(b => b.benchmark_id)).toEqual(['new-one'])
 
     benches.create.mockRejectedValueOnce(new ApiError('taken', { code: 'conflict', status: 409 }))
     expect(await useBenchmarkStore.getState().createBench({ workflow: 'build' })).toBeNull()
@@ -330,55 +332,55 @@ describe('a stored bench', () => {
     expect(useBenchmarkStore.getState().editError).toBeNull()
   })
 
-  it('appends an arm and a case to the open bench, and refreshes the report and runs', async () => {
+  it('appends a team and a task to the open bench, and refreshes the report and the list', async () => {
     await openStored()
     getMock.mockClear()
     listMock.mockClear()
-    benches.addArm.mockResolvedValueOnce(stored({ arms: { a: 'flash' }, version: 1 }))
-    expect(await useBenchmarkStore.getState().addArm('a', 'flash')).toBe(true)
-    expect(benches.addArm).toHaveBeenCalledWith('pilot', { name: 'a', agent: 'flash' })
+    benches.addTeam.mockResolvedValueOnce(stored({ teams: ['flash'], version: 1 }))
+    expect(await useBenchmarkStore.getState().addTeam('flash')).toBe(true)
+    expect(benches.addTeam).toHaveBeenCalledWith('pilot', { name: 'flash' })
     expect(useBenchmarkStore.getState().bench?.version).toBe(1)
     await vi.waitFor(() => expect(getMock).toHaveBeenCalled())
     expect(listMock).toHaveBeenCalled()
 
     const spec = { id: 'c', issue: 17, tags: ['ui'] }
-    benches.addCase.mockResolvedValueOnce(stored({ version: 2 }))
-    expect(await useBenchmarkStore.getState().addCase(spec)).toBe(true)
-    expect(benches.addCase).toHaveBeenCalledWith('pilot', spec)
+    benches.addTask.mockResolvedValueOnce(stored({ version: 2 }))
+    expect(await useBenchmarkStore.getState().addTask(spec)).toBe(true)
+    expect(benches.addTask).toHaveBeenCalledWith('pilot', spec)
 
-    benches.addArm.mockRejectedValueOnce(new ApiError('agent changed', { code: 'conflict' }))
-    expect(await useBenchmarkStore.getState().addArm('a', 'sonnet')).toBe(false)
-    expect(useBenchmarkStore.getState().editError?.message).toBe('agent changed')
+    benches.addTeam.mockRejectedValueOnce(new ApiError('too many teams', { code: 'conflict' }))
+    expect(await useBenchmarkStore.getState().addTeam('sonnet')).toBe(false)
+    expect(useBenchmarkStore.getState().editError?.message).toBe('too many teams')
     expect(useBenchmarkStore.getState().bench?.version).toBe(2)
   })
 
-  it('does nothing to append or dispatch with no run open', async () => {
-    expect(await useBenchmarkStore.getState().addArm('a', 'b')).toBe(false)
-    expect(await useBenchmarkStore.getState().addCase({ id: 'c', issue: 1 })).toBe(false)
+  it('does nothing to append or dispatch with no benchmark open', async () => {
+    expect(await useBenchmarkStore.getState().addTeam('b')).toBe(false)
+    expect(await useBenchmarkStore.getState().addTask({ id: 'c', issue: 1 })).toBe(false)
     expect(await useBenchmarkStore.getState().dispatch()).toBe(false)
-    expect(benches.addArm).not.toHaveBeenCalled()
+    expect(benches.addTeam).not.toHaveBeenCalled()
     expect(benches.dispatch).not.toHaveBeenCalled()
   })
 
   it('dispatches batch after batch until nothing remains, keeping every refusal', async () => {
     await openStored()
     const refusal = (caseId: string) => ({
-      case_id: caseId,
-      arm: 'a',
+      task_id: caseId,
+      team: 'a',
       trial: null,
       status: 409,
       disposition: 'issue_needs_benchmark_label'
     })
     benches.dispatch
       .mockResolvedValueOnce({
-        run_id: 'pilot',
+        benchmark_id: 'pilot',
         sent: [],
         refused: [refusal('c1')],
         remaining: 40,
         total: 81
       })
       .mockResolvedValueOnce({
-        run_id: 'pilot',
+        benchmark_id: 'pilot',
         sent: [],
         refused: [refusal('c2')],
         remaining: 0,
@@ -390,21 +392,21 @@ describe('a stored bench', () => {
 
     expect(benches.dispatch).toHaveBeenCalledTimes(2)
     // Both calls are one pass, so the server tries each cell once.
-    const [[run, pass], [, again]] = benches.dispatch.mock.calls
-    expect(run).toBe('pilot')
+    const [[id, pass], [, again]] = benches.dispatch.mock.calls
+    expect(id).toBe('pilot')
     expect(pass).toMatch(/^run-[a-z0-9]+-[a-z0-9]+$/)
     expect(again).toBe(pass)
     const state = useBenchmarkStore.getState()
-    expect(state.refused.map(r => r.case_id)).toEqual(['c1', 'c2'])
+    expect(state.refused.map(r => r.task_id)).toEqual(['c1', 'c2'])
     expect(state.saving).toBe(false)
     expect(state.bench?.progress.dispatched).toBe(79)
   })
 
   it('stops at the round limit, or on a call that tried nothing', async () => {
     await openStored()
-    const cell = { case_id: 'c', arm: 'a', trial: null, status: 202, disposition: 'launched' }
+    const cell = { task_id: 'c', team: 'a', trial: null, status: 202, disposition: 'launched' }
     benches.dispatch.mockResolvedValue({
-      run_id: 'pilot',
+      benchmark_id: 'pilot',
       sent: [cell],
       refused: [],
       remaining: 1,
@@ -417,7 +419,7 @@ describe('a stored bench', () => {
 
     benches.dispatch.mockReset()
     benches.dispatch.mockResolvedValue({
-      run_id: 'pilot',
+      benchmark_id: 'pilot',
       sent: [],
       refused: [],
       remaining: 3,
@@ -427,10 +429,10 @@ describe('a stored bench', () => {
     expect(benches.dispatch).toHaveBeenCalledTimes(1)
     expect(useBenchmarkStore.getState().unfinished).toBe(3)
 
-    // A run that finishes clears it.
+    // A dispatch that finishes clears it.
     benches.dispatch.mockReset()
     benches.dispatch.mockResolvedValue({
-      run_id: 'pilot',
+      benchmark_id: 'pilot',
       sent: [cell],
       refused: [],
       remaining: 0,
@@ -445,10 +447,16 @@ describe('a stored bench', () => {
     benches.dispatch.mockReset()
     benches.dispatch
       .mockResolvedValueOnce({
-        run_id: 'pilot',
+        benchmark_id: 'pilot',
         sent: [],
         refused: [
-          { case_id: 'c1', arm: 'a', trial: null, status: 403, disposition: 'actor_not_allowed' }
+          {
+            task_id: 'c1',
+            team: 'a',
+            trial: null,
+            status: 403,
+            disposition: 'invalid_team'
+          }
         ],
         remaining: 5,
         total: 6
@@ -458,27 +466,27 @@ describe('a stored bench', () => {
     expect(useBenchmarkStore.getState().refused).toHaveLength(1)
     expect(useBenchmarkStore.getState().editError?.code).toBe('updraft_error')
   })
-  it('keeps an append for run A out of run B when the reader moved on', async () => {
+  it('keeps an append for benchmark A out of benchmark B when the reader moved on', async () => {
     await openStored()
     let answer: (bench: unknown) => void = () => {}
-    benches.addArm.mockReturnValueOnce(new Promise(resolve => (answer = resolve)))
-    const pending = useBenchmarkStore.getState().addArm('a', 'flash')
-    benches.get.mockResolvedValueOnce(stored({ run_id: 'other' }))
+    benches.addTeam.mockReturnValueOnce(new Promise(resolve => (answer = resolve)))
+    const pending = useBenchmarkStore.getState().addTeam('flash')
+    benches.get.mockResolvedValueOnce(stored({ benchmark_id: 'other' }))
     getMock.mockResolvedValue(report('other'))
-    await useBenchmarkStore.getState().openRun('other')
-    answer(stored({ arms: { a: 'flash' }, version: 1 }))
+    await useBenchmarkStore.getState().openBenchmark('other')
+    answer(stored({ teams: ['flash'], version: 1 }))
     expect(await pending).toBe(true)
     const state = useBenchmarkStore.getState()
-    expect(state.runId).toBe('other')
-    expect(state.bench?.run_id).toBe('other')
-    expect(state.bench?.arms).toEqual({})
+    expect(state.benchmarkId).toBe('other')
+    expect(state.bench?.benchmark_id).toBe('other')
+    expect(state.bench?.teams).toEqual([])
     expect(state.saving).toBe(false)
 
-    // Nor does its error show on run B.
-    benches.addArm.mockRejectedValueOnce(new ApiError('agent changed', { code: 'conflict' }))
-    useBenchmarkStore.setState({ runId: 'pilot' })
-    const failing = useBenchmarkStore.getState().addArm('a', 'sonnet')
-    useBenchmarkStore.setState({ runId: 'other' })
+    // Nor does its error show on benchmark B.
+    benches.addTeam.mockRejectedValueOnce(new ApiError('too many teams', { code: 'conflict' }))
+    useBenchmarkStore.setState({ benchmarkId: 'pilot' })
+    const failing = useBenchmarkStore.getState().addTeam('sonnet')
+    useBenchmarkStore.setState({ benchmarkId: 'other' })
     expect(await failing).toBe(false)
     expect(useBenchmarkStore.getState().editError).toBeNull()
   })
@@ -487,10 +495,10 @@ describe('a stored bench', () => {
     expect(await useBenchmarkStore.getState().checkPreflight()).toBe(false)
     expect(benches.preflight).not.toHaveBeenCalled()
     await openStored()
-    benches.preflight.mockResolvedValueOnce(preflight({ acknowledge: 'k' }))
+    benches.preflight.mockResolvedValueOnce(preflight({ ready: false }))
     expect(await useBenchmarkStore.getState().checkPreflight()).toBe(true)
     expect(benches.preflight).toHaveBeenCalledWith('pilot')
-    expect(useBenchmarkStore.getState().preflight?.acknowledge).toBe('k')
+    expect(useBenchmarkStore.getState().preflight?.ready).toBe(false)
     expect(useBenchmarkStore.getState().preflightLoading).toBe(false)
     useBenchmarkStore.getState().dismissPreflight()
     expect(useBenchmarkStore.getState().preflight).toBeNull()
@@ -500,73 +508,57 @@ describe('a stored bench', () => {
     expect(useBenchmarkStore.getState().editError?.code).toBe('updraft_error')
   })
 
-  it('keeps a preflight for its own run', async () => {
+  it('keeps a preflight for its own benchmark', async () => {
     await openStored()
     let answer: (result: unknown) => void = () => {}
     benches.preflight.mockReturnValueOnce(new Promise(resolve => (answer = resolve)))
     const pending = useBenchmarkStore.getState().checkPreflight()
-    useBenchmarkStore.setState({ runId: 'other' })
+    useBenchmarkStore.setState({ benchmarkId: 'other' })
     answer(preflight())
     expect(await pending).toBe(true)
     expect(useBenchmarkStore.getState().preflight).toBeNull()
 
-    useBenchmarkStore.setState({ runId: 'pilot' })
+    useBenchmarkStore.setState({ benchmarkId: 'pilot' })
     benches.preflight.mockReturnValueOnce(new Promise((_, reject) => (answer = reject)))
     const failing = useBenchmarkStore.getState().checkPreflight()
-    useBenchmarkStore.setState({ runId: 'other' })
+    useBenchmarkStore.setState({ benchmarkId: 'other' })
     answer(new ApiError('down', { code: 'updraft_error' }))
     expect(await failing).toBe(false)
     expect(useBenchmarkStore.getState().editError).toBeNull()
   })
 
-  it('names the confirmed warnings and closes the preflight once sent', async () => {
+  it('dispatches with only a pass and closes the preflight once sent', async () => {
     await openStored()
-    useBenchmarkStore.setState({ preflight: preflight({ acknowledge: 'k' }) })
+    useBenchmarkStore.setState({ preflight: preflight() })
     benches.dispatch.mockResolvedValue({
-      run_id: 'pilot',
+      benchmark_id: 'pilot',
       sent: [],
       refused: [],
       remaining: 0,
       total: 1
     })
-    const clearance = { plan: 'p', acknowledge: 'k' }
-    expect(await useBenchmarkStore.getState().dispatch(clearance)).toBe(true)
-    expect(benches.dispatch).toHaveBeenCalledWith('pilot', expect.any(String), clearance)
+    expect(await useBenchmarkStore.getState().dispatch()).toBe(true)
+    expect(benches.dispatch).toHaveBeenCalledWith('pilot', expect.any(String))
     expect(useBenchmarkStore.getState().preflight).toBeNull()
-  })
 
-  it('shows the preflight as it is now when the server refuses the confirmation', async () => {
-    await openStored()
-    useBenchmarkStore.setState({ preflight: preflight({ acknowledge: 'old' }) })
-    benches.dispatch.mockRejectedValueOnce(
-      new ApiError('review again', { code: 'preflight_unacknowledged', status: 409 })
-    )
-    benches.preflight.mockResolvedValueOnce(preflight({ acknowledge: 'new' }))
-    expect(await useBenchmarkStore.getState().dispatch({ plan: 'p', acknowledge: 'old' })).toBe(
-      false
-    )
-    const state = useBenchmarkStore.getState()
-    expect(state.preflight?.acknowledge).toBe('new')
-    expect(state.editError?.code).toBe('preflight_unacknowledged')
-
-    // Any other failure closes it.
+    // A failure closes it too: the preflight does not gate a dispatch.
+    useBenchmarkStore.setState({ preflight: preflight() })
     benches.dispatch.mockRejectedValueOnce(new ApiError('down', { code: 'updraft_error' }))
-    expect(await useBenchmarkStore.getState().dispatch({ plan: 'p', acknowledge: 'new' })).toBe(
-      false
-    )
+    expect(await useBenchmarkStore.getState().dispatch()).toBe(false)
     expect(useBenchmarkStore.getState().preflight).toBeNull()
+    expect(useBenchmarkStore.getState().editError?.code).toBe('updraft_error')
   })
 
-  it('keeps a dispatch’s refusals for its own run', async () => {
+  it('keeps a dispatch’s refusals for its own benchmark', async () => {
     await openStored()
     let answer: (result: unknown) => void = () => {}
     benches.dispatch.mockReturnValueOnce(new Promise(resolve => (answer = resolve)))
     const pending = useBenchmarkStore.getState().dispatch()
-    useBenchmarkStore.setState({ runId: 'other' })
+    useBenchmarkStore.setState({ benchmarkId: 'other' })
     answer({
-      run_id: 'pilot',
+      benchmark_id: 'pilot',
       sent: [],
-      refused: [{ case_id: 'c', arm: 'a', trial: null, status: 409, disposition: 'x' }],
+      refused: [{ task_id: 'c', team: 'a', trial: null, status: 409, disposition: 'x' }],
       remaining: 0,
       total: 1
     })
@@ -574,109 +566,19 @@ describe('a stored bench', () => {
     expect(useBenchmarkStore.getState().refused).toEqual([])
     expect(useBenchmarkStore.getState().saving).toBe(false)
   })
-  it('validates a case of the open bench, and keeps the bench it returns', async () => {
-    await openStored()
-    benches.validateCase.mockResolvedValueOnce(stored({ version: 4 }))
-    expect(await useBenchmarkStore.getState().validateCase('c', 'main', 'fix')).toBe(true)
-    expect(benches.validateCase).toHaveBeenCalledWith('pilot', 'c', {
-      base: 'main',
-      reference: 'fix'
+  it('asks whether benchmarks compare, and keeps why it could not', async () => {
+    compareMock.mockResolvedValueOnce({ comparable: false, reasons: ['r'], benchmarks: [] })
+    await useBenchmarkStore.getState().compare(['a', 'b'])
+    expect(compareMock).toHaveBeenCalledWith(['a', 'b'])
+    expect(useBenchmarkStore.getState()).toMatchObject({
+      comparison: { comparable: false, reasons: ['r'] },
+      comparing: false,
+      comparisonError: null
     })
-    expect(useBenchmarkStore.getState().bench?.version).toBe(4)
 
-    benches.validateCase.mockRejectedValueOnce(
-      new ApiError('no such commit', { code: 'updraft_refused', status: 409 })
-    )
-    expect(await useBenchmarkStore.getState().validateCase('c', 'main', 'gone')).toBe(false)
-    expect(useBenchmarkStore.getState().editError?.message).toBe('no such commit')
-  })
-
-  it('reads only pending validations again, quietly, and not into another run', async () => {
-    const validation = {
-      id: 'val_AAAAAAAAAAAAAAAA',
-      state: 'pending' as const,
-      base: 'main',
-      reference: 'fix',
-      checked_at: 't'
-    }
-    const hidden = null
-    await openStored(
-      stored({
-        cases: [
-          { id: 'a', issue: 1, hidden_tests: hidden, tags: [], validation },
-          {
-            id: 'b',
-            issue: 2,
-            hidden_tests: hidden,
-            tags: [],
-            validation: { ...validation, state: 'finished' }
-          },
-          { id: 'c', issue: 3, hidden_tests: hidden, tags: [] }
-        ]
-      })
-    )
-    benches.refreshValidation.mockResolvedValueOnce(stored({ version: 9 }))
-    await useBenchmarkStore.getState().refreshValidations()
-    expect(benches.refreshValidation.mock.calls).toEqual([['pilot', 'a']])
-    expect(useBenchmarkStore.getState().bench?.version).toBe(9)
-
-    // A failure changes nothing and shows nothing.
-    useBenchmarkStore.setState({
-      bench: stored({ cases: [{ id: 'a', issue: 1, hidden_tests: hidden, tags: [], validation }] })
-    })
-    benches.refreshValidation.mockRejectedValueOnce(new ApiError('down', { code: 'updraft_error' }))
-    await useBenchmarkStore.getState().refreshValidations()
-    expect(useBenchmarkStore.getState().editError).toBeNull()
-
-    // An answer for a run the reader left is dropped.
-    let answer: (bench: unknown) => void = () => {}
-    benches.refreshValidation.mockReturnValueOnce(new Promise(resolve => (answer = resolve)))
-    const pending = useBenchmarkStore.getState().refreshValidations()
-    useBenchmarkStore.setState({ runId: 'other' })
-    answer(stored({ version: 99 }))
-    await pending
-    expect(useBenchmarkStore.getState().bench?.version).not.toBe(99)
-
-    useBenchmarkStore.setState({ runId: null })
-    benches.refreshValidation.mockClear()
-    await useBenchmarkStore.getState().refreshValidations()
-    expect(benches.refreshValidation).not.toHaveBeenCalled()
-  })
-  it('keeps a newer bench over a poll that answers late, and polls one at a time', async () => {
-    const validation = {
-      id: 'val_AAAAAAAAAAAAAAAA',
-      state: 'pending' as const,
-      base: 'main',
-      reference: 'fix',
-      checked_at: 't'
-    }
-    await openStored(
-      stored({
-        version: 3,
-        cases: [{ id: 'a', issue: 1, hidden_tests: null, tags: [], validation }]
-      })
-    )
-    let answer: (bench: unknown) => void = () => {}
-    benches.refreshValidation.mockReturnValueOnce(new Promise(resolve => (answer = resolve)))
-    const first = useBenchmarkStore.getState().refreshValidations()
-    // A second tick while the first is out asks nothing.
-    await useBenchmarkStore.getState().refreshValidations()
-    expect(benches.refreshValidation).toHaveBeenCalledTimes(1)
-    // An append lands meanwhile, then the poll answers with the older bench.
-    benches.addArm.mockResolvedValueOnce(stored({ version: 5, arms: { b: 'deep' } }))
-    await useBenchmarkStore.getState().addArm('b', 'deep')
-    answer(stored({ version: 4 }))
-    await first
-    expect(useBenchmarkStore.getState().bench).toMatchObject({ version: 5, arms: { b: 'deep' } })
-    // Once it is done, the next tick polls again.
-    useBenchmarkStore.setState({
-      bench: stored({
-        version: 5,
-        cases: [{ id: 'a', issue: 1, hidden_tests: null, tags: [], validation }]
-      })
-    })
-    benches.refreshValidation.mockResolvedValueOnce(stored({ version: 6 }))
-    await useBenchmarkStore.getState().refreshValidations()
-    expect(useBenchmarkStore.getState().bench?.version).toBe(6)
+    compareMock.mockRejectedValueOnce(new ApiError('name two', { code: 'bad_request' }))
+    await useBenchmarkStore.getState().compare(['a'])
+    expect(useBenchmarkStore.getState().comparison).toBeNull()
+    expect(useBenchmarkStore.getState().comparisonError?.code).toBe('bad_request')
   })
 })

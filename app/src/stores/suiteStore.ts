@@ -1,13 +1,12 @@
 /**
- * Suite versions (#96): immutable, content-hashed snapshots of benchmark cases, and the
- * runs launched from them.
+ * Suite versions (#96): immutable, content-hashed snapshots of benchmark tasks, and the
+ * benchmarks launched from them.
  *
- * `load` lists each suite's latest version; `open` reads one version whole, with the runs
- * launched from its cases (runs with the same grading identity compare). `save` makes a
- * new version -- a snapshot of a bench, a clone or next revision of a version, or an
- * imported document -- and opens it; the server answers `created: false` when the content
- * was already the latest revision, which `notice` says. `launch` starts a run of the open
- * version and resolves to its run id.
+ * `load` lists each suite's latest version; `open` reads one version whole, with the
+ * benchmarks launched from its tasks. `save` makes a new version -- a snapshot of a bench, a
+ * clone or next revision of a version, or an imported document -- and opens it; the server
+ * answers `created: false` when the content was already the latest revision, which `notice`
+ * says. `launch` starts a benchmark of the open version and resolves to its id.
  */
 
 import { create } from 'zustand'
@@ -22,7 +21,7 @@ export interface SuiteStateData {
   loadError: StoreError | null
   /** The version open, whole. */
   version: SuiteVersion | null
-  /** The runs launched from the open version's cases. */
+  /** The benchmarks launched from the open version's tasks. */
   runs: SuiteRun[]
   /** A save or launch in flight. */
   saving: boolean
@@ -30,8 +29,6 @@ export interface SuiteStateData {
   error: StoreError | null
   /** What the last save did, for the reader. */
   notice: string | null
-  /** Warnings from the last launch (an issue retitled since its case was captured). */
-  warnings: string[]
 }
 
 export interface SuiteActions {
@@ -39,7 +36,7 @@ export interface SuiteActions {
   open(suiteId: string, revision: number | 'latest'): Promise<void>
   /** Save a new version and open it; `false` when it was refused (`error`). */
   save(body: SuiteSave): Promise<boolean>
-  /** Launch a run of the open version; its run id, or `null` when refused (`error`). */
+  /** Launch a benchmark of the open version; its id, or `null` when refused (`error`). */
   launch(body: SuiteLaunch): Promise<string | null>
   close(): void
 }
@@ -55,8 +52,7 @@ export const INITIAL_SUITE_STATE: SuiteStateData = {
   runs: [],
   saving: false,
   error: null,
-  notice: null,
-  warnings: []
+  notice: null
 }
 
 export const useSuiteStore = create<SuiteStore>()((set, get) => {
@@ -80,7 +76,7 @@ export const useSuiteStore = create<SuiteStore>()((set, get) => {
     },
 
     async open(suiteId, revision) {
-      set({ error: null, notice: null, warnings: [] })
+      set({ error: null, notice: null })
       try {
         await read(suiteId, revision)
       } catch (error) {
@@ -97,7 +93,7 @@ export const useSuiteStore = create<SuiteStore>()((set, get) => {
           saving: false,
           notice: version.created
             ? `Saved ${ref}.`
-            : `${ref} already holds exactly these cases; nothing new was saved.`
+            : `${ref} already holds exactly these tasks; nothing new was saved.`
         })
         await read(version.suite_id, version.revision)
         void get().load()
@@ -111,11 +107,11 @@ export const useSuiteStore = create<SuiteStore>()((set, get) => {
     async launch(body) {
       const version = get().version
       if (!version) return null
-      set({ saving: true, error: null, warnings: [] })
+      set({ saving: true, error: null })
       try {
-        const run = await api.suites.launch(version.suite_id, version.revision, body)
-        set({ saving: false, warnings: run.warnings })
-        return run.run_id
+        const bench = await api.suites.launch(version.suite_id, version.revision, body)
+        set({ saving: false })
+        return bench.benchmark_id
       } catch (error) {
         set({ saving: false, error: toStoreError(error) })
         return null
@@ -123,7 +119,7 @@ export const useSuiteStore = create<SuiteStore>()((set, get) => {
     },
 
     close() {
-      set({ version: null, runs: [], error: null, notice: null, warnings: [] })
+      set({ version: null, runs: [], error: null, notice: null })
     }
   }
 })

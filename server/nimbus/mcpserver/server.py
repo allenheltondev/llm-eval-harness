@@ -55,23 +55,25 @@ SERVER_VERSION = "1.0.0"
 
 INSTRUCTIONS = (
     "Operate Nimbus, an LLM evaluation harness, as this key's user. "
-    "Start with whats_running for benchmark runs and evaluations still in flight. "
+    "Start with whats_running for benchmarks and evaluations still in flight. "
     "Run tools list models and toolsets and run one prompt; evaluation tools start an "
     "evaluation (a suite, inline cases, or grading existing runs) and read and compare "
     "results; history tools list and show past runs and evaluations. Bench tools build a "
-    "bench (arms and cases), validate its hidden tests, preflight it and dispatch it to "
-    "Updraft, and read its paired report; suite tools save and read benchmark suite "
-    "versions and their runs. Agent job tools read the finished Updraft jobs this stack "
-    "stored, one by Updraft's stack and jobId, or compared by model over a window. Nimbus "
-    "measures and never configures Updraft: change agents, workflows and routing with "
-    "Updraft's own tools, then measure the change here, with compare_agent_jobs over the "
-    "windows before and after it or a benchmark run. "
-    "Dispatching and validating spend money on Updraft: run preflight_bench first, show the "
-    "user its cost and warnings, and dispatch only with their confirmation, passing the "
-    "preflight's plan. Starting runs and evaluations spends money on model calls. Every "
-    "change goes through the same API the Nimbus app uses, as this key's user. Long work is "
-    "resumable: when a tool says to call again, repeating it is safe. whoami says who this "
-    "key is and what it may do, and what this stack has."
+    "bench (Updraft teams and tasks), preflight it and dispatch it to Updraft as ordinary "
+    "jobs tagged with the benchmark, task, team and trial, and read its paired report, graded "
+    "from each job's review and CI; suite tools save and read benchmark suite versions, "
+    "the benchmarks launched from them, and whether benchmarks compare. Agent job tools "
+    "read the finished Updraft jobs this stack stored, one by Updraft's stack and jobId, "
+    "or compared by model over a window. Nimbus measures and never configures Updraft: "
+    "change agents, teams, workflows and routing with Updraft's own tools, then measure the "
+    "change here, with compare_agent_jobs over the windows before and after it or a "
+    "benchmark. "
+    "Dispatching spends money on Updraft: run preflight_bench first, show the user its "
+    "cost, blockers and warnings, and dispatch only with their confirmation. Starting runs "
+    "and evaluations spends money on model calls. Every change goes through the same API "
+    "the Nimbus app uses, as this key's user. Long work is resumable: when a tool says to "
+    "call again, repeating it is safe. whoami says who this key is and what it may do, and "
+    "what this stack has."
 )
 
 #: The tool modules, by area: ``(area, module)``, each module with a
@@ -248,8 +250,8 @@ def stack_body(ctx: ToolContext) -> dict[str, Any]:
         )
     if not updraft:
         missing.append(
-            "Updraft is not connected (no URL or API key): the tools that read its catalog, "
-            "validate or dispatch are not offered."
+            "Updraft is not connected (no URL or API key): the tools that read its catalog "
+            "or dispatch are not offered."
         )
     return {"deployed_table": table, "updraft_connected": updraft, "not_offered": missing}
 

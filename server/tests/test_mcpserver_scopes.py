@@ -220,7 +220,7 @@ async def test_whoami_says_who_the_key_is_and_what_it_may_do():
                 "No deployed table: the bench, suite and agent job tools and cloud "
                 "evaluations are not offered.",
                 "Updraft is not connected (no URL or API key): the tools that read its "
-                "catalog, validate or dispatch are not offered.",
+                "catalog or dispatch are not offered.",
             ],
         },
     }

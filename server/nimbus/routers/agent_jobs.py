@@ -156,7 +156,7 @@ def list_benchmark_runs(
         items.append(
             {
                 "benchmark_id": bench["benchmark_id"],
-                "arms": sorted(bench["arms"]),
+                "arms": sorted(bench["teams"]),
                 "task_count": len(bench["tasks"]),
                 "trials": bench["trials"],
                 "jobs": 0,
@@ -249,7 +249,7 @@ def get_benchmark_report(
         jobs,
         benchmark_id,
         stack=stack,
-        arms=list(bench["arms"]) if described else arm,
+        arms=list(bench["teams"]) if described else arm,
         tasks=[t["id"] for t in bench["tasks"]] if described else task,
         trials=bench["trials"] if described else trials,
     )

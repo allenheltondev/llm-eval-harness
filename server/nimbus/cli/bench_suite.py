@@ -1,18 +1,20 @@
-"""``nimbus bench suite``: immutable suite versions on the stack, and runs launched from them.
+"""``nimbus bench suite``: immutable suite versions on the stack, and benchmarks launched
+from them.
 
-A suite version (:mod:`nimbus.agentjobs.suites`) is a content-hashed snapshot of a set of
-benchmark cases, written once and never changed. These commands go through the same
-client as ``bench report``: the signed-in stack, or this machine's API with ``--local``.
+A suite version (:mod:`nimbus.agentjobs.suites`) is a content-hashed set of benchmark tasks
+(issues), written once and never changed. These commands go through the same client as
+``bench report``: the signed-in stack, or this machine's API with ``--local``.
 
-* ``list`` / ``show ID[@REV]`` -- the stored suites, and one version's cases.
-* ``snapshot RUN_ID --suite-id ID`` -- a new version from a stored bench's pinned cases.
+* ``list`` / ``show ID[@REV]`` -- the stored suites, and one version's tasks.
+* ``snapshot BENCHMARK_ID --suite-id ID`` -- a new version from a stored benchmark's tasks.
 * ``clone ID[@REV] --to ID`` -- a copy under another id, or (``--to`` the same id, with
   ``--difficulty`` / ``--tags`` / ``--drop``) the suite's next revision.
 * ``export ID[@REV]`` / ``import FILE --suite-id ID`` -- the version as JSON, and back.
-* ``launch ID[@REV] --workflow W --arm NAME=AGENT ...`` -- a new run of the version, its
-  experiment manifest frozen, dispatched until every cell has been tried once.
-* ``dispatch RUN_ID`` -- resume a run: send the cells not yet dispatched.
-* ``compare RUN_ID RUN_ID ...`` -- whether runs compare (same suite and grading identity).
+* ``launch ID[@REV] --workflow W --team NAME ...`` -- a new benchmark of the version on
+  those Updraft teams, dispatched until every cell has been tried once.
+* ``dispatch BENCHMARK_ID`` -- resume a benchmark: send the cells not yet dispatched.
+* ``compare BENCHMARK_ID BENCHMARK_ID ...`` -- whether benchmarks compare: each task ran on
+  the same base commit and issue text everywhere, under one reviewer.
 """
 
 from __future__ import annotations
@@ -24,7 +26,6 @@ from pathlib import Path
 from typing import Any, TextIO
 from urllib.parse import quote
 
-from nimbus.agentjobs import suites
 from nimbus.cli import remote, render
 from nimbus.cli.bench import EXIT_FAILED, EXIT_OK, EXIT_USAGE, ID, _write, report_api
 from nimbus.errors import AppError
@@ -43,7 +44,7 @@ def parse_ref(text: str) -> tuple[str, str]:
 
 
 def _pairs(values: list[str] | None, flag: str) -> dict[str, str]:
-    """``CASE=VALUE`` options, as a map."""
+    """``TASK=VALUE`` options, as a map."""
     found: dict[str, str] = {}
     for value in values or []:
         key, sep, given = value.partition("=")
@@ -64,9 +65,9 @@ def _short(digest: Any) -> str:
 def _saved(args: argparse.Namespace, version: dict[str, Any], out: TextIO, err: TextIO) -> int:
     ref = f"{version['suite_id']}@{version['revision']}"
     if version.get("created"):
-        _write(err, f"| saved {ref} ({_short(version['hash'])}), {len(version['cases'])} case(s)\n")
+        _write(err, f"| saved {ref} ({_short(version['hash'])}), {len(version['tasks'])} task(s)\n")
     else:
-        _write(err, f"| unchanged: {ref} already holds exactly these cases\n")
+        _write(err, f"| unchanged: {ref} already holds exactly these tasks\n")
     _write(out, (render.dumps(version) if args.json else ref) + "\n")
     return EXIT_OK
 
@@ -82,15 +83,17 @@ async def _list(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
             [
                 f"{item['suite_id']}@{item['revision']}",
                 str(item.get("revisions", 1)),
-                str(item.get("case_count", "-")),
+                str(item.get("task_count", "-")),
                 item.get("repository", "-"),
                 _short(item.get("hash")),
             ]
             for item in items
         ]
-        _write(out, render.table(rows, ["SUITE", "REVS", "CASES", "REPOSITORY", "HASH"]) + "\n")
+        _write(out, render.table(rows, ["SUITE", "REVS", "TASKS", "REPOSITORY", "HASH"]) + "\n")
     else:
-        _write(err, "| no suites stored yet: nimbus bench suite snapshot RUN_ID --suite-id ID\n")
+        _write(
+            err, "| no suites stored yet: nimbus bench suite snapshot BENCHMARK_ID --suite-id ID\n"
+        )
     return EXIT_OK
 
 
@@ -108,18 +111,15 @@ async def _show(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     )
     rows = [
         [
-            case["id"],
-            f"#{case['issue']}",
-            case["base_sha"][:12],
-            ((case.get("hidden_tests") or {}).get("sha") or "-")[:12],
-            str((case.get("hidden_tests") or {}).get("expectedTotal", "-")),
-            ((case.get("validation") or {}).get("result") or {}).get("status", "-"),
-            case.get("difficulty") or "-",
-            ",".join(case.get("tags") or []) or "-",
+            task["id"],
+            f"#{task['issue']}",
+            task.get("difficulty") or "-",
+            ",".join(task.get("tags") or []) or "-",
+            task.get("issue_title") or "-",
         ]
-        for case in version["cases"]
+        for task in version["tasks"]
     ]
-    headers = ["CASE", "ISSUE", "BASE", "HIDDEN", "EXPECTED", "VALIDATED", "DIFFICULTY", "TAGS"]
+    headers = ["TASK", "ISSUE", "DIFFICULTY", "TAGS", "TITLE"]
     _write(out, render.table(rows, headers) + "\n")
     return EXIT_OK
 
@@ -151,7 +151,7 @@ async def _import(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
 async def _snapshot(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     body = {
         "suite_id": args.suite_id,
-        "bench": args.run_id,
+        "bench": args.benchmark_id,
         "difficulty": _pairs(args.difficulty, "--difficulty") or None,
         "description": args.description,
     }
@@ -163,8 +163,8 @@ async def _snapshot(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
 async def _clone(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     suite_id, revision = parse_ref(args.ref)
     tags = {
-        case: [t for t in value.split(",") if t]
-        for case, value in _pairs(args.tags, "--tags").items()
+        task: [t for t in value.split(",") if t]
+        for task, value in _pairs(args.tags, "--tags").items()
     }
     body = {
         "suite_id": args.to,
@@ -179,165 +179,112 @@ async def _clone(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     return _saved(args, version, out, err)
 
 
-async def clear(
-    api: remote.RemoteApi, run_id: str, err: TextIO, *, yes: bool
+async def dispatch_all(
+    api: remote.RemoteApi, benchmark_id: str, err: TextIO, *, yes: bool
 ) -> dict[str, Any] | None:
-    """The run's preflight (#97), printed as ``nimbus bench run`` prints it; ``None`` when
-    it may not be dispatched: a blocker, or warnings neither ``yes`` nor the person at the
-    terminal confirmed."""
+    """Preflight a stored benchmark (printed as ``nimbus bench run`` prints it), then send
+    every cell not yet dispatched, a batch at a time, under one pass (each cell tried once).
+    ``None`` when it was not dispatched: a blocker, or warnings neither ``yes`` nor the
+    person at the terminal confirmed."""
     from nimbus.cli import bench_preflight
 
-    checked = await api.post(f"/benches/{quote(run_id)}/preflight")
+    checked = await api.post(f"/benches/{quote(benchmark_id)}/preflight")
     for line in bench_preflight.preflight_lines(checked):
         _write(err, line + "\n")
-    if checked["blockers"]:
-        _write(err, "nimbus: not dispatched: the preflight found blockers\n")
+    if not bench_preflight.cleared(checked, err, yes=yes):
         return None
-    if checked["warnings"] and not (
-        yes
-        or bench_preflight.confirm(
-            f"| dispatch {checked['cells']['to_send']} job(s) despite "
-            f"{len(checked['warnings'])} warning(s)? [y/N] ",
-            err,
-        )
-    ):
-        _write(err, "nimbus: not dispatched: confirm the preflight's warnings, or pass --yes\n")
-        return None
-    return checked
-
-
-async def dispatch_all(
-    api: remote.RemoteApi,
-    run_id: str,
-    err: TextIO,
-    clearance: dict[str, Any],
-    *,
-    accept_issue_drift: bool = False,
-) -> dict[str, Any]:
-    """Send every cell of a stored run not yet dispatched, a batch at a time, under one
-    pass (each cell tried once), each batch naming the ``plan`` its preflight
-    (``clearance``, :func:`clear`) checked and the warnings it confirmed; how many went,
-    and what was refused. A run whose issues changed since its suite version captured them
-    is refused unless ``accept_issue_drift`` (it is then recorded as not comparable)."""
     pass_id = f"cli-{secrets.token_hex(4)}"
-    sent, refused, total = 0, [], 0
-    remaining = 0
-    unverified: dict[str, str] = {}
+    sent, refused, total, remaining = 0, [], 0, 0
     for _ in range(MAX_DISPATCH_ROUNDS):
-        batch = await api.post(
-            f"/benches/{quote(run_id)}/dispatch",
-            {
-                "pass": pass_id,
-                "plan": clearance["plan"],
-                **(
-                    {"acknowledge": clearance["acknowledge"]}
-                    if clearance.get("acknowledge") is not None
-                    else {}
-                ),
-                **({"accept_issue_drift": True} if accept_issue_drift else {}),
-            },
-        )
+        batch = await api.post(f"/benches/{quote(benchmark_id)}/dispatch", {"pass": pass_id})
         sent += len(batch.get("sent") or [])
         refused += batch.get("refused") or []
         total = batch.get("total", total)
         remaining = batch.get("remaining", 0)
-        unverified = batch.get("task_unverified") or unverified
         if not remaining:
             break
-    _write(err, f"| {run_id}: {sent} cell(s) sent this pass of {total}")
+    _write(err, f"| {benchmark_id}: {sent} cell(s) sent this pass of {total}")
     _write(err, (f"; {len(refused)} refused" if refused else "") + "\n")
-    if unverified:
-        _write(err, f"| warning: {suites.unverified_text(unverified)}\n")
-        for case_id, why in sorted(unverified.items()):
-            _write(err, f"|   {case_id}: {why}\n")
     for cell in refused:
-        trial = f" #{cell['trial']}" if cell.get("trial") else ""
         _write(
             err,
-            f"|   refused {cell['case_id']} x {cell['arm']}{trial}: "
+            f"|   refused {cell['task_id']} x {cell['team']} #{cell['trial']}: "
             f"{cell.get('disposition') or cell.get('status')}\n",
         )
-    return {
-        "run_id": run_id,
-        "sent": sent,
-        "refused": refused,
-        "remaining": remaining,
-        "task_unverified": unverified,
-    }
+    return {"benchmark_id": benchmark_id, "sent": sent, "refused": refused, "remaining": remaining}
 
 
 async def _launch(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     suite_id, revision = parse_ref(args.ref)
-    arms = _pairs(args.arm, "--arm")
-    if not arms:
-        raise AppError("name at least one --arm NAME=AGENT")
     body: dict[str, Any] = {
         "workflow": args.workflow,
-        "arms": arms,
+        "teams": list(dict.fromkeys(args.team)),
         "trials": args.trials,
-        **({"run_id": args.run_id} if args.run_id else {}),
         **({"actor": args.actor} if args.actor else {}),
-        **({"judge": args.judge} if args.judge else {}),
-        **({"accept_issue_drift": True} if args.accept_issue_drift else {}),
+        **({"benchmark_id": args.benchmark_id} if args.benchmark_id else {}),
     }
     async with report_api(args, err) as api:
         bench = await api.post(f"{_version_path(suite_id, revision)}/launch", body)
-        run_id = bench["run_id"]
-        manifest = bench.get("manifest") or {}
+        benchmark_id = bench["benchmark_id"]
+        cells = len(bench["tasks"]) * len(bench["teams"]) * bench["trials"]
         _write(
             err,
-            f"| launched {run_id} from {suite_id}@{bench['suite']['revision']}: manifest "
-            f"{_short(manifest.get('hash'))}, {manifest.get('plan', {}).get('cells', 0)} cell(s)\n",
+            f"| launched {benchmark_id} from {suite_id}@{bench['suite']['revision']}: "
+            f"{cells} cell(s)\n",
         )
-        for warning in bench.get("warnings") or []:
-            _write(err, f"| warning: {warning}\n")
         result = None
         if not args.no_dispatch:
-            clearance = await clear(api, run_id, err, yes=args.yes)
-            if clearance is None:
-                _write(err, f"| launched, not dispatched: nimbus bench suite dispatch {run_id}\n")
+            result = await dispatch_all(api, benchmark_id, err, yes=args.yes)
+            if result is None:
+                _write(
+                    err, f"| launched, not dispatched: nimbus bench suite dispatch {benchmark_id}\n"
+                )
                 _write(
                     out,
-                    (render.dumps({"bench": bench, "dispatch": None}) if args.json else run_id)
+                    (
+                        render.dumps({"bench": bench, "dispatch": None})
+                        if args.json
+                        else benchmark_id
+                    )
                     + "\n",
                 )
                 return EXIT_USAGE
-            result = await dispatch_all(
-                api, run_id, err, clearance, accept_issue_drift=args.accept_issue_drift
-            )
     if args.json:
         _write(out, render.dumps({"bench": bench, "dispatch": result}) + "\n")
     else:
-        _write(out, run_id + "\n")
-        _write(err, f"| report: nimbus bench report {run_id}\n")
+        _write(out, benchmark_id + "\n")
+        _write(err, f"| report: nimbus bench report {benchmark_id}\n")
     return EXIT_FAILED if result and (result["refused"] or result["remaining"]) else EXIT_OK
 
 
 async def _dispatch(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     async with report_api(args, err) as api:
-        clearance = await clear(api, args.run_id, err, yes=args.yes)
-        if clearance is None:
-            return EXIT_USAGE
-        result = await dispatch_all(
-            api, args.run_id, err, clearance, accept_issue_drift=args.accept_issue_drift
-        )
-    _write(out, (render.dumps(result) if args.json else args.run_id) + "\n")
+        result = await dispatch_all(api, args.benchmark_id, err, yes=args.yes)
+    if result is None:
+        return EXIT_USAGE
+    _write(out, (render.dumps(result) if args.json else args.benchmark_id) + "\n")
     return EXIT_FAILED if result["refused"] or result["remaining"] else EXIT_OK
 
 
 async def _compare(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     async with report_api(args, err) as api:
-        result = await api.get("/suites/compare", {"run": args.run_ids})
+        result = await api.get(
+            "/agent-jobs/benchmark-comparison", {"benchmark": args.benchmark_ids}
+        )
     if args.json:
         _write(out, render.dumps(result) + "\n")
     else:
-        for run in result["runs"]:
-            suite = run.get("suite")
-            where = f"{suite['suite_id']}@{suite['revision']}" if suite else "no suite version"
-            grading = _short((run.get("grading") or {}).get("hash"))
-            _write(out, f"{run['run_id']}: {where}, grading {grading}\n")
-        verdict = "comparable" if result["comparable"] else "NOT comparable"
-        _write(out, f"{verdict}\n")
+        for entry in result["benchmarks"]:
+            tasks = entry.get("tasks") or {}
+            ran = sum(1 for value in tasks.values() if value)
+            _write(
+                out,
+                f"{entry['benchmark_id']}: {ran}/{len(tasks)} task(s) ran one base and issue, "
+                f"reviewer {entry.get('reviewer') or '-'}"
+                + ("" if entry.get("complete") else ", incomplete")
+                + "\n",
+            )
+        _write(out, ("comparable" if result["comparable"] else "NOT comparable") + "\n")
         for reason in result["reasons"]:
             _write(out, f"  - {reason}\n")
     return EXIT_OK if result["comparable"] else EXIT_FAILED
@@ -370,7 +317,7 @@ def add_parser(actions: Any, output: argparse.ArgumentParser) -> None:
     commands = parser.add_subparsers(dest="suite_command", metavar="ACTION", required=True)
     commands.add_parser("list", parents=[output], help="the stored suites, latest revisions")
     ref_help = "SUITE_ID or SUITE_ID@REVISION (default: the latest)"
-    show = commands.add_parser("show", parents=[output], help="one version's cases")
+    show = commands.add_parser("show", parents=[output], help="one version's tasks")
     show.add_argument("ref", metavar="REF", help=ref_help)
     export = commands.add_parser("export", parents=[output], help="one version as JSON")
     export.add_argument("ref", metavar="REF", help=ref_help)
@@ -383,9 +330,9 @@ def add_parser(actions: Any, output: argparse.ArgumentParser) -> None:
     imported.add_argument("--suite-id", required=True, help="store it as this suite")
     imported.add_argument("--description", **description)
     snapshot = commands.add_parser(
-        "snapshot", parents=[output], help="a new version from a stored bench's pinned cases"
+        "snapshot", parents=[output], help="a new version from a stored benchmark's tasks"
     )
-    snapshot.add_argument("run_id", metavar="RUN_ID", help="the stored bench")
+    snapshot.add_argument("benchmark_id", metavar="BENCHMARK_ID", help="the stored benchmark")
     snapshot.add_argument("--suite-id", required=True, help="store it as this suite")
     snapshot.add_argument("--description", **description)
     clone = commands.add_parser(
@@ -393,43 +340,42 @@ def add_parser(actions: Any, output: argparse.ArgumentParser) -> None:
     )
     clone.add_argument("ref", metavar="REF", help=ref_help)
     clone.add_argument("--to", required=True, help="the suite to store it as (the same: revise)")
-    clone.add_argument("--tags", action="append", metavar="CASE=T1,T2", help="replace tags")
-    clone.add_argument("--drop", action="append", metavar="CASE", help="leave a case out")
+    clone.add_argument("--tags", action="append", metavar="TASK=T1,T2", help="replace tags")
+    clone.add_argument("--drop", action="append", metavar="TASK", help="leave a task out")
     clone.add_argument("--description", **description)
     for command in (snapshot, clone):
         command.add_argument(
-            "--difficulty", action="append", metavar="CASE=LEVEL", help="easy, medium or hard"
+            "--difficulty", action="append", metavar="TASK=LEVEL", help="easy, medium or hard"
         )
     launch = commands.add_parser(
-        "launch", parents=[output], help="a new run of a version, its plan frozen, dispatched"
+        "launch", parents=[output], help="a new benchmark of a version, dispatched"
     )
     launch.add_argument("ref", metavar="REF", help=ref_help)
     launch.add_argument("--workflow", required=True, help="the Updraft benchmark workflow")
     launch.add_argument(
-        "--arm", action="append", required=True, metavar="NAME=AGENT", help="an arm (repeat)"
+        "--team", action="append", required=True, metavar="NAME", help="an Updraft team (repeat)"
     )
-    launch.add_argument("--actor", help="the GitHub login that dispatches (when several may)")
-    launch.add_argument("--judge", help="the agent that reviews every arm's result")
-    launch.add_argument("--trials", type=int, default=1, help="runs of each case x arm")
-    launch.add_argument("--run-id", help="the new run's id (default: generated)")
     launch.add_argument(
-        "--no-dispatch", action="store_true", help="create the run; dispatch it later"
+        "--actor", help="the login runs are dispatched as (default: the workflow's only one)"
+    )
+    launch.add_argument("--trials", type=int, default=1, help="runs of each task x team")
+    launch.add_argument("--benchmark-id", help="the new benchmark's id (default: generated)")
+    launch.add_argument(
+        "--no-dispatch", action="store_true", help="create the benchmark; dispatch it later"
     )
     dispatch = commands.add_parser(
-        "dispatch", parents=[output], help="resume a stored run: send what was not dispatched"
+        "dispatch", parents=[output], help="resume a stored benchmark: send what was not sent"
     )
-    dispatch.add_argument("run_id", metavar="RUN_ID", help="the stored run")
+    dispatch.add_argument("benchmark_id", metavar="BENCHMARK_ID", help="the stored benchmark")
     for command in (launch, dispatch):
-        command.add_argument(
-            "--accept-issue-drift",
-            action="store_true",
-            help="run even if an issue changed since its case was captured (the run is "
-            "then recorded as not comparable)",
-        )
         command.add_argument(
             "--yes", action="store_true", help="dispatch despite the preflight's warnings"
         )
     compare = commands.add_parser(
-        "compare", parents=[output], help="whether runs compare: same suite and grading"
+        "compare",
+        parents=[output],
+        help="whether benchmarks compare: same base commit and issue text, one reviewer",
     )
-    compare.add_argument("run_ids", nargs="+", metavar="RUN_ID", help="two or more runs")
+    compare.add_argument(
+        "benchmark_ids", nargs="+", metavar="BENCHMARK_ID", help="two or more benchmarks"
+    )

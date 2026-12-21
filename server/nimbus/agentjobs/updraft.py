@@ -28,12 +28,12 @@ API_KEY_HEADER = "x-api-key"
 
 #: The benchmark routes, relative to Updraft's base URL.
 CATALOG_PATH = "/api/benchmark/catalog"
-JOBS_PATH = "/api/benchmark/jobs"
+RUNS_PATH = "/api/benchmark/runs"
 
 #: The scope a key needs for each route.
 SCOPE_READ = "benchmark:read"
 SCOPE_DISPATCH = "benchmark:dispatch"
-SCOPES = {CATALOG_PATH: SCOPE_READ, JOBS_PATH: SCOPE_DISPATCH}
+SCOPES = {CATALOG_PATH: SCOPE_READ, RUNS_PATH: SCOPE_DISPATCH}
 
 #: How many leading characters of a key are shown (the Settings screen, ``nimbus`` output).
 KEY_PREFIX_LENGTH = 8
@@ -68,9 +68,9 @@ def scope_for(path: str) -> str | None:
 
 def base_url(url: str) -> str:
     """Updraft's base URL from ``url``: either the base itself (``https://updraft.<domain>``)
-    or, as suite files written before #241 name it, the full jobs route."""
+    or the full route of one of the paths above."""
     url = url.strip().rstrip("/")
-    for path in (JOBS_PATH, CATALOG_PATH):
+    for path in (RUNS_PATH, CATALOG_PATH):
         if url.endswith(path):
             return url[: -len(path)]
     return url

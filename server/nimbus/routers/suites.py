@@ -56,7 +56,7 @@ def _revision(value: str) -> int | None:
 
 @router.get("/suites")
 def list_suites(store: SuiteStore = Depends(get_suite_store)) -> dict[str, Any]:
-    """Each suite's latest version (without its cases), most recently revised first."""
+    """Each suite's latest version (without its tasks), most recently revised first."""
     return {"items": store.list()}
 
 

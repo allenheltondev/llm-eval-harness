@@ -161,40 +161,30 @@ class Telemetry(Usage):
 
 
 _SHA = r"^[0-9a-f]{40}$"
-_DIGEST = r"^[0-9a-f]{64}$"
 _TAG_ID = Field(default=None, max_length=128)
 
 
 class Tags(_Lenient):
-    """The tags a job was started with, echoed as sent. A benchmark job carries these four:
-    the benchmark, its task, the arm and the trial (1-based)."""
+    """The tags a benchmark job was started with, echoed as sent: the benchmark, its task, the
+    team (an Updraft pool) and the trial (1-based). Jobs of Updraft's older per-agent dispatch
+    carry ``arm`` in place of ``team``."""
 
     benchmark_id: str | None = Field(default=None, max_length=128, alias="benchmarkId")
     task_id: str | None = Field(default=None, max_length=256, alias="taskId")
+    team: str | None = _NAME
     arm: str | None = _NAME
     trial: int | None = Field(default=None, ge=1)
 
 
-class RanReviewer(_Lenient):
-    """The reviewer a job ran under, when Updraft describes it as more than a name."""
-
-    agent: str | None = _NAME
-    adapter: str | None = _NAME
-    model: str | None = _NAME
-    effort: str | None = Field(default=None, max_length=64)
-
-
 class Ran(_Lenient):
-    """What the job actually ran with: the commit it started from, a digest of the issue
-    body the agent was given, the published config, the agent and model, and the reviewer.
-    Whether two jobs are comparable is decided from these, after the run."""
+    """What a benchmark job ran with: the commit it started from and a fingerprint of the
+    issue's title and body as its agent was given them. Whether two jobs are comparable is
+    decided from these, after the run."""
 
     base_sha: str | None = Field(default=None, alias="baseSha", pattern=_SHA)
-    issue_body_sha256: str | None = Field(default=None, alias="issueBodySha256", pattern=_DIGEST)
-    config_version: int | None = Field(default=None, ge=0, alias="configVersion")
-    agent: str | None = _NAME
-    model: str | None = _NAME
-    reviewer: str | RanReviewer | None = None
+    issue_fingerprint: str | None = Field(
+        default=None, alias="issueFingerprint", pattern=r"^[0-9a-f]{16}$"
+    )
 
 
 _COUNT = Field(default=None, ge=0)

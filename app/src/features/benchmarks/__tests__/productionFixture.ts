@@ -11,10 +11,10 @@ export function comparison(overrides: Partial<ProductionComparison> = {}): Produ
   return {
     basis: 'observational',
     caveat: 'Observational, not causal: production jobs were routed by Updraft.',
-    run_id: 'pilot',
+    benchmark_id: 'pilot',
     kind: 'implement',
     benchmark: {
-      run_id: 'pilot',
+      benchmark_id: 'pilot',
       jobs: 40,
       config_versions: [7],
       repositories: ['acme/app'],
@@ -32,11 +32,11 @@ export function comparison(overrides: Partial<ProductionComparison> = {}): Produ
         recommended: true,
         benchmark: {
           arm: 'baseline',
-          cases: 20,
+          tasks: 20,
           decided: 20,
           pending: 0,
           success_rate: rate(19, 20),
-          quality: { metric: 'hidden_test_pass_rate', rate: rate(18, 20) },
+          quality: { metric: 'merge_ready_rate', rate: rate(18, 20) },
           cost_usd: measure(0.4),
           duration_seconds: measure(600),
           small_sample: false
@@ -82,7 +82,7 @@ export function comparison(overrides: Partial<ProductionComparison> = {}): Produ
         },
         current: { model: 'model-z', jobs: 20, of: 20, share: 1 },
         status: 'proposed',
-        reasons: ['Advisory: the judge is not yet calibrated.'],
+        reasons: ['Advisory: the reviewer is not yet calibrated.'],
         requires_human_approval: true,
         applied: false,
         rollback: {

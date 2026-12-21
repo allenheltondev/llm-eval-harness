@@ -36,8 +36,8 @@ from nimbus.agentjobs.benches import (
     ID,
     MAX_TASK_TAGS,
     BenchStore,
-    add_arm,
     add_task,
+    add_team,
     new_bench,
 )
 from nimbus.agentjobs.benchmark import MAX_TASKS
@@ -398,19 +398,19 @@ class SuiteStore:
 def launch_bench(
     version: Mapping[str, Any], spec: Mapping[str, Any], catalog: Mapping[str, Any]
 ) -> dict[str, Any]:
-    """A new bench running ``version``'s tasks with the arms ``spec`` names
-    (``{name: agent}``; ``null`` for Updraft's own routing)."""
+    """A new bench running ``version``'s tasks with the teams ``spec`` names (Updraft
+    pools)."""
     if catalog.get("repository") != version["repository"]:
         raise ConflictError(
             "Updraft benchmarks another repository than this suite version is on",
             detail={"suite": version["repository"], "updraft": catalog.get("repository")},
         )
-    arms = spec.get("arms")
-    if not isinstance(arms, Mapping) or not arms:
-        raise BadRequestError("Name at least one arm: {name: agent}")
+    teams = spec.get("teams")
+    if not isinstance(teams, list) or not teams:
+        raise BadRequestError("Name at least one team: a list of Updraft pools")
     bench = new_bench(spec, catalog)
-    for name, agent in arms.items():
-        bench = add_arm(bench, name, agent, catalog)
+    for team in teams:
+        bench = add_team(bench, team)
     for task in version["tasks"]:
         bench = add_task(bench, task)
     bench["tasks"] = [
@@ -432,7 +432,7 @@ def runs_of(store: BenchStore, digest: str) -> list[dict[str, Any]]:
             "benchmark_id": bench["benchmark_id"],
             "suite": bench["suite"],
             "workflow": bench["workflow"],
-            "arms": bench["arms"],
+            "teams": bench["teams"],
             "trials": bench["trials"],
             "created_at": bench["created_at"],
         }

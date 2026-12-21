@@ -10,6 +10,7 @@ see nor call a tool that spends; a revoked key is refused.
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -34,10 +35,10 @@ from nimbus.routers import agent_jobs, benches, suites
 from tests.fake_table import FakeTable
 from tests.test_auth import CLIENT_ID, POOL_ID, REGION
 from tests.test_benches import FakeUpdraft
-from tests.test_suites import verified
+from tests.test_suites import titled
 
 USER = KeyUser(sub="8c1f4e2a-0b7d-4e55-9a31-2f6d0c9b7e14", username="ada", email="ada@example.com")
-SPENDING = {"dispatch_bench", "dispatch_bench_suite", "validate_bench_case"}
+SPENDING = {"dispatch_bench"}
 
 
 class Directory:
@@ -65,7 +66,7 @@ def stack(monkeypatch) -> dict[str, Any]:
     monkeypatch.setattr(providers, "get_user_directory", lambda settings: directory)
 
     table, updraft = FakeTable(), FakeUpdraft()
-    updraft.catalog = verified()
+    updraft.catalog = titled()
     yield {"keys": keys, "directory": directory, "table": table, "updraft": updraft}
 
 
@@ -113,10 +114,11 @@ async def call(client: ClientSession, name: str, arguments: dict | None = None) 
 
 
 def jobs_sent(updraft: FakeUpdraft) -> int:
+    """Cells sent: each team of each team run."""
     return sum(
-        1
+        len(json.loads(r.content)["teams"])
         for r in updraft.requests
-        if r.method == "POST" and r.url.path.endswith("/api/benchmark/jobs")
+        if r.method == "POST" and r.url.path.endswith("/api/benchmark/runs")
     )
 
 
@@ -131,50 +133,42 @@ async def test_an_assistant_builds_preflights_dispatches_and_follows_a_bench(app
         names = {tool.name for tool in (await client.list_tools()).tools}
         assert names >= SPENDING
 
-        await call(client, "create_bench", {"run_id": "e2e", "workflow": "build", "judge": "judge"})
-        for agent in ("flash", "sonnet"):
-            await call(client, "add_bench_arm", {"run_id": "e2e", "name": agent, "agent": agent})
+        await call(client, "create_bench", {"benchmark_id": "e2e", "workflow": "build"})
+        for team in ("flash", "sonnet"):
+            await call(client, "add_bench_team", {"benchmark_id": "e2e", "name": team})
         await call(
-            client, "add_bench_cases", {"run_id": "e2e", "cases": [{"id": "c0", "issue": 17}]}
+            client,
+            "add_bench_tasks",
+            {"benchmark_id": "e2e", "tasks": [{"id": "t0", "issue": 17}]},
         )
 
-        preflight = await call(client, "preflight_bench", {"run_id": "e2e"})
-        assert preflight["plan"]
+        preflight = await call(client, "preflight_bench", {"benchmark_id": "e2e"})
+        assert preflight["cells"]["to_send"] == 2
         assert jobs_sent(stack["updraft"]) == 0, "a preflight dispatches nothing"
 
-        sent = await call(
-            client,
-            "dispatch_bench",
-            {"run_id": "e2e", "plan": preflight["plan"], "acknowledge": preflight["acknowledge"]},
-        )
+        sent = await call(client, "dispatch_bench", {"benchmark_id": "e2e"})
         assert sent["remaining"] == 0
-        assert jobs_sent(stack["updraft"]) == 2, "one cell per arm, each sent once"
+        assert jobs_sent(stack["updraft"]) == 2, "one cell per team, each sent once"
 
         again = await call(
-            client,
-            "dispatch_bench",
-            {
-                "run_id": "e2e",
-                "plan": preflight["plan"],
-                "acknowledge": preflight["acknowledge"],
-                "pass_id": sent["pass"],
-            },
+            client, "dispatch_bench", {"benchmark_id": "e2e", "pass_id": sent["pass"]}
         )
         assert again["remaining"] == 0
         assert jobs_sent(stack["updraft"]) == 2, "repeating a finished pass sends nothing"
 
         running = await call(client, "whats_running")
         assert running["skipped"] == []
-        assert [r["run_id"] for r in running["benchmarks"]["in_progress"]] == ["e2e"]
-        report = await call(client, "get_bench_report", {"run_id": "e2e"})
+        assert [r["benchmark_id"] for r in running["benchmarks"]["in_progress"]] == ["e2e"]
+        report = await call(client, "get_bench_report", {"benchmark_id": "e2e"})
         assert report["type"] == "benchmark_report"
 
     async with session(app, reader.key) as client:
         names = {tool.name for tool in (await client.list_tools()).tools}
         assert not names & SPENDING, "a read key never sees a tool that spends"
         assert {"preflight_bench", "get_bench", "whats_running"} <= names
-        assert (await call(client, "get_bench", {"run_id": "e2e"}))["run_id"] == "e2e"
-        refused = await client.call_tool("dispatch_bench", {"run_id": "e2e", "plan": "x"})
+        bench = await call(client, "get_bench", {"benchmark_id": "e2e"})
+        assert bench["benchmark_id"] == "e2e"
+        refused = await client.call_tool("dispatch_bench", {"benchmark_id": "e2e"})
         assert refused.isError
     assert jobs_sent(stack["updraft"]) == 2
 

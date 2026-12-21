@@ -1,60 +1,42 @@
-# A paired benchmark: every case runs on every arm (`trials` times each), so the
-# arms are compared on exactly the same work. `nimbus bench init` writes this file; run it with
+# A paired benchmark: every task runs on every Updraft team (`trials` times each), so
+# the teams are compared on the same work. `nimbus bench init` writes this file; run it with
 #
 #   nimbus bench run --suite bench.yaml             # dispatch, wait, print the report
-#   nimbus bench run --suite bench.yaml --no-wait   # dispatch, print the run id, return
-#   nimbus bench report <run-id>                    # the report, any time later
+#   nimbus bench run --suite bench.yaml --no-wait   # dispatch, print the benchmark id, return
+#   nimbus bench report <benchmark-id>              # the report, any time later
+#
+# Each job is an ordinary Updraft job (normal review, revisions and CI) tagged with the
+# benchmark, task, team and trial. All the jobs of a task start from the same commit.
 #
 # Reference: https://github.com/allenheltondev/llm-eval-harness/blob/main/docs/cli.md#nimbus-bench
 
-# Updraft's URL. Jobs are sent with this installation's Updraft API key (scopes
+# Updraft's URL. Runs are sent with this installation's Updraft API key (scopes
 # benchmark:read and benchmark:dispatch), read from NIMBUS_UPDRAFT_API_KEY when
 # NIMBUS_UPDRAFT_URL names this same URL; an `api_key:` here works too, but keep
 # it out of a file you commit.
 updraft:
   url: https://updraft.example.com
 
-# The benchmark repository, and the published workflow in it that the jobs run.
+# The benchmark repository, the published benchmark workflow the jobs run, and the
+# GitHub login they are dispatched as (one of the workflow's allowed actors).
 repository: owner/benchmark-repo
 workflow: implement
+actor: octocat
 
-# The GitHub login the jobs run as: Updraft's config must allow it.
-actor: your-github-login
+# The Updraft teams (pools) to compare: each is an arm of the report. A team of one
+# agent is a fixed model. Until Updraft retires benchmark mode, each issue must carry
+# the updraft:benchmark label.
+teams:
+  - candidate
+  - baseline
 
-# Optional. Pin the tenant config version, so every arm runs the same config.
-# config_version: 12
-
-# The variants to compare: a name (letters, digits, `_`, `.`, `-`) for each, and
-# the Updraft agent it runs.
-arms:
-  candidate: { agent: vibe-m5-flash }
-  baseline: { agent: claude-opus }
-
-# Optional. One agent that reviews every arm's final head once, so acceptance is
-# graded by the same independent judge for every arm. It must not be an arm's own
-# agent; pick a model from a family no arm is in. Fixed for the run.
-# judge: { agent: gpt-judge }
-
-# The work: one GitHub issue per case, each carrying the benchmark label.
-cases:
+# The work: one GitHub issue per task.
+tasks:
   - id: add-retry-backoff
     issue: 14
-    # Optional. Group cases for the report, which prints success and hidden-test
-    # rates per tag and arm. Tags are not sent to Updraft.
+    # Optional. Group tasks for the report, which prints success and merge-ready
+    # rates per tag and team.
     tags: [domain-payments, long-context]
-    # Optional. Tests the agent never sees, run against its final head: the
-    # strongest quality signal. `ref` holds the files, `paths` are overlaid from
-    # it, then `command` runs. `sha` pins the commit; without it the ref is
-    # resolved once per run (`git ls-remote`) and every arm gets that commit.
-    hidden_tests:
-      ref: refs/updraft/hidden/add-retry-backoff
-      paths: [tests/hidden/]
-      command: npm test -- tests/hidden
-    # Optional, for `nimbus bench validate --suite bench.yaml`, which checks locally
-    # that the hidden tests fail on `base` (default: the default branch) and pass on
-    # `reference` (a branch, tag, ref or SHA holding a known-good solution).
-    # base: main
-    # reference: refs/updraft/reference/add-retry-backoff
   - id: fix-pagination
     issue: 15
     tags: [domain-catalog]
@@ -62,7 +44,7 @@ cases:
 # Optional. How long `bench run` waits for every job to finish. Default 180.
 timeout_minutes: 180
 
-# Optional. Run every case x arm this many times (1-10, default 1), so one lucky
-# or unlucky run does not decide a case. Each trial is a paid job. Fixed for the
-# run: a `--run-id` resume cannot change it.
+# Optional. Run every task x team this many times (1-20, default 1), so one lucky
+# or unlucky run does not decide a task. Each trial is a paid job. Fixed for the
+# benchmark: a `--benchmark-id` resume cannot change it.
 trials: 1

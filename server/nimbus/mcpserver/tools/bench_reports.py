@@ -1,8 +1,8 @@
-"""Bench report tools (area ``bench``): benchmark runs, their paired reports, and the
+"""Bench report tools (area ``bench``): benchmarks, their paired reports, and the
 benches stored on this stack.
 
-Read-only: ``/agent-jobs/benchmarks`` (runs and reports), ``/benches`` (stored benches)
-and ``/benchmark-catalog`` (what Updraft can benchmark). Runs, reports and benches live
+Read-only: ``/agent-jobs/benchmarks`` (benchmarks and reports), ``/benches`` (stored benches)
+and ``/benchmark-catalog`` (what Updraft can benchmark). Reports and benches live
 in the deployed table; the catalog is Updraft's, so each tool is offered only where its
 dependency is.
 """
@@ -15,29 +15,28 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal
 from pydantic import Field
 
 from nimbus.agentjobs.benchmark import MAX_TRIALS
-from nimbus.cli.bench import run_since
+from nimbus.cli.bench import benchmark_since
 from nimbus.mcpserver.shared import READ, ToolContext, deployed_table, updraft_connected
 from nimbus.mcpserver.tools._reads import API, RecordId, Since, Stack, Until, segment
 
 if TYPE_CHECKING:
     from nimbus.mcpserver.server import ScopedRegistrar
 
-#: Said of a report on a run that was not built in the app and was given no grid: it
-#: holds only the cells with finished jobs (``nimbus bench report`` without its manifest).
+#: Said of a report on a benchmark that was not built in the app and was given no grid: it
+#: holds only the cells with finished jobs (``nimbus bench report`` without its record).
 OBSERVATION_ONLY_WARNING = (
-    "This run was not built in the app and no arms or cases were named: the report shows "
-    "only the cells with finished jobs, so it cannot say whether the run is complete. "
-    "Pass arms and cases (and trials) to see the rest as pending."
+    "This benchmark was not built in the app and no arms or tasks were named: the report "
+    "shows only the cells with finished jobs, so it cannot say whether it is complete. "
+    "Pass arms and tasks (and trials) to see the rest as pending."
 )
 
-#: The keys of a stored bench in a listing row; ``cases`` becomes ``case_count``.
+#: The keys of a stored bench in a listing row; ``tasks`` becomes ``task_count``.
 BENCH_ROW_KEYS = (
-    "run_id",
+    "benchmark_id",
     "repository",
     "workflow",
     "trials",
-    "judge",
-    "arms",
+    "teams",
     "suite",
     "created_at",
     "updated_at",
@@ -45,39 +44,39 @@ BENCH_ROW_KEYS = (
 
 
 def bench_row(bench: dict[str, Any]) -> dict[str, Any]:
-    """A stored bench as a listing row: everything but its cases, which are counted."""
+    """A stored bench as a listing row: everything but its tasks, which are counted."""
     row = {key: bench[key] for key in BENCH_ROW_KEYS if key in bench}
-    row["case_count"] = len(bench.get("cases") or [])
+    row["task_count"] = len(bench.get("tasks") or [])
     return row
 
 
 def report_query(
-    run_id: str,
+    benchmark_id: str,
     *,
     since: str | None,
     until: str | None,
     stack: str | None,
     arms: list[str] | None,
-    cases: list[str] | None,
+    tasks: list[str] | None,
     trials: int | None,
     now: datetime,
 ) -> dict[str, Any]:
     """The report route's query, as ``nimbus bench report`` sends it (``fetch_report``):
-    a run id with a creation time reads from then; trials only when they repeat."""
+    an id with a creation time reads from then."""
     return {
-        "since": since or run_since(run_id, now),
+        "since": since or benchmark_since(benchmark_id, now),
         "until": until,
         "stack": stack,
-        "trials": trials if trials and trials > 1 else None,
+        "trials": trials,
         "arm": arms or None,
-        "case": cases or None,
+        "task": tasks or None,
     }
 
 
 def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
     backend = ctx.backend
 
-    async def list_bench_runs(since: Since = None, until: Until = None, stack: Stack = None) -> Any:
+    async def list_benchmarks(since: Since = None, until: Until = None, stack: Stack = None) -> Any:
         return await backend.request(
             "GET",
             f"{API}/agent-jobs/benchmarks",
@@ -85,7 +84,7 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
         )
 
     async def get_bench_report(
-        run_id: RecordId,
+        benchmark_id: RecordId,
         since: Since = None,
         until: Until = None,
         stack: Stack = None,
@@ -93,14 +92,16 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             list[str] | None,
             Field(
                 default=None,
-                description="Optional. Arms the run dispatched; unfinished ones show pending.",
+                description="Optional. Arms (Updraft teams) the benchmark dispatched; "
+                "unfinished ones show pending.",
             ),
         ] = None,
-        cases: Annotated[
+        tasks: Annotated[
             list[str] | None,
             Field(
                 default=None,
-                description="Optional. Cases the run dispatched; unfinished ones show pending.",
+                description="Optional. Tasks the benchmark dispatched; unfinished ones show "
+                "pending.",
             ),
         ] = None,
         trials: Annotated[
@@ -109,20 +110,20 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
         ] = None,
     ) -> Any:
         query = report_query(
-            run_id,
+            benchmark_id,
             since=since,
             until=until,
             stack=stack,
             arms=arms,
-            cases=cases,
+            tasks=tasks,
             trials=trials,
             now=datetime.now(UTC),
         )
         report = await backend.request(
-            "GET", f"{API}/agent-jobs/benchmarks/{segment(run_id)}", query=query
+            "GET", f"{API}/agent-jobs/benchmarks/{segment(benchmark_id)}", query=query
         )
         # As `nimbus bench report --json`: a report with no grid behind it is never complete.
-        observation_only = not report.get("stored") and not (arms or cases)
+        observation_only = not report.get("stored") and not (arms or tasks)
         report = {"type": "benchmark_report", **report, "observation_only": observation_only}
         if observation_only:
             report["complete"] = False
@@ -130,7 +131,7 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
         return report
 
     async def get_bench_production(
-        run_id: RecordId,
+        benchmark_id: RecordId,
         since: Since = None,
         until: Until = None,
         stack: Stack = None,
@@ -140,12 +141,15 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
         ] = None,
         kind: Annotated[
             Literal["implement", "revision", "review"] | None,
-            Field(default=None, description="Optional. Production job kind (default: the run's)."),
+            Field(
+                default=None,
+                description="Optional. Production job kind (default: the benchmark's).",
+            ),
         ] = None,
     ) -> Any:
         return await backend.request(
             "GET",
-            f"{API}/agent-jobs/benchmarks/{segment(run_id)}/production",
+            f"{API}/agent-jobs/benchmarks/{segment(benchmark_id)}/production",
             query={
                 "since": since,
                 "until": until,
@@ -160,20 +164,20 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
         items = [bench_row(bench) for bench in listed.get("items") or []]
         return {"items": items, "count": len(items)}
 
-    async def get_bench(run_id: RecordId) -> Any:
-        return await backend.request("GET", f"{API}/benches/{segment(run_id)}")
+    async def get_bench(benchmark_id: RecordId) -> Any:
+        return await backend.request("GET", f"{API}/benches/{segment(benchmark_id)}")
 
     async def get_benchmark_catalog() -> Any:
         return await backend.request("GET", f"{API}/benchmark-catalog")
 
     registrar.register(
-        "list_bench_runs",
-        list_bench_runs,
-        title="List benchmark runs",
+        "list_benchmarks",
+        list_benchmarks,
+        title="List benchmarks",
         description=(
-            "Benchmark runs with jobs finished in a window (default the last 30 days), plus "
-            "every bench built in the app: run id, arms, case count, trials, job count. Not "
-            "paged; narrow with since/until. Use get_bench_report for one run."
+            "Benchmarks with jobs finished in a window (default the last 30 days), plus "
+            "every bench built in the app: benchmark id, arms, task count, trials, job "
+            "count. Not paged; narrow with since/until. Use get_bench_report for one."
         ),
         annotations=READ,
         requires=deployed_table,
@@ -183,9 +187,11 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
         get_bench_report,
         title="Get a benchmark report",
         description=(
-            "One benchmark run's paired report, as `nimbus bench report --json` gives it: "
-            "arms compared case by case, summaries, pairs, pending cells and warnings. A "
-            "bench built in the app knows its whole grid; for another run name arms/cases."
+            "One benchmark's paired report, as `nimbus bench report --json` gives it: arms "
+            "compared task by task on merge-readiness and success (review acceptance, "
+            "findings and CI from each job), whether each task's arms ran the same base "
+            "commit and issue text, summaries, pairs, pending cells and warnings. A bench "
+            "built in the app knows its whole grid; for another benchmark name arms/tasks."
         ),
         annotations=READ,
         requires=deployed_table,
@@ -195,7 +201,7 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
         get_bench_production,
         title="Compare a benchmark with production",
         description=(
-            "A benchmark run's difficulty-tier routes beside production outcomes in a window "
+            "A benchmark's difficulty-tier routes beside production outcomes in a window "
             "(default the last 30 days), with suggested routing changes for a person to "
             "approve. Reads only."
         ),
@@ -207,9 +213,9 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
         list_benches,
         title="List stored benches",
         description=(
-            "The benches built in the app on this stack, newest first: run id, workflow, "
-            "arms, case count, trials, suite. Use get_bench for one bench's cases and "
-            "dispatch progress."
+            "The benches built in the app on this stack, newest first: benchmark id, "
+            "workflow, teams, task count, trials, suite. Use get_bench for one bench's tasks "
+            "and dispatch progress."
         ),
         annotations=READ,
         requires=deployed_table,
@@ -219,7 +225,7 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
         get_bench,
         title="Get a stored bench",
         description=(
-            "One stored bench in full: arms, cases with their validations, and progress "
+            "One stored bench in full: teams, tasks, and progress "
             "(cells dispatched, refused, not yet sent). Its results are get_bench_report."
         ),
         annotations=READ,
@@ -230,8 +236,9 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
         get_benchmark_catalog,
         title="Get Updraft's benchmark catalog",
         description=(
-            "What Updraft can benchmark on this stack: the repository, workflows with their "
-            "agents, judges and actors, labelled issues and hidden-test refs."
+            "What Updraft can benchmark on this stack: the repository, its workflows with "
+            "the logins allowed to dispatch them (actors), and its issues. It does not list "
+            "teams."
         ),
         annotations=READ,
         requires=updraft_connected,

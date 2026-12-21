@@ -306,7 +306,7 @@ def test_tier_routed_infrastructure_and_benchmark_jobs_are_left_out():
         jobs_for("a", 3, 0)
         + jobs_for("routed", 3, 0, routing={"source": "tier", "tier": "hard"})
         + [stored(jobId="infra", outcome="launch_failed")]
-        + [stored(jobId="bench", benchmark={"runId": "r", "caseId": "c"})]
+        + [stored(jobId="bench", tags={"benchmarkId": "r", "taskId": "c"})]
     )
     result = cmp.compare_jobs(jobs)
     assert [a["arm"] for a in result["arms"]] == ["a"]

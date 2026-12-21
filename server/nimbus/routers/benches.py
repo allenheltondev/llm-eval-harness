@@ -19,13 +19,13 @@ from nimbus.agentjobs.benches import (
     UpdraftClient,
     UpdraftError,
     UpdraftUnavailableError,
-    add_arm,
     add_task,
+    add_team,
     new_bench,
     progress,
     run_bench,
 )
-from nimbus.agentjobs.preflight import HISTORY_DAYS, agent_history, preflight
+from nimbus.agentjobs.preflight import HISTORY_DAYS, preflight, team_history
 from nimbus.agentjobs.store import AgentJobStore
 from nimbus.agentjobs.updraft_key import current_key
 from nimbus.config import Settings, get_settings
@@ -71,7 +71,8 @@ def _view(bench: dict[str, Any], store: BenchStore) -> dict[str, Any]:
 
 @router.get("/benchmark-catalog")
 def get_catalog(updraft: UpdraftClient = Depends(get_updraft)) -> dict[str, Any]:
-    """What Updraft can benchmark: its repository, workflows, agents and issues."""
+    """What Updraft can benchmark: its repository, workflows (with their actors) and
+    issues."""
     return updraft.catalog()
 
 
@@ -96,17 +97,16 @@ def get_bench(benchmark_id: str, store: BenchStore = Depends(get_bench_store)) -
     return _view(store.require(benchmark_id), store)
 
 
-@router.post("/benches/{benchmark_id}/arms")
-def post_arm(
+@router.post("/benches/{benchmark_id}/teams")
+def post_team(
     benchmark_id: str,
     spec: dict[str, Any] = Body(...),
     store: BenchStore = Depends(get_bench_store),
-    updraft: UpdraftClient = Depends(get_updraft),
 ) -> dict[str, Any]:
-    """Add an arm (``agent`` null: Updraft's own routing). It runs every task already there
-    on the next dispatch."""
+    """Add a team (an Updraft pool) as an arm. It runs every task already there on the next
+    dispatch."""
     bench = store.require(benchmark_id)
-    changed = add_arm(bench, spec.get("name"), spec.get("agent"), updraft.catalog())
+    changed = add_team(bench, spec.get("name"))
     if changed is bench:
         return _view(bench, store)
     return _view(store.save(changed, expected_version=bench["version"]), store)
@@ -124,14 +124,14 @@ def post_task(
     return _view(store.save(changed, expected_version=bench["version"]), store)
 
 
-def _history(jobs: AgentJobStore | None, agents: list[str]) -> dict[str, Any]:
-    """The agents' cost and duration per job over the last :data:`HISTORY_DAYS` days; none
+def _history(jobs: AgentJobStore | None, teams: list[str]) -> dict[str, Any]:
+    """The teams' cost and duration per job over the last :data:`HISTORY_DAYS` days; none
     known on a server without stored jobs."""
     if jobs is None:
-        return agent_history([], agents)
+        return team_history([], teams)
     now = datetime.now(UTC)
     found, _ = jobs.between(now - timedelta(days=HISTORY_DAYS), now)
-    return agent_history(found, agents)
+    return team_history(found, teams)
 
 
 def _preflight(
@@ -150,7 +150,7 @@ def _preflight(
         bench,
         store.cells(bench["benchmark_id"]) if done is None else done,
         catalog=catalog,
-        history=_history(jobs, [agent for agent in bench["arms"].values() if agent]),
+        history=_history(jobs, list(bench["teams"])),
         max_cells=MAX_CELLS,
     )
 
@@ -169,16 +169,16 @@ def preflight_bench(
 
 @router.get("/benchmark-cost-history")
 def cost_history(
-    agent: list[str] = Query(default_factory=list),
+    team: list[str] = Query(default_factory=list),
     jobs: AgentJobStore | None = Depends(get_agent_job_store),
 ) -> dict[str, Any]:
-    """Each agent's cost and duration per job, from the stored jobs of the last
+    """Each team's cost and duration per job, from the stored jobs of the last
     :data:`HISTORY_DAYS` days (``nimbus bench run``'s preflight)."""
     if jobs is None:
         raise AgentJobsUnavailableError(
             "Agent jobs are stored in the deployed table; this server has none configured"
         )
-    return {"history_days": HISTORY_DAYS, "agents": _history(jobs, agent)}
+    return {"history_days": HISTORY_DAYS, "teams": _history(jobs, team)}
 
 
 @router.post("/benches/{benchmark_id}/dispatch")

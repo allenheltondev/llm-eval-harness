@@ -1,5 +1,5 @@
 /**
- * The Benchmarks tab: one software factory benchmark run, drawn.
+ * The Benchmarks tab: one software factory benchmark, drawn.
  *
  * Each card answers one question a model brief asks, in the order a reader
  * weighs them: is it as good (quality, and against the baseline), what does it
@@ -23,17 +23,15 @@ import {
   StatTile,
   StatusBadge
 } from '@readysetcloud/ui'
-import type { BenchmarkCaseBase, BenchmarkReport } from '../../api'
+import type { BenchmarkReport, BenchmarkTaskRan } from '../../api'
 import { selectBaseline, useBenchmarkStore } from '../../stores'
 import { BenchEditor, NewBenchForm } from './BenchBuilder'
 import ProductionCard from './ProductionCard'
 import { SuitesPanel } from './SuitesPanel'
 import {
   armRows,
-  baseLabel,
   EXCLUDED_REASONS,
   basisText,
-  caseRows,
   duration,
   familySlots,
   frontier,
@@ -41,8 +39,10 @@ import {
   headlineOf,
   inputSizeMatrix,
   pct,
+  ranLabel,
   signedPoints,
   tagMatrix,
+  taskRows,
   tierView,
   usd,
   versusBaseline,
@@ -62,27 +62,27 @@ import {
 } from './charts'
 
 export interface BenchmarksPageProps {
-  /** The run in the address bar, if any. */
-  runId: string | null
-  onSelectRun: (runId: string | null) => void
+  /** The benchmark in the address bar, if any. */
+  benchmarkId: string | null
+  onSelectBenchmark: (benchmarkId: string | null) => void
 }
 
-export default function BenchmarksPage({ runId, onSelectRun }: BenchmarksPageProps) {
-  const runs = useBenchmarkStore(state => state.runs)
-  const runsLoaded = useBenchmarkStore(state => state.runsLoaded)
-  const runsLoading = useBenchmarkStore(state => state.runsLoading)
-  const loadRuns = useBenchmarkStore(state => state.loadRuns)
-  const openRun = useBenchmarkStore(state => state.openRun)
+export default function BenchmarksPage({ benchmarkId, onSelectBenchmark }: BenchmarksPageProps) {
+  const benchmarks = useBenchmarkStore(state => state.benchmarks)
+  const loaded = useBenchmarkStore(state => state.benchmarksLoaded)
+  const loading = useBenchmarkStore(state => state.benchmarksLoading)
+  const loadBenchmarks = useBenchmarkStore(state => state.loadBenchmarks)
+  const openBenchmark = useBenchmarkStore(state => state.openBenchmark)
 
   useEffect(() => {
-    if (!runsLoaded && !runsLoading) void loadRuns()
-  }, [runsLoaded, runsLoading, loadRuns])
+    if (!loaded && !loading) void loadBenchmarks()
+  }, [loaded, loading, loadBenchmarks])
 
-  // The address bar decides the run; with none, the most recent run opens.
-  const current = runId ?? runs[0]?.run_id ?? null
+  // The address bar decides the benchmark; with none, the most recent one opens.
+  const current = benchmarkId ?? benchmarks[0]?.benchmark_id ?? null
   useEffect(() => {
-    if (current) void openRun(current)
-  }, [current, openRun])
+    if (current) void openBenchmark(current)
+  }, [current, openBenchmark])
 
   const [creating, setCreating] = useState(false)
   const bench = useBenchmarkStore(state => state.bench)
@@ -90,22 +90,22 @@ export default function BenchmarksPage({ runId, onSelectRun }: BenchmarksPagePro
   return (
     <div className="bench-viz space-y-4" data-testid="benchmarks-page">
       <SuitesPanel
-        bench={bench && bench.run_id === current ? bench : null}
-        onLaunched={onSelectRun}
+        bench={bench && bench.benchmark_id === current ? bench : null}
+        onLaunched={onSelectBenchmark}
       />
       {creating && (
         <NewBenchForm
           onCreated={id => {
             setCreating(false)
-            onSelectRun(id)
+            onSelectBenchmark(id)
           }}
           onCancel={() => setCreating(false)}
         />
       )}
       <PageBody
-        runId={runId}
+        benchmarkId={benchmarkId}
         current={current}
-        onSelectRun={onSelectRun}
+        onSelectBenchmark={onSelectBenchmark}
         onNew={creating ? null : () => setCreating(true)}
       />
     </div>
@@ -113,42 +113,42 @@ export default function BenchmarksPage({ runId, onSelectRun }: BenchmarksPagePro
 }
 
 function PageBody({
-  runId,
+  benchmarkId,
   current,
-  onSelectRun,
+  onSelectBenchmark,
   onNew
 }: {
-  runId: string | null
+  benchmarkId: string | null
   current: string | null
-  onSelectRun: (runId: string | null) => void
+  onSelectBenchmark: (benchmarkId: string | null) => void
   /** Opens the new-benchmark form; `null` while it is open. */
   onNew: (() => void) | null
 }) {
   const bench = useBenchmarkStore(state => state.bench)
-  const runs = useBenchmarkStore(state => state.runs)
-  const runsLoaded = useBenchmarkStore(state => state.runsLoaded)
-  const runsError = useBenchmarkStore(state => state.runsError)
+  const benchmarks = useBenchmarkStore(state => state.benchmarks)
+  const loaded = useBenchmarkStore(state => state.benchmarksLoaded)
+  const error = useBenchmarkStore(state => state.benchmarksError)
   const truncated = useBenchmarkStore(state => state.truncated)
-  const loadRuns = useBenchmarkStore(state => state.loadRuns)
+  const loadBenchmarks = useBenchmarkStore(state => state.loadBenchmarks)
 
-  if (runsError) {
+  if (error) {
     return (
       <ErrorState
-        heading="Benchmark runs could not be loaded"
-        message={runsError.message}
-        action={{ label: 'Try again', onClick: () => void loadRuns() }}
+        heading="Benchmarks could not be loaded"
+        message={error.message}
+        action={{ label: 'Try again', onClick: () => void loadBenchmarks() }}
       />
     )
   }
-  if (!runsLoaded) return <SkeletonLoader count={4} />
-  if (runs.length === 0 && !runId) {
+  if (!loaded) return <SkeletonLoader count={4} />
+  if (benchmarks.length === 0 && !benchmarkId) {
     return (
       <EmptyState
-        title="No benchmark runs yet"
+        title="No benchmarks yet"
         description={
           <>
             Build one here, or run one with <code>nimbus bench run</code>. This lists benchmarks
-            built here and runs with jobs finished in the last 30 days.
+            built here and those with jobs finished in the last 30 days.
           </>
         }
         action={
@@ -164,11 +164,11 @@ function PageBody({
 
   return (
     <>
-      <RunControls current={current} onSelectRun={onSelectRun} onNew={onNew} />
-      {bench && bench.run_id === current && <BenchEditor bench={bench} />}
+      <BenchmarkControls current={current} onSelectBenchmark={onSelectBenchmark} onNew={onNew} />
+      {bench && bench.benchmark_id === current && <BenchEditor bench={bench} />}
       {truncated && (
         <Alert variant="info">
-          More jobs finished in the last 30 days than one listing reads, so older runs may be
+          More jobs finished in the last 30 days than one listing reads, so older benchmarks may be
           missing.
         </Alert>
       )}
@@ -181,41 +181,42 @@ function PageBody({
 /* The filter row                                                             */
 /* -------------------------------------------------------------------------- */
 
-/** `1 case`, `3 cases`. */
+/** `1 task`, `3 tasks`. */
 export function count(n: number, noun: string): string {
   return `${n} ${noun}${n === 1 ? '' : 's'}`
 }
 
-function RunControls({
+function BenchmarkControls({
   current,
-  onSelectRun,
+  onSelectBenchmark,
   onNew
 }: {
   current: string | null
-  onSelectRun: (runId: string | null) => void
+  onSelectBenchmark: (benchmarkId: string | null) => void
   onNew: (() => void) | null
 }) {
-  const runs = useBenchmarkStore(state => state.runs)
+  const benchmarks = useBenchmarkStore(state => state.benchmarks)
   const report = useBenchmarkStore(state => state.report)
   const baseline = useBenchmarkStore(selectBaseline)
   const setBaseline = useBenchmarkStore(state => state.setBaseline)
   const refresh = useBenchmarkStore(state => state.refresh)
   const reportLoading = useBenchmarkStore(state => state.reportLoading)
-  const listed = runs.some(run => run.run_id === current)
+  const listed = benchmarks.some(benchmark => benchmark.benchmark_id === current)
 
   return (
     <div className="grid grid-cols-1 gap-3 sm:grid-cols-[2fr_1fr_auto_auto] sm:items-end">
       <Select
-        label="Run"
-        data-testid="benchmark-run"
+        label="Benchmark"
+        data-testid="benchmark-select"
         value={current ?? ''}
-        onChange={event => onSelectRun(event.target.value || null)}
+        onChange={event => onSelectBenchmark(event.target.value || null)}
       >
         {!listed && current && <option value={current}>{current}</option>}
-        {runs.map(run => (
-          <option key={run.run_id} value={run.run_id}>
-            {run.run_id} · {count(run.arms.length, 'arm')} · {count(run.case_count, 'case')}
-            {run.stored && run.jobs === 0 ? ' · not run yet' : ''}
+        {benchmarks.map(benchmark => (
+          <option key={benchmark.benchmark_id} value={benchmark.benchmark_id}>
+            {benchmark.benchmark_id} · {count(benchmark.arms.length, 'arm')} ·{' '}
+            {count(benchmark.task_count, 'task')}
+            {benchmark.stored && benchmark.jobs === 0 ? ' · not run yet' : ''}
           </option>
         ))}
       </Select>
@@ -259,7 +260,7 @@ function ReportView() {
   if (reportError) {
     return (
       <ErrorState
-        heading="This run's report could not be loaded"
+        heading="This benchmark's report could not be loaded"
         message={reportError.message}
         action={{ label: 'Try again', onClick: () => void refresh() }}
       />
@@ -312,7 +313,7 @@ function Report({ report, baseline }: { report: BenchmarkReport; baseline: strin
             Nothing has finished yet. Results fill in here as each job finishes; press Refresh to
             check.
           </Alert>
-          <CasesCard report={report} />
+          <TasksCard report={report} />
         </>
       ) : (
         <Charts report={report} rows={rows} families={families} baseline={baseline} label={label} />
@@ -348,9 +349,9 @@ function Charts({
       <TagCard report={report} label={label} />
       <TierCard report={report} label={label} />
       {report.tiers && Object.keys(report.tiers).length > 0 && (
-        <ProductionCard runId={report.run_id} />
+        <ProductionCard benchmarkId={report.benchmark_id} />
       )}
-      <CasesCard report={report} />
+      <TasksCard report={report} />
     </>
   )
 }
@@ -360,10 +361,15 @@ function Overview({ report }: { report: BenchmarkReport }) {
     ? { tone: 'success' as const, text: 'Complete' }
     : { tone: 'warning' as const, text: `${report.pending} pending` }
   return (
-    <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+    <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
       <StatTile label="Arms" value={report.arms.length} />
-      <StatTile label="Cases" value={report.cases.length} />
-      <StatTile label="Trials per case" value={report.trials} />
+      <StatTile label="Tasks" value={report.tasks.length} />
+      <StatTile
+        label="Comparable tasks"
+        value={report.comparable_tasks ?? '—'}
+        data-testid="benchmark-comparable"
+      />
+      <StatTile label="Trials per task" value={report.trials} />
       <StatTile
         label="Status"
         value={<StatusBadge tone={status.tone}>{status.text}</StatusBadge>}
@@ -494,19 +500,21 @@ function QualityCard({ rows, label }: { rows: ArmRow[]; label: string }) {
       }
       table={
         <DataTable
-          head={['Arm', 'Rate', 'Passed', '95% interval', 'Model']}
+          head={['Arm', 'Rate', 'Passed', '95% interval', 'Acceptance met', 'CI passed', 'Model']}
           rows={rows.map(row => [
             row.arm,
             pct(row.rate),
             `${row.successes}/${row.trials}`,
             `${pct(row.low)}–${pct(row.high)}`,
+            pct(row.acceptanceRate),
+            pct(row.ciPassRate),
             describe(row)
           ])}
         />
       }
       footer={
         rows.some(row => row.smallSample)
-          ? 'A hollow dot rests on fewer than 20 cases: its interval is wide.'
+          ? 'A hollow dot rests on fewer than 20 tasks: its interval is wide.'
           : undefined
       }
     />
@@ -515,7 +523,7 @@ function QualityCard({ rows, label }: { rows: ArmRow[]; label: string }) {
 
 /** Why no difference is called, when the report allows no ranking on these pairs. */
 const DESCRIPTIVE_NOTE =
-  'Descriptive only: the report allows no ranking here (a grading issue, pending trials, fewer than 20 cases, or no hidden tests), so no difference is called.'
+  'Descriptive only: the report allows no ranking here (a grading issue, pending trials, tasks that did not run the same, or fewer than 20 tasks), so no difference is called.'
 
 function VersusCard({
   report,
@@ -540,11 +548,11 @@ function VersusCard({
     <ChartCard
       id="versus"
       title={`Against ${baseline}`}
-      question={`Each arm's ${label.toLowerCase()} minus ${baseline}'s, case by case, with its interval.`}
+      question={`Each arm's ${label.toLowerCase()} minus ${baseline}'s, task by task, with its interval.`}
       chart={
         versus.length === 0 ? (
           <p className="text-sm text-muted-foreground">
-            No other arm shares cases with {baseline}.
+            No other arm shares tasks with {baseline}.
           </p>
         ) : (
           <IntervalChart
@@ -565,7 +573,7 @@ function VersusCard({
                   <strong>{row.arm}</strong> vs {baseline}: {signedPoints(row.mean)}
                   <br />
                   Only {row.arm} passed {row.armOnly}; only {baseline} passed {row.baselineOnly} (of{' '}
-                  {row.cases} cases)
+                  {row.tasks} tasks)
                   <br />
                   {!row.rankingEligible
                     ? 'Descriptive only: not eligible for ranking'
@@ -656,7 +664,7 @@ function CostCard({ rows, label }: { rows: ArmRow[]; label: string }) {
           ])}
         />
       }
-      footer="The line joins the arms nothing else beats on both cost and quality. Cost per success is the whole job (judge included) over its successes."
+      footer="The line joins the arms nothing else beats on both cost and quality. Cost per success is the whole job (review included) over its successes."
     />
   )
 }
@@ -779,13 +787,13 @@ function TagCard({ report, label }: { report: BenchmarkReport; label: string }) 
           By domain
         </h3>
         <p className="text-xs text-muted-foreground">
-          {label} for the cases with each tag. A case with several tags counts in each.
+          {label} for the tasks with each tag. A task with several tags counts in each.
         </p>
       </CardHeader>
       <CardBody>
         <Heatmap
           matrix={matrix}
-          columnLabels={matrix.columns.map((tag, index) => `${tag} (${matrix.cases[index]})`)}
+          columnLabels={matrix.columns.map((tag, index) => `${tag} (${matrix.tasks[index]})`)}
           ariaLabel={`${label} by tag`}
         />
       </CardBody>
@@ -810,7 +818,7 @@ function TierCard({ report, label }: { report: BenchmarkReport; label: string })
       <CardBody className="space-y-3">
         <Heatmap
           matrix={view}
-          columnLabels={view.columns.map((tier, index) => `${tier} (${view.cases[index]})`)}
+          columnLabels={view.columns.map((tier, index) => `${tier} (${view.tasks[index]})`)}
           ariaLabel={`${label} by difficulty tier`}
         />
         <ul className="space-y-1 text-sm" data-testid="tier-recommendations">
@@ -831,8 +839,8 @@ function TierCard({ report, label }: { report: BenchmarkReport; label: string })
         </ul>
         {view.recommendations.some(({ recommendation }) => recommendation?.advisory) && (
           <p className="text-xs text-muted-foreground" data-testid="tier-advisory">
-            Advisory: nothing routes on these until the judge is calibrated against human review (
-            <code>nimbus bench calibrate</code>).
+            Advisory: nothing routes on these until the reviewer is calibrated against human review
+            (<code>nimbus bench calibrate</code>).
           </p>
         )}
       </CardBody>
@@ -842,22 +850,23 @@ function TierCard({ report, label }: { report: BenchmarkReport; label: string })
 
 const STATUSES: CellStatus[] = ['pass', 'fail', 'tie', 'error', 'pending', 'excluded']
 
-function CasesCard({ report }: { report: BenchmarkReport }) {
-  const rows = caseRows(report)
+function TasksCard({ report }: { report: BenchmarkReport }) {
+  const rows = taskRows(report)
   const shown = STATUSES.filter(status =>
     rows.some(row => row.cells.some(cell => cell.status === status))
   )
   const partial = rows.some(row => row.cells.some(cell => isPartial(cell)))
   let lastTier: string | null | undefined
   return (
-    <Card role="region" aria-labelledby="cases-heading" data-testid="card-cases">
+    <Card role="region" aria-labelledby="tasks-heading" data-testid="card-tasks">
       <CardHeader className="space-y-2">
         <div>
-          <h3 id="cases-heading" className="text-sm font-semibold">
-            Case by case
+          <h3 id="tasks-heading" className="text-sm font-semibold">
+            Task by task
           </h3>
           <p className="text-xs text-muted-foreground">
-            Every case and arm. With repeated trials, the cell shows how many passed.
+            Every task and arm. With repeated trials, the cell shows how many passed. Beside each
+            task: the commit its jobs started from, or why its arms do not compare.
           </p>
         </div>
         <StatusLegend statuses={shown} />
@@ -869,11 +878,11 @@ function CasesCard({ report }: { report: BenchmarkReport }) {
       </CardHeader>
       <CardBody>
         <div className="max-h-[32rem] overflow-auto">
-          <table className="text-xs" aria-label="Results by case and arm">
+          <table className="text-xs" aria-label="Results by task and arm">
             <thead className="sticky top-0 bg-surface">
               <tr>
                 <th scope="col" className="pr-3 text-left font-normal text-muted-foreground">
-                  Case
+                  Task
                 </th>
                 {report.arms.map(arm => (
                   <th
@@ -904,14 +913,14 @@ function CasesCard({ report }: { report: BenchmarkReport }) {
                   )
                 }
                 out.push(
-                  <tr key={row.caseId}>
+                  <tr key={row.taskId}>
                     <th scope="row" className="whitespace-nowrap pr-3 text-left font-normal">
-                      {row.caseId}
-                      <CaseBase caseId={row.caseId} base={row.base} />
+                      {row.taskId}
+                      <TaskRan taskId={row.taskId} ran={row.ran} />
                     </th>
                     {row.cells.map(cell => (
                       <td key={cell.arm} className="px-1 py-0.5 text-center">
-                        <span title={`${row.caseId} · ${cell.arm}: ${cellTitle(cell)}`}>
+                        <span title={`${row.taskId} · ${cell.arm}: ${cellTitle(cell)}`}>
                           <StatusSwatch
                             status={cell.status}
                             label={cell.label}
@@ -937,21 +946,21 @@ function isPartial(cell: CellView): boolean {
   return cell.total > 1 && cell.graded < cell.total && cell.status !== 'pending'
 }
 
-const BASE_TONES = {
+const RAN_TONES = {
   muted: 'text-muted-foreground',
   warning: 'text-warning-600',
   error: 'text-error-600'
 } as const
 
-/** Where a case's arms started, beside its id (software-factory-cli #239). */
-function CaseBase({ caseId, base }: { caseId: string; base: BenchmarkCaseBase | null }) {
-  const label = baseLabel(base)
+/** What a task's jobs ran with (`ran`), beside its id: comparable, or why not. */
+function TaskRan({ taskId, ran }: { taskId: string; ran: BenchmarkTaskRan | null }) {
+  const label = ranLabel(ran)
   if (!label) return null
   return (
     <span
-      className={`ml-2 font-mono text-[10px] ${BASE_TONES[label.tone]}`}
+      className={`ml-2 font-mono text-[10px] ${RAN_TONES[label.tone]}`}
       title={label.title}
-      data-testid={`case-base-${caseId}`}
+      data-testid={`task-ran-${taskId}`}
     >
       {label.text}
       <span className="sr-only"> ({label.title})</span>

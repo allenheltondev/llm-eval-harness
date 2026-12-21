@@ -6,6 +6,8 @@ import type {
   BenchmarkPair,
   BenchmarkRate,
   BenchmarkReport,
+  BenchmarkTaskRan,
+  BenchmarkTrialResult,
   BenchPreflight
 } from '../../../api'
 
@@ -23,7 +25,9 @@ export function rate(successes: number, trials: number): BenchmarkRate {
 export function arm(overrides: Partial<BenchmarkArmSummary> = {}): BenchmarkArmSummary {
   return {
     success_rate: rate(9, 10),
-    hidden_test_pass_rate: rate(8, 10),
+    merge_ready_rate: rate(8, 10),
+    acceptance_met_rate: rate(7, 10),
+    ci_pass_rate: rate(10, 10),
     cost_per_success: 0.5,
     cost_coverage: { costed: 10, decided: 10 },
     mean_cost_usd: 0.45,
@@ -41,9 +45,9 @@ export function arm(overrides: Partial<BenchmarkArmSummary> = {}): BenchmarkArmS
     duration_ms_p90: 600_000,
     input_size: {
       buckets: [
-        { bucket: '<50k', jobs: 6, success_rate: rate(6, 6), hidden_test_pass_rate: rate(5, 6) },
-        { bucket: '50-200k', jobs: 0, success_rate: null, hidden_test_pass_rate: null },
-        { bucket: '>200k', jobs: 4, success_rate: rate(3, 4), hidden_test_pass_rate: rate(3, 4) }
+        { bucket: '<50k', jobs: 6, success_rate: rate(6, 6), merge_ready_rate: rate(5, 6) },
+        { bucket: '50-200k', jobs: 0, success_rate: null, merge_ready_rate: null },
+        { bucket: '>200k', jobs: 4, success_rate: rate(3, 4), merge_ready_rate: rate(3, 4) }
       ],
       unreported: 0
     },
@@ -55,54 +59,74 @@ export function pair(a: string, b: string, overrides: Partial<BenchmarkPair> = {
   return {
     a,
     b,
-    metric: 'hidden_tests',
+    metric: 'merge_ready',
     a_only: 3,
     b_only: 1,
     both: 5,
     neither: 1,
-    cases: 10,
+    tasks: 10,
     mcnemar_p: 0.6,
     adjusted_p: 1,
     distinguishable: false,
     small_sample: true,
-    pass_rate_difference: { mean: 0.2, interval: [-0.1, 0.4], cases: 10 },
+    pass_rate_difference: { mean: 0.2, interval: [-0.1, 0.4], tasks: 10 },
     ...overrides
   }
 }
 
-/** A case/arm result; `hidden_test_passed` is what the server counts, here the status's own. */
-export function cell(hidden: string, outcome = 'success'): BenchmarkCellResult {
-  const passed = hidden === 'passed' ? true : hidden === 'failed' ? false : null
-  return { outcome, hidden_tests: { status: hidden }, hidden_test_passed: passed }
+/** A task/arm result: decided (`success`/`failure`) with its merge readiness, or not. */
+export function cell(
+  mergeReady: boolean | null,
+  outcome: BenchmarkTrialResult['outcome'] = 'success'
+): BenchmarkCellResult {
+  return { outcome, merge_ready: mergeReady }
+}
+
+/** What a task's jobs ran with: all one commit and issue text unless overridden. */
+export function ran(overrides: Partial<BenchmarkTaskRan> = {}): BenchmarkTaskRan {
+  const base = 'a'.repeat(40)
+  const fingerprint = 'b'.repeat(16)
+  return {
+    status: 'comparable',
+    base_sha: base,
+    issue_fingerprint: fingerprint,
+    base_shas: [base],
+    issue_fingerprints: [fingerprint],
+    ...overrides
+  }
 }
 
 export function report(overrides: Partial<BenchmarkReport> = {}): BenchmarkReport {
   return {
-    run_id: 'pilot',
-    primary_metric: 'hidden_test_pass_rate',
+    benchmark_id: 'pilot',
+    basis: 'paired',
+    primary_metric: 'merge_ready_rate',
     grading_issues: [],
     ranking_eligible: false,
     arms: ['baseline', 'flash', 'nano'],
     trials: 1,
-    cases: [
+    tasks: [
       {
-        case_id: 'c-2',
+        task_id: 't-2',
         tier: 'complex',
-        results: { baseline: cell('passed'), flash: cell('failed'), nano: cell('failed') }
+        ran: ran(),
+        results: { baseline: cell(true), flash: cell(false), nano: cell(false, 'failure') }
       },
       {
-        case_id: 'c-1',
+        task_id: 't-1',
         tier: 'routine',
-        results: { baseline: cell('passed'), flash: cell('passed'), nano: cell('error') }
+        ran: ran({ status: 'unreported', base_sha: null, issue_fingerprint: null }),
+        results: { baseline: cell(true), flash: cell(true), nano: cell(null) }
       }
     ],
+    comparable_tasks: 1,
     summary: {
       baseline: arm(),
       flash: arm({
         model: 'mistral-5-0-flash',
         model_family: 'mistral',
         adapter: 'vibe',
-        hidden_test_pass_rate: rate(7, 10),
+        merge_ready_rate: rate(7, 10),
         cost_per_success: 0.1,
         mean_step_cost_usd: 0.05
       }),
@@ -110,7 +134,7 @@ export function report(overrides: Partial<BenchmarkReport> = {}): BenchmarkRepor
         model: 'mistral-5-0-nano',
         model_family: 'mistral',
         adapter: 'vibe',
-        hidden_test_pass_rate: rate(4, 10),
+        merge_ready_rate: rate(4, 10),
         cost_per_success: 0.2,
         cost_coverage: { costed: 8, decided: 10 },
         step_cost_coverage: { costed: 7, jobs: 10 }
@@ -118,33 +142,33 @@ export function report(overrides: Partial<BenchmarkReport> = {}): BenchmarkRepor
     },
     pairs: [
       pair('baseline', 'flash', {
-        pass_rate_difference: { mean: 0.1, interval: [-0.1, 0.3], cases: 10 }
+        pass_rate_difference: { mean: 0.1, interval: [-0.1, 0.3], tasks: 10 }
       }),
       pair('baseline', 'nano', {
         distinguishable: true,
         ranking_eligible: true,
         adjusted_p: 0.01,
-        pass_rate_difference: { mean: 0.4, interval: [0.2, 0.6], cases: 10 },
+        pass_rate_difference: { mean: 0.4, interval: [0.2, 0.6], tasks: 10 },
         a_only: 5,
         b_only: 1
       }),
       pair('flash', 'nano', {
-        pass_rate_difference: { mean: 0.3, interval: [0.1, 0.5], cases: 10 }
+        pass_rate_difference: { mean: 0.3, interval: [0.1, 0.5], tasks: 10 }
       }),
       pair('baseline', 'flash', {
         metric: 'success',
-        pass_rate_difference: { mean: 0.9, interval: null, cases: 10 }
+        pass_rate_difference: { mean: 0.9, interval: null, tasks: 10 }
       })
     ],
     tiers: {
       complex: {
-        cases: 1,
+        tasks: 1,
         arms: {
-          baseline: arm({ hidden_test_pass_rate: rate(1, 1) }),
-          flash: arm({ hidden_test_pass_rate: rate(0, 1) })
+          baseline: arm({ merge_ready_rate: rate(1, 1) }),
+          flash: arm({ merge_ready_rate: rate(0, 1) })
         },
         recommendation: {
-          metric: 'hidden_tests',
+          metric: 'merge_ready',
           margin: 0.05,
           best: 'baseline',
           arm: 'baseline',
@@ -155,10 +179,10 @@ export function report(overrides: Partial<BenchmarkReport> = {}): BenchmarkRepor
         }
       },
       routine: {
-        cases: 1,
+        tasks: 1,
         arms: { baseline: arm(), flash: arm() },
         recommendation: {
-          metric: 'hidden_tests',
+          metric: 'merge_ready',
           margin: 0.05,
           best: 'baseline',
           arm: null,
@@ -175,10 +199,10 @@ export function report(overrides: Partial<BenchmarkReport> = {}): BenchmarkRepor
   }
 }
 
-/** A bench's preflight: one arm, one case, nothing in the way unless overridden. */
+/** A bench's preflight: one team, two tasks, nothing in the way unless overridden. */
 export function preflight(overrides: Partial<BenchPreflight> = {}): BenchPreflight {
   return {
-    run_id: 'pilot',
+    benchmark_id: 'pilot',
     ready: true,
     cells: {
       total: 2,
@@ -186,23 +210,13 @@ export function preflight(overrides: Partial<BenchPreflight> = {}): BenchPreflig
       refused: 0,
       unsent: 2,
       to_send: 2,
-      per_arm: { flash: { agent: 'flash', total: 2, to_send: 2 } }
+      per_team: { flash: { total: 2, to_send: 2 } }
     },
-    sample: { cases: 2, arms: 1, trials: 1, trials_per_arm: 2 },
-    validation: {
-      coverage: { valid: 1, unvalidated: 0, no_hidden_tests: 1 },
-      cases: { okra: 'valid', lineage: 'no_hidden_tests' }
-    },
-    availability: {
-      config_version: { pinned: 12, active: 12 },
-      arms: { flash: 'available' },
-      judge: 'available'
-    },
+    sample: { tasks: 2, teams: 1, trials: 1, trials_per_team: 2 },
     estimates: {
-      total: { cost_usd: 3, known_cost_usd: 3, unknown_arms: [], interval: [2, 4] },
-      per_arm: {
+      total: { cost_usd: 3, known_cost_usd: 3, unknown_teams: [], interval: [2, 4] },
+      per_team: {
         flash: {
-          agent: 'flash',
           cells: 2,
           cost_usd: 3,
           interval: [2, 4],
@@ -220,8 +234,6 @@ export function preflight(overrides: Partial<BenchPreflight> = {}): BenchPreflig
     },
     blockers: [],
     warnings: [],
-    plan: 'plan-1',
-    acknowledge: null,
     ...overrides
   }
 }

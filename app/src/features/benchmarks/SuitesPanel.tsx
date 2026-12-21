@@ -1,10 +1,13 @@
 /**
- * Suite versions (#96): save a bench's pinned cases as an immutable, content-hashed
- * version; clone it, revise it, export and import it; launch new runs from it with their
- * experiment plan frozen; and see which runs of it compare (same grading identity).
+ * Suite versions (#96): save a bench's tasks as an immutable, content-hashed version;
+ * clone it, revise it, export and import it; launch new benchmarks from it; and ask
+ * whether two benchmarks compare.
  *
- * A version is never changed: every save is a new revision, or -- when the cases are
- * exactly the latest revision's -- no save at all, which the notice says.
+ * A version is never changed: every save is a new revision, or -- when the tasks are
+ * exactly the latest revision's -- no save at all, which the notice says. Whether two
+ * benchmarks compare is decided from what their jobs ran (`GET
+ * /agent-jobs/benchmark-comparison`): the same tasks on the same base commit and issue
+ * text, under one reviewer.
  */
 
 import { useEffect, useState, type FormEvent } from 'react'
@@ -21,7 +24,7 @@ import {
 import type { BenchmarkCatalog, StoredBench, SuiteVersion } from '../../api'
 import { useBenchmarkStore, useSuiteStore } from '../../stores'
 import { updraftKeyProblem } from './updraftProblem'
-import { agentLabel, slug } from './BenchBuilder'
+import { parseTeams, slug } from './BenchBuilder'
 
 /** `sha256:abcdef…` -> `abcdef012345`. */
 export function shortHash(hash: string | null | undefined): string {
@@ -40,9 +43,9 @@ export function SuitesPanel({
   bench,
   onLaunched
 }: {
-  /** The open run's stored bench, offered for a snapshot. */
+  /** The open benchmark's stored bench, offered for a snapshot. */
   bench: StoredBench | null
-  onLaunched: (runId: string) => void
+  onLaunched: (benchmarkId: string) => void
 }) {
   const [open, setOpen] = useState(false)
   return (
@@ -52,8 +55,8 @@ export function SuitesPanel({
           <div>
             <h3 className="text-sm font-semibold">Suite versions</h3>
             <p className="text-xs text-muted-foreground">
-              Immutable snapshots of pinned cases. Launch repeatable runs from them; runs compare
-              only when their suite and grading match.
+              Immutable snapshots of tasks. Launch repeatable benchmarks from them, and check
+              whether two benchmarks compare.
             </p>
           </div>
           <Button variant="secondary" onClick={() => setOpen(!open)} data-testid="suites-toggle">
@@ -71,7 +74,7 @@ function PanelBody({
   onLaunched
 }: {
   bench: StoredBench | null
-  onLaunched: (runId: string) => void
+  onLaunched: (benchmarkId: string) => void
 }) {
   const loaded = useSuiteStore(state => state.loaded)
   const loading = useSuiteStore(state => state.loading)
@@ -100,6 +103,7 @@ function PanelBody({
       </div>
       <SuiteList />
       {version && <VersionView version={version} onLaunched={onLaunched} />}
+      <CompareForm />
     </CardBody>
   )
 }
@@ -108,23 +112,25 @@ function SnapshotForm({ bench }: { bench: StoredBench }) {
   const save = useSuiteStore(state => state.save)
   const saving = useSuiteStore(state => state.saving)
   const [suiteId, setSuiteId] = useState('')
-  const unpinned = bench.cases.filter(c => !c.base_sha).length
 
   function submit(event: FormEvent) {
     event.preventDefault()
-    void save({ suite_id: slug(suiteId) || slug(bench.run_id), bench: bench.run_id })
+    void save({
+      suite_id: slug(suiteId) || slug(bench.benchmark_id),
+      bench: bench.benchmark_id
+    })
   }
 
   return (
     <form className="space-y-2" onSubmit={submit} data-testid="suite-snapshot">
       <p className="text-xs text-muted-foreground">
-        Save the cases of <span className="font-medium">{bench.run_id}</span> as a suite version.
-        {unpinned > 0 && ` ${unpinned} case(s) are not pinned to a base yet: validate them first.`}
+        Save the tasks of <span className="font-medium">{bench.benchmark_id}</span> as a suite
+        version.
       </p>
       <Input
         label="Suite id"
         value={suiteId}
-        placeholder={slug(bench.run_id)}
+        placeholder={slug(bench.benchmark_id)}
         onChange={event => setSuiteId(event.target.value)}
         data-testid="suite-snapshot-id"
       />
@@ -204,7 +210,7 @@ function SuiteList() {
   if (suites.length === 0) {
     return (
       <p className="text-xs text-muted-foreground" data-testid="suite-none">
-        No suite versions yet. Save a benchmark&apos;s cases as one, or import an export.
+        No suite versions yet. Save a benchmark&apos;s tasks as one, or import an export.
       </p>
     )
   }
@@ -214,7 +220,7 @@ function SuiteList() {
         <tr>
           <th>Suite</th>
           <th>Revisions</th>
-          <th>Cases</th>
+          <th>Tasks</th>
           <th>Repository</th>
           <th>Hash</th>
           <th />
@@ -227,7 +233,7 @@ function SuiteList() {
               {s.suite_id}@{s.revision}
             </td>
             <td>{s.revisions ?? 1}</td>
-            <td>{s.case_count}</td>
+            <td>{s.task_count}</td>
             <td>{s.repository}</td>
             <td className="font-mono text-xs">{shortHash(s.hash)}</td>
             <td>
@@ -252,7 +258,7 @@ function VersionView({
   onLaunched
 }: {
   version: SuiteVersion
-  onLaunched: (runId: string) => void
+  onLaunched: (benchmarkId: string) => void
 }) {
   const save = useSuiteStore(state => state.save)
   const openVersion = useSuiteStore(state => state.open)
@@ -298,33 +304,25 @@ function VersionView({
         {version.description ? ` · ${version.description}` : ''}
       </p>
       <div className="overflow-auto">
-        <table className="w-full text-left text-xs" data-testid="suite-cases">
+        <table className="w-full text-left text-xs" data-testid="suite-tasks">
           <thead className="text-muted-foreground">
             <tr>
-              <th>Case</th>
+              <th>Task</th>
               <th>Issue</th>
-              <th>Base</th>
-              <th>Hidden tests</th>
-              <th>Expected</th>
-              <th>Validated</th>
               <th>Difficulty</th>
               <th>Tags</th>
             </tr>
           </thead>
           <tbody>
-            {version.cases.map(c => (
-              <tr key={c.id}>
-                <td className="font-medium">{c.id}</td>
-                <td title={c.issue_fingerprint}>
-                  #{c.issue}
-                  {c.issue_title ? ` ${c.issue_title}` : ''}
+            {version.tasks.map(t => (
+              <tr key={t.id}>
+                <td className="font-medium">{t.id}</td>
+                <td>
+                  #{t.issue}
+                  {t.issue_title ? ` ${t.issue_title}` : ''}
                 </td>
-                <td className="font-mono">{c.base_sha.slice(0, 12)}</td>
-                <td className="font-mono">{c.hidden_tests?.sha?.slice(0, 12) ?? '-'}</td>
-                <td>{c.hidden_tests?.expectedTotal ?? '-'}</td>
-                <td>{c.validation?.result.status ?? '-'}</td>
-                <td>{c.difficulty ?? '-'}</td>
-                <td>{c.tags.join(', ') || '-'}</td>
+                <td>{t.difficulty ?? '-'}</td>
+                <td>{t.tags.join(', ') || '-'}</td>
               </tr>
             ))}
           </tbody>
@@ -363,7 +361,7 @@ function VersionView({
   )
 }
 
-function LaunchForm({ onLaunched }: { onLaunched: (runId: string) => void }) {
+function LaunchForm({ onLaunched }: { onLaunched: (benchmarkId: string) => void }) {
   const catalog = useBenchmarkStore(state => state.catalog)
   const catalogLoading = useBenchmarkStore(state => state.catalogLoading)
   const catalogError = useBenchmarkStore(state => state.catalogError)
@@ -374,7 +372,7 @@ function LaunchForm({ onLaunched }: { onLaunched: (runId: string) => void }) {
   if (catalogError) {
     return (
       <Alert variant="info" data-testid="suite-launch-unavailable">
-        Runs are launched through the software factory, and its catalog could not be read:{' '}
+        Benchmarks are launched through the software factory, and its catalog could not be read:{' '}
         {updraftKeyProblem(catalogError) ?? catalogError.message}
       </Alert>
     )
@@ -388,32 +386,29 @@ function LaunchFields({
   onLaunched
 }: {
   catalog: BenchmarkCatalog
-  onLaunched: (runId: string) => void
+  onLaunched: (benchmarkId: string) => void
 }) {
   const launch = useSuiteStore(state => state.launch)
   const saving = useSuiteStore(state => state.saving)
-  const warnings = useSuiteStore(state => state.warnings)
   const [workflowId, setWorkflowId] = useState('')
-  const [judge, setJudge] = useState('')
   const [trials, setTrials] = useState('1')
-  const [runId, setRunId] = useState('')
-  const [agents, setAgents] = useState<string[]>([])
-  const [acceptDrift, setAcceptDrift] = useState(false)
+  const [benchmarkId, setBenchmarkId] = useState('')
+  const [actor, setActor] = useState('')
+  const [teamText, setTeamText] = useState('')
   const workflow = catalog.workflows.find(w => w.id === workflowId) ?? catalog.workflows[0]
-
-  function toggle(name: string) {
-    setAgents(agents.includes(name) ? agents.filter(a => a !== name) : [...agents, name])
-  }
+  const actors = workflow.actors
+  const chosenActor = actors.length === 1 ? actors[0] : actors.includes(actor) ? actor : ''
+  const teams = parseTeams(teamText)
 
   async function submit(event: FormEvent) {
     event.preventDefault()
+    if (!teams || teams.length === 0 || !chosenActor) return
     const launched = await launch({
-      ...(slug(runId) ? { run_id: slug(runId) } : {}),
+      ...(slug(benchmarkId) ? { benchmark_id: slug(benchmarkId) } : {}),
       workflow: workflow.id,
+      actor: chosenActor,
       trials: Number(trials),
-      judge: judge || null,
-      arms: Object.fromEntries(agents.map(name => [slug(name), name])),
-      ...(acceptDrift ? { accept_issue_drift: true } : {})
+      teams
     })
     if (launched) onLaunched(launched)
   }
@@ -421,7 +416,7 @@ function LaunchFields({
   return (
     <form className="space-y-2" onSubmit={submit} data-testid="suite-launch">
       <h5 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-        Launch a run of this version
+        Launch a benchmark of this version
       </h5>
       <div className="grid grid-cols-1 gap-2 sm:grid-cols-4">
         <Select
@@ -437,15 +432,16 @@ function LaunchFields({
           ))}
         </Select>
         <Select
-          label="Judge"
-          value={judge}
-          onChange={event => setJudge(event.target.value)}
-          data-testid="suite-launch-judge"
+          label="Dispatch as"
+          value={chosenActor}
+          disabled={actors.length <= 1}
+          onChange={event => setActor(event.target.value)}
+          data-testid="suite-launch-actor"
         >
-          <option value="">No judge</option>
-          {workflow.judges.map(j => (
-            <option key={j.name} value={j.name}>
-              {agentLabel(j)}
+          {actors.length !== 1 && <option value="">Pick a login</option>}
+          {actors.map(login => (
+            <option key={login} value={login}>
+              {login}
             </option>
           ))}
         </Select>
@@ -459,41 +455,26 @@ function LaunchFields({
           data-testid="suite-launch-trials"
         />
         <Input
-          label="Run id (optional)"
-          value={runId}
-          onChange={event => setRunId(event.target.value)}
-          data-testid="suite-launch-run-id"
+          label="Benchmark id (optional)"
+          value={benchmarkId}
+          onChange={event => setBenchmarkId(event.target.value)}
+          data-testid="suite-launch-benchmark-id"
         />
       </div>
-      <fieldset className="flex flex-wrap gap-3 text-sm">
-        <legend className="text-xs text-muted-foreground">Arms: one per agent</legend>
-        {workflow.builders.map(b => (
-          <label key={b.name} className="flex items-center gap-1">
-            <input
-              type="checkbox"
-              checked={agents.includes(b.name)}
-              onChange={() => toggle(b.name)}
-              data-testid={`suite-launch-arm-${b.name}`}
-            />
-            {agentLabel(b)}
-          </label>
-        ))}
-      </fieldset>
-      <label className="flex items-center gap-1 text-xs text-muted-foreground">
-        <input
-          type="checkbox"
-          checked={acceptDrift}
-          onChange={() => setAcceptDrift(!acceptDrift)}
-          data-testid="suite-launch-accept-drift"
-        />
-        Launch even if an issue changed since its case was captured (the run will not compare)
-      </label>
-      {warnings.map(w => (
-        <Alert key={w} variant="info" data-testid="suite-launch-warning">
-          {w}
-        </Alert>
-      ))}
-      <Button type="submit" disabled={saving || agents.length === 0} data-testid="suite-launch-go">
+      <Input
+        label="Teams"
+        placeholder="claude-opus, codex"
+        hint="Updraft teams (pools), comma-separated: each is an arm. Updraft checks the names when it dispatches."
+        value={teamText}
+        onChange={event => setTeamText(event.target.value)}
+        error={teams ? undefined : "Team ids: letters, digits, '_', '.' or '-'"}
+        data-testid="suite-launch-teams"
+      />
+      <Button
+        type="submit"
+        disabled={saving || !teams || teams.length === 0 || !chosenActor}
+        data-testid="suite-launch-go"
+      >
         Launch
       </Button>
     </form>
@@ -503,41 +484,102 @@ function LaunchFields({
 function RunsList() {
   const runs = useSuiteStore(state => state.runs)
   if (runs.length === 0) {
-    return <p className="text-xs text-muted-foreground">No runs launched from these cases yet.</p>
+    return (
+      <p className="text-xs text-muted-foreground">No benchmarks launched from these tasks yet.</p>
+    )
   }
-  const identities = new Set(runs.map(r => r.grading?.hash))
-  const descriptive = runs.filter(
-    r => r.issue_drift.length > 0 || Object.keys(r.task_unverified).length > 0
-  ).length
   return (
     <section className="space-y-1" data-testid="suite-runs">
       <h5 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-        Runs of these cases
+        Benchmarks of these tasks
       </h5>
-      <p className="text-xs text-muted-foreground" data-testid="suite-runs-comparable">
-        {identities.size === 1
-          ? 'All graded the same way: these runs compare.'
-          : `${identities.size} grading identities: only runs with the same one compare.`}
-        {descriptive > 0 &&
-          ` ${descriptive} ran changed or unverified task text: descriptive only, they compare with none.`}
-      </p>
       <ul className="text-sm">
         {runs.map(r => (
-          <li key={r.run_id}>
-            <span className="font-medium">{r.run_id}</span>{' '}
+          <li key={r.benchmark_id}>
+            <span className="font-medium">{r.benchmark_id}</span>{' '}
             <span className="text-muted-foreground">
-              —{' '}
-              {Object.values(r.arms)
-                .map(a => a.model ?? a.name)
-                .join(', ')}{' '}
-              · grading <span className="font-mono">{shortHash(r.grading?.hash)}</span>
-              {r.issue_drift.length > 0 && ' · issue changed: not comparable'}
-              {Object.keys(r.task_unverified).length > 0 &&
-                ` · task text unverified for ${Object.keys(r.task_unverified).length} case(s): descriptive only`}
+              — {r.teams.join(', ')} · {r.workflow}
             </span>
           </li>
         ))}
       </ul>
+    </section>
+  )
+}
+
+/** Two benchmarks, and whether they compare: the same tasks, base, issue text and reviewer. */
+function CompareForm() {
+  const benchmarks = useBenchmarkStore(state => state.benchmarks)
+  const compare = useBenchmarkStore(state => state.compare)
+  const comparison = useBenchmarkStore(state => state.comparison)
+  const comparing = useBenchmarkStore(state => state.comparing)
+  const error = useBenchmarkStore(state => state.comparisonError)
+  const [first, setFirst] = useState('')
+  const [second, setSecond] = useState('')
+  const ids = benchmarks.map(b => b.benchmark_id)
+  if (ids.length < 2) return null
+  const a = first || ids[0]
+  const b = second || ids[1]
+
+  function submit(event: FormEvent) {
+    event.preventDefault()
+    void compare([a, b])
+  }
+
+  return (
+    <section className="space-y-2" data-testid="benchmark-compare">
+      <h5 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+        Do two benchmarks compare?
+      </h5>
+      <form className="flex flex-wrap items-end gap-2" onSubmit={submit}>
+        {[
+          { label: 'Benchmark', value: a, set: setFirst, testid: 'compare-a' },
+          { label: 'Against', value: b, set: setSecond, testid: 'compare-b' }
+        ].map(field => (
+          <Select
+            key={field.testid}
+            label={field.label}
+            value={field.value}
+            onChange={event => field.set(event.target.value)}
+            data-testid={field.testid}
+          >
+            {ids.map(id => (
+              <option key={id} value={id}>
+                {id}
+              </option>
+            ))}
+          </Select>
+        ))}
+        <Button
+          type="submit"
+          variant="secondary"
+          loading={comparing}
+          disabled={a === b}
+          data-testid="compare-go"
+        >
+          Compare
+        </Button>
+      </form>
+      {error && (
+        <Alert variant="error" data-testid="compare-error">
+          {error.message}
+        </Alert>
+      )}
+      {comparison && (
+        <Alert variant={comparison.comparable ? 'success' : 'info'} data-testid="compare-result">
+          <p className="font-medium">
+            {comparison.benchmarks.map(x => x.benchmark_id).join(' and ')}{' '}
+            {comparison.comparable ? 'compare.' : 'do not compare.'}
+          </p>
+          {comparison.reasons.length > 0 && (
+            <ul className="mt-1 list-disc space-y-0.5 pl-5 text-sm">
+              {comparison.reasons.map(reason => (
+                <li key={reason}>{reason}</li>
+              ))}
+            </ul>
+          )}
+        </Alert>
+      )}
     </section>
   )
 }

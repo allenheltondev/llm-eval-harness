@@ -11,9 +11,9 @@
  *   guardrailStore   guardrail list, details, versions, CRUD
  *   mcpServerStore   saved MCP servers, CRUD, connection tests
  *   settingsStore    UI preferences (persisted)
- *   benchmarkStore   Updraft benchmark runs + the open run's report
- *   productionStore  the open run's tier routes beside production outcomes
- *   suiteStore       immutable benchmark suite versions + runs launched from them
+ *   benchmarkStore   Updraft benchmarks + the open benchmark's report
+ *   productionStore  the open benchmark's tier routes beside production outcomes
+ *   suiteStore       immutable benchmark suite versions + benchmarks launched from them
  *   installationStore  installation settings: the Updraft connection and its key
  *   mcpKeyStore      AI assistant keys for this stack's MCP server
  *
