@@ -29,13 +29,11 @@ API_KEY_HEADER = "x-api-key"
 #: The benchmark routes, relative to Updraft's base URL.
 CATALOG_PATH = "/api/benchmark/catalog"
 JOBS_PATH = "/api/benchmark/jobs"
-VALIDATIONS_PATH = "/api/benchmark/validations"
 
-#: The scope a key needs for each route (a validation is read with the scope that starts it).
+#: The scope a key needs for each route.
 SCOPE_READ = "benchmark:read"
 SCOPE_DISPATCH = "benchmark:dispatch"
-SCOPE_VALIDATE = "benchmark:validate"
-SCOPES = {CATALOG_PATH: SCOPE_READ, JOBS_PATH: SCOPE_DISPATCH, VALIDATIONS_PATH: SCOPE_VALIDATE}
+SCOPES = {CATALOG_PATH: SCOPE_READ, JOBS_PATH: SCOPE_DISPATCH}
 
 #: How many leading characters of a key are shown (the Settings screen, ``nimbus`` output).
 KEY_PREFIX_LENGTH = 8
@@ -58,10 +56,6 @@ class UpdraftScopeMissingError(AppError):
 
     status_code = 502
     code = "updraft_scope_missing"
-
-
-def validation_path(validation_id: str) -> str:
-    return f"{VALIDATIONS_PATH}/{validation_id}"
 
 
 def scope_for(path: str) -> str | None:

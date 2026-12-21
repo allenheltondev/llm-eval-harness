@@ -79,7 +79,6 @@ def build_detail(stack: str, job_id: str, now: datetime, target: str) -> dict[st
         ],
         "routing": {"source": "fixed"},
         "retriedAs": None,
-        "benchmark": None,
         "smokeTarget": target,
     }
 

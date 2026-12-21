@@ -1,7 +1,7 @@
 """Calibrate a benchmark's automated quality judgments against human review (#95).
 
-A benchmark's judge (software-factory-cli #228) and its rubric decide whether a patch
-is merge-ready and how good it is (:func:`nimbus.agentjobs.benchmark._grade`). Until
+A benchmark job's reviewer (the "judge" here) and its rubric decide whether a patch is
+merge-ready and how good it is (:mod:`nimbus.agentjobs.benchmark`). Until
 those calls are shown to agree with people reviewing the same patches, every quality
 ranking and routing recommendation built on them is advisory. This module measures
 that agreement.
@@ -26,8 +26,8 @@ calls came from, and every automated call must show it came from that judge: a c
 read from a stored job carries the job's judge step, and a call given in the file may
 name its judge. A call from another judge is left out and keeps the verdict
 ``advisory``; so does one whose judge is not shown. Only a *completed judge review* is a
-judge's call: the job's composite readiness (which a failed run, failing hidden tests
-or failed verification also decide) is not. Each patch is a distinct job: a job named
+judge's call: the job's composite readiness (which a failed run or failed CI also
+decide) is not. Each patch is a distinct job: a job named
 twice, in one split or both, is refused -- and so is one *revision* named twice: each
 patch names the immutable revision reviewed (``revision: {repository, head_sha}``), two
 jobs that left the same head are one patch, and the review packet points reviewers at
@@ -84,7 +84,7 @@ from typing import Any
 
 from nimbus.agentjobs.compare import wilson
 
-#: The benchmark rubric (v1) and its weights in a quality score (benchmark._grade).
+#: The benchmark rubric (v1) a review step scores.
 DIMENSIONS = ("implementation", "tests", "security", "conventions")
 RUBRIC_V1_WEIGHTS = {"implementation": 10, "tests": 10, "security": 5, "conventions": 5}
 SPLITS = ("calibration", "heldout")
@@ -99,6 +99,10 @@ BOOTSTRAP_SEED = 95
 #: The weight grid tuning searches (each weight a multiple of this, summing to 1).
 WEIGHT_STEP = 0.1
 THRESHOLDS = tuple(round(0.5 + 0.05 * i, 2) for i in range(10))  # 0.50 .. 0.95
+
+
+#: A step outcome under which the step's own run did what it was asked.
+STEP_SUCCEEDED = "succeeded"
 
 
 class CalibrationError(ValueError):
@@ -403,18 +407,16 @@ def automated_from_job(job: Mapping[str, Any]) -> dict[str, Any] | None:
     """A stored job's judge call: whether its completed review found the patch ready to
     merge, its rubric, and the judge who made it. ``None`` without a completed review --
     no judge, or a judge whose run failed -- however the job's composite readiness went:
-    a failed run, failing hidden tests or failed verification are not a judge's call.
+    a failed run or failed verification are not a judge's call.
 
     The call is one review step's own record (``step.review``, #111): the last ``review``
     step on the job's pull request with a recorded verdict gives the verdict, the judge,
     the head it reviewed and its rubric, together -- a step without a rubric makes a call
-    without one (``quality.rubric`` is not used). A later review that may be on that pull
+    without one. A later review that may be on that pull
     request but recorded no verdict leaves the head unverified. Without any step's
     ``review`` (older events, or a run that recorded no verdict) the call keeps
-    ``loop.verdict`` and ``quality.rubric`` with an unverified head: ``pr.headSha`` may be
+    ``loop.verdict``, with no rubric and an unverified head: ``pr.headSha`` may be
     another push's, and the loop verdict another pull request's."""
-    from nimbus.agentjobs.benchmark import _judge_failed, _judge_step, case_result
-
     steps = [s for s in job.get("steps") or [] if isinstance(s, Mapping)]
     reviews = [s for s in steps if s.get("kind") == "review"]
     pr = job.get("pr") or {}
@@ -425,14 +427,13 @@ def automated_from_job(job: Mapping[str, Any]) -> dict[str, Any] | None:
         step, verdict, head = found
         rubric = step["review"].get("rubric") or None
     else:
-        result = case_result(job)
-        step = _judge_step(job)
-        verdict = result["judge_verdict"]
-        if step is None or result["judge_failed"] or _judge_failed(job):
+        step = reviews[-1] if reviews else None
+        if step is None or step.get("outcome") not in (None, STEP_SUCCEEDED):
             return None
-        # No atomic review record: nothing ties pr.headSha to this verdict.
+        verdict = (job.get("loop") or {}).get("verdict")
+        # No atomic review record: nothing ties pr.headSha, or a rubric, to this verdict.
         head = None
-        rubric = (job.get("quality") or {}).get("rubric") or None
+        rubric = None
     if verdict not in ("ready-to-merge", "changes-requested"):
         return None
     return {
@@ -450,8 +451,6 @@ def _recorded_call(
     """The last review step on pull request ``number`` with its own verdict, as (step,
     verdict, head), or ``None``. The head is ``None`` when a later review may have been
     on that pull request and recorded no verdict: the latest call there is unknown."""
-    from nimbus.agentjobs.benchmark import STEP_SUCCEEDED
-
     def own(step: Mapping[str, Any]) -> Mapping[str, Any]:
         return step.get("review") if isinstance(step.get("review"), Mapping) else {}
 

@@ -1,20 +1,19 @@
-"""``/suites``: immutable benchmark suite versions, and runs launched from them (#96).
+"""``/suites``: immutable benchmark suite versions, and benchmarks launched from them (#96).
 
 See :mod:`nimbus.agentjobs.suites` for what a version holds and why it never changes.
-A launched run is a bench (``/benches/{run_id}``): it is dispatched, resumed and
-reported as every bench is.
+A launched benchmark is a bench (``/benches/{benchmark_id}``): it is dispatched, resumed
+and reported as every bench is.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Body, Depends, Query
+from fastapi import APIRouter, Body, Depends
 
 from nimbus.agentjobs.benches import BenchStore, UpdraftClient, UpdraftUnavailableError, progress
 from nimbus.agentjobs.suites import (
     SuiteStore,
-    comparability,
     from_bench,
     launch_bench,
     parse_document,
@@ -61,19 +60,6 @@ def list_suites(store: SuiteStore = Depends(get_suite_store)) -> dict[str, Any]:
     return {"items": store.list()}
 
 
-@router.get("/suites/compare")
-def compare_runs(
-    run: list[str] = Query(
-        default=[], description="A run id (repeat for each); at least two are compared."
-    ),
-    benches: BenchStore = Depends(get_bench_store),
-) -> dict[str, Any]:
-    """Whether stored runs can be compared: same suite hash and grading identity."""
-    if len(run) < 2:
-        raise BadRequestError("Name at least two runs to compare")
-    return comparability([benches.require(run_id) for run_id in dict.fromkeys(run)])
-
-
 @router.post("/suites", status_code=201)
 def save_suite(
     spec: dict[str, Any] = Body(...),
@@ -82,9 +68,9 @@ def save_suite(
     updraft: UpdraftClient | None = Depends(get_optional_updraft),
 ) -> dict[str, Any]:
     """A new version of ``suite_id`` (its first, or its next revision) from exactly one of:
-    ``bench`` (a stored run's cases), ``from`` (``{suite_id, revision}``: a clone or a new
+    ``bench`` (a stored benchmark's tasks), ``from`` (``{suite_id, revision}``: a clone or a new
     revision) or ``document`` (an exported version: import). ``difficulty``, ``tags`` and
-    ``drop`` change cases on the way. Content identical to the latest revision returns it
+    ``drop`` change tasks on the way. Content identical to the latest revision returns it
     (``created`` false)."""
     suite_id = suite_id_ok(spec.get("suite_id"))
     sources = [key for key in ("bench", "from", "document") if spec.get(key) is not None]
@@ -92,8 +78,7 @@ def save_suite(
         raise BadRequestError("Give exactly one of bench, from or document")
     source = sources[0]
     if source == "bench":
-        # The issue titles come from the catalog: without Updraft the fingerprint covers
-        # the issue number alone.
+        # Issue titles come from the catalog, when Updraft is connected.
         catalog = updraft.catalog() if updraft is not None else None
         content = from_bench(benches.require(str(spec["bench"])), catalog)
         kind, ref = "bench", str(spec["bench"])
@@ -102,16 +87,16 @@ def save_suite(
         version = store.require(
             suite_id_ok(origin.get("suite_id")), _revision(str(origin.get("revision", "latest")))
         )
-        content = {key: version[key] for key in ("format", "repository", "cases")}
+        content = {key: version[key] for key in ("format", "repository", "tasks")}
         kind, ref = "clone", f"{version['suite_id']}@{version['revision']}"
     else:
         content, kind, ref = parse_document(spec["document"]), "import", None
     for key in ("difficulty", "tags"):
         if spec.get(key) is not None and not isinstance(spec[key], dict):
-            raise BadRequestError(f"{key} must map case ids to values")
+            raise BadRequestError(f"{key} must map task ids to values")
     drop = spec.get("drop") or []
     if not isinstance(drop, list):
-        raise BadRequestError("drop must be a list of case ids")
+        raise BadRequestError("drop must be a list of task ids")
     if spec.get("difficulty") or spec.get("tags") or drop:
         content = revise(
             content, difficulty=spec.get("difficulty"), tags=spec.get("tags"), drop=drop
@@ -124,14 +109,14 @@ def save_suite(
 
 @router.get("/suites/{suite_id}")
 def get_suite(suite_id: str, store: SuiteStore = Depends(get_suite_store)) -> dict[str, Any]:
-    """Every revision of a suite (without cases), oldest first."""
+    """Every revision of a suite (without tasks), oldest first."""
     revisions = store.revisions(suite_id)
     if not revisions:
         store.require(suite_id)
     return {
         "suite_id": suite_id,
         "revisions": [
-            {**{k: v for k, v in r.items() if k != "cases"}, "case_count": len(r["cases"])}
+            {**{k: v for k, v in r.items() if k != "tasks"}, "task_count": len(r["tasks"])}
             for r in revisions
         ],
     }
@@ -152,8 +137,7 @@ def get_version_runs(
     store: SuiteStore = Depends(get_suite_store),
     benches: BenchStore = Depends(get_bench_store),
 ) -> dict[str, Any]:
-    """The runs launched from this version's cases (under any suite id), with each one's
-    grading identity: runs with the same one compare."""
+    """The benchmarks launched from this version's tasks (under any suite id)."""
     version = store.require(suite_id, _revision(revision))
     return {"hash": version["hash"], "items": runs_of(benches, version["hash"])}
 
@@ -167,9 +151,8 @@ def launch(
     benches: BenchStore = Depends(get_bench_store),
     updraft: UpdraftClient = Depends(get_updraft),
 ) -> dict[str, Any]:
-    """A new run of this version: a bench with its cases frozen and its experiment
-    manifest recorded. Dispatch it with ``POST /benches/{run_id}/dispatch``."""
+    """A new benchmark of this version's tasks. Dispatch it with
+    ``POST /benches/{benchmark_id}/dispatch``."""
     version = store.require(suite_id, _revision(revision))
-    bench, warnings = launch_bench(version, spec, updraft.catalog())
-    created = benches.create(bench)
-    return {**created, "progress": progress(created, benches), "warnings": warnings}
+    created = benches.create(launch_bench(version, spec, updraft.catalog()))
+    return {**created, "progress": progress(created, benches)}

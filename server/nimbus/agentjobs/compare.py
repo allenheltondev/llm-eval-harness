@@ -395,7 +395,7 @@ def compare_jobs(
         if not include_routed and (job.get("routing") or {}).get("source") in BIASED_ROUTING:
             excluded["routed"] += 1
             continue
-        if not include_benchmarks and job.get("benchmark"):
+        if not include_benchmarks and (job.get("tags") or {}).get("benchmark_id"):
             excluded["benchmark"] += 1
             continue
         label = arm_label(job, group_by)

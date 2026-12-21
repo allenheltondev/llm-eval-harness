@@ -4,8 +4,8 @@ Pure functions over a benchmark report (:func:`nimbus.agentjobs.benchmark.benchm
 and stored jobs: no reads, no writes, and nothing here changes a routing config. The
 router reads the jobs and hands them here.
 
-**Two populations, never pooled.** The *benchmark* population is the run's own jobs:
-curated cases, every arm on every case, each case at the tier its jobs report. The
+**Two populations, never pooled.** The *benchmark* population is its own jobs:
+curated tasks, every arm on every task, each task at the tier its jobs report. The
 *production* population is real Updraft work finished in a window: jobs no benchmark
 dispatched and no smoke test sent, of one job kind (Updraft's event carries no workflow
 id, so the kind the run's jobs ran as stands in for it). Each is summarized on its own
@@ -17,12 +17,12 @@ model at its ``routing.assessedTier``.
 on both: only decided jobs (a success or the agent's failure) count, each rate with a 95%
 Wilson interval, and the difference with a Newcombe interval. Cost is the whole job's
 (``telemetry.costUsd``) and latency the job's duration, both over the jobs that reported
-them, with how many did. Hidden tests exist only in the benchmark and merges only in
-production, so each is reported on its own side as that side's quality signal, never
-differenced.
+them, with how many did. Benchmark jobs are never merged (auto-merge is off in the sandbox),
+so the benchmark's quality signal is its headline (merge readiness) and production's is
+its merges, each reported on its own side, never differenced.
 
 **What this can claim.** Production is observational: the router chose each job's model,
-production issues are not the benchmark's, and the people who merge are not the judge.
+production issues are not the benchmark's, and the people who merge are not its reviewer.
 A gap between the populations may be the work, the selection or the model, and nothing
 here says which (``caveat``). Each row says why its numbers may not transfer:
 
@@ -73,7 +73,7 @@ from nimbus.agentjobs.store import primary_step
 #: What every comparison says before any number.
 CAVEAT = (
     "Observational, not causal: production jobs were routed by Updraft, on different "
-    "issues from the benchmark's, and merged by people rather than graded by a judge. A "
+    "issues from the benchmark's, and merged by people rather than graded by a reviewer. A "
     "difference between the populations may be the work, the selection or the model."
 )
 #: A row's production jobs are a biased sample when more than this share were tier-routed.
@@ -162,25 +162,27 @@ def benchmark_context(
 ) -> dict[str, Any]:
     """What the run ran under: its config versions, repositories and job kind.
 
-    A stored bench pins its config version and repository; a run dispatched from the
-    CLI says only what its jobs reported.
+    The config versions are what each job ran (``ran.configVersion``, else the job's own);
+    a stored bench adds its repository.
     """
     run_jobs = [
         job
         for job in jobs
-        if (job.get("benchmark") or {}).get("run_id") == report.get("run_id")
+        if (job.get("tags") or {}).get("benchmark_id") == report.get("benchmark_id")
         and not is_synthetic(job.get("stack"))
     ]
-    configs = {j["config_version"] for j in run_jobs if j.get("config_version") is not None}
+    configs = {
+        version
+        for j in run_jobs
+        if (version := (j.get("ran") or {}).get("config_version", j.get("config_version")))
+        is not None
+    }
     repositories = {j["repository"] for j in run_jobs if j.get("repository")}
-    if bench is not None:
-        if bench.get("config_version") is not None:
-            configs.add(bench["config_version"])
-        if bench.get("repository"):
-            repositories.add(bench["repository"])
+    if bench is not None and bench.get("repository"):
+        repositories.add(bench["repository"])
     kinds = Counter(j["kind"] for j in run_jobs if j.get("kind"))
     return {
-        "run_id": report.get("run_id"),
+        "benchmark_id": report.get("benchmark_id"),
         "jobs": len(run_jobs),
         "config_versions": sorted(configs),
         "repositories": sorted(repositories),
@@ -190,12 +192,12 @@ def benchmark_context(
 
 
 def _benchmark_side(report: Mapping[str, Any], tier: str, arm: str) -> dict[str, Any]:
-    """One arm over one tier's cases: every decided trial counts once."""
+    """One arm over one tier's tasks: every decided trial counts once."""
     trials = [
         trial
-        for case in report.get("cases") or []
-        if case.get("tier") == tier
-        for trial in ((case.get("results") or {}).get(arm) or {}).get("trials") or []
+        for task in report.get("tasks") or []
+        if task.get("tier") == tier
+        for trial in ((task.get("results") or {}).get(arm) or {}).get("trials") or []
     ]
     decided = [t for t in trials if t.get("outcome") in DECIDED]
     successes = sum(1 for t in decided if t["outcome"] == "success")
@@ -203,11 +205,11 @@ def _benchmark_side(report: Mapping[str, Any], tier: str, arm: str) -> dict[str,
     headline = report.get("primary_metric") or "success_rate"
     return {
         "arm": arm,
-        "cases": sum(1 for case in report.get("cases") or [] if case.get("tier") == tier),
+        "tasks": sum(1 for task in report.get("tasks") or [] if task.get("tier") == tier),
         "decided": len(decided),
         "pending": sum(1 for t in trials if t.get("outcome") == "pending"),
         "success_rate": _rate(successes, len(decided)),
-        # The benchmark's own quality signal (hidden tests where it ran them).
+        # The benchmark's own quality signal (merge readiness where it is known).
         "quality": {"metric": headline, "rate": tier_arm.get(headline)},
         "cost_usd": _measured(
             [float(t["cost_usd"]) for t in decided if t.get("cost_usd") is not None], len(decided)
@@ -249,7 +251,7 @@ def _production_pool(
         read += 1
         if is_synthetic(job.get("stack")):
             excluded["synthetic"] += 1
-        elif job.get("benchmark"):
+        elif (job.get("tags") or {}).get("benchmark_id"):
             excluded["benchmark"] += 1
         elif (
             (kind is not None and job.get("kind") != kind)
@@ -502,7 +504,7 @@ def _proposal(
         status = "hold" if reasons else "proposed"
     if rec.get("advisory"):
         reasons.append(
-            "Advisory: the judge behind the benchmark's quality calls is not yet shown to "
+            "Advisory: the reviewer behind the benchmark's quality calls is not yet shown to "
             "agree with people (nimbus bench calibrate)."
         )
     return out | {
@@ -622,7 +624,7 @@ def production_comparison(
     return {
         "basis": "observational",
         "caveat": CAVEAT,
-        "run_id": report.get("run_id"),
+        "benchmark_id": report.get("benchmark_id"),
         "kind": kind,
         "benchmark": dict(context),
         "production": {"jobs_read": read, "excluded": excluded},
