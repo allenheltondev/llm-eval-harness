@@ -520,12 +520,34 @@ class BenchStore:
 # --------------------------------------------------------------------------- #
 
 
+def maybe_pinned(result: Mapping[str, Any]) -> bool:
+    """Whether Updraft may have taken a request whose answer never came: no answer, or a 5xx,
+    and no base named. Its trial may be pinned to a commit Nimbus has not heard."""
+    status = result.get("status")
+    unanswered = status is None or (isinstance(status, int) and status >= 500)
+    return unanswered and not result.get("base_sha")
+
+
 def _task_base(done: Mapping[str, Mapping[str, Any]], bench: Mapping[str, Any], task_id: str):
     """The commit a task's teams start from: the first Updraft named for it, if any."""
     for _, team, trial in (c for c in cells(bench) if c[0]["id"] == task_id):
         base = (done.get(cell_key(task_id, team, trial)) or {}).get("base_sha")
         if base:
             return base
+    return None
+
+
+def _stuck_trial(
+    done: Mapping[str, Mapping[str, Any]], bench: Mapping[str, Any], task_id: str
+) -> int | None:
+    """The first trial of a task with no known base whose request may have been taken
+    unheard (:func:`maybe_pinned`), else ``None``."""
+    if _task_base(done, bench, task_id) is not None:
+        return None
+    for task, team, trial in cells(bench):
+        result = done.get(cell_key(task_id, team, trial))
+        if task["id"] == task_id and result is not None and maybe_pinned(result):
+            return trial
     return None
 
 
@@ -547,14 +569,24 @@ def run_bench(
     requests of one task are sent in turn, so each carries the commit the first answer
     named. No request starts after ``budget`` seconds; the cells left count in
     ``remaining``.
+
+    Until a task's base is known, a request with no answer may still have pinned its trial
+    to a commit Nimbus never heard (:func:`maybe_pinned`). Sending another trial then could
+    start it from a later commit, and a retry carrying that commit would conflict with the
+    first pin. So the task is held: only the unanswered trial is replayed, with the same tags
+    and no base, until an answer names the commit. Held cells count in ``held``, not
+    ``remaining``: they wait for a later pass.
     """
     if not bench["teams"] or not bench["tasks"]:
         raise BadRequestError("Add at least one team and one task before running")
     deadline = updraft.clock() + budget
     done = store.cells(bench["benchmark_id"])
-    fresh: list[tuple[dict[str, Any], int, list[str]]] = []
-    retry: list[tuple[dict[str, Any], int, list[str]]] = []
+    Request = tuple[dict[str, Any], int, list[str]]
+    fresh: list[list[Request]] = []
+    retry: list[list[Request]] = []
+    held = 0
     for task in bench["tasks"]:
+        requests: list[tuple[Request, bool]] = []
         for trial in range(1, bench["trials"] + 1):
             teams, unsent = [], False
             for team in bench["teams"]:
@@ -565,22 +597,42 @@ def run_bench(
                 elif not dispatched(result) and (pass_id is None or result.get("pass") != pass_id):
                     teams.append(team)
             if teams:
-                (fresh if unsent else retry).append((task, trial, teams))
-    todo = fresh + retry
+                requests.append(((task, trial, teams), unsent))
+        stuck = _stuck_trial(done, bench, task["id"])
+        if stuck is None:
+            for request, unsent in requests:
+                (fresh if unsent else retry).append([request])
+            continue
+        # The unanswered trial goes first, and the task's other requests only behind it,
+        # in one unit: they go out once its replay names the base.
+        first = [r for r, _ in requests if r[1] == stuck]
+        if not first:
+            # Already replayed in this pass: the rest wait for the next one.
+            held += sum(
+                not dispatched(done.get(cell_key(task["id"], team, trial)) or {})
+                for _, team, trial in (c for c in cells(bench) if c[0]["id"] == task["id"])
+                if trial != stuck
+            )
+            continue
+        unit = first + [r for r, _ in requests if r[1] != stuck]
+        (fresh if any(unsent for _, unsent in requests) else retry).append(unit)
+    # A batch takes a prefix, so a held task's unit is never sent without its replay first.
+    todo = [request for unit in fresh + retry for request in unit]
     chosen = todo[:batch]
-    by_task: dict[str, list[tuple[dict[str, Any], int, list[str]]]] = {}
+    by_task: dict[str, list[Request]] = {}
     for request in chosen:
         by_task.setdefault(request[0]["id"], []).append(request)
 
-    def one_task(requests: list[tuple[dict[str, Any], int, list[str]]]) -> list[dict[str, Any]]:
+    def one_task(requests: list[Request]) -> tuple[list[dict[str, Any]], int]:
         out: list[dict[str, Any]] = []
         base = _task_base(done, bench, requests[0][0]["id"])
-        for task, trial, teams in requests:
+        for n, (task, trial, teams) in enumerate(requests):
             if updraft.clock() >= deadline:
                 break
             answer = updraft.dispatch(
                 dispatch_body(bench, task, teams, trial, base), deadline=deadline
             )
+            unknown = base is None
             base = base or answer.get("base_sha")
             runs = {run["team"]: run for run in answer.get("runs") or []}
             for team in teams:
@@ -603,17 +655,24 @@ def run_bench(
                     result["pass"] = pass_id
                 store.put_cell(bench["benchmark_id"], cell_key(task["id"], team, trial), result)
                 out.append({"task_id": task["id"], "team": team, "trial": trial, **result})
-        return out
+            if unknown and maybe_pinned(answer):
+                # This trial may be pinned to a commit not heard yet: hold the task's
+                # other trials until a replay names it.
+                return out, sum(len(later) for _, _, later in requests[n + 1 :])
+        return out, 0
 
     with ThreadPoolExecutor(max_workers=DISPATCH_CONCURRENCY) as pool:
-        results = [r for rs in pool.map(one_task, by_task.values()) for r in rs]
-    results = [{k: v for k, v in r.items() if k != "pass"} for r in results]
-    left = sum(len(teams) for _, _, teams in todo) - len(results)
+        answers = list(pool.map(one_task, by_task.values()))
+    results = [{k: v for k, v in r.items() if k != "pass"} for rs, _ in answers for r in rs]
+    stopped = sum(n for _, n in answers)
+    held += stopped
+    left = sum(len(teams) for _, _, teams in todo) - len(results) - stopped
     return {
         "benchmark_id": bench["benchmark_id"],
         "sent": [r for r in results if dispatched(r)],
         "refused": [r for r in results if not dispatched(r)],
         "remaining": left,
+        "held": held,
         "total": len(cells(bench)),
     }
 

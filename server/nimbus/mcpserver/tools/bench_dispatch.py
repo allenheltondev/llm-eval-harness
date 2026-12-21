@@ -287,21 +287,30 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             if not answer.get("remaining") or not progressed or elapsed > room:
                 break
         remaining = answer.get("remaining") or 0
+        held = answer.get("held") or 0
         result: dict[str, Any] = {
             "benchmark_id": answer.get("benchmark_id", benchmark_id),
             "pass": pass_id,
             "sent": sent,
             "refused": refused,
             "remaining": remaining,
+            # Cells waiting for an unanswered trial of their task to name its base.
+            "held": held,
             "total": answer.get("total"),
             "calls": calls,
-            "done": remaining == 0,
+            "done": remaining == 0 and not held,
         }
         if remaining:
             result["next"] = (
                 f"{remaining} cells remain in this pass: call this tool again with "
                 f"benchmark_id {benchmark_id!r} and pass_id {pass_id!r} (this result's pass). "
                 "It is safe to repeat and never sends a cell twice."
+            )
+        elif held:
+            result["next"] = (
+                f"{held} cells wait for a trial whose request got no answer: a new pass replays "
+                "it and then sends them. Call this tool again with benchmark_id "
+                f"{benchmark_id!r}, without pass_id, and without idempotency_key or with a new one."
             )
         elif refused:
             result["next"] = (

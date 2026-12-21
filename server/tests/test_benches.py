@@ -193,7 +193,9 @@ def test_each_task_and_trial_is_one_team_run_of_every_team():
 
 class FakeUpdraft:
     """Updraft's catalog and team runs, recording what each request carried. Each team
-    starts once per (benchmark, task, team, trial), as Updraft's own idempotency does."""
+    starts once per (benchmark, task, team, trial), as Updraft's own idempotency does, and
+    the first request of a (benchmark, task, trial) pins its base: a later one naming
+    another is refused with ``409 team_run_conflict``."""
 
     def __init__(self) -> None:
         self.requests: list[httpx.Request] = []
@@ -202,7 +204,12 @@ class FakeUpdraft:
         #: Teams to throttle (429) the next time they are asked for.
         self.throttle: set[str] = set()
         self.started: set[tuple[str, str, str, int]] = set()
+        self.pins: dict[tuple[str, str, int], str] = {}
         self.base = SHA
+        #: How many answers to lose after the request was taken, and where the branch is
+        #: once one is lost.
+        self.lose = 0
+        self.advance: str | None = None
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
@@ -212,6 +219,10 @@ class FakeUpdraft:
             return self.answers.pop(0)
         body = json.loads(request.content)
         tags = body["tags"]
+        pin = (tags["benchmarkId"], tags["taskId"], tags.get("trial", 1))
+        if pin in self.pins and body.get("baseSha") not in (None, self.pins[pin]):
+            return httpx.Response(409, json={"disposition": "team_run_conflict"})
+        base = self.pins.setdefault(pin, body.get("baseSha", self.base))
         runs = []
         for team in body["teams"]:
             key = (tags["benchmarkId"], tags["taskId"], team, tags.get("trial", 1))
@@ -227,13 +238,12 @@ class FakeUpdraft:
                 runs.append(
                     {"team": team, "status": 202, "disposition": "launched", "jobId": f"j-{team}"}
                 )
+        if self.lose:
+            self.lose -= 1
+            self.base = self.advance or self.base
+            raise httpx.ReadTimeout("the answer was lost", request=request)
         return httpx.Response(
-            200,
-            json={
-                "disposition": "dispatched",
-                "baseSha": body.get("baseSha", self.base),
-                "runs": runs,
-            },
+            200, json={"disposition": "dispatched", "baseSha": base, "runs": runs}
         )
 
     def posts(self) -> list[dict[str, Any]]:
@@ -388,6 +398,46 @@ def test_a_refusal_of_the_whole_request_is_recorded_for_each_team_and_tried_agai
     assert progress(b, store) == {"dispatched": 0, "refused": 2, "unsent": 0}
     again = run_bench(b, store, updraft.client())
     assert len(again["sent"]) == 2 and progress(b, store)["refused"] == 0
+
+
+def test_a_trial_taken_unheard_holds_its_task_until_a_replay_names_the_base():
+    store = BenchStore(FakeTable())
+    b = full(trials=3)
+    store.create(b)
+    updraft = FakeUpdraft()
+    # Updraft takes trial 1 (pinned to SHA), every answer is lost, and the branch moves on.
+    updraft.lose, updraft.advance = 99, OTHER
+    first = run_bench(b, store, updraft.client(), pass_id="p1")
+    assert {p["tags"]["trial"] for p in updraft.posts()} == {1}
+    assert [r["disposition"] for r in first["refused"]] == ["unreachable", "unreachable"]
+    assert first["held"] == 4 and first["remaining"] == 0
+    # The same pass, and any batch, keeps the other trials held.
+    again = run_bench(b, store, updraft.client(), pass_id="p1", batch=1)
+    assert (again["sent"], again["refused"], again["held"]) == ([], [], 4)
+
+    updraft.lose = 0
+    before = len(updraft.posts())
+    resumed = run_bench(b, store, updraft.client(), pass_id="p2")
+    replay, *rest = updraft.posts()[before:]
+    # The replay carries the same tags and no base, so Updraft answers with its pin.
+    assert replay["tags"]["trial"] == 1 and "baseSha" not in replay
+    assert [(p["tags"]["trial"], p["baseSha"]) for p in rest] == [(2, SHA), (3, SHA)]
+    assert len(resumed["sent"]) == 6 and resumed["refused"] == [] and resumed["held"] == 0
+    assert set(updraft.pins.values()) == {SHA}
+    assert progress(b, store) == {"dispatched": 6, "refused": 0, "unsent": 0}
+
+
+def test_a_lost_answer_does_not_hold_a_task_whose_base_is_known():
+    store = BenchStore(FakeTable())
+    b = full(trials=2)
+    store.create(b)
+    updraft = FakeUpdraft()
+    run_bench(b, store, updraft.client(), batch=1)
+    updraft.lose = 99
+    lost = run_bench(b, store, updraft.client())
+    assert lost["held"] == 0 and all(p.get("baseSha") == SHA for p in updraft.posts()[1:])
+    updraft.lose = 0
+    assert len(run_bench(b, store, updraft.client())["sent"]) == 2
 
 
 def _tasks(b: dict[str, Any], n: int) -> dict[str, Any]:

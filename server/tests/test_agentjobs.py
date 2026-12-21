@@ -323,6 +323,21 @@ def test_tier_routed_infrastructure_and_benchmark_jobs_are_left_out():
     assert any("Tier-routed jobs are included" in w for w in included["warnings"])
 
 
+def test_benchmark_jobs_of_both_dispatch_eras_stay_out_of_production():
+    """A legacy benchmark (``benchmark.runId``, no tags), a tagged benchmark and a real
+    production job, ingested as events: only the production job is compared by default."""
+    legacy = stored(jobId="legacy", benchmark={"runId": "old-run", "caseId": "c", "arm": "x"})
+    tagged = stored(jobId="tagged", tags={"benchmarkId": "b", "taskId": "t", "team": "pool"})
+    real = stored(jobId="real")
+    # Ingestion keeps the legacy marker, so a delayed event of that era still reads as one.
+    assert legacy["benchmark"] == {"run_id": "old-run"}
+    assert "benchmark" not in real
+    result = cmp.compare_jobs([legacy, tagged, real])
+    assert result["jobs_compared"] == 1
+    assert result["excluded"]["benchmark"] == 2
+    assert cmp.compare_jobs([legacy, tagged, real], include_benchmarks=True)["jobs_compared"] == 3
+
+
 def test_filters_narrow_the_jobs_compared():
     jobs = jobs_for("a", 2, 0) + jobs_for("b", 2, 0, repository="acme/other")
     result = cmp.compare_jobs(jobs, repository="acme/other")

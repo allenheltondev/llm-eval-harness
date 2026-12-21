@@ -16,6 +16,7 @@ definition not additive, so reading it as v1 could store wrong numbers.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Annotated, Any, Literal
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, StringConstraints
@@ -37,6 +38,15 @@ SYNTHETIC_TTL_SECONDS = 24 * 60 * 60
 def is_synthetic(stack: object) -> bool:
     """Whether a job's stack marks it as a smoke test's, not Updraft's."""
     return isinstance(stack, str) and stack.startswith(SYNTHETIC_STACK_PREFIX)
+
+
+def is_benchmark(job: Mapping[str, Any] | None) -> bool:
+    """Whether a benchmark dispatched a stored job: tagged with a benchmark, or carrying the
+    ``benchmark.run_id`` of Updraft's dispatch before tags. Either way it is not production."""
+    job = job or {}
+    return bool((job.get("tags") or {}).get("benchmark_id")) or bool(
+        (job.get("benchmark") or {}).get("run_id")
+    )
 
 
 #: Bounds on what one event may carry, so a malformed or hostile event cannot
@@ -176,6 +186,13 @@ class Tags(_Lenient):
     trial: int | None = Field(default=None, ge=1)
 
 
+class LegacyBenchmark(_Lenient):
+    """The marker of Updraft's dispatch before tags: only its run id is kept, so a delayed or
+    replayed event of that era still reads as a benchmark's and stays out of production."""
+
+    run_id: str | None = Field(default=None, max_length=128, alias="runId")
+
+
 class Ran(_Lenient):
     """What a benchmark job ran with: the commit it started from and a fingerprint of the
     issue's title and body as its agent was given them. Whether two jobs are comparable is
@@ -265,6 +282,7 @@ class JobFinished(_Lenient):
     retried_as: str | None = Field(default=None, max_length=128, alias="retriedAs")
     tags: Tags | None = None
     ran: Ran | None = None
+    benchmark: LegacyBenchmark | None = None
     quality: Quality | None = None
     #: Nimbus's own field, set only on synthetic events: the one Nimbus stack
     #: that should store it.

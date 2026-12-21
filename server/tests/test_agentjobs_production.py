@@ -169,6 +169,17 @@ def test_a_new_route_with_no_production_history_rolls_back_against_the_benchmark
     assert result["coverage"]["rate"] is None
 
 
+def test_legacy_and_tagged_benchmark_jobs_never_count_as_production():
+    legacy = stored(**(production_detail(0, "routine", "m-dear") | {"benchmark": {"runId": "old"}}))
+    tagged = stored(
+        **(production_detail(1, "routine", "m-dear") | {"tags": {"benchmarkId": "other"}})
+    )
+    real = production(2, "routine", "m-dear")
+    result = compare(tier_run(n=72), [legacy, tagged, real])
+    assert result["production"]["excluded"]["benchmark"] == 2
+    assert result["coverage"]["decided"] == 1
+
+
 def test_missing_production_data_is_counted_and_never_guessed():
     production_jobs = [
         production(0, None, "m-dear"),  # no tier

@@ -1701,6 +1701,8 @@ export interface BenchDispatchResult {
   sent: BenchCellResult[]
   refused: BenchCellResult[]
   remaining: number
+  /** Cells waiting for an unanswered trial of their task to name its base: sent in a later pass. */
+  held: number
   total: number
 }
 

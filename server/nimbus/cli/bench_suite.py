@@ -194,24 +194,31 @@ async def dispatch_all(
     if not bench_preflight.cleared(checked, err, yes=yes):
         return None
     pass_id = f"cli-{secrets.token_hex(4)}"
-    sent, refused, total, remaining = 0, [], 0, 0
+    sent, refused, total, remaining, held = 0, [], 0, 0, 0
     for _ in range(MAX_DISPATCH_ROUNDS):
         batch = await api.post(f"/benches/{quote(benchmark_id)}/dispatch", {"pass": pass_id})
         sent += len(batch.get("sent") or [])
         refused += batch.get("refused") or []
         total = batch.get("total", total)
         remaining = batch.get("remaining", 0)
+        held = batch.get("held", 0)
         if not remaining:
             break
     _write(err, f"| {benchmark_id}: {sent} cell(s) sent this pass of {total}")
-    _write(err, (f"; {len(refused)} refused" if refused else "") + "\n")
+    _write(err, (f"; {len(refused)} refused" if refused else ""))
+    _write(err, (f"; {held} held for a trial's base, sent next run" if held else "") + "\n")
     for cell in refused:
         _write(
             err,
             f"|   refused {cell['task_id']} x {cell['team']} #{cell['trial']}: "
             f"{cell.get('disposition') or cell.get('status')}\n",
         )
-    return {"benchmark_id": benchmark_id, "sent": sent, "refused": refused, "remaining": remaining}
+    return {
+        "benchmark_id": benchmark_id,
+        "sent": sent,
+        "refused": refused,
+        "remaining": remaining + held,
+    }
 
 
 async def _launch(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:

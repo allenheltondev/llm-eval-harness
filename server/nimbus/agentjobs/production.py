@@ -67,7 +67,7 @@ from nimbus.agentjobs.compare import (
     outcome_class,
     wilson,
 )
-from nimbus.agentjobs.schemas import is_synthetic
+from nimbus.agentjobs.schemas import is_benchmark, is_synthetic
 from nimbus.agentjobs.store import primary_step
 
 #: What every comparison says before any number.
@@ -246,7 +246,7 @@ def _production_pool(
         read += 1
         if is_synthetic(job.get("stack")):
             excluded["synthetic"] += 1
-        elif (job.get("tags") or {}).get("benchmark_id"):
+        elif is_benchmark(job):
             excluded["benchmark"] += 1
         elif (
             (kind is not None and job.get("kind") != kind)

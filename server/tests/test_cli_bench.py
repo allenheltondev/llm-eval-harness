@@ -164,6 +164,10 @@ class World:
         #: The commits Updraft answers when a request names none, in turn (then the last).
         self.heads: list[str] = ["c" * 40]
         self.seen: set[tuple[str, str, str, int]] = set()
+        #: The base each (benchmarkId, taskId, trial) was first started from.
+        self.pins: dict[tuple[str, str, int], str] = {}
+        #: How many answers to lose after the request was taken; the head moves on each.
+        self.lose = 0
         #: Successive answers to the report route: a dict, or 404.
         self.reports: list[dict[str, Any] | int] = []
         self.runs_page: dict[str, Any] = {"items": []}
@@ -188,6 +192,9 @@ class World:
             if self.refuse.get(task):
                 status, answer = self.refuse[task].pop(0)
                 return httpx.Response(status, json=answer)
+            pin = (tags["benchmarkId"], task, trial)
+            if pin in self.pins and body.get("baseSha") not in (None, self.pins[pin]):
+                return httpx.Response(409, json={"disposition": "team_run_conflict"})
             runs = []
             for team in body["teams"]:
                 if self.refuse_team.get((task, team)):
@@ -199,9 +206,15 @@ class World:
                 self.seen.add(cell)
                 job = f"job_{task}_{team}_{trial}"
                 runs.append({"team": team, "status": 200, "disposition": disposition, "jobId": job})
-            base = body.get("baseSha") or (
-                self.heads.pop(0) if len(self.heads) > 1 else self.heads[0]
+            base = (
+                self.pins.get(pin)
+                or body.get("baseSha")
+                or (self.heads.pop(0) if len(self.heads) > 1 else self.heads[0])
             )
+            self.pins[pin] = base
+            if self.lose:
+                self.lose -= 1
+                raise httpx.ReadTimeout("the answer was lost", request=request)
             return httpx.Response(
                 200, json={"disposition": "dispatched", "baseSha": base, "runs": runs}
             )
@@ -387,6 +400,45 @@ class TestDispatch:
         assert "baseSha" not in bodies[0]
         assert [body["baseSha"] for body in bodies[1:]] == ["1" * 40] * 2
         assert bench.load_manifest("b")["task_bases"] == {"add-retry-backoff": "1" * 40}
+
+    def test_a_trial_taken_unheard_holds_its_task_and_is_replayed_first(self, world, suite_file):
+        # Trial 1 is taken on 1..., every answer to it is lost, and the branch moves on.
+        world.heads = ["1" * 40, "2" * 40]
+        world.lose = 3
+        spec = {**SUITE, "trials": 3, "tasks": SUITE["tasks"][:1]}
+        path = suite_file(spec)
+        first = cli("bench", "run", "--suite", path, "--benchmark-id", "b", "--no-wait")
+        assert {body["tags"]["trial"] for body, _ in world.dispatched} == {1}
+        assert "waiting for trial 1's base" in first.err
+        assert bench.load_manifest("b")["task_unanswered"] == {"add-retry-backoff": 1}
+
+        world.dispatched.clear()
+        again = cli("bench", "run", "--suite", path, "--benchmark-id", "b", "--no-wait")
+        assert again.code == 0, again.err
+        bodies = [body for body, _ in world.dispatched]
+        assert [body["tags"]["trial"] for body in bodies] == [1, 2, 3]
+        # The replay names no base, so Updraft answers with trial 1's pin.
+        assert "baseSha" not in bodies[0]
+        assert [body["baseSha"] for body in bodies[1:]] == ["1" * 40] * 2
+        assert set(world.pins.values()) == {"1" * 40}
+        manifest = bench.load_manifest("b")
+        assert manifest["task_bases"] == {"add-retry-backoff": "1" * 40}
+        assert manifest["task_unanswered"] == {}
+
+    def test_an_unanswered_later_trial_is_replayed_before_the_first(self, world, suite_file):
+        # Trial 1 is refused as a whole; trial 2 is taken unheard on 1...; the branch moves.
+        world.refuse["add-retry-backoff"] = [(409, {"disposition": "base_unavailable"})]
+        world.heads = ["1" * 40, "2" * 40]
+        world.lose = 3
+        spec = {**SUITE, "trials": 3, "tasks": SUITE["tasks"][:1]}
+        path = suite_file(spec)
+        cli("bench", "run", "--suite", path, "--benchmark-id", "b", "--no-wait")
+        assert bench.load_manifest("b")["task_unanswered"] == {"add-retry-backoff": 2}
+        world.dispatched.clear()
+        assert cli("bench", "run", "--suite", path, "--benchmark-id", "b", "--no-wait").code == 0
+        bodies = [body for body, _ in world.dispatched]
+        assert [body["tags"]["trial"] for body in bodies] == [2, 1, 3]
+        assert [body.get("baseSha") for body in bodies] == [None, "1" * 40, "1" * 40]
 
     def test_a_resume_sends_the_recorded_base(self, world, suite_file):
         path = suite_file()

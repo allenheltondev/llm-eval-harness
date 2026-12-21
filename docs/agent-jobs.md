@@ -209,7 +209,10 @@ Updraft job.
    taskId, trial}, baseSha?}`. Updraft starts one job per team, once per benchmark, task, team
    and trial, so a resend starts only what has not started; throttled teams are resent. Later
    requests of a task (another trial, a team added afterwards) send the `baseSha` the first was
-   answered with, so every job of a task starts from one commit. Jobs get the normal review,
+   answered with, so every job of a task starts from one commit. If a request gets no answer
+   before the task's base is known, Updraft may have pinned that trial anyway, so the task's
+   other trials are held (`held`) until a later pass replays it, with the same tags and no
+   `baseSha`, and learns the pin. Jobs get the normal review,
    revisions and CI, and are never merged. Until Updraft retires benchmark mode the issue must
    be in the benchmark repository and carry `updraft:benchmark`.
 3. **Ingest.** Each `Job Finished` event is stored with its `tags` (`{benchmarkId, taskId, team,

@@ -176,6 +176,8 @@ def test_history_counts_the_teams_own_implement_jobs_benchmark_jobs_first():
         job("other", 8.0, n=8, tags={"benchmarkId": "r", "taskId": "c", "arm": "sonnet"}),
         job("sonnet", 50.0, n=6),
         job("flash", 7.0, n=7, stack="nimbus-smoke-x"),
+        # A benchmark job of the dispatch before tags is neither its pool's nor a team's.
+        job("flash", 40.0, n=9, benchmark={"runId": "old", "caseId": "c", "arm": "x"}),
     ]
     history = team_history(jobs, ["flash", "sonnet", "nobody"])
     assert history["flash"]["source"] == "all" and history["flash"]["jobs"] == 2

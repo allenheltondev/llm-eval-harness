@@ -34,7 +34,7 @@ from typing import Any
 
 from nimbus.agentjobs.benches import cell_key, dispatched
 from nimbus.agentjobs.benchmark import _duration_ms, _percentile, arm_of
-from nimbus.agentjobs.schemas import is_synthetic
+from nimbus.agentjobs.schemas import is_benchmark, is_synthetic
 
 #: How far back the stored jobs are read for cost and duration.
 HISTORY_DAYS = 90
@@ -63,8 +63,13 @@ def team_history(jobs: Iterable[Mapping[str, Any]], teams: Iterable[str]) -> dic
     for job in jobs:
         if is_synthetic(job.get("stack")) or job.get("kind") not in (None, "implement"):
             continue
-        team = arm_of(job) if (job.get("tags") or {}).get("benchmark_id") else None
-        team = team or (job.get("routing") or {}).get("pool")
+        if (job.get("tags") or {}).get("benchmark_id"):
+            team = arm_of(job)
+        elif is_benchmark(job):
+            # Updraft's dispatch before tags ran a per-agent arm, not a team.
+            continue
+        else:
+            team = (job.get("routing") or {}).get("pool")
         if team in wanted:
             found[team].append(job)
     return {team: _stats(found[team]) for team in sorted(wanted)}

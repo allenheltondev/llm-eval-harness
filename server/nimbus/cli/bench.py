@@ -417,23 +417,50 @@ def _fill(cell: Cell, answer: Mapping[str, Any]) -> None:
     cell.base_sha = answer.get("base_sha")
 
 
+#: The disposition of a cell not sent because its task waits for an unanswered trial.
+HELD = "held"
+
+
 async def dispatch(
-    suite: Suite, benchmark_id: str, err: TextIO, bases: Mapping[str, str] | None = None
+    suite: Suite,
+    benchmark_id: str,
+    err: TextIO,
+    bases: Mapping[str, str] | None = None,
+    unanswered: Mapping[str, int] | None = None,
 ) -> list[Cell]:
     """One request per task x trial with every team; a refused request does not stop the
     rest. A task's requests go in turn, each on the base the first answer named (or
-    ``bases``, from an earlier invocation); tasks go a few at a time."""
+    ``bases``, from an earlier invocation); tasks go a few at a time.
+
+    While a task's base is unknown, a request with no answer may have pinned its trial to a
+    commit not heard yet, so the task's later trials are held (``held``) rather than sent on
+    a commit the branch moved to. The next invocation replays that trial first
+    (``unanswered``, from the record), with no base, so its answer names the pin."""
     bench = as_bench(suite, benchmark_id)
     gate = asyncio.Semaphore(DISPATCH_CONCURRENCY)
     cells: list[Cell] = []
 
     async def one_task(http: httpx.AsyncClient, task: dict[str, Any]) -> None:
         base = (bases or {}).get(task["id"])
+        trials = list(range(1, suite.trials + 1))
+        first = None if base else (unanswered or {}).get(task["id"])
+        if first in trials:
+            trials = [first] + [t for t in trials if t != first]
+        waiting_on: int | None = None
         async with gate:
-            for trial in range(1, suite.trials + 1):
+            for trial in trials:
+                if waiting_on is not None:
+                    for team in suite.teams:
+                        cell = Cell(task["id"], team, trial, disposition=HELD)
+                        cell.message = f"waiting for trial {waiting_on}'s base"
+                        cells.append(cell)
+                        _write(err, _cell_line(cell) + "\n")
+                    continue
                 answer = await _send(
                     http, suite, benches.dispatch_body(bench, task, suite.teams, trial, base)
                 )
+                if base is None and benches.maybe_pinned(answer):
+                    waiting_on = trial
                 base = base or answer.get("base_sha")
                 for team in suite.teams:
                     cell = Cell(task["id"], team, trial)
@@ -619,6 +646,8 @@ def record_manifest(
         },
         # The commit each task's jobs start from: the first Updraft named for it.
         "task_bases": dict(earlier.get("task_bases") or {}),
+        # A trial, per task with no base yet, whose request went unanswered: replayed first.
+        "task_unanswered": dict(earlier.get("task_unanswered") or {}),
         # The cells Updraft took (2xx), by cell key: what the preflight counts as sent.
         "dispatched": list(earlier.get("dispatched") or []),
     }
@@ -639,6 +668,19 @@ def record_dispatched(benchmark_id: str, cells: list[Cell]) -> None:
         if cell.base_sha:
             bases.setdefault(cell.task_id, cell.base_sha)
     manifest["task_bases"] = bases
+    unanswered = {
+        task: trial
+        for task, trial in (manifest.get("task_unanswered") or {}).items()
+        if task not in bases
+    }
+    for cell in cells:
+        if (
+            cell.task_id not in bases
+            and cell.disposition != HELD
+            and benches.maybe_pinned(cell.as_dict())
+        ):
+            unanswered.setdefault(cell.task_id, cell.trial)
+    manifest["task_unanswered"] = unanswered
     _save_manifest(benchmark_id, manifest)
 
 
@@ -819,7 +861,9 @@ async def _run(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     if not bench_preflight.cleared(checked, err, yes=args.yes):
         return EXIT_USAGE
     manifest = record_manifest(suite, benchmark_id, args.stack, datetime.now(UTC))
-    cells = await dispatch(suite, benchmark_id, err, manifest["task_bases"])
+    cells = await dispatch(
+        suite, benchmark_id, err, manifest["task_bases"], manifest["task_unanswered"]
+    )
     record_dispatched(benchmark_id, cells)
     failed = [cell for cell in cells if not cell.dispatched]
     duplicates = sum(1 for cell in cells if cell.dispatched and cell.disposition == "duplicate")

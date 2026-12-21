@@ -312,15 +312,18 @@ export const useBenchmarkStore = create<BenchmarkStore>()((set, get) => {
         set(get().benchmarkId === benchmarkId ? { saving: false, ...state } : { saving: false })
       try {
         let left = 0
+        let held = 0
         for (let round = 0; round < MAX_DISPATCH_ROUNDS; round += 1) {
           const result = await api.benches.dispatch(benchmarkId, pass)
           refused.push(...result.refused)
           left = result.remaining
+          held = result.held ?? 0
           // Done, or a call that tried nothing (the server ran out of time before a cell).
           if (left === 0 || result.sent.length + result.refused.length === 0) break
         }
-        settle({ refused, unfinished: left, preflight: null })
-        return left === 0
+        // Held cells wait for the next Run, like the ones this pass had no time for.
+        settle({ refused, unfinished: left + held, preflight: null })
+        return left + held === 0
       } catch (error) {
         settle({ refused, editError: toStoreError(error), preflight: null })
         return false
