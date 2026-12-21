@@ -267,10 +267,16 @@ def dispatch_bench(
     preflight blocks are not sent, with no override: in any bench those of a team Updraft
     would not run (it would refuse the other teams of the request too; not in a task and
     trial that may have started, which keep their own config), in a gated one also those its
-    gates refuse. The rest go, and ``blocked`` says why these did not."""
+    gates refuse. The rest go, and ``blocked`` says why these did not.
+
+    With ``until_full``, a cell Updraft had no room for stays in the pass, and ``capacity``
+    says to wait before calling again (:func:`run_bench`)."""
     pass_id = (spec or {}).get("pass")
     if pass_id is not None and (not isinstance(pass_id, str) or not ID.fullmatch(pass_id)):
         raise BadRequestError("pass must be an id (letters, digits, '_', '.', '-')")
+    until_full = (spec or {}).get("until_full", False)
+    if not isinstance(until_full, bool):
+        raise BadRequestError("until_full must be true or false")
     bench = store.require(benchmark_id)
     catalog = _catalog(updraft, bench["repository"])
     # Read once: a run another dispatch starts from here on is found as it is recorded.
@@ -282,7 +288,14 @@ def dispatch_bench(
         validations=_records(bench, validations),
     )
     return run_bench(
-        bench, store, updraft, pass_id=pass_id, blocked=blocked, catalog=catalog, done=done
+        bench,
+        store,
+        updraft,
+        pass_id=pass_id,
+        blocked=blocked,
+        until_full=until_full,
+        catalog=catalog,
+        done=done,
     )
 
 

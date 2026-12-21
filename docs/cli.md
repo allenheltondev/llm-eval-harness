@@ -444,7 +444,7 @@ issue, workflow, actor, teams, runKey, tags: {benchmarkId, taskId, trial}, baseS
 answer says how each team went. `runKey` is `benchmarkId:taskId:trial`, and the tags are how
 the report finds the benchmark's jobs (Updraft repeats them without reading them). Updraft
 starts each team once per run key and answers
-`duplicate` after, so `--benchmark-id` resumes safely; throttled teams are sent again. Every
+`duplicate` after, so `--benchmark-id` resumes safely; throttled teams are sent again ([below](#more-jobs-than-updraft-runs-at-once)). Every
 request of a task after the first sends the `baseSha` Updraft answered for it (kept in the
 local record, so a resume uses it too), so all its jobs start from one commit. A resume may
 add teams and tasks and change tags; it may not change the repository, workflow, trials or a
@@ -467,6 +467,30 @@ any other refusal (`invalid_team`, `actor_not_allowed`, `issue_needs_team_run_la
 `base_unavailable`, ...) is reported for the request's teams, the rest go on, and the
 command exits 1. For `invalid_team` only the team Updraft names is refused, with its reason; the
 request's other teams are sent again without it.
+
+### More jobs than Updraft runs at once
+
+Updraft limits how many jobs run at a time (per installation, across Updraft, and per agent
+where its config sets `maxConcurrent`) and does not queue the rest: it answers `429 throttled`
+and keeps nothing, so a job starts only when it is sent again. `bench run`, `bench suite
+launch` and `bench suite dispatch` do that. Every minute they send what is waiting until
+Updraft is full again, so a benchmark can have many more jobs than there are slots:
+
+```
+| 9 job(s) started, 495 waiting: the installation is running as many jobs as it may
+```
+
+- **Leave the command running**, on a machine that stays awake. It has to be there to start
+  each job. Interrupted, nothing is lost: resume with the same benchmark id.
+- They give up when **no job has started for 240 minutes** (longer than one Updraft job may
+  run), exit 1 and print the command that resumes. `--capacity-wait-minutes N` changes
+  that; `0` does not wait. `bench run --no-wait` does not wait unless given the option.
+- `bench run`'s `timeout_minutes` starts once every job has started.
+- The daily job quota and the monthly compute quota throttle the same way, and the line says
+  which it is. The daily one resets at 00:00 UTC: raise the quota first, or give
+  `--capacity-wait-minutes 1500` to wait for the next day.
+- A team whose own agents are full does not hold up the others.
+- An Updraft outage while jobs wait is waited out the same way: nothing is refused for it.
 
 ### The preflight
 
@@ -706,8 +730,8 @@ nimbus bench suite compare release-11 release-12
 - `snapshot` saves a stored benchmark's tasks as a new version; `clone` copies a version, or
   with `--to` the same id makes its next revision. Identical content changes nothing.
 - `launch` creates a benchmark of the version's tasks on the `--team`s (`--actor`: the login
-  runs are dispatched as, default the workflow's only one), then shows its preflight as `bench run` does and dispatches every cell once (`--no-dispatch`
-  leaves it to `dispatch`). It exits 1 when Updraft refused a cell or some were left.
+  runs are dispatched as, default the workflow's only one), then shows its preflight as `bench run` does and dispatches every cell, [waiting for
+  room](#more-jobs-than-updraft-runs-at-once) (`--no-dispatch` leaves it to `dispatch`). It exits 1 when Updraft refused a cell or some were left.
 - `compare` reads `GET /agent-jobs/benchmark-comparison` and exits 0 only when the benchmarks
   are comparable: the same tasks, each run on the same base commit and issue text in every
   benchmark, under one reviewer. Otherwise it says why.

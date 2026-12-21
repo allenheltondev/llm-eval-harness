@@ -22,6 +22,7 @@ most of one that is ever shown.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -55,6 +56,35 @@ LEGACY_RESUME = (
     "that way, so sending it again could start them all a second time. Its finished jobs "
     "stay in its report; run what is left under a new benchmark id."
 )
+
+
+#: Why Updraft throttles a team's job (its ``reason``), in words. It keeps nothing of a
+#: throttled job: the job starts only when it is sent again.
+THROTTLE_REASONS = {
+    "concurrent_jobs": "the installation is running as many jobs as it may",
+    "platform_concurrency": "Updraft is running as many jobs as it can",
+    "agent_concurrency": "a team's agents are running as many jobs as they may",
+    "jobs_per_day": "the installation's jobs for today are used up (resets at 00:00 UTC)",
+    "microvm_minutes": "the installation's compute minutes for the month are taken "
+    "(running jobs give back what they do not use)",
+    # Nimbus's own, not Updraft's: a request that got no answer, or a 5xx.
+    "updraft_unavailable": "Updraft is not answering",
+}
+#: Why nothing starts when it is Updraft that is down.
+UNAVAILABLE = "updraft_unavailable"
+#: The one reason that is about the team asked for; any other holds for every team.
+TEAM_REASON = "agent_concurrency"
+#: Another request is starting the job at this moment: it is sent again shortly.
+IN_PROGRESS = "team_run_in_progress"
+
+
+def waits(run: Mapping[str, Any]) -> bool:
+    """Whether a team's job did not start only for now, and starts by being sent again."""
+    return run.get("status") == 429 or run.get("disposition") == IN_PROGRESS
+
+
+def throttle_words(reason: str | None) -> str:
+    return THROTTLE_REASONS.get(reason or "", "Updraft has no room for more jobs now")
 
 
 def run_key(benchmark_id: str, task_id: str, trial: int) -> str:

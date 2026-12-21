@@ -494,6 +494,12 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="N",
         help="how long to wait for the jobs (default: the file's timeout_minutes, else 180)",
     )
+    bench_run.add_argument(
+        "--capacity-wait-minutes",
+        type=bench.capacity_wait_minutes,
+        metavar="N",
+        help=bench.CAPACITY_WAIT_HELP + ". With --no-wait the default is 0",
+    )
     bench_run.add_argument("--stack", help=stack_help)
     bench_run.add_argument(
         "--preflight",

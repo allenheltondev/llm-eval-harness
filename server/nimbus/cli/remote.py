@@ -96,6 +96,10 @@ class RemoteForbiddenError(RemoteError):
     code = "forbidden"
 
 
+class RemoteServerError(RemoteError):
+    """The harness answered 5xx: it, or what it asked, failed, perhaps only for now."""
+
+
 class RemoteNotFoundError(RemoteError):
     """The server answered 404: the thing asked for is not there."""
 
@@ -523,6 +527,8 @@ class RemoteApi:
                 raise RemoteForbiddenError(message)
             if response.status_code == 404:
                 raise RemoteNotFoundError(message)
+            if response.status_code >= 500:
+                raise RemoteServerError(message)
             raise RemoteError(message)
         return response
 

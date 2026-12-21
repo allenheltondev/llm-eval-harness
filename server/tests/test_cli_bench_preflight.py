@@ -139,7 +139,7 @@ def test_an_interrupted_run_counts_nothing_as_sent(world, suite_file, monkeypatc
     world.catalog = catalog()
     path = suite_file()
 
-    async def interrupted(*args: Any) -> list[Any]:
+    async def interrupted(*args: Any, **kwargs: Any) -> list[Any]:
         raise KeyboardInterrupt
 
     monkeypatch.setattr(bench, "dispatch", interrupted)
@@ -318,8 +318,8 @@ def test_a_run_that_died_before_recording_its_answers_is_replayed(world, suite_f
     run = ("bench", "run", "--suite", path, "--benchmark-id", "r1", "--no-wait", "--yes")
     send = bench._send
 
-    async def die(*args: Any) -> dict[str, Any]:
-        await send(*args)
+    async def die(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        await send(*args, **kwargs)
         raise KeyboardInterrupt
 
     with monkeypatch.context() as patched:
@@ -342,3 +342,18 @@ def test_a_run_that_died_before_recording_its_answers_is_replayed(world, suite_f
     replay, second = (body for body, _ in world.dispatched[1:])
     assert "baseSha" not in replay and replay["configVersion"] == 1
     assert second["baseSha"] == "c" * 40 and second["configVersion"] == 3
+
+
+def test_jobs_sent_again_name_the_config_their_run_was_pinned_to(world, suite_file):
+    world.catalog = _pools(1, "flash", "baseline")
+    world.slots = 1
+    path = suite_file({**SUITE, "tasks": SUITE["tasks"][:1], "trials": 3})
+    run = ("bench", "run", "--suite", path, "--benchmark-id", "r1", "--no-wait", "--yes")
+    assert cli(*run).code == 1 and len(world.seen) == 1
+    # Resumed after another config was published, with room for one more job a round.
+    world.catalog = _pools(2, "flash", "baseline")
+    world.finish_each = 1
+    resumed = cli(*run, "--capacity-wait-minutes", "60")
+    assert resumed.code == 0, resumed.err
+    assert len(world.seen) == 6 and world.most_running == 1
+    assert {post["configVersion"] for post, _ in world.dispatched} == {1}

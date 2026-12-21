@@ -201,7 +201,12 @@ follow the same ones:
    again with the same `benchmark_id` and `pass_id` set to the returned `pass`: that
    is safe to repeat and never sends a cell twice. Pass an `idempotency_key` and a retried
    call continues the same pass.
-4. A pass tries each cell once. To retry cells Updraft refused, once the cause is fixed,
+4. Updraft runs a limited number of jobs at once and does not queue the rest: they start
+   only when sent again. The tool stops as soon as Updraft has no room and answers with
+   `capacity` (why, and how many jobs wait). Call it again with the same `pass_id` after a
+   few minutes, until `done`. For a long benchmark, `nimbus bench suite dispatch <id>` on a
+   machine that stays on does this by itself.
+5. A pass tries each other cell once. To retry cells Updraft refused, once the cause is fixed,
    start a new pass: leave out `pass_id`, and leave out `idempotency_key` or use a new
    one. Reusing the old key names the finished pass again, which sends nothing.
 
