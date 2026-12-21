@@ -97,6 +97,43 @@ describe('McpKeysSection', () => {
     expect(listMock).not.toHaveBeenCalled()
   })
 
+  it('shows where to connect before any key exists, in every state', async () => {
+    // Locally, signed in with no keys yet, and when keys cannot be read.
+    const { unmount } = renderSection(NO_AUTH)
+    expect(screen.getByLabelText('MCP server address')).toHaveTextContent(MCP_URL)
+    unmount()
+
+    listMock.mockResolvedValueOnce(list())
+    const empty = renderSection()
+    expect(await screen.findByTestId('mcp-keys-empty')).toBeInTheDocument()
+    const address = screen.getByTestId('mcp-server-address')
+    expect(within(address).getByLabelText('MCP server address')).toHaveTextContent(MCP_URL)
+    expect(address).toHaveTextContent('Authorization: Bearer <key>')
+    empty.unmount()
+
+    listMock.mockRejectedValueOnce(new ApiError('down', { code: 'unavailable', status: 503 }))
+    renderSection()
+    expect(await screen.findByTestId('mcp-keys-error')).toBeInTheDocument()
+    expect(screen.getByLabelText('MCP server address')).toHaveTextContent(MCP_URL)
+  })
+
+  it('copies the server address, and says when it cannot', async () => {
+    writeText.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('denied'))
+    renderSection(NO_AUTH)
+    const address = screen.getByTestId('mcp-server-address')
+    fireEvent.click(within(address).getByRole('button', { name: 'Copy' }))
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(MCP_URL))
+    expect(await screen.findByText('Server address copied')).toBeInTheDocument()
+
+    fireEvent.click(within(address).getByRole('button', { name: 'Copy' }))
+    expect(await screen.findByText(/Could not copy: select the address/)).toBeInTheDocument()
+    Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true })
+    fireEvent.click(within(address).getByRole('button', { name: 'Copy' }))
+    expect(
+      await screen.findByText(/Copy is not available here: select the address/)
+    ).toBeInTheDocument()
+  })
+
   it('says why when the server has no keys', async () => {
     listMock.mockRejectedValue(
       new ApiError('This server has no table.', { code: 'keys_unavailable', status: 400 })

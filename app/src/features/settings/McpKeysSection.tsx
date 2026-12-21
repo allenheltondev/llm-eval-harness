@@ -5,7 +5,8 @@
  * Lists every key (whose, what it may do, when it expires and was last used; never the
  * key), mints one for the signed-in user, and revokes any. A new key is shown once, with
  * a copy button and the steps to connect Claude Code that keep it in `NIMBUS_MCP_KEY`
- * rather than on a command line or in Claude Code's settings. Minting needs a sign-in in
+ * rather than on a command line or in Claude Code's settings. The server's address is
+ * shown above it all, in every state, with a copy button. Minting needs a sign-in in
  * the last 15 minutes; past that the section offers to sign in again. Locally (sign-in
  * off) there are no keys: the MCP server is open on localhost, and the section says so.
  */
@@ -89,6 +90,44 @@ export function SetupInstructions({ serverUrl }: { serverUrl: string }) {
         Server address <code className="font-mono">{serverUrl}</code>. Any MCP client that can send
         an <code className="font-mono">Authorization: Bearer &lt;key&gt;</code> header connects the
         same way.
+      </p>
+    </div>
+  )
+}
+
+/**
+ * Where to connect, shown in every state of the section: before any key exists, locally,
+ * and when keys cannot be read. A key is no use without it.
+ */
+export function ServerAddress({ serverUrl }: { serverUrl: string }) {
+  const notify = useNotify()
+
+  function copy() {
+    if (!navigator.clipboard) {
+      notify('Copy is not available here: select the address and copy it', { variant: 'error' })
+      return
+    }
+    navigator.clipboard.writeText(serverUrl).then(
+      () => notify('Server address copied', { variant: 'success' }),
+      () => notify('Could not copy: select the address and copy it', { variant: 'error' })
+    )
+  }
+
+  return (
+    <div className="space-y-2" data-testid="mcp-server-address">
+      <h3 className="text-sm font-semibold text-foreground">MCP server address</h3>
+      <div className="flex items-start gap-2">
+        <div className="min-w-0 flex-1">
+          <CodeBlock label="MCP server address">{serverUrl}</CodeBlock>
+        </div>
+        <Button size="sm" variant="secondary" onClick={copy}>
+          Copy
+        </Button>
+      </div>
+      <p className="field-hint">
+        Streamable HTTP (in Claude Code, <code className="font-mono">--transport http</code>). Send
+        the key as <code className="font-mono">Authorization: Bearer &lt;key&gt;</code>; the server
+        does not use OAuth.
       </p>
     </div>
   )
@@ -418,6 +457,7 @@ export default function McpKeysSection() {
           in <code className="font-mono">{KEY_ENV_VAR}</code>, never in a command or a file you
           share.
         </p>
+        <ServerAddress serverUrl={serverUrl} />
         {body}
       </CardBody>
     </Card>
