@@ -11,7 +11,7 @@ A suite version (:mod:`nimbus.agentjobs.suites`) is a content-hashed set of benc
   ``--difficulty`` / ``--tags`` / ``--drop``) the suite's next revision.
 * ``export ID[@REV]`` / ``import FILE --suite-id ID`` -- the version as JSON, and back.
 * ``launch ID[@REV] --workflow W --team NAME ...`` -- a new benchmark of the version on
-  those Updraft teams, dispatched until every cell has been tried once.
+  those Updraft teams, dispatched until every cell has started or been refused.
 * ``dispatch BENCHMARK_ID`` -- resume a benchmark: send the cells not yet dispatched.
 * ``compare BENCHMARK_ID BENCHMARK_ID ...`` -- whether benchmarks compare: each task ran on
   the same base commit and issue text everywhere, under one reviewer.
@@ -20,18 +20,34 @@ A suite version (:mod:`nimbus.agentjobs.suites`) is a content-hashed set of benc
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import secrets
+import time
 from pathlib import Path
 from typing import Any, TextIO
 from urllib.parse import quote
 
 from nimbus.cli import remote, render
-from nimbus.cli.bench import EXIT_FAILED, EXIT_OK, EXIT_USAGE, ID, _write, report_api
+from nimbus.cli.bench import (
+    CAPACITY_POLL_SECONDS,
+    CAPACITY_WAIT_HELP,
+    CAPACITY_WAIT_MINUTES,
+    EXIT_FAILED,
+    EXIT_OK,
+    EXIT_USAGE,
+    ID,
+    _write,
+    capacity_wait_minutes,
+    report_api,
+    waiting_line,
+)
 from nimbus.errors import AppError
 
-#: Batches one ``launch`` or ``dispatch`` sends at most (each up to 40 cells).
+#: Batches one ``launch`` or ``dispatch`` sends at most between waits for room on Updraft.
 MAX_DISPATCH_ROUNDS = 250
+#: Failed calls in a row a dispatch that is under way waits out, a poll apart, before it stops.
+MAX_DISPATCH_FAILURES = 10
 
 
 def parse_ref(text: str) -> tuple[str, str]:
@@ -180,10 +196,11 @@ async def _clone(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
 
 
 async def dispatch_all(
-    api: remote.RemoteApi, benchmark_id: str, err: TextIO, *, yes: bool
+    api: remote.RemoteApi, benchmark_id: str, err: TextIO, *, yes: bool, wait_seconds: float
 ) -> dict[str, Any] | None:
     """Preflight a stored benchmark (printed as ``nimbus bench run`` prints it), then send
-    every cell not yet dispatched, a batch at a time, under one pass (each cell tried once).
+    every cell not yet dispatched, a batch at a time, under one pass (each cell tried once,
+    but one Updraft had no room for until it starts, or nothing has for ``wait_seconds``).
     ``None`` when it was not dispatched: a blocker, or warnings neither ``yes`` nor the
     person at the terminal confirmed."""
     from nimbus.cli import bench_preflight
@@ -195,15 +212,51 @@ async def dispatch_all(
         return None
     pass_id = f"cli-{secrets.token_hex(4)}"
     sent, refused, total, remaining, held = 0, [], 0, 0, 0
-    for _ in range(MAX_DISPATCH_ROUNDS):
-        batch = await api.post(f"/benches/{quote(benchmark_id)}/dispatch", {"pass": pass_id})
+    # Without waiting, a cell Updraft throttles is refused like any other.
+    body = {"pass": pass_id, **({"until_full": True} if wait_seconds > 0 else {})}
+    capacity: dict[str, Any] | None = None
+    said = None
+    rounds = failures = 0
+    last_start = time.monotonic()
+    while rounds < MAX_DISPATCH_ROUNDS:
+        rounds += 1
+        try:
+            batch = await api.post(f"/benches/{quote(benchmark_id)}/dispatch", body)
+        except (remote.UnreachableError, remote.RemoteServerError) as exc:
+            # Waiting for room can take days, and sending a cell twice starts it once: one
+            # lost call is not worth stopping for. The first call's failure is.
+            failures += 1
+            if wait_seconds <= 0 or not total or failures > MAX_DISPATCH_FAILURES:
+                raise
+            _write(err, f"| {exc}; trying again\n")
+            await asyncio.sleep(CAPACITY_POLL_SECONDS)
+            continue
+        failures = 0
         sent += len(batch.get("sent") or [])
+        capacity = batch.get("capacity")
         refused += batch.get("refused") or []
         total = batch.get("total", total)
         remaining = batch.get("remaining", 0)
         held = batch.get("held", 0)
         if not remaining:
             break
+        if batch.get("sent"):
+            last_start = time.monotonic()
+        if capacity:
+            rounds = 0
+            line = waiting_line(remaining, capacity.get("reason"), sent)
+            if line != said:
+                _write(err, line)
+                said = line
+            if time.monotonic() - last_start >= wait_seconds:
+                break
+            await asyncio.sleep(CAPACITY_POLL_SECONDS)
+    if capacity:
+        _write(
+            err,
+            f"| gave up on {remaining} job(s): none started for {wait_seconds / 60:g} minutes; "
+            f"resume: nimbus bench suite dispatch {benchmark_id}\n",
+        )
     _write(err, f"| {benchmark_id}: {sent} cell(s) sent this pass of {total}")
     _write(err, (f"; {len(refused)} refused" if refused else ""))
     _write(err, (f"; {held} held for a trial's base, sent next run" if held else "") + "\n")
@@ -241,7 +294,13 @@ async def _launch(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         )
         result = None
         if not args.no_dispatch:
-            result = await dispatch_all(api, benchmark_id, err, yes=args.yes)
+            result = await dispatch_all(
+                api,
+                benchmark_id,
+                err,
+                yes=args.yes,
+                wait_seconds=args.capacity_wait_minutes * 60,
+            )
             if result is None:
                 _write(
                     err, f"| launched, not dispatched: nimbus bench suite dispatch {benchmark_id}\n"
@@ -266,7 +325,13 @@ async def _launch(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
 
 async def _dispatch(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     async with report_api(args, err) as api:
-        result = await dispatch_all(api, args.benchmark_id, err, yes=args.yes)
+        result = await dispatch_all(
+            api,
+            args.benchmark_id,
+            err,
+            yes=args.yes,
+            wait_seconds=args.capacity_wait_minutes * 60,
+        )
     if result is None:
         return EXIT_USAGE
     _write(out, (render.dumps(result) if args.json else args.benchmark_id) + "\n")
@@ -377,6 +442,13 @@ def add_parser(actions: Any, output: argparse.ArgumentParser) -> None:
     for command in (launch, dispatch):
         command.add_argument(
             "--yes", action="store_true", help="dispatch despite the preflight's warnings"
+        )
+        command.add_argument(
+            "--capacity-wait-minutes",
+            type=capacity_wait_minutes,
+            default=CAPACITY_WAIT_MINUTES,
+            metavar="N",
+            help=CAPACITY_WAIT_HELP,
         )
     compare = commands.add_parser(
         "compare",

@@ -138,7 +138,7 @@ def test_an_interrupted_run_counts_nothing_as_sent(world, suite_file, monkeypatc
     world.catalog = catalog()
     path = suite_file()
 
-    async def interrupted(*args: Any) -> list[Any]:
+    async def interrupted(*args: Any, **kwargs: Any) -> list[Any]:
         raise KeyboardInterrupt
 
     monkeypatch.setattr(bench, "dispatch", interrupted)

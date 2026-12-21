@@ -217,6 +217,10 @@ class FakeUpdraft:
         self.started: set[tuple[str, str, str, int]] = set()
         self.pins: dict[tuple[str, str, int], str] = {}
         self.base = SHA
+        #: How many more jobs there is room for (``None``: no limit), and the teams whose
+        #: own agents are full.
+        self.room: int | None = None
+        self.busy: set[str] = set()
         #: How many answers to lose after the request was taken, and where the branch is
         #: once one is lost.
         self.lose = 0
@@ -244,7 +248,13 @@ class FakeUpdraft:
                 runs.append(
                     {"team": team, "status": 200, "disposition": "duplicate", "jobId": f"j-{team}"}
                 )
+            elif team in self.busy or self.room == 0:
+                reason = "agent_concurrency" if team in self.busy else "concurrent_jobs"
+                runs.append(
+                    {"team": team, "status": 429, "disposition": "throttled", "reason": reason}
+                )
             else:
+                self.room = None if self.room is None else self.room - 1
                 self.started.add(key)
                 runs.append(
                     {"team": team, "status": 202, "disposition": "launched", "jobId": f"j-{team}"}
@@ -617,6 +627,70 @@ def test_a_dispatch_never_retries_past_its_deadline_and_cuts_each_attempt_short(
     timeouts.clear()
     client.dispatch(_run(["t"]))
     assert timeouts == [bench_mod.DISPATCH_ATTEMPT_SECONDS] * 3
+
+
+def _wide(tasks: int, trials: int = 1) -> tuple[dict[str, Any], BenchStore]:
+    b = {**full(), "trials": trials}
+    b["tasks"] = [{**b["tasks"][0], "id": f"t{n}", "issue": n + 1} for n in range(tasks)]
+    store = BenchStore(FakeTable())
+    store.create(b)
+    return b, store
+
+
+def test_until_full_stops_when_updraft_is_and_one_pass_starts_every_cell():
+    b, store = _wide(30, trials=2)
+    updraft = FakeUpdraft()
+    started = 0
+    for _ in range(40):
+        updraft.room, before = 5, len(updraft.requests)
+        answer = run_bench(b, store, updraft.client(), pass_id="p", until_full=True)
+        assert answer["refused"] == []
+        started += len(answer["sent"])
+        assert answer["remaining"] == 120 - started
+        if not answer["remaining"]:
+            break
+        assert answer["capacity"] == {"reason": "concurrent_jobs", "jobs": 120 - started}
+        # Requests already on their way when it filled up, never the whole bench.
+        assert len(updraft.requests) - before <= 5 + bench_mod.DISPATCH_CONCURRENCY
+    assert started == 120 == len(updraft.started) and "capacity" not in answer
+
+
+def test_until_full_leaves_out_a_team_whose_agents_are_full_and_sends_the_rest():
+    b, store = _wide(60)
+    updraft = FakeUpdraft()
+    updraft.busy = {"flash-team"}
+    answer = run_bench(b, store, updraft.client(), pass_id="p", until_full=True)
+    assert {r["team"] for r in answer["sent"]} == {"sonnet-team"} and len(answer["sent"]) == 60
+    assert answer["capacity"] == {"reason": "agent_concurrency", "jobs": 60}
+    assert sum("flash-team" in p["teams"] for p in updraft.posts()) <= (
+        bench_mod.DISPATCH_CONCURRENCY
+    )
+    updraft.busy = set()
+    assert len(run_bench(b, store, updraft.client(), pass_id="p", until_full=True)["sent"]) == 60
+
+
+def test_until_full_waits_for_a_job_another_request_is_starting():
+    b, store = _wide(1)
+    updraft = FakeUpdraft()
+    run = {"status": 409, "disposition": "team_run_in_progress"}
+    runs = [{"team": team, **run} for team in b["teams"]]
+    updraft.answers = [
+        httpx.Response(200, json={"disposition": "dispatched", "baseSha": SHA, "runs": runs})
+    ]
+    first = run_bench(b, store, updraft.client(), pass_id="p", until_full=True)
+    assert first["refused"] == [] and first["capacity"] == {"reason": None, "jobs": 2}
+    again = run_bench(b, store, updraft.client(), pass_id="p", until_full=True)
+    assert len(again["sent"]) == 2 and again["remaining"] == 0
+
+
+def test_until_full_still_tries_a_refused_cell_once_a_pass():
+    b, store = _wide(1)
+    updraft = FakeUpdraft()
+    updraft.answers = [httpx.Response(409, json={"disposition": "issue_needs_team_run_label"})]
+    first = run_bench(b, store, updraft.client(), pass_id="p", until_full=True)
+    assert len(first["refused"]) == 2 and first["remaining"] == 0
+    run_bench(b, store, updraft.client(), pass_id="p", until_full=True)
+    assert len(updraft.requests) == 1
 
 
 def test_a_bench_without_teams_or_tasks_does_not_run():

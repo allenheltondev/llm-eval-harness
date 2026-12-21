@@ -8,8 +8,9 @@ key's user (:mod:`nimbus.mcpserver.backend`), so the safety design is the route'
   not gate the dispatch.
 - ``POST /benches/{benchmark_id}/dispatch`` sends cells in time-budgeted batches: the
   caller calls again with the same ``pass`` while ``remaining``. A pass tries each cell
-  once, and Updraft starts one job per cell however often it is sent (a cell is a
-  benchmark, task, team and trial).
+  once (one Updraft had no room for goes again on later calls, ``until_full``), and
+  Updraft starts one job per cell however often it is sent (a cell is a benchmark, task,
+  team and trial).
 
 :func:`dispatch_bench` calls that route until nothing remains or this request's own time
 is nearly spent (:data:`REQUEST_LIMIT_SECONDS`), then says to call again.
@@ -35,6 +36,7 @@ from urllib.parse import quote
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from nimbus.agentjobs import updraft as contract
 from nimbus.agentjobs.benches import DISPATCH_BUDGET_SECONDS
 from nimbus.agentjobs.benchmark import MAX_TRIALS
 from nimbus.agentjobs.evidence import MAX_GRADES_PER_REQUEST, MAX_JUSTIFICATION, GradeEntry
@@ -364,7 +366,7 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
                 answer = await backend.request(
                     "POST",
                     _path("benches", benchmark_id, "dispatch"),
-                    json={"pass": pass_id},
+                    json={"pass": pass_id, "until_full": True},
                     idempotency_key=idempotency_key,
                 )
             except ToolError as exc:
@@ -382,7 +384,12 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             progressed = answer.get("sent") or answer.get("refused")
             elapsed = clock() - started
             room = REQUEST_LIMIT_SECONDS - DISPATCH_BUDGET_SECONDS - DISPATCH_CALL_SLACK_SECONDS
-            if not answer.get("remaining") or not progressed or elapsed > room:
+            if (
+                not answer.get("remaining")
+                or answer.get("capacity")
+                or not progressed
+                or elapsed > room
+            ):
                 break
         remaining = answer.get("remaining") or 0
         held = answer.get("held") or 0
@@ -401,7 +408,19 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
         if blocked:
             # Refused before Updraft, each with its reasons: never sent, no override.
             result["blocked"] = blocked
-        if remaining:
+        capacity = answer.get("capacity")
+        if remaining and capacity:
+            result["capacity"] = capacity
+            result["next"] = (
+                f"{remaining} cells wait for room on Updraft: "
+                f"{contract.throttle_words(capacity.get('reason'))}. Updraft does not queue them: "
+                "they start only when sent again. Wait about 5 minutes (jobs take minutes to "
+                "hours), then call this tool again with benchmark_id "
+                f"{benchmark_id!r} and pass_id {pass_id!r}, and so on until done. For a long "
+                f"benchmark, `nimbus bench suite dispatch {benchmark_id}` on a machine that "
+                "stays on does this by itself."
+            )
+        elif remaining:
             result["next"] = (
                 f"{remaining} cells remain in this pass: call this tool again with "
                 f"benchmark_id {benchmark_id!r} and pass_id {pass_id!r} (this result's pass). "
@@ -444,7 +463,9 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             "Sends batches until nothing remains or this request's time is nearly spent, "
             "then returns what was sent and refused and how many cells remain; while any "
             "remain, call again with the same benchmark_id and pass_id set to the returned "
-            "pass. Repeating is safe: Updraft starts one job per cell however often it is "
+            "pass. When capacity is in the result, Updraft is running as many jobs as it may: "
+            "the rest wait to be sent again, so call again after a few minutes, not at once. "
+            "Repeating is safe: Updraft starts one job per cell however often it is "
             "sent, and a finished pass sends nothing. To retry refused cells, start a new "
             "pass: omit pass_id, and omit idempotency_key or use a new one. Cells the "
             "preflight blocks (a graded task with no ok validation of its fixture, an "

@@ -220,7 +220,10 @@ Updraft job.
    installation's team run key: `{repository, issue, workflow, actor, teams, runKey, tags:
    {benchmarkId, taskId, trial}, baseSha?}`. The `runKey` is `benchmarkId:taskId:trial`; the
    tags are Nimbus's own and Updraft repeats them on each job without reading them. Updraft
-   starts one job per team, once per run key, so a resend starts only what has not started; throttled teams are resent. Later
+   starts one job per team, once per run key, so a resend starts only what has not started. Updraft does not queue a job it has no room for (`429`,
+   `throttled`): `nimbus bench run` and `nimbus bench suite launch`/`dispatch` keep sending it
+   until it starts ([cli.md](cli.md#more-jobs-than-updraft-runs-at-once)); the app sends it
+   again on the next Run. Later
    requests of a task (another trial, a team added afterwards) send the `baseSha` the first was
    answered with, so every job of a task starts from one commit. If a request gets no answer
    before the task's base is known, Updraft may have pinned that trial anyway, so the task's

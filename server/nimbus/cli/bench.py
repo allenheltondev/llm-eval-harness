@@ -10,7 +10,9 @@ an arm), and prints it. ``bench report`` and ``bench runs`` read the same routes
 Updraft starts each (benchmark, task, team, trial) once and answers ``duplicate`` after, so
 ``--benchmark-id`` resumes a benchmark safely. Every request of a task after the first sends
 the commit Updraft answered for it (recorded locally), so all its jobs start from one base.
-A refused request is reported and the rest go on.
+A refused request is reported and the rest go on. Updraft does not queue a job it has no
+room for (``429``, ``throttled``): ``run`` keeps sending those until they start
+(:func:`resend_waiting`), so a benchmark may have many more jobs than Updraft runs at once.
 
 The report is read through the same client as every other targeted command:
 the signed-in stack, or with ``--local`` (or no login) this machine's own API,
@@ -23,12 +25,13 @@ import argparse
 import asyncio
 import contextlib
 import json
+import math
 import os
 import re
 import secrets
 import tempfile
 import time
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from importlib import resources
@@ -86,6 +89,15 @@ DISPATCH_CONCURRENCY = 4
 #: Updraft throttled, is sent again this many times -- safe, because Updraft starts each
 #: cell once -- after these pauses.
 DISPATCH_RETRY_SECONDS = (2.0, 5.0)
+#: Jobs Updraft has no room for are sent again this often until they start.
+CAPACITY_POLL_SECONDS = 60.0
+#: How long they are, with no job starting, before the command gives up on the rest: longer
+#: than one Updraft job may run (3 hours), so a slot had time to come free.
+CAPACITY_WAIT_MINUTES = 240.0
+CAPACITY_WAIT_HELP = (
+    "keep sending the jobs Updraft has no room for until they start, giving up when none has "
+    f"started for N minutes (default {CAPACITY_WAIT_MINUTES:g}; 0: do not wait)"
+)
 #: The report is polled at this interval, growing by half each time up to the cap.
 POLL_INITIAL_SECONDS = 15.0
 POLL_MAX_SECONDS = 120.0
@@ -135,6 +147,11 @@ class Cell:
     base_sha: str | None = None
     #: An attempt at its request went unanswered: Updraft may have taken it.
     unheard: bool = False
+
+    @property
+    def waits(self) -> bool:
+        """Updraft had no room for it (or was starting it): it starts by being sent again."""
+        return contract.waits({"status": self.status, "disposition": self.disposition})
 
     @property
     def dispatched(self) -> bool:
@@ -487,11 +504,13 @@ async def _post_runs(
     return {**result, "unheard": True} if unheard and result.get("status") != 200 else result
 
 
-async def _send(http: httpx.AsyncClient, suite: Suite, body: dict[str, Any]) -> dict[str, Any]:
+async def _send(
+    http: httpx.AsyncClient, suite: Suite, body: dict[str, Any], *, resend: bool = True
+) -> dict[str, Any]:
     """One team run; the teams Updraft throttled (429) are sent again, alone, on the same
-    base, while retries allow."""
+    base, while retries allow -- unless the caller does (``resend=False``)."""
     result = await _post_runs(http, suite, body)
-    if result.get("status") != 200:
+    if result.get("status") != 200 or not resend:
         return result
     base = result.get("base_sha") or body.get("baseSha")
     for pause in DISPATCH_RETRY_SECONDS:
@@ -531,6 +550,7 @@ def _fill(cell: Cell, answer: Mapping[str, Any]) -> None:
     cell.status = run.get("status")
     cell.disposition = run.get("disposition") or ("not_answered" if not run else None)
     cell.job_id = run.get("jobId")
+    cell.message = run.get("reason")
     cell.base_sha = answer.get("base_sha")
 
 
@@ -544,6 +564,8 @@ async def dispatch(
     err: TextIO,
     bases: Mapping[str, str] | None = None,
     unanswered: Mapping[str, int] | None = None,
+    *,
+    resend_later: bool = False,
 ) -> list[Cell]:
     """One request per task x trial with every team; a refused request does not stop the
     rest. A task's requests go in turn, each on the base the first answer named (or
@@ -552,7 +574,11 @@ async def dispatch(
     While a task's base is unknown, a request with no answer may have pinned its trial to a
     commit not heard yet, so the task's later trials are held (``held``) rather than sent on
     a commit the branch moved to. The next invocation replays that trial first
-    (``unanswered``, from the record), with no base, so its answer names the pin."""
+    (``unanswered``, from the record), with no base, so its answer names the pin.
+
+    ``resend_later``: the caller goes on with :func:`resend_waiting`, so a job Updraft has
+    no room for is neither retried nor reported here. Every request is still sent once: the
+    first one of a task and trial pins its commit and config, whether or not a job starts."""
     bench = as_bench(suite, benchmark_id)
     gate = asyncio.Semaphore(DISPATCH_CONCURRENCY)
     cells: list[Cell] = []
@@ -574,7 +600,10 @@ async def dispatch(
                         _write(err, _cell_line(cell) + "\n")
                     continue
                 answer = await _send(
-                    http, suite, benches.dispatch_body(bench, task, suite.teams, trial, base)
+                    http,
+                    suite,
+                    benches.dispatch_body(bench, task, suite.teams, trial, base),
+                    resend=not resend_later,
                 )
                 # The recorded unanswered trial stays unresolved until an answer names its
                 # base: a refused replay (a 429 included) says nothing of the first request.
@@ -585,7 +614,8 @@ async def dispatch(
                     cell = Cell(task["id"], team, trial)
                     _fill(cell, answer)
                     cells.append(cell)
-                    _write(err, _cell_line(cell) + "\n")
+                    if not (resend_later and cell.waits):
+                        _write(err, _cell_line(cell) + "\n")
 
     async with remote.http_client() as http:
         await asyncio.gather(*(one_task(http, task) for task in suite.tasks))
@@ -594,6 +624,129 @@ async def dispatch(
         for n, (t, team, trial) in enumerate(benches.cells(bench))
     }
     return sorted(cells, key=lambda c: order[benches.cell_key(c.task_id, c.team, c.trial)])
+
+
+def capacity_wait_minutes(text: str) -> float:
+    """``--capacity-wait-minutes``' value."""
+    try:
+        minutes = float(text)
+    except ValueError:
+        minutes = math.nan
+    if not (math.isfinite(minutes) and minutes >= 0):
+        raise argparse.ArgumentTypeError(f"{text!r} is not a number of minutes, 0 or more")
+    return minutes
+
+
+def waiting_line(jobs: int, reason: str | None, started: int) -> str:
+    return f"| {started} job(s) started, {jobs} waiting: {contract.throttle_words(reason)}\n"
+
+
+async def resend_waiting(
+    suite: Suite,
+    benchmark_id: str,
+    cells: list[Cell],
+    err: TextIO,
+    bases: Mapping[str, str],
+    wait_seconds: float,
+    record: Callable[[], None],
+) -> None:
+    """Send the jobs Updraft had no room for again, a round at a time, until each has
+    started or been refused, or none has started for ``wait_seconds``. ``cells`` are updated
+    in place, and ``record`` is called after a round that changed one, so an interrupted
+    command resumes from there.
+
+    Updraft keeps nothing of a throttled job, so asking again is the only way it starts, and
+    starts each cell once however often it is asked. A round goes through the waiting cells
+    in order and ends at the first answer that says there is no room for any team, so while
+    Updraft is full a round is one request. A team whose own agents are full is left out of
+    the rest of the round, and the others go on."""
+    bench = as_bench(suite, benchmark_id)
+    tasks = {task["id"]: task for task in suite.tasks}
+    known = dict(bases)
+    for cell in cells:
+        if cell.base_sha:
+            known.setdefault(cell.task_id, cell.base_sha)
+    reason = next((c.message for c in cells if c.waits), None)
+    said = None
+    last_start = time.monotonic()
+    async with remote.http_client() as http:
+        while waiting := [cell for cell in cells if cell.waits]:
+            started = sum(1 for cell in cells if cell.dispatched)
+            line = waiting_line(len(waiting), reason, started)
+            if line != said:
+                _write(err, line)
+                said = line
+            if time.monotonic() - last_start >= wait_seconds:
+                _write(
+                    err,
+                    f"| gave up on {len(waiting)} job(s): none started for "
+                    f"{wait_seconds / 60:g} minutes\n",
+                )
+                return
+            await asyncio.sleep(CAPACITY_POLL_SECONDS)
+            changed = await _resend_round(http, suite, bench, tasks, waiting, known, err)
+            reason = next((c.message for c in cells if c.waits and c.message), reason)
+            if any(cell.dispatched for cell in waiting):
+                last_start = time.monotonic()
+            if changed:
+                record()
+
+
+async def _resend_round(
+    http: httpx.AsyncClient,
+    suite: Suite,
+    bench: Mapping[str, Any],
+    tasks: Mapping[str, dict[str, Any]],
+    waiting: list[Cell],
+    known: dict[str, str],
+    err: TextIO,
+) -> bool:
+    """One round of :func:`resend_waiting`; whether any cell stopped waiting."""
+    requests: dict[tuple[str, int], list[Cell]] = {}
+    for cell in waiting:
+        requests.setdefault((cell.task_id, cell.trial), []).append(cell)
+    busy: set[str] = set()
+    #: Tasks with no known base and a request that may have pinned one unheard.
+    unheard: dict[str, int] = {}
+    changed = False
+    for (task_id, trial), asked in requests.items():
+        base = known.get(task_id)
+        if base is None and task_id in unheard:
+            for cell in asked:
+                cell.status, cell.disposition = None, HELD
+                cell.message = f"waiting for trial {unheard[task_id]}'s base"
+                _write(err, _cell_line(cell) + "\n")
+            changed = True
+            continue
+        asked = [cell for cell in asked if cell.team not in busy]
+        if not asked:
+            continue
+        teams = [cell.team for cell in asked]
+        body = benches.dispatch_body(bench, tasks[task_id], teams, trial, base)
+        answer = await _send(http, suite, body, resend=False)
+        status = answer.get("status")
+        if base is not None and (status is None or status >= 500):
+            # An outage, not an answer about the jobs. They still wait: with the base known,
+            # sending them again is safe even if this request was taken.
+            return changed
+        if answer.get("base_sha"):
+            known.setdefault(task_id, answer["base_sha"])
+        elif base is None and benches.maybe_pinned(answer):
+            unheard[task_id] = trial
+        full = status == 429
+        for cell in asked:
+            _fill(cell, answer)
+            if not cell.waits:
+                changed = True
+                _write(err, _cell_line(cell) + "\n")
+            elif cell.status == 429:
+                if cell.message == contract.TEAM_REASON:
+                    busy.add(cell.team)
+                else:
+                    full = True
+        if full:
+            break
+    return changed
 
 
 # --------------------------------------------------------------------------- #
@@ -1009,10 +1162,29 @@ async def _run(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
                 bench_grading.grading_expectations(suite, graded),
             )
     manifest = record_manifest(suite, benchmark_id, args.stack, datetime.now(UTC))
+    # --no-wait returns at once, unless told to stay until every job has started.
+    wait_minutes = args.capacity_wait_minutes
+    if wait_minutes is None:
+        wait_minutes = 0.0 if args.no_wait else CAPACITY_WAIT_MINUTES
     cells = await dispatch(
-        suite, benchmark_id, err, manifest["task_bases"], manifest["task_unanswered"]
+        suite,
+        benchmark_id,
+        err,
+        manifest["task_bases"],
+        manifest["task_unanswered"],
+        resend_later=wait_minutes > 0,
     )
     record_dispatched(benchmark_id, cells)
+    if wait_minutes > 0:
+        await resend_waiting(
+            suite,
+            benchmark_id,
+            cells,
+            err,
+            manifest["task_bases"],
+            wait_minutes * 60,
+            lambda: record_dispatched(benchmark_id, cells),
+        )
     failed = [cell for cell in cells if not cell.dispatched]
     duplicates = sum(1 for cell in cells if cell.dispatched and cell.disposition == "duplicate")
     _write(
@@ -1022,6 +1194,9 @@ async def _run(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         + (f"; {len(failed)} failed" if failed else "")
         + "\n",
     )
+    resume = f"| resume: nimbus bench run --suite {args.suite} --benchmark-id {benchmark_id}\n"
+    if any(cell.waits or cell.disposition == HELD for cell in failed):
+        _write(err, resume)
     dispatch_summary = [cell.as_dict() for cell in cells]
 
     if args.no_wait or len(failed) == cells_total:
@@ -1053,9 +1228,7 @@ async def _run(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         for cell in waiting:
             line = f"|   {cell.task_id} x {cell.team} #{cell.trial} {cell.job_id or ''}"
             _write(err, line.rstrip() + "\n")
-        _write(
-            err, f"| resume: nimbus bench run --suite {args.suite} --benchmark-id {benchmark_id}\n"
-        )
+        _write(err, resume)
     return EXIT_FAILED if (waiting or failed) else EXIT_OK
 
 

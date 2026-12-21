@@ -260,10 +260,15 @@ def dispatch_bench(
     validations: ValidationStore = Depends(get_validation_store),
 ) -> dict[str, Any]:
     """Send the cells not yet dispatched, a batch at a time: call again with the same
-    ``pass`` while ``remaining``; each cell is tried at most once in a pass."""
+    ``pass`` while ``remaining``; each cell is tried at most once in a pass. With
+    ``until_full``, a cell Updraft had no room for stays in the pass, and ``capacity`` says
+    to wait before calling again (:func:`run_bench`)."""
     pass_id = (spec or {}).get("pass")
     if pass_id is not None and (not isinstance(pass_id, str) or not ID.fullmatch(pass_id)):
         raise BadRequestError("pass must be an id (letters, digits, '_', '.', '-')")
+    until_full = (spec or {}).get("until_full", False)
+    if not isinstance(until_full, bool):
+        raise BadRequestError("until_full must be true or false")
     bench = store.require(benchmark_id)
     blocked = None
     if enforced(bench):
@@ -274,7 +279,7 @@ def dispatch_bench(
             catalog=_catalog(updraft, bench["repository"]),
             validations=_records(bench, validations),
         )
-    return run_bench(bench, store, updraft, pass_id=pass_id, blocked=blocked)
+    return run_bench(bench, store, updraft, pass_id=pass_id, blocked=blocked, until_full=until_full)
 
 
 @router.post("/benches/{benchmark_id}/validations")

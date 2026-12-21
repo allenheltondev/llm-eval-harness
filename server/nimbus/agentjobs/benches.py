@@ -451,6 +451,7 @@ class UpdraftClient:
                             "status": run.get("status"),
                             "disposition": run.get("disposition"),
                             "job_id": run.get("jobId"),
+                            **({"reason": run["reason"]} if run.get("reason") else {}),
                         }
                         for run in answer.get("runs") or []
                         if isinstance(run, dict)
@@ -474,13 +475,15 @@ class UpdraftClient:
         self._sleep(wait)
         return True
 
-    def dispatch(self, body: Mapping[str, Any], *, deadline: float | None = None) -> dict[str, Any]:
+    def dispatch(
+        self, body: Mapping[str, Any], *, deadline: float | None = None, resend: bool = True
+    ) -> dict[str, Any]:
         """One team run. The answer's ``runs`` say how each team went; teams Updraft
         throttled (429) are sent again, alone, with the same tags and base, while retries
-        and ``deadline`` (on :attr:`clock`) allow. A ``401``/``403`` about the key stops
-        the pass."""
+        and ``deadline`` (on :attr:`clock`) allow, unless the caller resends them itself
+        (``resend=False``). A ``401``/``403`` about the key stops the pass."""
         result = self._post_runs(body, deadline)
-        if result.get("status") != 200:
+        if result.get("status") != 200 or not resend:
             return result
         runs = {run["team"]: run for run in result["runs"]}
         base = result.get("base_sha")
@@ -660,6 +663,7 @@ def run_bench(
     pass_id: str | None = None,
     budget: float = DISPATCH_BUDGET_SECONDS,
     blocked: Mapping[str, list[dict[str, Any]]] | None = None,
+    until_full: bool = False,
 ) -> dict[str, Any]:
     """Send up to ``batch`` team runs, one per task and trial, of the teams not yet
     dispatched there; record how each team went.
@@ -682,6 +686,14 @@ def run_bench(
     ``blocked`` maps a cell key to why it may not be dispatched now (its task's hidden
     tests not validated, ...): those cells are neither sent nor recorded, and are listed
     in ``blocked`` with their reasons; every other cell goes as usual.
+
+    ``until_full`` is for a caller that keeps calling until every job has started, however
+    long Updraft takes to have room. Updraft throttles a job it has no room for and keeps
+    nothing of it, so a throttled cell then stays in the pass: it counts in ``remaining``,
+    not ``refused``, and the next call sends it again. Once Updraft says it is full, no more
+    requests start (nor, for a team whose own agents are, more of that team's), and
+    ``capacity`` gives the ``reason`` and how many ``jobs`` wait: call again, with the same
+    pass, in a minute or more. ``batch`` does not apply; ``budget`` does.
     """
     blocked = blocked or {}
     if not bench["teams"] or not bench["tasks"]:
@@ -713,7 +725,11 @@ def run_bench(
                 if result is None:
                     teams.append(team)
                     unsent = True
-                elif not dispatched(result) and (pass_id is None or result.get("pass") != pass_id):
+                elif not dispatched(result) and (
+                    pass_id is None
+                    or result.get("pass") != pass_id
+                    or (until_full and contract.waits(result))
+                ):
                     teams.append(team)
             if teams:
                 requests.append(((task, trial, teams), unsent))
@@ -737,7 +753,10 @@ def run_bench(
         (fresh if any(unsent for _, unsent in requests) else retry).append(unit)
     # A batch takes a prefix, so a held task's unit is never sent without its replay first.
     todo = [request for unit in fresh + retry for request in unit]
-    chosen = todo[:batch]
+    chosen = todo if until_full else todo[:batch]
+    #: With ``until_full``: why no job of any team can start now, and the teams none of whose can.
+    full: list[str | None] = []
+    busy: set[str] = set()
     by_task: dict[str, list[Request]] = {}
     for request in chosen:
         by_task.setdefault(request[0]["id"], []).append(request)
@@ -746,11 +765,29 @@ def run_bench(
         out: list[dict[str, Any]] = []
         base = _task_base(done, bench, requests[0][0]["id"])
         for n, (task, trial, teams) in enumerate(requests):
-            if updraft.clock() >= deadline:
+            if updraft.clock() >= deadline or full:
                 break
+            teams = [team for team in teams if team not in busy]
+            if not teams:
+                if base is None:
+                    # Its later trials would go out before this one named the task's base.
+                    break
+                continue
             answer = updraft.dispatch(
-                dispatch_body(bench, task, teams, trial, base), deadline=deadline
+                dispatch_body(bench, task, teams, trial, base),
+                deadline=deadline,
+                resend=not until_full,
             )
+            if until_full:
+                if answer.get("status") == 429:
+                    full.append(None)
+                for run in answer.get("runs") or []:
+                    if run.get("status") != 429:
+                        continue
+                    if run.get("reason") == contract.TEAM_REASON:
+                        busy.add(run["team"])
+                    else:
+                        full.append(run.get("reason"))
             unknown = base is None
             base = base or answer.get("base_sha")
             runs = {run["team"]: run for run in answer.get("runs") or []}
@@ -762,6 +799,7 @@ def run_bench(
                         "disposition": run.get("disposition"),
                         "job_id": run.get("job_id"),
                         "base_sha": answer.get("base_sha"),
+                        **({"reason": run["reason"]} if run.get("reason") else {}),
                     }
                 else:
                     result = {
@@ -789,14 +827,24 @@ def run_bench(
     stopped = sum(n for _, n in answers)
     held += stopped
     left = sum(len(teams) for _, _, teams in todo) - len(results) - stopped
+    waiting = [r for r in results if until_full and contract.waits(r)]
+    left += len(waiting)
     answer: dict[str, Any] = {
         "benchmark_id": bench["benchmark_id"],
         "sent": [r for r in results if dispatched(r)],
-        "refused": [r for r in results if not dispatched(r)],
+        "refused": [r for r in results if not dispatched(r) and r not in waiting],
         "remaining": left,
         "held": held,
         "total": len(cells(bench)),
     }
+    if waiting or (left and (full or busy)):
+        reason = next((r for r in full if r), None)
+        if not full and busy:
+            reason = contract.TEAM_REASON
+        # A team's own limit (or a job another request is starting) leaves the others going:
+        # only when nothing else is left to send is it what the caller waits for.
+        if full or updraft.clock() < deadline:
+            answer["capacity"] = {"reason": reason, "jobs": left}
     if blocked:
         answer["blocked"] = [
             {"task_id": task["id"], "team": team, "trial": trial, "reasons": reasons}

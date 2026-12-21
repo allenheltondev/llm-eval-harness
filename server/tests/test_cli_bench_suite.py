@@ -7,6 +7,7 @@ tested with the server (``test_suites.py``, ``test_benches.py``).
 from __future__ import annotations
 
 import json
+import types
 from typing import Any
 
 import httpx
@@ -63,7 +64,8 @@ class Stack:
     def __init__(self) -> None:
         self.requests: list[httpx.Request] = []
         self.preflight = preflight()
-        self.batches: list[dict[str, Any]] = [
+        #: Each dispatch call's answer; a number is a failure's status.
+        self.batches: list[Any] = [
             {
                 "sent": [{"task_id": "retry", "team": "a", "trial": 1}],
                 "refused": [],
@@ -107,6 +109,8 @@ class Stack:
             return httpx.Response(200, json=self.preflight)
         if path.endswith("/dispatch"):
             batch = self.batches.pop(0)
+            if isinstance(batch, int):
+                return httpx.Response(batch, json={"error": {"message": "stack is down"}})
             return httpx.Response(200, json={"benchmark_id": "b1", "total": 2, **batch})
         if path == "/agent-jobs/benchmark-comparison":
             return httpx.Response(200, json=self.comparison)
@@ -129,6 +133,7 @@ def stack(tmp_path, monkeypatch) -> Stack:
     stack = Stack()
     monkeypatch.setattr(remote, "transport", httpx.MockTransport(stack.handle))
     monkeypatch.setattr(bench_preflight, "confirm", lambda question, err: False)
+    monkeypatch.setattr(bench_suite, "CAPACITY_POLL_SECONDS", 0.0)
     return stack
 
 
@@ -172,7 +177,7 @@ def test_launch_sends_teams_and_trials_then_preflights_and_dispatches_every_batc
     assert "|   a: 2 job(s), $2.00" in result.err
     passes = {body["pass"] for body in stack.posted("/dispatch")}
     assert len(stack.posted("/dispatch")) == 2 and len(passes) == 1
-    assert stack.posted("/dispatch")[0] == {"pass": passes.pop()}
+    assert stack.posted("/dispatch")[0] == {"pass": passes.pop(), "until_full": True}
     assert "b1: 2 cell(s) sent this pass of 2" in result.err
 
 
@@ -194,6 +199,53 @@ def test_warnings_need_a_yes_and_blockers_stop_the_dispatch(stack):
     blocked = cli("bench", "suite", "dispatch", "b1", "--yes")
     assert blocked.code == 2 and "| blocker: gone" in blocked.err
     assert stack.posted("/dispatch") == []
+
+
+def batch(sent: int, remaining: int, reason: str | None = None) -> dict[str, Any]:
+    cells = [{"task_id": f"t{n}", "team": "a", "trial": 1} for n in range(sent)]
+    capacity = {"capacity": {"reason": reason, "jobs": remaining}} if reason else {}
+    return {"sent": cells, "refused": [], "remaining": remaining, **capacity}
+
+
+def test_dispatch_waits_for_room_until_every_cell_started(stack):
+    full = [batch(0, 4, "concurrent_jobs")] * 300
+    stack.batches = [batch(2, 4, "concurrent_jobs"), *full, batch(4, 0)]
+    result = cli("bench", "suite", "dispatch", "b1", "--yes")
+    assert result.code == 0, result.err
+    assert stack.batches == [] and len({b["pass"] for b in stack.posted("/dispatch")}) == 1
+    # Said once, not at every round.
+    assert result.err.count("2 job(s) started, 4 waiting") == 1
+    assert "6 cell(s) sent" in result.err
+
+
+def test_dispatch_gives_up_when_nothing_starts(stack, monkeypatch):
+    now = iter(range(0, 100_000, 60))
+    monkeypatch.setattr(bench_suite, "time", types.SimpleNamespace(monotonic=lambda: next(now)))
+    stack.batches = [batch(0, 4, "jobs_per_day")] * 50
+    argv = ("bench", "suite", "dispatch", "b1", "--yes", "--capacity-wait-minutes", "10")
+    result = cli(*argv)
+    assert result.code == 1 and len(stack.posted("/dispatch")) == 10
+    assert "resets at 00:00 UTC" in result.err
+    assert "gave up on 4 job(s): none started for 10 minutes" in result.err
+
+
+def test_a_failed_call_does_not_end_a_dispatch_under_way(stack):
+    stack.batches = [batch(1, 4, "concurrent_jobs"), 503, 502, batch(4, 0)]
+    result = cli("bench", "suite", "dispatch", "b1", "--yes")
+    assert result.code == 0, result.err
+    assert "5 cell(s) sent" in result.err and result.err.count("trying again") == 2
+
+    # The first call's failure does, and so does one that lasts.
+    stack.batches = [503]
+    assert cli("bench", "suite", "dispatch", "b1", "--yes").code != 0
+    stack.batches = [batch(1, 4, "concurrent_jobs"), *[503] * 50]
+    assert cli("bench", "suite", "dispatch", "b1", "--yes").code != 0
+    assert len(stack.batches) == 50 - bench_suite.MAX_DISPATCH_FAILURES - 1
+
+
+def test_dispatch_without_waiting_tries_each_cell_once(stack):
+    cli("bench", "suite", "dispatch", "b1", "--yes", "--capacity-wait-minutes", "0")
+    assert all("until_full" not in b for b in stack.posted("/dispatch"))
 
 
 def test_a_refused_cell_fails_the_dispatch_and_is_named(stack):

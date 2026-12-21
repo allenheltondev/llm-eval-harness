@@ -15,6 +15,7 @@ import pytest
 from fastapi import FastAPI
 from mcp.server.fastmcp.exceptions import ToolError as SdkToolError
 
+from nimbus.agentjobs import benches as benches_mod
 from nimbus.config import Settings
 from nimbus.mcpserver import server as server_module
 from nimbus.mcpserver.backend import InProcessBackend, error_message
@@ -227,16 +228,25 @@ async def test_a_budget_spent_mid_run_resumes_with_the_same_pass_and_never_resen
     assert len(cells_sent(updraft)) == 12
 
 
-async def test_the_tool_keeps_calling_while_it_has_time(server, updraft, monkeypatch):
-    monkeypatch.setattr(benches, "run_bench", _small_batches(benches.run_bench))
+async def test_the_tool_keeps_calling_while_it_has_time(server, updraft, clock, monkeypatch):
+    """Two requests fit in each of the route's calls here."""
+    monkeypatch.setattr(benches_mod, "DISPATCH_CONCURRENCY", 1)
+    monkeypatch.setattr(benches, "run_bench", _small_budget(benches.run_bench))
+    handler = updraft.handler
+
+    def slow(request: httpx.Request) -> httpx.Response:
+        clock.now += 1 if request.method == "POST" else 0
+        return handler(request)
+
+    updraft.handler = slow
     await build(server, tasks=5)
     ran = await call(server, "dispatch_bench", {"benchmark_id": "b1"})
     assert (ran["calls"], len(ran["sent"]), ran["remaining"]) == (3, 5, 0)
 
 
-def _small_batches(run_bench):
+def _small_budget(run_bench):
     def run(*args: Any, **kwargs: Any) -> dict[str, Any]:
-        return run_bench(*args, batch=2, **kwargs)
+        return run_bench(*args, budget=2, **kwargs)
 
     return run
 
@@ -264,6 +274,20 @@ async def test_updraft_refusing_a_cell_is_listed_and_retried_by_a_new_pass(serve
     assert same_pass["sent"] == [] and len(runs_sent(updraft)) == 1
     retried = await call(server, "dispatch_bench", {"benchmark_id": "b1"})
     assert len(retried["sent"]) == 1 and len(runs_sent(updraft)) == 2
+
+
+async def test_cells_waiting_for_room_are_sent_by_calling_again_with_the_pass(server, updraft):
+    await build(server, tasks=3)
+    updraft.room = 1
+    first = await call(server, "dispatch_bench", {"benchmark_id": "b1"})
+    assert len(first["sent"]) == 1 and first["refused"] == [] and not first["done"]
+    assert first["capacity"] == {"reason": "concurrent_jobs", "jobs": 2}
+    # It answers rather than asking Updraft again at once.
+    assert first["calls"] == 1
+    assert "Wait about 5 minutes" in first["next"] and first["pass"] in first["next"]
+    updraft.room = None
+    second = await call(server, "dispatch_bench", {"benchmark_id": "b1", "pass_id": first["pass"]})
+    assert len(second["sent"]) == 2 and second["done"] and "capacity" not in second
 
 
 async def test_retrying_refused_cells_follows_the_next_instructions_with_a_key(server, updraft):
@@ -360,7 +384,7 @@ async def test_a_call_that_makes_no_progress_is_not_repeated(clock):
         fake_server(backend), "dispatch_bench", {"benchmark_id": "b1", "pass_id": "p-1"}
     )
     assert ran["calls"] == 1 and ran["pass"] == "p-1" and "4 cells remain" in ran["next"]
-    assert backend.calls[0].json == {"pass": "p-1"}
+    assert backend.calls[0].json == {"pass": "p-1", "until_full": True}
 
 
 async def test_ids_never_leave_their_path_segment(clock):

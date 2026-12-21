@@ -167,6 +167,13 @@ class World:
         #: The commits Updraft answers when a request names none, in turn (then the last).
         self.heads: list[str] = ["c" * 40]
         self.seen: set[tuple[str, str, str, int]] = set()
+        #: How many jobs Updraft runs at once (``None``: no limit), and per team; and how
+        #: many finish, oldest first, before each request after the first pass.
+        self.slots: int | None = None
+        self.team_slots: dict[str, int] = {}
+        self.finish_each = 0
+        self.running: list[tuple[str, str, str, int]] = []
+        self.most_running = 0
         #: The base each (benchmarkId, taskId, trial) was first started from.
         self.pins: dict[tuple[str, str, int], str] = {}
         #: How many answers to lose after the request was taken; the head moves on each.
@@ -203,12 +210,33 @@ class World:
             if pin in self.pins and body.get("baseSha") not in (None, self.pins[pin]):
                 return httpx.Response(409, json={"disposition": "team_run_conflict"})
             runs = []
+            if len(self.dispatched) > len(TASKS):
+                del self.running[: self.finish_each]
             for team in body["teams"]:
                 if self.refuse_team.get((task, team)):
                     status, disposition = self.refuse_team[(task, team)].pop(0)
                     runs.append({"team": team, "status": status, "disposition": disposition})
                     continue
                 cell = (tags["benchmarkId"], task, team, trial)
+                if cell not in self.seen:
+                    mine = sum(1 for c in self.running if c[2] == team)
+                    reason = None
+                    if self.slots is not None and len(self.running) >= self.slots:
+                        reason = "concurrent_jobs"
+                    elif mine >= self.team_slots.get(team, mine + 1):
+                        reason = "agent_concurrency"
+                    if reason:
+                        runs.append(
+                            {
+                                "team": team,
+                                "status": 429,
+                                "disposition": "throttled",
+                                "reason": reason,
+                            }
+                        )
+                        continue
+                    self.running.append(cell)
+                    self.most_running = max(self.most_running, len(self.running))
                 disposition = "duplicate" if cell in self.seen else "launched"
                 self.seen.add(cell)
                 job = f"job_{task}_{team}_{trial}"
@@ -258,6 +286,7 @@ def world(tmp_path, monkeypatch) -> World:
     monkeypatch.setattr(remote, "transport", httpx.MockTransport(world.handle))
     monkeypatch.setattr(bench, "DISPATCH_RETRY_SECONDS", (0.0, 0.0))
     monkeypatch.setattr(bench, "POLL_INITIAL_SECONDS", 0.0)
+    monkeypatch.setattr(bench, "CAPACITY_POLL_SECONDS", 0.0)
     # The person at the terminal confirms the preflight's warnings (#97).
     monkeypatch.setattr(bench_preflight, "confirm", lambda question, err: True)
     # A clock that moves a minute every time it is read, so waiting is instant
@@ -531,6 +560,104 @@ class TestDispatch:
         again = [b for b, _ in world.dispatched if b["teams"] == ["flash"]]
         assert len(again) == 1 and again[0]["baseSha"] == "c" * 40
         assert "fix-pagination x flash #1: launched" in result.err
+
+    def test_jobs_updraft_has_no_room_for_are_sent_until_they_start(self, world, suite_file):
+        world.slots, world.finish_each = 1, 1
+        world.reports = [report("b1", ALL_DONE)]
+        result = cli("bench", "run", "--suite", suite_file(), "--benchmark-id", "b1")
+        assert result.code == 0, result.err
+        assert len(world.seen) == 4 and world.most_running == 1
+        assert "dispatched 4 of 4" in result.err and "FAILED" not in result.err
+        assert "waiting: the installation is running as many jobs as it may" in result.err
+        # Each task and trial's commit is pinned in the first pass, and kept.
+        bases = {}
+        for body, _ in world.dispatched:
+            if "baseSha" in body:
+                bases.setdefault(body["tags"]["taskId"], set()).add(body["baseSha"])
+        assert all(len(found) == 1 for found in bases.values())
+        assert len(bench.load_manifest("b1")["dispatched"]) == 4
+
+    def test_while_updraft_is_full_a_round_is_one_request(self, world, suite_file):
+        world.slots = 0
+        result = cli(
+            *("bench", "run", "--suite", suite_file({**SUITE, "trials": 5})),
+            *("--benchmark-id", "b1", "--capacity-wait-minutes", "5"),
+        )
+        assert result.code == 1
+        rounds = len(world.dispatched) - 10
+        assert 1 <= rounds <= 5
+        assert "gave up on 20 job(s): none started for 5 minutes" in result.err
+        assert "resume: nimbus bench run --suite" in result.err
+
+    def test_giving_up_is_since_the_last_start_and_a_resume_sends_the_rest(self, world, suite_file):
+        world.slots = 3
+        first = cli(
+            *("bench", "run", "--suite", suite_file(), "--benchmark-id", "b1"),
+            *("--no-wait", "--capacity-wait-minutes", "3"),
+        )
+        assert first.code == 1 and len(world.seen) == 3
+        assert "dispatched 3 of 4; 1 failed" in first.err
+        world.slots = None
+        again = cli("bench", "run", "--suite", suite_file(), "--benchmark-id", "b1", "--no-wait")
+        assert again.code == 0 and len(world.seen) == 4
+
+    def test_a_team_at_its_own_limit_does_not_hold_up_the_others(self, world, suite_file):
+        world.team_slots = {"flash": 1}
+        result = cli(
+            *("bench", "run", "--suite", suite_file({**SUITE, "trials": 2})),
+            *("--benchmark-id", "b1", "--no-wait", "--capacity-wait-minutes", "5"),
+        )
+        assert sorted(team for _, _, team, _ in world.seen) == ["baseline"] * 4 + ["flash"]
+        assert "gave up on 3 job(s)" in result.err
+        assert "a team's agents are running as many jobs as they may" in result.err
+
+    def test_an_outage_while_waiting_is_waited_out(self, world, suite_file):
+        world.slots, world.finish_each = 3, 1
+        path = suite_file()
+
+        def out(*_: Any) -> httpx.Response:
+            return httpx.Response(503, json={})
+
+        send = world.handle
+        calls = {"n": 0}
+
+        def handle(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/api/team-runs"):
+                calls["n"] += 1
+                # The first resend round: every attempt of it.
+                if 3 <= calls["n"] <= 5:
+                    return out()
+            return send(request)
+
+        world.reports = [report("b1", ALL_DONE)]
+        remote.transport = httpx.MockTransport(handle)
+        result = cli("bench", "run", "--suite", path, "--benchmark-id", "b1")
+        assert result.code == 0, result.err
+        assert calls["n"] == 6 and len(world.seen) == 4
+
+    def test_a_job_refused_after_waiting_is_reported(self, world, suite_file):
+        world.refuse_team[("fix-pagination", "flash")] = [
+            (429, "throttled"),
+            (409, "missing_key"),
+        ]
+        result = cli("bench", "run", "--suite", suite_file(), "--no-wait",
+                     "--capacity-wait-minutes", "60")  # fmt: skip
+        assert result.code == 1
+        assert "fix-pagination x flash #1: FAILED 409 missing_key" in result.err
+
+    def test_no_wait_returns_without_waiting_for_room(self, world, suite_file):
+        world.slots = 1
+        result = cli("bench", "run", "--suite", suite_file(), "--no-wait")
+        assert result.code == 1 and len(world.seen) == 1
+        assert "FAILED 429 throttled (concurrent_jobs)" in result.err
+
+    def test_a_bad_capacity_wait_is_a_usage_error(self, world, suite_file):
+        for value in ("-1", "nan", "soon"):
+            wait = f"--capacity-wait-minutes={value}"
+            with pytest.raises(SystemExit) as stopped:
+                cli("bench", "run", "--suite", suite_file(), wait)
+            assert stopped.value.code == 2
+        assert world.dispatched == []
 
     def test_an_unreachable_updraft_is_a_failed_cell(self, world, suite_file, monkeypatch):
         def down(request: httpx.Request) -> httpx.Response:
