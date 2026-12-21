@@ -72,14 +72,17 @@ Parameters:
     AllowedPattern: '^(|https://[^/\s]+)$'
     ConstraintDescription: Updraft's https:// base URL with no path, e.g. https://updraft.example.com
     Description: >
-      Updraft's well-known URL (https://updraft.<domain>, no path). Set, the server
+      Only to point a stack at another Updraft than the well-known one. Empty
+      (the default) is https://updraft.readysetcloud.io, applied in the server's
+      environment rather than here, so it reaches stacks that already stored an
+      empty value (sam deploy reuses a parameter's previous value). The server
       calls Updraft's benchmark routes there -- the catalog, dispatch and
       validations -- with this installation's API key, so the Benchmarks tab can
       build and run benchmarks (docs/agent-jobs.md). The key lives in
       UpdraftApiKeySecret, set after the deploy from the app's Settings screen
       (or `make set-updraft-key`, which reads it from stdin) -- never a
-      parameter, which would put it on deploy command lines. Empty: the tab
-      only reads.
+      parameter, which would put it on deploy command lines. With no key the
+      tab only reads.
 
   HistoryRetentionDays:
     Type: Number
@@ -609,7 +612,8 @@ Resources:
           NIMBUS_HISTORY_RETENTION_DAYS: !Ref HistoryRetentionDays
           # Updraft's benchmark routes (nimbus.agentjobs.benches): its URL, and the
           # secret its API key is kept in (set from the app's Settings screen).
-          NIMBUS_UPDRAFT_URL: !If [HasUpdraftUrl, !Ref UpdraftUrl, !Ref AWS::NoValue]
+          # Updraft's well-known URL unless the stack names another (UpdraftUrl).
+          NIMBUS_UPDRAFT_URL: !If [HasUpdraftUrl, !Ref UpdraftUrl, 'https://updraft.readysetcloud.io']
           NIMBUS_UPDRAFT_API_KEY_SECRET: !Ref UpdraftApiKeySecret
           # Per-user spend: counted in the shared table, capped when a limit is set.
           NIMBUS_SPEND_LIMIT_USD: !If [HasSpendLimit, !Ref SpendLimitUsd, !Ref 'AWS::NoValue']

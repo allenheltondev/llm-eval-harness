@@ -312,7 +312,7 @@ follow a benchmark to the end.
 | `NIMBUS_MCP_ALLOWED_ORIGINS` | `[]` | Browser origins allowed to call the endpoint, as a JSON list. Agents send no `Origin`, so the default refuses browsers only. |
 | `NIMBUS_AUTH_USER_POOL_ID`, `NIMBUS_AUTH_CLIENT_ID`, `NIMBUS_AUTH_REQUIRED_GROUP` | | Sign-in, as for the rest of the API. With them set, the endpoint requires a key. |
 | `NIMBUS_EVAL_TABLE` | | The deployed table: where keys live, and what bench, suite and cloud evaluation tools need. |
-| `NIMBUS_UPDRAFT_URL` (+ the key under Settings) | | What the Updraft tools need. |
+| `NIMBUS_UPDRAFT_URL` (+ the key under Settings) | deployed: `https://updraft.readysetcloud.io` | What the Updraft tools need. A deployed stack reaches the well-known Updraft unless its `UpdraftUrl` parameter names another; locally it is unset unless you set it. |
 
 The server's role may read and write its keys in the table and ask the user pool about
 a user (`cognito-idp:AdminGetUser`, `cognito-idp:AdminListGroupsForUser`).

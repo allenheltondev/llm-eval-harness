@@ -155,8 +155,9 @@ smoke-agent-jobs:
 #   HISTORY_RETENTION_DAYS=365 make deploy-backend  # expire history after a year (default: keep forever)
 #   make deploy-backend ACCESS_GROUP_NAME=nimbus-team  # access group on the shared pool (default: the stack name)
 #   make deploy-backend INGEST_AGENT_JOBS=true  # store Updraft Job Finished events (the intended stack only; docs/agent-jobs.md)
-#   make deploy-backend UPDRAFT_URL=https://updraft.example.com  # build and run benchmarks from the app through Updraft's API (docs/agent-jobs.md);
-#       # then set its API key on the app's Settings screen, or `make set-updraft-key` (reads it from stdin)
+#   make deploy-backend UPDRAFT_URL=https://updraft.example.com  # only for another Updraft than the well-known
+#       # https://updraft.readysetcloud.io, which every stack reaches by default (docs/agent-jobs.md);
+#       # either way, set its API key on the app's Settings screen, or `make set-updraft-key` (reads it from stdin)
 #   make deploy-backend APP_DOMAIN_NAME=nimbus.example.com APP_HOSTED_ZONE_ID=Z123...
 #       # serve on a custom domain (production passes these). Left off, a deploy
 #       # keeps whatever the stack has -- sam deploy reuses the previous value of

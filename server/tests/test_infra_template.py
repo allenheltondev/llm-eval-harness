@@ -545,6 +545,9 @@ def test_updraft_is_reached_by_url_with_a_key_kept_in_a_secret(
     env = _env(resources, "ServerFunction")
     assert env["NIMBUS_UPDRAFT_API_KEY_SECRET"] == {"Fn::Ref": "UpdraftApiKeySecret"}
     assert env["NIMBUS_UPDRAFT_URL"]["Fn::If"][1] == {"Fn::Ref": "UpdraftUrl"}
+    # Left empty, a stack reaches Updraft at its well-known URL: no deploy has to name
+    # it, and a stack that stored an empty value before gets it too.
+    assert env["NIMBUS_UPDRAFT_URL"]["Fn::If"][2] == "https://updraft.readysetcloud.io"
     statements = [
         s
         for policy in resources["ServerFunction"]["Properties"]["Policies"]
