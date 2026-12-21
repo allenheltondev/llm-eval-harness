@@ -264,8 +264,8 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
         description=(
             "Add an Updraft team (a pool; a one-agent team is a fixed model) to a bench as "
             "an arm; it runs every task on the next dispatch. Adding the same team again "
-            "changes nothing. The name is not checked here, so an unknown one is "
-            "only refused when dispatched. Dispatches nothing."
+            "changes nothing. A team that is not a pool in Updraft's catalog, or none of "
+            "whose agents is enabled, is refused. Dispatches nothing."
         ),
         annotations=WRITE,
         requires=_requires_bench_stack,
@@ -330,7 +330,9 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             "and actor are still allowed, what it may cost (estimates from each team's past "
             "jobs), its "
             "blockers and its warnings, and for graded tasks whether each is validated. "
-            "Writes and dispatches nothing. A blocker of a graded or pinned bench (an "
+            "Writes and dispatches nothing. A team Updraft has no pool for, or with no enabled "
+            "agent (named with its disabled agents), is a blocker, and dispatch_bench will "
+            "not send its cells. A blocker of a graded or pinned bench (an "
             "unvalidated fixture, an unusable base, an unlabeled issue, a team that is not "
             "one agent when required) is a cell dispatch_bench will refuse. Before "
             "dispatching, show the user the cells to send, the cost estimate and every "
@@ -417,8 +419,9 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             result["next"] = (
                 f"{len(blocked)} cells were not sent: each one's reasons say why (hidden "
                 "tests not validated for exactly the task's fixture, a pinned base Updraft "
-                "cannot use, an issue without the team run label, a team that is not one "
-                "agent). Fix the cause (for a validation: run nimbus bench validate and "
+                "cannot use, an issue without the team run label, a team Updraft has no "
+                "pool for or with no enabled agent, a team that is not one agent). "
+                "Fix the cause (for a validation: run nimbus bench validate and "
                 "record_bench_validation), then call this tool again with benchmark_id "
                 f"{benchmark_id!r} and without pass_id. There is no override."
             )
@@ -447,7 +450,8 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             "pass. Repeating is safe: Updraft starts one job per cell however often it is "
             "sent, and a finished pass sends nothing. To retry refused cells, start a new "
             "pass: omit pass_id, and omit idempotency_key or use a new one. Cells the "
-            "preflight blocks (a graded task with no ok validation of its fixture, an "
+            "preflight blocks (a team with no enabled agent or no pool, a graded "
+            "task with no ok validation of its fixture, an "
             "unusable pinned base, an unlabeled issue, a team that is not one agent when "
             "the bench requires it) are refused and listed in blocked with their reasons; "
             "the rest still go. A task that pins its base names it in every request. If "
@@ -518,7 +522,8 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
         launch_bench_suite,
         title="Launch a suite version",
         description=(
-            "Create a new benchmark of a stored suite version's tasks on the given teams. "
+            "Create a new benchmark of a stored suite version's tasks on the given teams, "
+            "each an Updraft pool with an enabled agent. "
             "Its tasks keep their grading fixtures and pinned bases, and the version's "
             "grading. Dispatches nothing: then preflight_bench and dispatch_bench."
         ),

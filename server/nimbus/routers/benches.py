@@ -26,7 +26,6 @@ from nimbus.agentjobs.benches import (
     UpdraftUnavailableError,
     add_task,
     add_team,
-    enforced,
     new_bench,
     progress,
     run_bench,
@@ -47,6 +46,7 @@ from nimbus.agentjobs.preflight import (
     team_history,
 )
 from nimbus.agentjobs.store import AgentJobStore
+from nimbus.agentjobs.teams import require_runnable
 from nimbus.agentjobs.updraft_key import current_key
 from nimbus.agentjobs.validations import ValidationStore
 from nimbus.config import Settings, get_settings
@@ -161,13 +161,16 @@ def post_team(
     benchmark_id: str,
     spec: dict[str, Any] = Body(...),
     store: BenchStore = Depends(get_bench_store),
+    updraft: UpdraftClient = Depends(get_updraft),
 ) -> dict[str, Any]:
     """Add a team (an Updraft pool) as an arm. It runs every task already there on the next
-    dispatch."""
+    dispatch. A team Updraft's catalog says it would not run (no such pool, or none of its
+    agents enabled) is refused; with the catalog unreadable it is left to the preflight."""
     bench = store.require(benchmark_id)
     changed = add_team(bench, spec.get("name"))
     if changed is bench:
         return _view(bench, store)
+    require_runnable([spec["name"]], _catalog(updraft, bench["repository"]))
     return _view(store.save(changed, expected_version=bench["version"]), store)
 
 
@@ -260,20 +263,20 @@ def dispatch_bench(
     validations: ValidationStore = Depends(get_validation_store),
 ) -> dict[str, Any]:
     """Send the cells not yet dispatched, a batch at a time: call again with the same
-    ``pass`` while ``remaining``; each cell is tried at most once in a pass."""
+    ``pass`` while ``remaining``; each cell is tried at most once in a pass. The cells the
+    preflight blocks are not sent, with no override: in any bench those of a team Updraft
+    would not run (it would refuse the other teams of the request too), in a gated one also
+    those its gates refuse. The rest go, and ``blocked`` says why these did not."""
     pass_id = (spec or {}).get("pass")
     if pass_id is not None and (not isinstance(pass_id, str) or not ID.fullmatch(pass_id)):
         raise BadRequestError("pass must be an id (letters, digits, '_', '.', '-')")
     bench = store.require(benchmark_id)
-    blocked = None
-    if enforced(bench):
-        # A gated bench: the cells the preflight blocks are refused, with no override.
-        blocked = cell_blocks(
-            bench,
-            store.cells(benchmark_id),
-            catalog=_catalog(updraft, bench["repository"]),
-            validations=_records(bench, validations),
-        )
+    blocked = cell_blocks(
+        bench,
+        store.cells(benchmark_id),
+        catalog=_catalog(updraft, bench["repository"]),
+        validations=_records(bench, validations),
+    )
     return run_bench(bench, store, updraft, pass_id=pass_id, blocked=blocked)
 
 

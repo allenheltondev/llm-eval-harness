@@ -1598,6 +1598,8 @@ export interface CatalogAgent {
   adapter: string
   model: string
   effort?: string
+  /** Absent from an older Updraft, which means enabled. */
+  enabled?: boolean
 }
 
 /**
@@ -1613,8 +1615,8 @@ export interface BenchmarkCatalog {
   issues?: { number: number; title: string }[]
   issuesTruncated?: boolean
   repositories?: { repository: string }[]
-  /** The teams (pools) a team run can name. */
-  teams?: { name: string }[]
+  /** Every team (pool), runnable or not: one with no enabled agent cannot be dispatched. */
+  teams?: { name: string; agents?: CatalogAgent[] }[]
 }
 
 export interface BenchTask {
@@ -1720,6 +1722,14 @@ export interface BenchPreflight {
   warnings: BenchPreflightIssue[]
 }
 
+/** A cell that was not sent, and why: its team has no enabled agent, for one. */
+export interface BenchBlockedCell {
+  task_id: string
+  team: string
+  trial: number
+  reasons: { code: string; message: string }[]
+}
+
 export interface BenchDispatchResult {
   benchmark_id: string
   sent: BenchCellResult[]
@@ -1728,6 +1738,8 @@ export interface BenchDispatchResult {
   /** Cells waiting for an unanswered trial of their task to name its base: sent in a later pass. */
   held: number
   total: number
+  /** Cells Nimbus did not send, the same ones on every call of a pass; absent with none. */
+  blocked?: BenchBlockedCell[]
 }
 
 /* -------------------------------------------------------------------------- */

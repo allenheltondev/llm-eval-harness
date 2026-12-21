@@ -216,8 +216,8 @@ def _check_cells(teams: int, tasks: int, trials: int) -> None:
 
 def add_team(bench: dict[str, Any], name: Any) -> dict[str, Any]:
     """The bench with team ``name`` (an Updraft pool) as an arm. A team already there
-    changes nothing. Whether Updraft has such a pool is checked by the preflight, and by
-    Updraft when the first run is sent (``400 invalid_team``), not here."""
+    changes nothing. Whether Updraft would run it is the caller's to check against the
+    catalog (:func:`nimbus.agentjobs.teams.require_runnable`)."""
     _id(name, "team")
     teams = list(bench["teams"])
     if name in teams:
@@ -680,8 +680,9 @@ def run_bench(
     every request names that commit.
 
     ``blocked`` maps a cell key to why it may not be dispatched now (its task's hidden
-    tests not validated, ...): those cells are neither sent nor recorded, and are listed
-    in ``blocked`` with their reasons; every other cell goes as usual.
+    tests not validated, its team has no enabled agent, ...): those cells are neither sent
+    nor recorded, and are listed in ``blocked`` with their reasons; every other cell goes
+    as usual.
     """
     blocked = blocked or {}
     if not bench["teams"] or not bench["tasks"]:
@@ -730,7 +731,7 @@ def run_bench(
             held += sum(
                 not dispatched(done.get(cell_key(task["id"], team, trial)) or {})
                 for _, team, trial in (c for c in cells(bench) if c[0]["id"] == task["id"])
-                if trial != stuck
+                if trial != stuck and cell_key(task["id"], team, trial) not in blocked
             )
             continue
         unit = first + [r for r, _ in requests if r[1] != stuck]

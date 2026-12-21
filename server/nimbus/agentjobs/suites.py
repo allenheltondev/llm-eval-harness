@@ -46,6 +46,7 @@ from nimbus.agentjobs.benches import (
     new_bench,
 )
 from nimbus.agentjobs.benchmark import MAX_TASKS
+from nimbus.agentjobs.teams import require_runnable
 from nimbus.errors import BadRequestError, ConflictError, NotFoundError
 from nimbus.store import ddb_items
 from nimbus.store.ddb_items import GSI1_PK, GSI1_SK
@@ -431,7 +432,7 @@ def launch_bench(
     version: Mapping[str, Any], spec: Mapping[str, Any], catalog: Mapping[str, Any]
 ) -> dict[str, Any]:
     """A new bench running ``version``'s tasks with the teams ``spec`` names (Updraft
-    pools)."""
+    pools), each of which Updraft must be able to run."""
     if catalog.get("repository") != version["repository"]:
         raise ConflictError(
             "Updraft's catalog is for another repository than this suite version is on",
@@ -450,6 +451,7 @@ def launch_bench(
     )
     for team in teams:
         bench = add_team(bench, team)
+    require_runnable(bench["teams"], catalog)
     for task in version["tasks"]:
         bench = add_task(bench, task)
     bench["tasks"] = [

@@ -801,6 +801,102 @@ async def test_the_report_of_a_stored_bench_counts_its_finished_jobs_and_tags(cl
     assert runs[0]["stored"] is True and runs[0]["jobs"] == 1
 
 
+def pool(name: str, *enabled: bool | None) -> dict[str, Any]:
+    """A catalog pool with an agent per flag; ``None`` leaves ``enabled`` out."""
+    return {
+        "name": name,
+        "agents": [
+            {"name": f"{name}-{i}", **({} if flag is None else {"enabled": flag})}
+            for i, flag in enumerate(enabled)
+        ],
+    }
+
+
+async def test_only_a_team_updraft_would_run_can_be_added(client, updraft):
+    updraft.catalog = catalog(
+        teams=[
+            pool("all", True, True),
+            pool("some", False, True),
+            pool("off", False, False),
+            pool("empty"),
+            pool("old", None),
+        ]
+    )
+    await client.post("/api/v1/benches", json={"benchmark_id": "pilot", "workflow": "build"})
+    for name in ("all", "some", "old"):
+        added = await client.post("/api/v1/benches/pilot/teams", json={"name": name})
+        assert added.status_code == 200, added.text
+    for name, code, message in (
+        (
+            "off",
+            "team_no_enabled_agent",
+            "off: no enabled agent in Updraft (disabled: off-0, off-1)",
+        ),
+        ("empty", "team_no_enabled_agent", "empty: no enabled agent in Updraft (the pool has no"),
+        ("nope", "team_unknown", "nope: not a pool in Updraft's catalog"),
+    ):
+        refused = await client.post("/api/v1/benches/pilot/teams", json={"name": name})
+        error = refused.json()["error"]
+        assert refused.status_code == 400 and message in error["message"]
+        assert error["detail"] == {"teams": [{"team": name, "code": code}]}
+    stored = (await client.get("/api/v1/benches/pilot")).json()
+    assert stored["teams"] == ["all", "some", "old"]
+
+
+async def test_a_team_disabled_or_removed_since_is_never_sent_and_the_others_are(client, updraft):
+    on = [pool("all", True), pool("some", False, True), pool("old", None)]
+    updraft.catalog = catalog(teams=[*on, pool("off", True), pool("gone", True)])
+    await client.post("/api/v1/benches", json={"benchmark_id": "pilot", "workflow": "build"})
+    for name in ("all", "off", "some", "gone", "old"):
+        await client.post("/api/v1/benches/pilot/teams", json={"name": name})
+    await client.post("/api/v1/benches/pilot/tasks", json={"id": "retry", "issue": 17})
+
+    updraft.catalog = catalog(teams=[*on, pool("off", False)])
+    checked = (await client.post("/api/v1/benches/pilot/preflight")).json()
+    assert [(b["code"], b["subjects"]) for b in checked["blockers"]] == [
+        ("team_unknown", ["gone"]),
+        ("team_no_enabled_agent", ["off"]),
+    ]
+    assert checked["blocked_cells"] == 2
+    ran = (await dispatch(client, "pilot", "p-1")).json()
+    # Naming either would have had Updraft refuse the whole request.
+    assert [body["teams"] for body in updraft.posts()] == [["all", "some", "old"]]
+    assert [(c["team"], c["reasons"][0]["code"]) for c in ran["blocked"]] == [
+        ("off", "team_no_enabled_agent"),
+        ("gone", "team_unknown"),
+    ]
+    assert ran["refused"] == [] and ran["remaining"] == 0
+
+    # Enabled again, it is sent on the next run, alone and from the same base.
+    updraft.catalog = catalog(teams=[*on, pool("off", True)])
+    again = (await dispatch(client, "pilot", "p-2")).json()
+    assert [c["team"] for c in again["sent"]] == ["off"]
+    assert updraft.posts()[-1]["teams"] == ["off"] and updraft.posts()[-1]["baseSha"] == SHA
+
+
+async def test_with_no_runnable_team_nothing_is_dispatched(client, updraft):
+    updraft.catalog = catalog(teams=[pool("off", True)])
+    await client.post("/api/v1/benches", json={"benchmark_id": "pilot", "workflow": "build"})
+    await client.post("/api/v1/benches/pilot/teams", json={"name": "off"})
+    await client.post("/api/v1/benches/pilot/tasks", json={"id": "retry", "issue": 17})
+    updraft.catalog = catalog(teams=[pool("off", False)])
+    ran = (await dispatch(client, "pilot", "p-1")).json()
+    assert updraft.posts() == [] and ran["sent"] == [] and len(ran["blocked"]) == 1
+    assert ran["remaining"] == 0 and ran["held"] == 0
+
+
+def test_blocked_cells_of_a_held_task_are_not_counted_as_held():
+    store, updraft = BenchStore(FakeTable()), FakeUpdraft()
+    b = add_task(add_team(bench(trials=3), "off"), {"id": "retry", "issue": 17})
+    store.create(b)
+    # The first trial's request got no answer, and then its team was disabled.
+    store.put_cell("pilot", cell_key("retry", "off", 1), {"status": None, "unheard": True})
+    reasons = [{"code": "team_no_enabled_agent", "message": "off"}]
+    blocked = {cell_key("retry", "off", trial): reasons for trial in (1, 2, 3)}
+    ran = run_bench(b, store, updraft.client(), blocked=blocked)
+    assert ran["held"] == 0 and len(ran["blocked"]) == 3 and updraft.posts() == []
+
+
 async def test_without_updraft_the_build_routes_say_so(table):
     application = FastAPI()
     register_exception_handlers(application)

@@ -232,3 +232,15 @@ def test_confirm_asks_only_a_terminal(monkeypatch):
     assert bench_preflight.confirm("go? ", err) is True and err.getvalue() == "go? "
     monkeypatch.setattr(bench_preflight.sys, "stdin", Terminal("\n"))
     assert bench_preflight.confirm("go? ", err) is False
+
+
+def test_a_team_with_no_enabled_agent_stops_the_run(world, suite_file):
+    world.catalog = catalog(
+        teams=[
+            {"name": "flash", "agents": [{"name": "f1", "enabled": False}]},
+            {"name": "baseline", "agents": [{"name": "b1", "enabled": True}]},
+        ]
+    )
+    result = cli("bench", "run", "--suite", suite_file(), "--no-wait", "--yes")
+    assert result.code == 2 and world.dispatched == []
+    assert "| blocker: flash: no enabled agent in Updraft (disabled: f1)" in result.err

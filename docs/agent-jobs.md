@@ -213,9 +213,13 @@ Updraft job.
    A suite version is an immutable, hashed list of tasks that any number of benchmarks launch
    from. The catalog lists Updraft's teams and the repository's open issues labeled
    `updraft:team-run`, so the preflight names a team Updraft has no pool for and an issue
-   without the label before anything is sent. A preflight shows the jobs left to send, what the catalog would
+   without the label before anything is sent. A team is runnable only with at least one enabled
+   agent (`teams[].agents[].enabled`; missing, from an older Updraft, means enabled). Adding a
+   team or launching a suite version refuses one that is not, and the preflight has a blocker:
+   `team_unknown` (no such pool) or `team_no_enabled_agent` (naming its disabled agents). A preflight shows the jobs left to send, what the catalog would
    refuse and an estimated cost from each team's earlier jobs. It is information only and does
-   not gate a dispatch.
+   not gate a dispatch, except that the jobs of a team that is not runnable are not sent (they come back in
+   `blocked`): Updraft would answer `400 invalid_team` and refuse the request's other teams too.
 2. **Dispatch.** Each task and trial is one `POST {UpdraftUrl}/api/team-runs` with the
    installation's team run key: `{repository, issue, workflow, actor, teams, runKey, tags:
    {benchmarkId, taskId, trial}, baseSha?}`. The `runKey` is `benchmarkId:taskId:trial`; the

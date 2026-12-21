@@ -160,8 +160,42 @@ def test_a_team_updraft_has_no_pool_for_blocks():
     result = run(planned(1), catalog=catalog(teams=teams))
     assert codes(result, "blockers") == ["team_unknown"]
     assert result["blockers"][0]["subjects"] == ["sonnet"]
-    both = [*teams, {"name": "sonnet", "agents": []}]
+    both = [*teams, {"name": "sonnet"}]  # no agents listed: nothing is known against it
     assert run(planned(1), catalog=catalog(teams=both))["blockers"] == []
+
+
+def test_a_team_with_no_enabled_agent_blocks_naming_its_disabled_agents():
+    flash = {"name": "flash", "agents": [{"name": "f", "enabled": True}]}
+    off = [{"name": "s1", "enabled": False}, {"name": "s2", "enabled": False}]
+    disabled = catalog(teams=[flash, {"name": "sonnet", "agents": off}])
+    result = run(planned(1), catalog=disabled)
+    assert result["ready"] is False
+    (blocker,) = result["blockers"]
+    assert blocker["code"] == "team_no_enabled_agent" and blocker["subjects"] == ["sonnet"]
+    assert blocker["message"] == "sonnet: no enabled agent in Updraft (disabled: s1, s2)"
+    # It is its own blocker, beside a team that is not there at all.
+    both = run(planned(1), catalog=catalog(teams=[{"name": "sonnet", "agents": off}]))
+    assert [(b["code"], b["subjects"]) for b in both["blockers"]] == [
+        ("team_unknown", ["flash"]),
+        ("team_no_enabled_agent", ["sonnet"]),
+    ]
+    # Every cell of the team already sent: it is in no request, so it blocks nothing.
+    sent = {cell_key("c0", "sonnet", 1): {"status": 202}}
+    assert run(planned(1), sent, catalog=disabled)["blockers"] == []
+
+
+@pytest.mark.parametrize(
+    "agents",
+    [
+        [{"name": "a", "enabled": True}, {"name": "b", "enabled": True}],
+        [{"name": "a", "enabled": False}, {"name": "b", "enabled": True}],
+        [{"name": "a", "enabled": False}, {"name": "b"}],
+        [{"name": "a"}],
+    ],
+)
+def test_a_team_with_an_enabled_agent_is_ready(agents):
+    teams = [{"name": name, "agents": agents} for name in ("flash", "sonnet")]
+    assert run(planned(1), catalog=catalog(teams=teams))["ready"] is True
 
 
 def test_an_issue_without_the_team_run_label_blocks_only_while_it_has_cells_to_send():
