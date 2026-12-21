@@ -67,7 +67,11 @@ THROTTLE_REASONS = {
     "jobs_per_day": "the installation's jobs for today are used up (resets at 00:00 UTC)",
     "microvm_minutes": "the installation's compute minutes for the month are taken "
     "(running jobs give back what they do not use)",
+    # Nimbus's own, not Updraft's: a request that got no answer, or a 5xx.
+    "updraft_unavailable": "Updraft is not answering",
 }
+#: Why nothing starts when it is Updraft that is down.
+UNAVAILABLE = "updraft_unavailable"
 #: The one reason that is about the team asked for; any other holds for every team.
 TEAM_REASON = "agent_concurrency"
 #: Another request is starting the job at this moment: it is sent again shortly.

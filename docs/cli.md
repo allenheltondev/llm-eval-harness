@@ -490,6 +490,7 @@ Updraft is full again, so a benchmark can have many more jobs than there are slo
   which it is. The daily one resets at 00:00 UTC: raise the quota first, or give
   `--capacity-wait-minutes 1500` to wait for the next day.
 - A team whose own agents are full does not hold up the others.
+- An Updraft outage while jobs wait is waited out the same way: nothing is refused for it.
 
 ### The preflight
 

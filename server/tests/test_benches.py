@@ -746,6 +746,35 @@ def test_until_full_keeps_a_waiting_run_on_the_config_it_was_pinned_to():
     assert {p["configVersion"] for p in updraft.posts()} == {before["configVersion"]}
 
 
+@pytest.mark.parametrize("lost", ["503", "unreachable"])
+def test_until_full_waits_out_an_outage_before_and_after_the_base_is_known(lost):
+    b, store = _wide(2, trials=2)
+    updraft = FakeUpdraft()
+    handler, down = updraft.handler, True
+
+    def flaky(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and down:
+            updraft.requests.append(request)
+            if lost == "503":
+                return httpx.Response(503)
+            raise httpx.ConnectError("no route", request=request)
+        return handler(request)
+
+    updraft.handler = flaky
+    unknown = run_bench(b, store, updraft.client(), pass_id="p", until_full=True)
+    assert unknown["refused"] == [] and unknown["sent"] == []
+    assert unknown["capacity"]["reason"] == "updraft_unavailable"
+    down, updraft.room = False, 1
+    assert len(run_bench(b, store, updraft.client(), pass_id="p", until_full=True)["sent"]) == 1
+    down = True
+    known = run_bench(b, store, updraft.client(), pass_id="p", until_full=True)
+    assert known["refused"] == [] and known["remaining"] == 7
+    down, updraft.room = False, None
+    last = run_bench(b, store, updraft.client(), pass_id="p", until_full=True)
+    assert len(last["sent"]) == 7 and (last["remaining"], last["held"]) == (0, 0)
+    assert "capacity" not in last and len(updraft.started) == 8
+
+
 def test_until_full_still_tries_a_refused_cell_once_a_pass():
     b, store = _wide(1)
     updraft = FakeUpdraft()
@@ -918,6 +947,38 @@ async def test_a_bench_is_built_appended_to_and_run_through_the_api(client, tabl
     assert report["stored"] is True and report["complete"] is False and report["pending"] == 1
     assert report["progress"]["dispatched"] == 1
     assert report["tags"]["ui"]["tasks"] == 1
+
+
+async def test_a_waiting_cell_survives_an_updraft_outage_in_the_same_pass(client, table, updraft):
+    """429, then 503 through every short retry, then room: through the dispatch route."""
+    await client.post("/api/v1/benches", json={"benchmark_id": "pilot", "workflow": "build"})
+    await client.post("/api/v1/benches/pilot/teams", json={"name": "flash-team"})
+    await client.post("/api/v1/benches/pilot/tasks", json={"id": "retry", "issue": 17})
+    body = {"pass": "p-1", "until_full": True}
+
+    async def send() -> dict[str, Any]:
+        return (await client.post("/api/v1/benches/pilot/dispatch", json=body)).json()
+
+    updraft.room = 0
+    throttled = await send()
+    assert throttled["capacity"] == {"reason": "concurrent_jobs", "jobs": 1}
+
+    updraft.room, updraft.base = None, "b" * 40
+    updraft.answers = [httpx.Response(503)] * 3
+    out = await send()
+    assert updraft.answers == [] and out["refused"] == []
+    assert out["remaining"] == 1
+    assert out["capacity"] == {"reason": "updraft_unavailable", "jobs": 1}
+    cell = BenchStore(table).cells("pilot")[cell_key("retry", "flash-team", 1)]
+    assert cell["base_sha"] == SHA
+
+    started = await send()
+    assert len(started["sent"]) == 1 and started["remaining"] == 0
+    first, *later = updraft.posts()
+    assert {p["baseSha"] for p in later} == {SHA}
+    assert {(p["runKey"], p["configVersion"]) for p in later} == {
+        (first["runKey"], first["configVersion"])
+    }
 
 
 async def test_the_report_of_a_stored_bench_counts_its_finished_jobs_and_tags(client, table):

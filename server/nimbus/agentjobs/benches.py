@@ -986,7 +986,9 @@ def run_bench(
     not ``refused``, and the next call sends it again. Once Updraft says it is full, no more
     requests start (nor, for a team whose own agents are, more of that team's), and
     ``capacity`` gives the ``reason`` and how many ``jobs`` wait: call again, with the same
-    pass, in a minute or more. ``batch`` does not apply; ``budget`` does.
+    pass, in a minute or more. A request Updraft did not answer (or answered 5xx) is no
+    refusal either: its cells wait too, with ``reason`` ``updraft_unavailable``, and are sent
+    again under the same run key, base and config. ``batch`` does not apply; ``budget`` does.
     """
     blocked = blocked or {}
     if not bench["teams"] or not bench["tasks"]:
@@ -1021,7 +1023,7 @@ def run_bench(
                 elif not dispatched(result) and (
                     pass_id is None
                     or result.get("pass") != pass_id
-                    or (until_full and contract.waits(result))
+                    or (until_full and (contract.waits(result) or result.get("waiting")))
                 ):
                     teams.append(team)
             if teams:
@@ -1125,8 +1127,13 @@ def run_bench(
                 raise
             # The key was refused only once the run had started: recorded, then raised.
             answer, refused_key = accepted, exc
+        status = answer.get("status")
+        #: No answer about any team's job (those taken out were answered before it).
+        outage = until_full and (status is None or status >= 500)
         if until_full:
-            if answer.get("status") == 429:
+            if outage:
+                full.append(contract.UNAVAILABLE)
+            elif status == 429:
                 full.append(None)
             for run in answer.get("runs") or []:
                 if run.get("status") != 429:
@@ -1194,6 +1201,11 @@ def run_bench(
                 }
                 if unheard:
                     result["unheard"] = True
+                if outage:
+                    # It says nothing of the job, which waits as before, on the base it had.
+                    result["waiting"] = True
+                    if (earlier or {}).get("base_sha"):
+                        result["base_sha"] = earlier["base_sha"]
             if pass_id:
                 result["pass"] = pass_id
             result = store.put_cell(
@@ -1213,7 +1225,7 @@ def run_bench(
     stopped = sum(n for _, n in answers)
     held += stopped
     left = sum(len(teams) for _, _, teams in todo) - len(results) - stopped
-    waiting = [r for r in results if until_full and contract.waits(r)]
+    waiting = [r for r in results if until_full and (contract.waits(r) or r.get("waiting"))]
     left += len(waiting)
     answer: dict[str, Any] = {
         "benchmark_id": bench["benchmark_id"],
