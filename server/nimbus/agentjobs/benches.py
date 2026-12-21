@@ -338,6 +338,7 @@ class UpdraftClient:
         url = f"{self._base}{contract.RUNS_PATH}"
         payload = json.dumps(body).encode()
         result: dict[str, Any] = {}
+        unheard = False
         for attempt in range(len(DISPATCH_RETRY_SECONDS) + 1):
             timeout = DISPATCH_ATTEMPT_SECONDS
             if deadline is not None:
@@ -348,6 +349,7 @@ class UpdraftClient:
                 )
             except httpx.HTTPError as exc:
                 result = {"status": None, "disposition": "unreachable", "message": str(exc)}
+                unheard = True
             else:
                 self._check_auth(response, contract.RUNS_PATH)
                 try:
@@ -371,11 +373,13 @@ class UpdraftClient:
                         if isinstance(run, dict)
                     ],
                 }
+                unheard = unheard or response.status_code >= 500
                 if response.status_code != 429 and response.status_code < 500:
-                    return result
+                    break
             if not self._wait(attempt, deadline):
                 break
-        return result
+        # An attempt that went unanswered may have been taken, whatever the last one said.
+        return {**result, "unheard": True} if unheard and result.get("status") != 200 else result
 
     def _wait(self, attempt: int, deadline: float | None) -> bool:
         """Sleep before retry ``attempt + 1``; ``False`` when there is none left in time."""
@@ -521,11 +525,13 @@ class BenchStore:
 
 
 def maybe_pinned(result: Mapping[str, Any]) -> bool:
-    """Whether Updraft may have taken a request whose answer never came: no answer, or a 5xx,
-    and no base named. Its trial may be pinned to a commit Nimbus has not heard."""
+    """Whether Updraft may have taken a request whose answer never came, so its trial may be
+    pinned to a commit Nimbus has not heard: no answer or a 5xx, now or on an earlier attempt
+    (``unheard``), and no base named since. A later refusal, a 429 included, only describes
+    the later request, so ``unheard`` stays until an answer names the base."""
     status = result.get("status")
     unanswered = status is None or (isinstance(status, int) and status >= 500)
-    return unanswered and not result.get("base_sha")
+    return (unanswered or bool(result.get("unheard"))) and not result.get("base_sha")
 
 
 def _task_base(done: Mapping[str, Mapping[str, Any]], bench: Mapping[str, Any], task_id: str):
@@ -651,11 +657,14 @@ def run_bench(
                         "job_id": None,
                         **({"team": answer["team"]} if answer.get("team") else {}),
                     }
+                    earlier = done.get(cell_key(task["id"], team, trial)) or {}
+                    if maybe_pinned(answer) or maybe_pinned(earlier):
+                        result["unheard"] = True
                 if pass_id:
                     result["pass"] = pass_id
                 store.put_cell(bench["benchmark_id"], cell_key(task["id"], team, trial), result)
                 out.append({"task_id": task["id"], "team": team, "trial": trial, **result})
-            if unknown and maybe_pinned(answer):
+            if unknown and any(r.get("unheard") for r in out if r["trial"] == trial):
                 # This trial may be pinned to a commit not heard yet: hold the task's
                 # other trials until a replay names it.
                 return out, sum(len(later) for _, _, later in requests[n + 1 :])

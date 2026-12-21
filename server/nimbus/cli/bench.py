@@ -121,6 +121,8 @@ class Cell:
     job_id: str | None = None
     message: str | None = None
     base_sha: str | None = None
+    #: An attempt at its request went unanswered: Updraft may have taken it.
+    unheard: bool = False
 
     @property
     def dispatched(self) -> bool:
@@ -336,12 +338,14 @@ async def _post_runs(
     payload = json.dumps(body).encode()
     url = updraft_url(suite, contract.RUNS_PATH)
     result: dict[str, Any] = {}
+    unheard = False
     for attempt in range(len(DISPATCH_RETRY_SECONDS) + 1):
         headers = updraft_headers(suite, payload)
         try:
             response = await http.post(url, content=payload, headers=headers)
         except httpx.HTTPError as exc:
             result = {"status": None, "disposition": "unreachable", "message": str(exc)}
+            unheard = True
         else:
             try:
                 answer = response.json()
@@ -364,11 +368,13 @@ async def _post_runs(
             if problem is not None:
                 # The key's problem, said as such: not the request's.
                 result["disposition"], result["message"] = problem.code, problem.message
+            unheard = unheard or response.status_code >= 500
             if response.status_code != 429 and response.status_code < 500:
-                return result
+                break
         if attempt < len(DISPATCH_RETRY_SECONDS):
             await asyncio.sleep(DISPATCH_RETRY_SECONDS[attempt])
-    return result
+    # An attempt that went unanswered may have been taken, whatever the last one said.
+    return {**result, "unheard": True} if unheard and result.get("status") != 200 else result
 
 
 async def _send(http: httpx.AsyncClient, suite: Suite, body: dict[str, Any]) -> dict[str, Any]:
@@ -405,6 +411,7 @@ def _fill(cell: Cell, answer: Mapping[str, Any]) -> None:
     """What Updraft said about ``cell`` in the answer to its request."""
     if answer.get("status") != 200:
         cell.status, cell.disposition = answer.get("status"), answer.get("disposition")
+        cell.unheard = bool(answer.get("unheard"))
         message = answer.get("message")
         notes = [message] if message and message != cell.disposition else []
         notes += [f"team {answer['team']}"] if answer.get("team") else []
@@ -459,8 +466,10 @@ async def dispatch(
                 answer = await _send(
                     http, suite, benches.dispatch_body(bench, task, suite.teams, trial, base)
                 )
-                if base is None and benches.maybe_pinned(answer):
-                    waiting_on = trial
+                # The recorded unanswered trial stays unresolved until an answer names its
+                # base: a refused replay (a 429 included) says nothing of the first request.
+                if base is None and (benches.maybe_pinned(answer) or trial == first):
+                    waiting_on = None if answer.get("base_sha") else trial
                 base = base or answer.get("base_sha")
                 for team in suite.teams:
                     cell = Cell(task["id"], team, trial)
@@ -677,7 +686,7 @@ def record_dispatched(benchmark_id: str, cells: list[Cell]) -> None:
         if (
             cell.task_id not in bases
             and cell.disposition != HELD
-            and benches.maybe_pinned(cell.as_dict())
+            and (cell.unheard or benches.maybe_pinned(cell.as_dict()))
         ):
             unanswered.setdefault(cell.task_id, cell.trial)
     manifest["task_unanswered"] = unanswered

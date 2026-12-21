@@ -157,7 +157,8 @@ class World:
     def __init__(self) -> None:
         self.dispatched: list[tuple[dict[str, Any], httpx.Headers]] = []
         self.harness: list[httpx.Request] = []
-        #: taskId -> (status, body) answers to a whole request, in turn; default 200.
+        #: taskId -> (status, body) answers to a whole request, in turn; default 200. A
+        #: ``None`` status takes the request and loses its answer.
         self.refuse: dict[str, list[tuple[int, dict[str, Any]]]] = {}
         #: (taskId, team) -> (status, disposition) of that team's run, in turn.
         self.refuse_team: dict[tuple[str, str], list[tuple[int, str]]] = {}
@@ -189,9 +190,12 @@ class World:
             self.dispatched.append((body, request.headers))
             tags = body["tags"]
             task, trial = tags["taskId"], tags["trial"]
+            lost = False
             if self.refuse.get(task):
                 status, answer = self.refuse[task].pop(0)
-                return httpx.Response(status, json=answer)
+                if status is not None:
+                    return httpx.Response(status, json=answer)
+                lost = True
             pin = (tags["benchmarkId"], task, trial)
             if pin in self.pins and body.get("baseSha") not in (None, self.pins[pin]):
                 return httpx.Response(409, json={"disposition": "team_run_conflict"})
@@ -212,8 +216,10 @@ class World:
                 or (self.heads.pop(0) if len(self.heads) > 1 else self.heads[0])
             )
             self.pins[pin] = base
-            if self.lose:
+            if self.lose and not lost:
                 self.lose -= 1
+                lost = True
+            if lost:
                 raise httpx.ReadTimeout("the answer was lost", request=request)
             return httpx.Response(
                 200, json={"disposition": "dispatched", "baseSha": base, "runs": runs}
@@ -412,6 +418,14 @@ class TestDispatch:
         assert "waiting for trial 1's base" in first.err
         assert bench.load_manifest("b")["task_unanswered"] == {"add-retry-backoff": 1}
 
+        # A replay throttled on every attempt says nothing of the first request.
+        world.dispatched.clear()
+        world.refuse["add-retry-backoff"] = [(429, {"disposition": "throttled"})] * 3
+        throttled = cli("bench", "run", "--suite", path, "--benchmark-id", "b", "--no-wait")
+        assert {body["tags"]["trial"] for body, _ in world.dispatched} == {1}
+        assert "waiting for trial 1's base" in throttled.err
+        assert bench.load_manifest("b")["task_unanswered"] == {"add-retry-backoff": 1}
+
         world.dispatched.clear()
         again = cli("bench", "run", "--suite", path, "--benchmark-id", "b", "--no-wait")
         assert again.code == 0, again.err
@@ -439,6 +453,16 @@ class TestDispatch:
         bodies = [body for body, _ in world.dispatched]
         assert [body["tags"]["trial"] for body in bodies] == [2, 1, 3]
         assert [body.get("baseSha") for body in bodies] == [None, "1" * 40, "1" * 40]
+
+    def test_an_unanswered_attempt_then_throttled_retries_hold_the_task(self, world, suite_file):
+        world.heads = ["1" * 40, "2" * 40]
+        world.refuse["add-retry-backoff"] = [(None, {})] + [(429, {"disposition": "throttled"})] * 2
+        spec = {**SUITE, "trials": 2, "tasks": SUITE["tasks"][:1]}
+        path = suite_file(spec)
+        result = cli("bench", "run", "--suite", path, "--benchmark-id", "b", "--no-wait")
+        assert {body["tags"]["trial"] for body, _ in world.dispatched} == {1}
+        assert "waiting for trial 1's base" in result.err
+        assert bench.load_manifest("b")["task_unanswered"] == {"add-retry-backoff": 1}
 
     def test_a_resume_sends_the_recorded_base(self, world, suite_file):
         path = suite_file()

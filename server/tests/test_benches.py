@@ -215,7 +215,7 @@ class FakeUpdraft:
         self.requests.append(request)
         if request.method == "GET":
             return httpx.Response(200, json=self.catalog)
-        if self.answers:
+        if self.answers and not self.lose:
             return self.answers.pop(0)
         body = json.loads(request.content)
         tags = body["tags"]
@@ -415,9 +415,23 @@ def test_a_trial_taken_unheard_holds_its_task_until_a_replay_names_the_base():
     again = run_bench(b, store, updraft.client(), pass_id="p1", batch=1)
     assert (again["sent"], again["refused"], again["held"]) == ([], [], 4)
 
+    # A replay that is throttled on every attempt says nothing of the first request: the
+    # task stays held.
     updraft.lose = 0
+    updraft.answers = [httpx.Response(429, json={"disposition": "throttled"})] * 3
+    throttled = run_bench(b, store, updraft.client(), pass_id="p2")
+    assert [r["status"] for r in throttled["refused"]] == [429, 429]
+    assert throttled["held"] == 4 and throttled["sent"] == []
+    # Nor does one whose first attempt goes unanswered and whose retries are throttled.
+    updraft.lose = 1
+    updraft.answers = [httpx.Response(429, json={"disposition": "throttled"})] * 2
+    retried = run_bench(b, store, updraft.client(), pass_id="p3")
+    assert [r["status"] for r in retried["refused"]] == [429, 429]
+    assert retried["held"] == 4
+    assert {p["tags"]["trial"] for p in updraft.posts()} == {1}
+
     before = len(updraft.posts())
-    resumed = run_bench(b, store, updraft.client(), pass_id="p2")
+    resumed = run_bench(b, store, updraft.client(), pass_id="p4")
     replay, *rest = updraft.posts()[before:]
     # The replay carries the same tags and no base, so Updraft answers with its pin.
     assert replay["tags"]["trial"] == 1 and "baseSha" not in replay

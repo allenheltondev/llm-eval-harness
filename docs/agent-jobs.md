@@ -212,7 +212,8 @@ Updraft job.
    answered with, so every job of a task starts from one commit. If a request gets no answer
    before the task's base is known, Updraft may have pinned that trial anyway, so the task's
    other trials are held (`held`) until a later pass replays it, with the same tags and no
-   `baseSha`, and learns the pin. Jobs get the normal review,
+   `baseSha`, and learns the pin. A refused replay (a 429 included) keeps the task held: only
+   an answer naming the base releases it. Jobs get the normal review,
    revisions and CI, and are never merged. Until Updraft retires benchmark mode the issue must
    be in the benchmark repository and carry `updraft:benchmark`.
 3. **Ingest.** Each `Job Finished` event is stored with its `tags` (`{benchmarkId, taskId, team,
