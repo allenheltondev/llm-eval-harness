@@ -373,8 +373,11 @@ const benchmarks = {
 
 const benches = {
   /** `GET /benchmark-catalog` -> what Updraft can benchmark (400 `updraft_unavailable` when not connected). */
-  catalog: (options: CallOptions = {}): Promise<BenchmarkCatalog> =>
-    http.get<BenchmarkCatalog>('/benchmark-catalog', { signal: options.signal }),
+  catalog: (repository?: string, options: CallOptions = {}): Promise<BenchmarkCatalog> =>
+    http.get<BenchmarkCatalog>('/benchmark-catalog', {
+      query: { repository },
+      signal: options.signal
+    }),
 
   /** `GET /benches/{benchmark_id}` -> the stored bench (404 for a benchmark not built in the app). */
   get: (benchmarkId: string, options: CallOptions = {}): Promise<StoredBench> =>

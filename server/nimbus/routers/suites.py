@@ -79,8 +79,9 @@ def save_suite(
     source = sources[0]
     if source == "bench":
         # Issue titles come from the catalog, when Updraft is connected.
-        catalog = updraft.catalog() if updraft is not None else None
-        content = from_bench(benches.require(str(spec["bench"])), catalog)
+        bench = benches.require(str(spec["bench"]))
+        catalog = updraft.catalog(bench["repository"]) if updraft is not None else None
+        content = from_bench(bench, catalog)
         kind, ref = "bench", str(spec["bench"])
     elif source == "from":
         origin = spec["from"] if isinstance(spec["from"], dict) else {}
@@ -154,5 +155,5 @@ def launch(
     """A new benchmark of this version's tasks. Dispatch it with
     ``POST /benches/{benchmark_id}/dispatch``."""
     version = store.require(suite_id, _revision(revision))
-    created = benches.create(launch_bench(version, spec, updraft.catalog()))
+    created = benches.create(launch_bench(version, spec, updraft.catalog(version["repository"])))
     return {**created, "progress": progress(created, benches)}

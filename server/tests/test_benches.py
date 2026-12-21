@@ -96,7 +96,7 @@ def test_a_new_bench_without_an_id_gets_one():
 @pytest.mark.parametrize(
     ("spec", "message"),
     [
-        ({"workflow": "other"}, "not a benchmark workflow"),
+        ({"workflow": "other"}, "not one of the repository's"),
         ({"workflow": "build", "benchmark_id": "no spaces"}, "benchmark_id must be"),
         ({"workflow": "build", "actor": "mallory"}, "allowed to dispatch"),
         ({"workflow": "build", "trials": 0}, "trials must be"),
@@ -107,6 +107,15 @@ def test_a_new_bench_without_an_id_gets_one():
 def test_a_bench_the_catalog_does_not_allow_is_refused(spec, message):
     with pytest.raises(BadRequestError, match=message):
         new_bench(spec, catalog())
+
+
+def test_a_catalog_of_several_repositories_needs_one_named():
+    several = catalog()
+    del several["repository"]
+    several["repositories"] = [{"repository": "acme/sandbox"}, {"repository": "acme/app"}]
+    with pytest.raises(BadRequestError, match="several repositories") as raised:
+        new_bench({"workflow": "build"}, several)
+    assert raised.value.detail == {"repositories": ["acme/sandbox", "acme/app"]}
 
 
 def test_with_several_allowed_actors_one_must_be_picked():
@@ -180,6 +189,7 @@ def test_each_task_and_trial_is_one_team_run_of_every_team():
         "workflow": "build",
         "actor": "allen",
         "teams": ["flash-team", "sonnet-team"],
+        "runKey": "pilot:retry:1",
         "tags": {"benchmarkId": "pilot", "taskId": "retry", "trial": 1},
     }
     pinned = dispatch_body(b, b["tasks"][0], ["flash-team"], 2, SHA)
@@ -273,8 +283,12 @@ def test_the_catalog_and_each_team_run_carry_the_api_key():
         {"team": "t1", "status": 202, "disposition": "launched", "job_id": "j-t1"}
     ]
     get, post = updraft.requests
-    assert str(get.url) == f"{BASE}/api/benchmark/catalog"
-    assert str(post.url) == f"{BASE}/api/benchmark/runs"
+    assert str(get.url) == f"{BASE}/api/team-runs/catalog"
+    client.catalog("acme/sandbox")
+    assert (
+        str(updraft.requests[-1].url) == f"{BASE}/api/team-runs/catalog?repository=acme%2Fsandbox"
+    )
+    assert str(post.url) == f"{BASE}/api/team-runs"
     for request in (get, post):
         assert request.headers["x-api-key"] == KEY
         assert "authorization" not in request.headers
@@ -313,13 +327,13 @@ def test_a_catalog_updraft_will_not_give_is_an_upstream_error():
         api_key=KEY,
         http=httpx.Client(
             transport=httpx.MockTransport(
-                lambda r: httpx.Response(404, json={"disposition": "benchmark_unavailable"})
+                lambda r: httpx.Response(404, json={"disposition": "team_runs_unavailable"})
             )
         ),
     )
     with pytest.raises(bench_mod.UpdraftError) as raised:
         client.catalog()
-    assert raised.value.detail == {"status": 404, "disposition": "benchmark_unavailable"}
+    assert raised.value.detail == {"status": 404, "disposition": "team_runs_unavailable"}
 
 
 def test_an_unreachable_updraft_is_an_upstream_error():
@@ -389,11 +403,11 @@ def test_a_refusal_of_the_whole_request_is_recorded_for_each_team_and_tried_agai
     b = full()
     store.create(b)
     updraft = FakeUpdraft()
-    updraft.answers = [httpx.Response(409, json={"disposition": "issue_needs_benchmark_label"})]
+    updraft.answers = [httpx.Response(409, json={"disposition": "issue_needs_team_run_label"})]
     refused = run_bench(b, store, updraft.client())
     assert [(r["team"], r["disposition"]) for r in refused["refused"]] == [
-        ("flash-team", "issue_needs_benchmark_label"),
-        ("sonnet-team", "issue_needs_benchmark_label"),
+        ("flash-team", "issue_needs_team_run_label"),
+        ("sonnet-team", "issue_needs_team_run_label"),
     ]
     assert progress(b, store) == {"dispatched": 0, "refused": 2, "unsent": 0}
     again = run_bench(b, store, updraft.client())

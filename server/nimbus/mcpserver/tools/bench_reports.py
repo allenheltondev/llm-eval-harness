@@ -167,8 +167,19 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
     async def get_bench(benchmark_id: RecordId) -> Any:
         return await backend.request("GET", f"{API}/benches/{segment(benchmark_id)}")
 
-    async def get_benchmark_catalog() -> Any:
-        return await backend.request("GET", f"{API}/benchmark-catalog")
+    async def get_benchmark_catalog(
+        repository: Annotated[
+            str | None,
+            Field(
+                default=None,
+                description="owner/name: also list this repository's workflows and issues. "
+                "Not needed when Updraft has only one repository.",
+            ),
+        ] = None,
+    ) -> Any:
+        return await backend.request(
+            "GET", f"{API}/benchmark-catalog", query={"repository": repository}
+        )
 
     registrar.register(
         "list_benchmarks",
@@ -234,11 +245,11 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
     registrar.register(
         "get_benchmark_catalog",
         get_benchmark_catalog,
-        title="Get Updraft's benchmark catalog",
+        title="Get Updraft's catalog",
         description=(
-            "What Updraft can benchmark on this stack: the repository, its workflows with "
-            "the logins allowed to dispatch them (actors), and its issues. It does not list "
-            "teams."
+            "What Updraft can run for a benchmark: its teams (pools, with their agents and "
+            "models) and repositories and, for one repository, its workflows with the logins "
+            "allowed to dispatch them (actors) and its open issues labeled updraft:team-run."
         ),
         annotations=READ,
         requires=updraft_connected,

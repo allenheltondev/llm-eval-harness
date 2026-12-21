@@ -118,7 +118,7 @@ def jobs_sent(updraft: FakeUpdraft) -> int:
     return sum(
         len(json.loads(r.content)["teams"])
         for r in updraft.requests
-        if r.method == "POST" and r.url.path.endswith("/api/benchmark/runs")
+        if r.method == "POST" and r.url.path.endswith("/api/team-runs")
     )
 
 

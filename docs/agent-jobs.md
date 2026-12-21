@@ -28,7 +28,9 @@ grading is sent to Updraft, and Updraft decides nothing about a benchmark's resu
 On Updraft's side (software-factory-cli):
 
 - #110 publishes the event, and #111 adds each step's model and usage. Both have shipped.
-- Benchmark jobs are ordinary jobs of team runs (`POST /api/benchmark/runs`), tagged for Nimbus.
+- Updraft has no benchmark concept. A benchmark's jobs are ordinary jobs of Updraft team
+  runs (`POST /api/team-runs`): several teams started on one issue from one commit, carrying
+  the tags Nimbus sends. Nimbus finds a benchmark's jobs by those tags.
 - #116 would replay events for jobs that finished before a tenant opted in.
 
 ## Turning it on
@@ -204,25 +206,27 @@ fixed model) and compares the teams task by task (`basis: "paired"`). Each run i
 Updraft job.
 
 1. **Build.** In the Benchmarks tab, with `nimbus bench`, or from a saved suite version. A
-   benchmark is one repository and workflow from Updraft's catalog, the actor who dispatches
+   benchmark is one repository and workflow from Updraft's catalog (any repository of its
+   published config; name it when Updraft has several), the actor who dispatches
    it, its teams, its tasks (each an id, an issue and optional tags) and a number of trials.
    A suite version is an immutable, hashed list of tasks that any number of benchmarks launch
-   from. The catalog does not list pools, so a team name is checked only when Updraft refuses
-   it (`400 invalid_team`). A preflight shows the jobs left to send, what the catalog would
+   from. The catalog lists Updraft's teams and the repository's open issues labeled
+   `updraft:team-run`, so the preflight names a team Updraft has no pool for and an issue
+   without the label before anything is sent. A preflight shows the jobs left to send, what the catalog would
    refuse and an estimated cost from each team's earlier jobs. It is information only and does
    not gate a dispatch.
-2. **Dispatch.** Each task and trial is one `POST {UpdraftUrl}/api/benchmark/runs` with the
-   installation's API key: `{repository, issue, workflow, actor, teams, tags: {benchmarkId,
-   taskId, trial}, baseSha?}`. Updraft starts one job per team, once per benchmark, task, team
-   and trial, so a resend starts only what has not started; throttled teams are resent. Later
+2. **Dispatch.** Each task and trial is one `POST {UpdraftUrl}/api/team-runs` with the
+   installation's team run key: `{repository, issue, workflow, actor, teams, runKey, tags:
+   {benchmarkId, taskId, trial}, baseSha?}`. The `runKey` is `benchmarkId:taskId:trial`; the
+   tags are Nimbus's own and Updraft repeats them on each job without reading them. Updraft
+   starts one job per team, once per run key, so a resend starts only what has not started; throttled teams are resent. Later
    requests of a task (another trial, a team added afterwards) send the `baseSha` the first was
    answered with, so every job of a task starts from one commit. If a request gets no answer
    before the task's base is known, Updraft may have pinned that trial anyway, so the task's
-   other trials are held (`held`) until a later pass replays it, with the same tags and no
+   other trials are held (`held`) until a later pass replays it, with the same run key and no
    `baseSha`, and learns the pin. A refused replay (a 429 included) keeps the task held: only
    an answer naming the base releases it. Jobs get the normal review,
-   revisions and CI, and are never merged. The issue must be in Updraft's benchmark
-   repository and carry `updraft:benchmark`, applied by the actor. A task that names a `base`
+   revisions and CI, and are never merged. The issue must carry `updraft:team-run`, applied by the actor. A task that names a `base`
    in its suite file sends it as `baseSha` with its first request.
 3. **Ingest.** Each `Job Finished` event is stored with its `tags` (`{benchmarkId, taskId, team,
    trial}`; older per-agent jobs carry `arm`) and `ran: {baseSha, issueFingerprint}`.

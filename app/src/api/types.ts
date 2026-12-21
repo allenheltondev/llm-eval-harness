@@ -1595,14 +1595,21 @@ export interface CatalogAgent {
   effort?: string
 }
 
-/** What Updraft can benchmark (its `GET /api/benchmark/catalog`). */
+/**
+ * What Updraft can run (its `GET /api/team-runs/catalog`). `repository`, `workflows` and
+ * `issues` describe one repository: the one asked for, or the only one Updraft has. With
+ * several and none asked for they are absent, and `repositories` is what to pick from.
+ */
 export interface BenchmarkCatalog {
-  repository: string
-  private: boolean
+  repository?: string
+  private?: boolean
   /** `actors`: the logins allowed to dispatch the workflow. */
-  workflows: { id: string; builders: CatalogAgent[]; actors: string[] }[]
-  issues: { number: number; title: string }[]
+  workflows?: { id: string; builders: CatalogAgent[]; actors: string[] }[]
+  issues?: { number: number; title: string }[]
   issuesTruncated?: boolean
+  repositories?: { repository: string }[]
+  /** The teams (pools) a team run can name. */
+  teams?: { name: string }[]
 }
 
 export interface BenchTask {
@@ -1633,6 +1640,8 @@ export interface StoredBench {
 
 export interface BenchCreate {
   benchmark_id?: string
+  /** Required when Updraft has several repositories. */
+  repository?: string
   workflow: string
   /** Required unless the workflow allows exactly one login. */
   actor?: string

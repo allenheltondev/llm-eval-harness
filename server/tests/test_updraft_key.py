@@ -40,16 +40,16 @@ SECRET = "arn:aws:secretsmanager:us-east-1:111122223333:secret:/nimbus/s/updraft
 
 def test_the_base_url_comes_from_either_form():
     assert contract.base_url("https://updraft.example.com/") == URL
-    assert contract.base_url(f"{URL}/api/benchmark/runs") == URL
-    assert contract.base_url(f"{URL}/api/benchmark/catalog/") == URL
+    assert contract.base_url(f"{URL}/api/team-runs") == URL
+    assert contract.base_url(f"{URL}/api/team-runs/catalog/") == URL
     assert contract.base_url("https://abc.execute-api.us-east-1.amazonaws.com/prod") == (
         "https://abc.execute-api.us-east-1.amazonaws.com/prod"
     )
 
 
 def test_each_route_names_its_scope():
-    assert contract.scope_for(contract.CATALOG_PATH) == "benchmark:read"
-    assert contract.scope_for(contract.RUNS_PATH) == "benchmark:dispatch"
+    assert contract.scope_for(contract.CATALOG_PATH) == "team-runs:read"
+    assert contract.scope_for(contract.RUNS_PATH) == "team-runs:start"
     assert contract.scope_for("/api/other") is None
 
 
@@ -77,8 +77,8 @@ def test_auth_errors_are_the_keys_and_never_name_it():
     assert rejected.status_code == 502 and rejected.code == "updraft_key_rejected"
     scope = contract.auth_error(403, contract.RUNS_PATH, {"message": "Forbidden"})
     assert isinstance(scope, UpdraftScopeMissingError)
-    assert scope.detail == {"status": 403, "scope": "benchmark:dispatch"}
-    assert "benchmark:dispatch" in scope.message
+    assert scope.detail == {"status": 403, "scope": "team-runs:start"}
+    assert "team-runs:start" in scope.message
     assert isinstance(
         contract.auth_error(403, "/x", {"disposition": "missing_scope"}), UpdraftScopeMissingError
     )
@@ -94,20 +94,19 @@ def test_updraft_242_error_bodies_map_to_key_errors():
     scope = contract.auth_error(
         403,
         contract.RUNS_PATH,
-        {"disposition": "scope_missing", "scope": "benchmark:dispatch"},
+        {"disposition": "scope_missing", "scope": "team-runs:start"},
     )
     assert isinstance(scope, UpdraftScopeMissingError)
-    assert scope.detail == {"status": 403, "scope": "benchmark:dispatch"}
-    other = contract.auth_error(
-        403, contract.CATALOG_PATH, {"disposition": "installation_not_enabled"}
-    )
-    assert isinstance(other, UpdraftKeyRejectedError)
-    assert "benchmark installation" in other.message
+    assert scope.detail == {"status": 403, "scope": "team-runs:start"}
+    # A 403 about anything but the key's scope is Updraft refusing the request, not the key.
+    refusal = {"disposition": "actor_not_allowed"}
+    assert contract.auth_error(403, contract.RUNS_PATH, refusal) is None
+    assert contract.run_key("pilot", "task-1", 2) == "pilot:task-1:2"
     assert isinstance(
         contract.auth_error(401, contract.RUNS_PATH, {"disposition": "unauthorized"}),
         UpdraftKeyRejectedError,
     )
-    key = "updraft_bk_12345678_" + "a" * 16 + "_" + "b" * 64
+    key = "updraft_tr_12345678_" + "a" * 16 + "_" + "b" * 64
     assert contract.key_ok(key)
 
 
@@ -118,7 +117,7 @@ def test_updraft_242_error_bodies_map_to_key_errors():
 
 def test_updrafts_url_is_its_https_base():
     assert Settings(updraft_url=f"{URL}/").updraft_url == URL
-    assert Settings(updraft_url=f"{URL}/api/benchmark/runs").updraft_url == URL
+    assert Settings(updraft_url=f"{URL}/api/team-runs").updraft_url == URL
     assert Settings(updraft_url="  ").updraft_url is None
     assert Settings(updraft_url="http://localhost:3000").updraft_url == "http://localhost:3000"
     with pytest.raises(ValidationError, match="https://"):
@@ -277,8 +276,8 @@ def test_a_keyed_client_sends_the_key_to_updrafts_url():
     assert client.catalog() == {"repository": "acme/sandbox"}
     assert client.dispatch({"tags": {}})["status"] == 202
     get, post = recorder.requests
-    assert str(get.url) == f"{URL}/api/benchmark/catalog"
-    assert str(post.url) == f"{URL}/api/benchmark/runs"
+    assert str(get.url) == f"{URL}/api/team-runs/catalog"
+    assert str(post.url) == f"{URL}/api/team-runs"
     for request in recorder.requests:
         assert request.headers["x-api-key"] == KEY
         assert "authorization" not in request.headers
@@ -290,9 +289,9 @@ def test_a_keyed_client_sends_the_key_to_updrafts_url():
     ("call", "status", "error", "scope"),
     [
         ("catalog", 401, UpdraftKeyRejectedError, None),
-        ("catalog", 403, UpdraftScopeMissingError, "benchmark:read"),
+        ("catalog", 403, UpdraftScopeMissingError, "team-runs:read"),
         ("dispatch", 401, UpdraftKeyRejectedError, None),
-        ("dispatch", 403, UpdraftScopeMissingError, "benchmark:dispatch"),
+        ("dispatch", 403, UpdraftScopeMissingError, "team-runs:start"),
     ],
 )
 def test_a_refused_key_is_said_as_such(call, status, error, scope):
@@ -375,7 +374,7 @@ async def test_the_api_says_a_refused_key_is_a_bad_gateway_never_a_401():
     assert rejected.json()["error"]["code"] == "updraft_key_rejected"
     assert scoped.status_code == 502
     assert scoped.json()["error"]["code"] == "updraft_scope_missing"
-    assert scoped.json()["error"]["detail"]["scope"] == "benchmark:read"
+    assert scoped.json()["error"]["detail"]["scope"] == "team-runs:read"
 
 
 # --------------------------------------------------------------------------- #
@@ -428,7 +427,7 @@ async def test_a_deployed_stack_shows_and_sets_its_key_write_only(deployed, secr
             "source": None,
         },
         "can_set_key": True,
-        "scopes": ["benchmark:dispatch", "benchmark:read"],
+        "scopes": ["team-runs:read", "team-runs:start"],
     }
     answer = await deployed.put("/api/v1/settings/updraft/api-key", json={"api_key": f" {KEY} "})
     assert answer.status_code == 200
@@ -532,7 +531,7 @@ def test_https_or_exact_loopback_is_accepted(url):
 
 
 def test_same_updraft_compares_origin_and_base_not_prefixes():
-    assert contract.same_updraft(f"{URL}/api/benchmark/runs", f"{URL}/")
+    assert contract.same_updraft(f"{URL}/api/team-runs", f"{URL}/")
     assert contract.same_updraft("https://UPDRAFT.example.com:443", URL)
     assert not contract.same_updraft("https://updraft.example.com.evil.example", URL)
     assert not contract.same_updraft("http://updraft.example.com", URL)

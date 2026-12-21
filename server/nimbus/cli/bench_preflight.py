@@ -1,10 +1,9 @@
 """``nimbus bench run``'s preflight: what the benchmark will dispatch, before anything is.
 
 The suite, as a bench, goes through the same checks the app's Run shows
-(:mod:`nimbus.agentjobs.preflight`): Updraft's catalog for its repository, workflow and
-actor (read with the same API key as the dispatch), and the stack's stored jobs
-(``GET /benchmark-cost-history``) for each team's cost. Updraft's catalog does not list
-teams: a team name is checked by Updraft when the first run is sent. It informs: blockers
+(:mod:`nimbus.agentjobs.preflight`): Updraft's catalog for its repository, workflow,
+actor, teams and labeled issues (read with the same API key as the dispatch), and the
+stack's stored jobs (``GET /benchmark-cost-history``) for each team's cost. It informs: blockers
 (what Updraft would refuse) stop the run, and warnings need ``--yes`` or a "yes" at the
 terminal.
 
@@ -35,7 +34,7 @@ async def fetch_catalog(suite: bench.Suite) -> dict[str, Any] | None:
     headers = bench.updraft_headers(suite, None)
     try:
         async with remote.http_client() as http:
-            response = await http.get(url, headers=headers)
+            response = await http.get(url, headers=headers, params={"repository": suite.repository})
     except httpx.HTTPError:
         return None
     try:

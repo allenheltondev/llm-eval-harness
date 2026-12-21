@@ -270,7 +270,7 @@ class Settings(BaseSettings):
     @classmethod
     def _updraft_url_is_https(cls, value: str | None) -> str | None:
         """Blank means unset; anything else is Updraft's ``https`` base URL (a full
-        ``/api/benchmark/...`` route is trimmed to it), ``http`` only to exactly a
+        ``/api/team-runs`` route is trimmed to it), ``http`` only to exactly a
         loopback host, with no user info, query or fragment: the key is sent there."""
         if value is None or not value.strip():
             return None

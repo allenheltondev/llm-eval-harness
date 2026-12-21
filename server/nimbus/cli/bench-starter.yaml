@@ -15,22 +15,23 @@
 #
 # Reference: https://github.com/allenheltondev/llm-eval-harness/blob/main/docs/cli.md#nimbus-bench
 
-# Updraft's URL. Runs are sent with this installation's Updraft API key (scopes
-# benchmark:read and benchmark:dispatch), read from NIMBUS_UPDRAFT_API_KEY when
+# Updraft's URL. Runs are sent with this installation's Updraft team run API key (scopes
+# team-runs:read and team-runs:start), read from NIMBUS_UPDRAFT_API_KEY when
 # NIMBUS_UPDRAFT_URL names this same URL; an `api_key:` here works too, but keep
 # it out of a file you commit.
 updraft:
   url: https://updraft.example.com
 
-# The benchmark repository, the published benchmark workflow the jobs run, and the
+# The repository the tasks' issues are in (any repository of Updraft's published
+# config), the workflow the jobs run, and the
 # GitHub login they are dispatched as (one of the workflow's allowed actors).
 repository: owner/benchmark-repo
 workflow: implement
 actor: octocat
 
 # The Updraft teams (pools) to compare: each is an arm of the report. A team of one
-# agent is a fixed model. Each issue must carry the updraft:benchmark label, applied
-# by the actor.
+# agent is a fixed model. Each issue must carry the updraft:team-run label, applied
+# by the actor: Updraft starts no job on an issue without it.
 teams:
   - candidate
   - baseline

@@ -179,7 +179,7 @@ class World:
         self.preflight_reads: list[httpx.Request] = []
 
     def handle(self, request: httpx.Request) -> httpx.Response:
-        if request.url.path.endswith(("/api/benchmark/catalog", "/benchmark-cost-history")):
+        if request.url.path.endswith(("/api/team-runs/catalog", "/benchmark-cost-history")):
             self.preflight_reads.append(request)
             answer = self.catalog if request.url.path.endswith("catalog") else self.history
             if answer is None:
@@ -386,6 +386,7 @@ class TestDispatch:
             "workflow": "implement",
             "actor": "octocat",
             "teams": ["flash", "baseline"],
+            "runKey": "b1:add-retry-backoff:1",
             "tags": {"benchmarkId": "b1", "taskId": "add-retry-backoff", "trial": 1},
         }
         assert len(bodies) == 2
@@ -502,7 +503,7 @@ class TestDispatch:
 
     def test_every_request_refused_does_not_wait(self, world, suite_file):
         for task in TASKS:
-            world.refuse[task] = [(409, {"message": "issue_needs_benchmark_label"})]
+            world.refuse[task] = [(409, {"message": "issue_needs_team_run_label"})]
         result = cli("bench", "run", "--suite", suite_file())
         assert result.code == 1
         assert world.harness == []
@@ -523,7 +524,7 @@ class TestDispatch:
 
     def test_an_unreachable_updraft_is_a_failed_cell(self, world, suite_file, monkeypatch):
         def down(request: httpx.Request) -> httpx.Response:
-            if request.url.path == "/api/benchmark/runs":
+            if request.url.path == "/api/team-runs":
                 raise httpx.ConnectError("down")
             return world.handle(request)
 
@@ -611,7 +612,7 @@ class TestApiKey:
     def test_the_url_is_updrafts_base(self):
         suite = bench.parse_suite(KEYED)
         assert suite.api_key is None
-        assert bench.updraft_url(suite, "/api/benchmark/runs") == f"{UPDRAFT}/api/benchmark/runs"
+        assert bench.updraft_url(suite, "/api/team-runs") == f"{UPDRAFT}/api/team-runs"
 
     def test_a_key_in_the_file_is_never_shown(self):
         suite = bench.parse_suite(SUITE)

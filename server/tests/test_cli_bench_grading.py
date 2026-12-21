@@ -549,6 +549,7 @@ class TestRun:
             "workflow",
             "actor",
             "teams",
+            "runKey",
             "tags",
             "baseSha",
         }

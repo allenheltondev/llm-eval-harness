@@ -38,14 +38,16 @@ export function parseTags(text: string): string[] {
 }
 
 /** The catalog, loaded once; why it cannot be read when it cannot. */
-function useCatalog(): { catalog: BenchmarkCatalog | null; problem: ReactNode } {
+function useCatalog(repository?: string): { catalog: BenchmarkCatalog | null; problem: ReactNode } {
   const catalog = useBenchmarkStore(state => state.catalog)
   const loading = useBenchmarkStore(state => state.catalogLoading)
   const error = useBenchmarkStore(state => state.catalogError)
   const loadCatalog = useBenchmarkStore(state => state.loadCatalog)
   useEffect(() => {
-    if (!catalog && !loading && !error) void loadCatalog()
-  }, [catalog, loading, error, loadCatalog])
+    if (loading || error) return
+    // The catalog describes one repository: read it again when another one is wanted.
+    if (!catalog || (repository && catalog.repository !== repository)) void loadCatalog(repository)
+  }, [catalog, loading, error, loadCatalog, repository])
   const problem = error ? (
     <Alert variant="error" data-testid="catalog-error">
       {catalogProblem(error)}
@@ -75,7 +77,8 @@ export function NewBenchForm({
   onCreated: (benchmarkId: string) => void
   onCancel: () => void
 }) {
-  const { catalog, problem } = useCatalog()
+  const [repository, setRepository] = useState('')
+  const { catalog, problem } = useCatalog(repository || undefined)
   const createBench = useBenchmarkStore(state => state.createBench)
   const saving = useBenchmarkStore(state => state.saving)
   const [name, setName] = useState('')
@@ -83,8 +86,10 @@ export function NewBenchForm({
   const [actor, setActor] = useState('')
   const [trials, setTrials] = useState('1')
 
-  const workflow =
-    catalog?.workflows.find(w => w.id === workflowId) ?? catalog?.workflows[0] ?? null
+  const workflows = catalog?.workflows ?? []
+  // Updraft with several repositories lists them until one is picked.
+  const repositories = catalog?.repositories ?? []
+  const workflow = workflows.find(w => w.id === workflowId) ?? workflows[0] ?? null
   const actors = workflow?.actors ?? []
   // With exactly one login allowed, it is the one; with several, the reader picks.
   const chosenActor = actors.length === 1 ? actors[0] : actors.includes(actor) ? actor : ''
@@ -94,6 +99,7 @@ export function NewBenchForm({
     if (!workflow || !chosenActor) return
     const benchmarkId = await createBench({
       ...(name.trim() ? { benchmark_id: slug(name) } : {}),
+      ...(catalog?.repository ? { repository: catalog.repository } : {}),
       workflow: workflow.id,
       actor: chosenActor,
       trials: Number(trials)
@@ -112,9 +118,25 @@ export function NewBenchForm({
       </CardHeader>
       <CardBody className="space-y-3">
         {problem}
-        {catalog && catalog.workflows.length === 0 && (
+        {catalog && repositories.length > 1 && (
+          <Select
+            label="Repository"
+            hint="Where the issues live and the teams open their pull requests"
+            value={catalog.repository ?? ''}
+            onChange={event => setRepository(event.target.value)}
+            data-testid="new-bench-repository"
+          >
+            {!catalog.repository && <option value="">Pick a repository</option>}
+            {repositories.map(r => (
+              <option key={r.repository} value={r.repository}>
+                {r.repository}
+              </option>
+            ))}
+          </Select>
+        )}
+        {catalog?.repository && workflows.length === 0 && (
           <Alert variant="info">
-            The software factory has no workflow triggered by the <code>updraft:benchmark</code>{' '}
+            The software factory has no workflow triggered by the <code>updraft:team-run</code>{' '}
             label in {catalog.repository}.
           </Alert>
         )}
@@ -134,7 +156,7 @@ export function NewBenchForm({
               onChange={event => setWorkflowId(event.target.value)}
               data-testid="new-bench-workflow"
             >
-              {catalog.workflows.map(w => (
+              {workflows.map(w => (
                 <option key={w.id} value={w.id}>
                   {w.id}
                 </option>
@@ -194,7 +216,9 @@ export function NewBenchForm({
 /* -------------------------------------------------------------------------- */
 
 export function BenchEditor({ bench }: { bench: StoredBench }) {
-  const { catalog, problem } = useCatalog()
+  const { catalog: read, problem } = useCatalog(bench.repository)
+  // Issues of another repository are not this benchmark's to add.
+  const catalog = read?.repository === bench.repository ? read : null
   // A benchmark launched from a suite version runs exactly its tasks: nothing is added (#96).
   const frozen = Boolean(bench.suite)
   return (
@@ -348,7 +372,7 @@ function TasksSection({
       )}
       {catalog && issues.length === 0 && (
         <p className="text-xs text-muted-foreground">
-          Every open issue labeled <code>updraft:benchmark</code> in {catalog.repository} is already
+          Every open issue labeled <code>updraft:team-run</code> in {catalog.repository} is already
           a task. Label another to add it.
         </p>
       )}
@@ -569,7 +593,7 @@ function RunSection({ bench }: { bench: StoredBench }) {
 /** What a refusal means, for the ones a person can fix. */
 export function refusalText(disposition: string | null, status: number | null): string {
   const known: Record<string, string> = {
-    issue_needs_benchmark_label: 'the issue is closed or not labeled updraft:benchmark',
+    issue_needs_team_run_label: 'the issue is closed or not labeled updraft:team-run',
     invalid_team: 'Updraft has no team by that name',
     invalid_team_run: 'Updraft refused the request as malformed',
     actor_not_allowed: 'the dispatching login is not allowed for this workflow',

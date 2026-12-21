@@ -686,7 +686,7 @@ describe('api.settings (#105)', () => {
         source: 'secret'
       },
       can_set_key: true,
-      scopes: ['benchmark:read']
+      scopes: ['team-runs:read']
     }
     const spy = mockFetch(jsonResponse(shown), jsonResponse(shown))
     expect(await api.settings.updraft()).toEqual(shown)

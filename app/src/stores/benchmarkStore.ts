@@ -81,7 +81,8 @@ export interface BenchmarkActions {
   /** Refetch the open benchmark's report (one still in progress fills in). */
   refresh(): Promise<void>
   setBaseline(arm: string): void
-  loadCatalog(): Promise<void>
+  /** Read what Updraft can run: for `repository`, or for its only one when left out. */
+  loadCatalog(repository?: string): Promise<void>
   /** Create a bench; resolves to its benchmark id, or `null` when it was refused (`editError`). */
   createBench(spec: BenchCreate): Promise<string | null>
   /** Add an Updraft team (pool): each is an arm of the report. Updraft checks the name on dispatch. */
@@ -247,10 +248,10 @@ export const useBenchmarkStore = create<BenchmarkStore>()((set, get) => {
       set({ baseline: arm })
     },
 
-    async loadCatalog() {
+    async loadCatalog(repository) {
       set({ catalogLoading: true, catalogError: null })
       try {
-        set({ catalog: await api.benches.catalog(), catalogLoading: false })
+        set({ catalog: await api.benches.catalog(repository), catalogLoading: false })
       } catch (error) {
         set({ catalogLoading: false, catalogError: toStoreError(error) })
       }

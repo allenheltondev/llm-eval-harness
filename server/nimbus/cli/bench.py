@@ -1,7 +1,7 @@
 """``nimbus bench``: a paired Updraft benchmark, end to end.
 
 ``bench run`` sends one team run per task x trial of a suite file to Updraft's
-``POST /api/benchmark/runs`` (with this installation's API key, ``NIMBUS_UPDRAFT_API_KEY``
+``POST /api/team-runs`` (with this installation's API key, ``NIMBUS_UPDRAFT_API_KEY``
 or the suite's ``updraft.api_key``): one ordinary Updraft job per team (an Updraft pool),
 tagged ``{benchmarkId, taskId, team, trial}``. It waits for them to finish by polling the
 harness's paired report (``GET /agent-jobs/benchmarks/{benchmark_id}``, where each team is
@@ -443,7 +443,7 @@ def updraft_headers(suite: Suite, payload: bytes | None) -> dict[str, str]:
 async def _post_runs(
     http: httpx.AsyncClient, suite: Suite, body: Mapping[str, Any]
 ) -> dict[str, Any]:
-    """One ``POST /api/benchmark/runs``; a throttled, failed or unanswered request is sent
+    """One ``POST /api/team-runs``; a throttled, failed or unanswered request is sent
     again. The answer, with each team's ``runs`` entry; a key problem is said as such."""
     payload = json.dumps(body).encode()
     url = updraft_url(suite, contract.RUNS_PATH)

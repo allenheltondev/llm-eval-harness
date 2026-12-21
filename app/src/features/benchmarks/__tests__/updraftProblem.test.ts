@@ -11,9 +11,9 @@ describe('updraftKeyProblem', () => {
     expect(
       updraftKeyProblem({
         code: 'updraft_scope_missing',
-        message: "Updraft's API key lacks the benchmark:read scope"
+        message: "Updraft's API key lacks the team-runs:read scope"
       })
-    ).toBe("Updraft's API key lacks the benchmark:read scope. Then set it on the Settings tab.")
+    ).toBe("Updraft's API key lacks the team-runs:read scope. Then set it on the Settings tab.")
     expect(
       updraftKeyProblem({
         code: 'updraft_unavailable',

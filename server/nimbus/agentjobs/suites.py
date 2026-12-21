@@ -402,7 +402,7 @@ def launch_bench(
     pools)."""
     if catalog.get("repository") != version["repository"]:
         raise ConflictError(
-            "Updraft benchmarks another repository than this suite version is on",
+            "Updraft's catalog is for another repository than this suite version is on",
             detail={"suite": version["repository"], "updraft": catalog.get("repository")},
         )
     teams = spec.get("teams")

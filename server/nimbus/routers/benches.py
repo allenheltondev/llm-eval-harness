@@ -70,10 +70,13 @@ def _view(bench: dict[str, Any], store: BenchStore) -> dict[str, Any]:
 
 
 @router.get("/benchmark-catalog")
-def get_catalog(updraft: UpdraftClient = Depends(get_updraft)) -> dict[str, Any]:
-    """What Updraft can benchmark: its repository, workflows (with their actors) and
-    issues."""
-    return updraft.catalog()
+def get_catalog(
+    repository: str | None = Query(default=None, max_length=201),
+    updraft: UpdraftClient = Depends(get_updraft),
+) -> dict[str, Any]:
+    """What Updraft can run: its teams and repositories and, for ``repository`` (or the
+    only one it has), that repository's workflows (with their actors) and issues."""
+    return updraft.catalog(repository)
 
 
 @router.get("/benches")
@@ -88,8 +91,11 @@ def create_bench(
     store: BenchStore = Depends(get_bench_store),
     updraft: UpdraftClient = Depends(get_updraft),
 ) -> dict[str, Any]:
-    """A new, empty bench on one of Updraft's benchmark workflows."""
-    return _view(store.create(new_bench(spec, updraft.catalog())), store)
+    """A new, empty bench on one of the workflows of ``repository`` (Updraft's only
+    repository when left out)."""
+    repository = spec.get("repository")
+    catalog = updraft.catalog(repository if isinstance(repository, str) else None)
+    return _view(store.create(new_bench(spec, catalog)), store)
 
 
 @router.get("/benches/{benchmark_id}")
@@ -143,7 +149,7 @@ def _preflight(
 ) -> dict[str, Any]:
     """The bench's preflight (:mod:`nimbus.agentjobs.preflight`). Reads only."""
     try:
-        catalog: dict[str, Any] | None = updraft.catalog()
+        catalog: dict[str, Any] | None = updraft.catalog(bench["repository"])
     except UpdraftError:
         catalog = None
     return preflight(

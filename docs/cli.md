@@ -423,12 +423,14 @@ a task's id, issue and tags only.
 The whole file is checked before anything is dispatched: unknown keys, missing fields,
 duplicate task or team ids and ids outside `^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$` are all
 reported at once, exit 2. One benchmark holds at most 16 teams, 500 tasks and 8,000 jobs.
-Each issue must be in Updraft's benchmark repository and carry the `updraft:benchmark` label,
-applied by `actor`.
+`repository` is any repository of Updraft's published config. Each issue must carry the
+`updraft:team-run` label, applied by `actor`.
 
-Each task × trial is one `POST {updraft.url}/api/benchmark/runs` with body `{repository,
-issue, workflow, actor, teams, tags: {benchmarkId, taskId, trial}, baseSha?}`; the answer
-says how each team went. Updraft starts each (benchmark, task, team, trial) once and answers
+Each task × trial is one `POST {updraft.url}/api/team-runs` with body `{repository,
+issue, workflow, actor, teams, runKey, tags: {benchmarkId, taskId, trial}, baseSha?}`; the
+answer says how each team went. `runKey` is `benchmarkId:taskId:trial`, and the tags are how
+the report finds the benchmark's jobs (Updraft repeats them without reading them). Updraft
+starts each team once per run key and answers
 `duplicate` after, so `--benchmark-id` resumes safely; throttled teams are sent again. Every
 request of a task after the first sends the `baseSha` Updraft answered for it (kept in the
 local record, so a resume uses it too), so all its jobs start from one commit. A resume may
@@ -436,14 +438,14 @@ add teams and tasks and change tags; it may not change the repository, workflow,
 task's issue (exit 2). Whether the teams of a task ran the same base commit and issue text is
 read afterwards from each job's `ran`.
 
-The key is this installation's Updraft API key (scopes `benchmark:read` and
-`benchmark:dispatch`), sent as `x-api-key`. It is read from `NIMBUS_UPDRAFT_API_KEY` when the
+The key is a team run key, created on the Team runs page of Updraft's console (scopes `team-runs:read` and
+`team-runs:start`), sent as `x-api-key`. It is read from `NIMBUS_UPDRAFT_API_KEY` when the
 file's `updraft.url` is the Updraft named by `NIMBUS_UPDRAFT_URL` (same scheme, host, port and
 base path) — a suite file can name any host, and a reusable key never goes to one it was not
 configured for — else from the file's `updraft.api_key` (keep it out of a file you commit). It
 is never printed. With no key, `run` stops: `not connected to Updraft: no API key`. A cell
 refused for the key is reported as `401 updraft_key_rejected` or `403 updraft_scope_missing`;
-any other refusal (`invalid_team`, `actor_not_allowed`, `issue_needs_benchmark_label`,
+any other refusal (`invalid_team`, `actor_not_allowed`, `issue_needs_team_run_label`,
 `base_unavailable`, ...) is reported for the request's teams, the rest go on, and the
 command exits 1.
 
@@ -453,10 +455,10 @@ Before anything is dispatched or recorded, `run` prints its preflight on stderr 
 own, see [Benchmarks](agent-jobs.md#benchmarks)): the jobs to send per team, each team's
 estimated cost with its interval from the stack's stored jobs of that team
 (`GET /benchmark-cost-history`), and job time; then any blockers and warnings. Updraft's
-catalog (read with the same key) checks the repository, workflow and actor; it does not list
-teams, so Updraft checks a team name when the first run is sent. The preflight also counts
-the tasks whose hidden tests are ready. A blocker (another repository, a workflow gone, an
-actor no longer allowed, too many cells, hidden tests with no `ok` validation for exactly what
+catalog (read with the same key) checks the repository, workflow, actor and teams, and that
+each issue with jobs still to send carries the `updraft:team-run` label. The preflight also counts
+the tasks whose hidden tests are ready. A blocker (a repository Updraft does not have, a workflow gone, an
+actor no longer allowed, a team with no pool, an issue without the label, too many cells, hidden tests with no `ok` validation for exactly what
 the file names) stops `run`, exit 2, and `--yes` does not override it; warnings (catalog unreadable, small sample, unknown cost) need a `y` at the terminal
 or `--yes`. If Updraft rejects the key for the catalog, `run` stops, exit 1. `--preflight`
 prints it and returns (exit 0, or 1 with a blocker). A resume counts as sent only the cells

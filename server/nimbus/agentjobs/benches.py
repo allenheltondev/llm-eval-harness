@@ -8,13 +8,16 @@ add to it and run it from any device, and the report knows every cell dispatched
     pk  BENCHMARK#{benchmark_id}   sk  META                         the bench, GSI1 BENCHMARK
     pk  BENCHMARK#{benchmark_id}   sk  CELL#{task}#{team}#{trial}   how dispatching one went
 
-Each task x trial is one Updraft team run, ``POST /api/benchmark/runs`` with this
-installation's API key (:mod:`nimbus.agentjobs.updraft`): one ordinary job per team, tagged
-``{benchmarkId, taskId, team, trial}``. Updraft starts each team's job once per those four, so
-sending a request again starts only the teams that have not started (the rest answer
-``duplicate``). The first request of a task that Updraft answers names the commit its teams
-start from (``baseSha``); every later request of that task -- another trial, a team appended,
-a retry -- sends that commit, so all of the task's jobs start from it. Nothing else is
+Each task x trial is one Updraft team run, ``POST /api/team-runs`` with this
+installation's API key (:mod:`nimbus.agentjobs.updraft`): one ordinary job per team. Updraft
+knows nothing of benchmarks: Nimbus names the run (``runKey``, from the benchmark, task and
+trial) and tags it ``{benchmarkId, taskId, trial}``; Updraft adds ``team`` and reports the
+tags on each job, which is how the report finds a benchmark's jobs. Updraft starts each
+team's job once per run key, so sending a request again starts only the teams that have not
+started (the rest answer ``duplicate``). The first request of a task that Updraft answers
+names the commit its teams start from (``baseSha``); every later request of that task --
+another trial, a team appended, a retry -- sends that commit, so all of the task's jobs
+start from it. Nothing else is
 checked before dispatch: whether the arms of a task ran the same work is read from each
 job's ``ran`` once it finishes (:mod:`nimbus.agentjobs.benchmark`).
 
@@ -123,7 +126,7 @@ def _workflow(catalog: Mapping[str, Any], workflow: str) -> Mapping[str, Any]:
         if entry.get("id") == workflow:
             return entry
     raise BadRequestError(
-        "That workflow is not a benchmark workflow in Updraft's published config",
+        "That workflow is not one of the repository's in Updraft's published config",
         detail={"workflow": workflow},
     )
 
@@ -148,7 +151,16 @@ def _actor(workflow: Mapping[str, Any], actor: Any) -> str:
 
 
 def new_bench(spec: Mapping[str, Any], catalog: Mapping[str, Any]) -> dict[str, Any]:
-    """A new, empty bench on one of the catalog's workflows."""
+    """A new, empty bench on one of the workflows of the catalog's repository."""
+    if not catalog.get("repository"):
+        raise BadRequestError(
+            "Updraft has several repositories: name the one this benchmark runs in",
+            detail={
+                "repositories": [
+                    entry.get("repository") for entry in catalog.get("repositories") or []
+                ]
+            },
+        )
     benchmark_id = (
         spec.get("benchmark_id") or f"bench-{datetime.now(UTC):%Y%m%d}-{secrets.token_hex(3)}"
     )
@@ -181,8 +193,8 @@ def _check_cells(teams: int, tasks: int, trials: int) -> None:
 
 def add_team(bench: dict[str, Any], name: Any) -> dict[str, Any]:
     """The bench with team ``name`` (an Updraft pool) as an arm. A team already there
-    changes nothing. Updraft's catalog does not list pools, so the name is checked when the
-    first run is sent (``400 invalid_team``), not here."""
+    changes nothing. Whether Updraft has such a pool is checked by the preflight, and by
+    Updraft when the first run is sent (``400 invalid_team``), not here."""
     _id(name, "team")
     teams = list(bench["teams"])
     if name in teams:
@@ -253,13 +265,14 @@ def dispatch_body(
     trial: int,
     base_sha: str | None = None,
 ) -> dict[str, Any]:
-    """The ``POST /api/benchmark/runs`` body for some teams of one task and trial."""
+    """The ``POST /api/team-runs`` body for some teams of one task and trial."""
     body: dict[str, Any] = {
         "repository": bench["repository"],
         "issue": task["issue"],
         "workflow": bench["workflow"],
         "actor": bench["actor"],
         "teams": list(teams),
+        "runKey": contract.run_key(bench["benchmark_id"], task["id"], trial),
         "tags": {"benchmarkId": bench["benchmark_id"], "taskId": task["id"], "trial": trial},
     }
     if base_sha:
@@ -279,7 +292,7 @@ def dispatched(result: Mapping[str, Any]) -> bool:
 
 
 class UpdraftClient:
-    """Updraft's benchmark routes, sent with this installation's API key. The key never
+    """Updraft's team run routes, sent with this installation's API key. The key never
     leaves the headers of a request: it is not logged, and not in any error."""
 
     def __init__(
@@ -312,10 +325,13 @@ class UpdraftClient:
     def _headers(self, payload: bytes | None) -> dict[str, str]:
         return contract.headers(self._api_key, json_body=payload is not None)
 
-    def catalog(self) -> dict[str, Any]:
+    def catalog(self, repository: str | None = None) -> dict[str, Any]:
+        """What Updraft can run: its teams and repositories and, for ``repository`` (or the
+        only one it has), that repository's workflows and labeled issues."""
         url = f"{self._base}{contract.CATALOG_PATH}"
+        params = {"repository": repository} if repository else None
         try:
-            response = self._http.get(url, headers=self._headers(None))
+            response = self._http.get(url, headers=self._headers(None), params=params)
         except httpx.HTTPError as exc:
             raise UpdraftError(f"Updraft could not be reached: {exc}") from exc
         self._check_auth(response, contract.CATALOG_PATH)
@@ -325,7 +341,7 @@ class UpdraftClient:
             body = {}
         if response.status_code != 200 or not isinstance(body, dict):
             raise UpdraftError(
-                "Updraft did not return its benchmark catalog",
+                "Updraft did not return its catalog",
                 detail={
                     "status": response.status_code,
                     "disposition": (body or {}).get("disposition"),

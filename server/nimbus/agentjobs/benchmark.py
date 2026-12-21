@@ -4,7 +4,7 @@ Pure functions over stored jobs, like :mod:`nimbus.agentjobs.compare`: the route
 jobs and hands them here.
 
 **What a benchmark job is.** An ordinary Updraft job of a team run
-(``POST /api/benchmark/runs``), tagged ``benchmarkId``, ``taskId``, ``team`` and ``trial``.
+(``POST /api/team-runs``), tagged ``benchmarkId``, ``taskId``, ``team`` and ``trial``.
 An arm is a team: an Updraft pool. Jobs of Updraft's older per-agent dispatch carry ``arm``
 in place of ``team`` and are read the same way. Each job gets the normal review, revisions
 and CI. Its Job Finished event echoes the tags and adds ``ran``: the commit it started from

@@ -25,7 +25,7 @@ def catalog(**overrides: Any) -> dict[str, Any]:
         "repository": "owner/benchmark-repo",
         "private": True,
         "workflows": [{"id": "implement", "actors": ["octocat"]}],
-        "issues": [{"number": 14, "title": "Retry"}],
+        "issues": [{"number": 14, "title": "Retry"}, {"number": 15, "title": "Pages"}],
     }
     body.update(overrides)
     return body
@@ -67,7 +67,8 @@ def test_preflight_only_prints_and_dispatches_nothing(world, suite_file):
     assert "|   total: $8.00 [" in result.err
     # The catalog is read with the key, beside the jobs route; the history from the stack.
     catalog_read, history_read = world.preflight_reads
-    assert catalog_read.url.path == "/api/benchmark/catalog"
+    assert catalog_read.url.path == "/api/team-runs/catalog"
+    assert catalog_read.url.params["repository"] == "owner/benchmark-repo"
     assert catalog_read.headers["x-api-key"] == SUITE_KEY
     assert sorted(history_read.url.params.get_list("team")) == ["baseline", "flash"]
 
@@ -76,7 +77,7 @@ def test_preflight_only_with_a_blocker_fails(world, suite_file):
     world.catalog = catalog(workflows=[])
     result = cli("bench", "run", "--suite", suite_file(), "--preflight")
     assert result.code == 1 and world.dispatched == []
-    assert "| blocker: implement is not a benchmark workflow" in result.err
+    assert "| blocker: implement is not a workflow of owner/benchmark-repo" in result.err
 
 
 def test_warnings_need_a_yes_and_nothing_is_dispatched_or_recorded_without_one(
@@ -175,7 +176,9 @@ def test_a_team_with_partial_history_says_so(world, suite_file):
 async def test_an_unreadable_catalog_is_none(world, monkeypatch):
     from nimbus.cli import remote
 
-    suite = types.SimpleNamespace(url="https://x.example.com/jobs", api_key=SUITE_KEY)
+    suite = types.SimpleNamespace(
+        url="https://x.example.com/jobs", api_key=SUITE_KEY, repository="owner/benchmark-repo"
+    )
     assert await bench_preflight.fetch_catalog(suite) is None
     monkeypatch.setattr(
         remote, "transport", httpx.MockTransport(lambda r: httpx.Response(200, text="nope"))
@@ -192,7 +195,7 @@ async def test_an_unreadable_catalog_is_none(world, monkeypatch):
 
 @pytest.mark.parametrize(
     ("status", "words"),
-    [(401, "rejected the API key"), (403, "lacks the benchmark:read scope")],
+    [(401, "rejected the API key"), (403, "lacks the team-runs:read scope")],
 )
 def test_a_keyed_catalog_refused_for_the_key_stops_the_run(
     world, suite_file, monkeypatch, status, words
