@@ -1,6 +1,9 @@
 """``/agent-jobs``: finished Updraft jobs, and how their models compare.
 
-Read-only. The jobs are written by the ingest Lambda (:mod:`nimbus.agentjobs.lambda_app`)
+Read-only but for a benchmark's grades (``PUT .../grades``), which Nimbus measures itself
+(:mod:`nimbus.agentjobs.grades`).
+
+The jobs are written by the ingest Lambda (:mod:`nimbus.agentjobs.lambda_app`)
 into the shared table; a server without that table (``NIMBUS_EVAL_TABLE`` unset,
 e.g. a laptop on SQLite) has none to serve and answers 400 ``agent_jobs_unavailable``.
 """
@@ -13,8 +16,10 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, Query
 
 from nimbus.agentjobs.benches import BenchStore, progress, tag_summary
+from nimbus.agentjobs.benchmark import BENCHMARK_ID as BENCHMARK_ID_PATTERN
 from nimbus.agentjobs.benchmark import MAX_TRIALS, benchmark_report, comparability, list_runs
 from nimbus.agentjobs.compare import DEFAULT_KIND, GroupBy, compare_jobs
+from nimbus.agentjobs.grades import GradesRequest, GradeStore, attach
 from nimbus.agentjobs.production import benchmark_context, production_comparison
 from nimbus.agentjobs.store import AgentJobStore
 from nimbus.config import Settings, get_settings
@@ -54,6 +59,14 @@ def get_optional_bench_store(settings: Settings = Depends(get_settings)) -> Benc
     if not settings.eval_table:
         return None
     return BenchStore(build_table(settings.eval_table, settings.aws_region))
+
+
+def get_grade_store(
+    store: AgentJobStore | None = Depends(get_agent_job_store),
+) -> GradeStore | None:
+    """Benchmark grades (nimbus.agentjobs.grades), on the jobs' own table; ``None`` without
+    one."""
+    return GradeStore(store.table) if store is not None else None
 
 
 def _require(store: AgentJobStore | None) -> AgentJobStore:
@@ -181,6 +194,7 @@ def compare_benchmarks(
     stack: str | None = None,
     store: AgentJobStore | None = Depends(get_agent_job_store),
     benches: BenchStore | None = Depends(get_optional_bench_store),
+    grades: GradeStore | None = Depends(get_grade_store),
 ) -> dict[str, Any]:
     """Whether benchmarks compare: the same tasks, each run on the same base commit and
     issue text (``ran``) everywhere, and one reviewer for all of them."""
@@ -197,6 +211,7 @@ def compare_benchmarks(
             trials=None,
             store=store,
             benches=benches,
+            grades=grades,
         )
         for benchmark_id in dict.fromkeys(benchmark)
     ]
@@ -228,8 +243,11 @@ def get_benchmark_report(
     ),
     store: AgentJobStore | None = Depends(get_agent_job_store),
     benches: BenchStore | None = Depends(get_optional_bench_store),
+    grades: GradeStore | None = Depends(get_grade_store),
 ) -> dict[str, Any]:
     """A benchmark's arms, compared task by task (jobs finished in the window).
+
+    Each job carries the grade ``nimbus bench grade`` recorded for it, if any.
 
     For a bench built in the app the stored bench says what was dispatched -- every arm,
     task and trial, pending until its job finishes -- and its tags group the tasks
@@ -244,6 +262,8 @@ def get_benchmark_report(
         since = max(created, latest_start)
     start, end = _window(since, until)
     jobs, truncated = store.between(start, end)
+    if grades is not None:
+        jobs = attach(jobs, grades.of(benchmark_id))
     described = bench is not None and not (arm or task or trials)
     report = benchmark_report(
         jobs,
@@ -272,6 +292,23 @@ def get_benchmark_report(
     return report
 
 
+@router.put("/agent-jobs/benchmarks/{benchmark_id}/grades")
+def put_benchmark_grades(
+    benchmark_id: str,
+    body: GradesRequest,
+    grades: GradeStore | None = Depends(get_grade_store),
+) -> dict[str, Any]:
+    """Record the hidden-test grade of each named job of the benchmark (``nimbus bench
+    grade``). A job graded again is replaced."""
+    if grades is None:
+        raise AgentJobsUnavailableError(
+            "Grades are stored in the deployed table; this server has none configured"
+        )
+    if not BENCHMARK_ID_PATTERN.match(benchmark_id):
+        raise BadRequestError("Not a benchmark id", detail={"benchmark_id": benchmark_id})
+    return {"benchmark_id": benchmark_id, "recorded": grades.put(benchmark_id, body.grades)}
+
+
 @router.get("/agent-jobs/benchmarks/{benchmark_id}/production")
 def compare_benchmark_with_production(
     benchmark_id: str,
@@ -286,6 +323,7 @@ def compare_benchmark_with_production(
     ),
     store: AgentJobStore | None = Depends(get_agent_job_store),
     benches: BenchStore | None = Depends(get_optional_bench_store),
+    grades: GradeStore | None = Depends(get_grade_store),
 ) -> dict[str, Any]:
     """A benchmark's difficulty-tier routes beside production outcomes (#98).
 
@@ -304,6 +342,7 @@ def compare_benchmark_with_production(
         trials=None,
         store=store,
         benches=benches,
+        grades=grades,
     )
     start, end = _window(since, until)
     bench_since = datetime.fromisoformat(report["window"]["since"])

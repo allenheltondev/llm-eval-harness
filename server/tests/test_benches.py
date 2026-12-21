@@ -590,7 +590,33 @@ def test_tags_count_success_and_merge_readiness_the_report_counted():
     auth = tags["auth"]["arms"]["a"]
     assert auth["merge_ready_rate"]["trials"] == 1 and auth["success_rate"]["trials"] == 1
     empty = tag_summary({"arms": ["a"], "tasks": [{"task_id": "x", "results": {}}]}, {"x": ["t"]})
-    assert empty["t"]["arms"]["a"] == {"success_rate": None, "merge_ready_rate": None}
+    assert empty["t"]["arms"]["a"] == {
+        "success_rate": None,
+        "merge_ready_rate": None,
+        "hidden_test_pass_rate": None,
+    }
+    graded = {
+        "arms": ["a"],
+        "tasks": [
+            {
+                "task_id": "g1",
+                "results": {"a": {"outcome": "success", "hidden_tests_passed": True}},
+            },
+            {
+                "task_id": "g2",
+                "results": {"a": {"outcome": "success", "hidden_tests_passed": False}},
+            },
+            {
+                "task_id": "g3",
+                "results": {"a": {"outcome": "failure", "hidden_tests_passed": None}},
+            },
+        ],
+    }
+    hidden = tag_summary(graded, {"g1": ["t"], "g2": ["t"], "g3": ["t"]})["t"]["arms"]["a"]
+    assert (
+        hidden["hidden_test_pass_rate"]["successes"],
+        hidden["hidden_test_pass_rate"]["trials"],
+    ) == (1, 2)
 
 
 # --------------------------------------------------------------------------- #

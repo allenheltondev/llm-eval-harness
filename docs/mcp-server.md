@@ -145,7 +145,7 @@ start evaluations, and can never dispatch a benchmark.
 | `list_evaluations` | `evals:read` | Evaluations newest first, by kind, status or `tags` (every one named). |
 | `compare_evaluations` | `evals:read` | Suite evaluations of the same suite as different arms, case by case and per category of work. |
 | `list_benchmarks` | `bench:read` | Benchmarks with jobs in a window, plus every bench built in the app. |
-| `get_bench_report` | `bench:read` | One benchmark's paired report, as `nimbus bench report --json` gives it: merge-ready and success rates from each job's review and CI, and whether each task's arms (teams) ran the same base commit and issue text. |
+| `get_bench_report` | `bench:read` | One benchmark's paired report, as `nimbus bench report --json` gives it: the hidden-test pass rate from Nimbus's own grades (recorded by `nimbus bench grade`; no MCP tool runs or records one), merge-ready and success rates from each job's review and CI, and whether each task's arms (teams) ran the same base commit and issue text. |
 | `get_bench_production` | `bench:read` | A benchmark's difficulty-tier routes beside production outcomes. |
 | `list_benches` / `get_bench` | `bench:read` | Benches built in the app; one in full (teams, tasks, progress). |
 | `get_agent_job` | `bench:read` | One finished Updraft job as Nimbus stored it, by Updraft's `stack` and `jobId`: model, tier and how its route was chosen, cost, duration, outcome, review, CI, merge, tags. |

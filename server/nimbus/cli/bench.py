@@ -39,7 +39,7 @@ from urllib.parse import urlencode
 import httpx
 import yaml
 
-from nimbus.agentjobs import benches
+from nimbus.agentjobs import benches, hidden_tests
 from nimbus.agentjobs import updraft as contract
 from nimbus.agentjobs.benchmark import MAX_ARMS, MAX_CELLS, MAX_TASKS, MAX_TRIALS
 from nimbus.cli import remote, render
@@ -65,10 +65,19 @@ _TOP_KEYS = {
     "tasks",
     "timeout_minutes",
     "trials",
+    "grading",
 }
 _REQUIRED = ("updraft", "repository", "workflow", "actor", "teams", "tasks")
 _UPDRAFT_KEYS = {"url", "api_key"}
-_TASK_KEYS = {"id", "issue", "tags"}
+_TASK_KEYS = {"id", "issue", "tags", "base", "reference", "faults", "hidden_tests"}
+#: What Updraft and the stack are told of a task. Its hidden tests, reference and faults
+#: never leave this machine's grading.
+_DISPATCHED_TASK_KEYS = ("id", "issue", "tags")
+_GRADING_KEYS = {"remote", "image", "runtime", "network", "timeout_seconds"}
+RUNTIMES = ("docker", "podman")
+#: The hidden tests' time limit, per run, when the file names none.
+DEFAULT_GRADING_TIMEOUT_SECONDS = 600.0
+MAX_FAULTS = 20
 
 DEFAULT_TIMEOUT_MINUTES = 180
 #: How many dispatch requests are in flight at once.
@@ -107,6 +116,9 @@ class Suite:
     #: This installation's Updraft API key: ``NIMBUS_UPDRAFT_API_KEY``, else the file's
     #: ``updraft.api_key``. Never printed (not in ``repr`` either).
     api_key: str | None = field(default=None, repr=False)
+    #: Where and how hidden tests run (``grading:``): ``remote``, ``image``, ``runtime``,
+    #: ``network`` and ``timeout_seconds``, each when the file gives it.
+    grading: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -222,8 +234,104 @@ def _tasks(raw: Any, problems: list[str]) -> list[dict[str, Any]]:
                 "tags, each 1-64 letters, digits, '_', '.', '-'"
             )
             tags = []
-        tasks.append({"id": task_id, "issue": task.get("issue"), "tags": list(tags)})
+        tasks.append(
+            {
+                "id": task_id,
+                "issue": task.get("issue"),
+                "tags": list(tags),
+                **_task_grading(task, where, problems),
+            }
+        )
     return tasks
+
+
+def _commit_or_ref(value: Any) -> bool:
+    return isinstance(value, str) and bool(
+        hidden_tests.SHA.match(value) or hidden_tests.ref_ok(value)
+    )
+
+
+def _task_grading(task: dict[str, Any], where: str, problems: list[str]) -> dict[str, Any]:
+    """A task's ``base``, and its ``hidden_tests`` with the ``reference`` and ``faults``
+    they are validated against: each only when the task names it."""
+    found: dict[str, Any] = {}
+    base = task.get("base")
+    if base is not None:
+        if isinstance(base, str) and hidden_tests.SHA.match(base):
+            found["base"] = base
+        else:
+            problems.append(f"{where}.base: expected the full commit SHA every team starts from")
+    hidden = task.get("hidden_tests")
+    if hidden is not None:
+        issues = hidden_tests.spec_problems(hidden, f"{where}.hidden_tests")
+        problems.extend(issues)
+        if not issues:
+            found["hidden_tests"] = hidden_tests.normalized(hidden)
+        if base is None:
+            problems.append(
+                f"{where}.base: a task with hidden_tests names the commit they were validated on"
+            )
+    for key in ("reference", "faults"):
+        if task.get(key) is not None and hidden is None:
+            problems.append(f"{where}.{key}: only a task with hidden_tests has one")
+    reference = task.get("reference")
+    if reference is not None:
+        if _commit_or_ref(reference):
+            found["reference"] = reference
+        else:
+            problems.append(
+                f"{where}.reference: expected a commit SHA or a full ref outside refs/heads, "
+                "refs/tags and refs/pull holding a known-good solution"
+            )
+    faults = task.get("faults")
+    if faults is not None:
+        if (
+            isinstance(faults, list)
+            and 1 <= len(faults) <= MAX_FAULTS
+            and all(_commit_or_ref(fault) for fault in faults)
+            and len(set(faults)) == len(faults)
+        ):
+            found["faults"] = list(faults)
+        else:
+            problems.append(
+                f"{where}.faults: expected 1-{MAX_FAULTS} distinct commit SHAs or full refs, "
+                "each a deliberately broken solution the hidden tests must fail"
+            )
+    return found
+
+
+def _grading(raw: Any, problems: list[str]) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        problems.append("grading: expected a mapping of remote, image, runtime, network")
+        return {}
+    _unknown(raw, _GRADING_KEYS, "grading: ", problems)
+    found: dict[str, Any] = {}
+    for key in ("remote", "image", "network"):
+        value = raw.get(key)
+        if value is None:
+            continue
+        if (
+            isinstance(value, str)
+            and 1 <= len(value) <= 500
+            and not value.startswith("-")
+            and not re.search(r"[\x00-\x20\x7f]", value)
+        ):
+            found[key] = value
+        else:
+            problems.append(f"grading.{key}: expected one word (no spaces, not an option)")
+    runtime = raw.get("runtime")
+    if runtime is not None:
+        if runtime in RUNTIMES:
+            found["runtime"] = runtime
+        else:
+            problems.append(f"grading.runtime: expected one of {', '.join(RUNTIMES)}")
+    timeout = raw.get("timeout_seconds")
+    if timeout is not None:
+        if isinstance(timeout, bool) or not isinstance(timeout, int | float) or timeout <= 0:
+            problems.append("grading.timeout_seconds: expected a positive number")
+        else:
+            found["timeout_seconds"] = float(timeout)
+    return found
 
 
 def parse_suite(spec: Any) -> Suite:
@@ -254,6 +362,7 @@ def parse_suite(spec: Any) -> Suite:
         trials = 1
     teams = _teams(spec["teams"], problems) if "teams" in spec else []
     tasks = _tasks(spec["tasks"], problems) if "tasks" in spec else []
+    grading = _grading(spec["grading"], problems) if "grading" in spec else {}
 
     if len(teams) > MAX_ARMS:
         problems.append(f"teams: at most {MAX_ARMS} (one report covers no more), got {len(teams)}")
@@ -277,6 +386,7 @@ def parse_suite(spec: Any) -> Suite:
         timeout_minutes=float(timeout),
         trials=trials,
         api_key=api_key,
+        grading=grading,
     )
 
 
@@ -306,7 +416,7 @@ def as_bench(suite: Suite, benchmark_id: str) -> dict[str, Any]:
         "actor": suite.actor,
         "trials": suite.trials,
         "teams": list(suite.teams),
-        "tasks": suite.tasks,
+        "tasks": [{key: task[key] for key in _DISPATCHED_TASK_KEYS} for task in suite.tasks],
     }
 
 
@@ -608,6 +718,14 @@ def check_identity(suite: Suite, benchmark_id: str) -> None:
                 f"tasks[{task['id']}].issue: benchmark {benchmark_id} dispatched issue "
                 f"{issues[task['id']]}; name a new task instead"
             )
+    bases = earlier.get("task_bases") or {}
+    for task in suite.tasks:
+        recorded = bases.get(task["id"])
+        if task.get("base") and recorded and recorded != task["base"]:
+            problems.append(
+                f"tasks[{task['id']}].base: benchmark {benchmark_id} started it from "
+                f"{recorded[:12]}; name a new task instead"
+            )
     teams = {*earlier["teams"], *suite.teams}
     tasks = {*earlier["tasks"], *(t["id"] for t in suite.tasks)}
     if len(teams) > MAX_ARMS or len(tasks) > MAX_TASKS:
@@ -653,8 +771,12 @@ def record_manifest(
             **(earlier.get("task_tags") or {}),
             **{task["id"]: list(task["tags"]) for task in suite.tasks},
         },
-        # The commit each task's jobs start from: the first Updraft named for it.
-        "task_bases": dict(earlier.get("task_bases") or {}),
+        # The commit each task's jobs start from: the one the file pins, else the first
+        # Updraft named for it.
+        "task_bases": {
+            **{task["id"]: task["base"] for task in suite.tasks if task.get("base")},
+            **(earlier.get("task_bases") or {}),
+        },
         # A trial, per task with no base yet, whose request went unanswered: replayed first.
         "task_unanswered": dict(earlier.get("task_unanswered") or {}),
         # The cells Updraft took (2xx), by cell key: what the preflight counts as sent.
@@ -894,6 +1016,7 @@ async def _run(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
             _write(out, benchmark_id + "\n")
             if not failed:
                 _write(err, f"| report later: nimbus bench report {benchmark_id}\n")
+                _grade_hint(suite, args.suite, benchmark_id, err)
         return EXIT_FAILED if failed else EXIT_OK
 
     timeout = (
@@ -903,6 +1026,7 @@ async def _run(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         report, waiting = await wait_for_report(api, benchmark_id, cells, timeout, err, manifest)
     if report is not None:
         _present(args, report, out, err, manifest["task_tags"])
+        _grade_hint(suite, args.suite, benchmark_id, err)
     elif args.json:
         _write(out, json.dumps({"benchmark_id": benchmark_id, "dispatch": dispatch_summary}) + "\n")
     for cell in failed:
@@ -916,6 +1040,12 @@ async def _run(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
             err, f"| resume: nimbus bench run --suite {args.suite} --benchmark-id {benchmark_id}\n"
         )
     return EXIT_FAILED if (waiting or failed) else EXIT_OK
+
+
+def _grade_hint(suite: Suite, path: Any, benchmark_id: str, err: TextIO) -> None:
+    """Hidden tests run after the jobs, here: say how, when the suite has any."""
+    if any(task.get("hidden_tests") for task in suite.tasks):
+        _write(err, f"| grade it: nimbus bench grade {benchmark_id} --suite {path}\n")
 
 
 async def _report(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
@@ -1069,6 +1199,18 @@ async def _blind(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     return EXIT_OK
 
 
+async def _validate(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
+    from nimbus.cli import bench_grading
+
+    return await bench_grading.validate(args, out, err)
+
+
+async def _grade(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
+    from nimbus.cli import bench_grading
+
+    return await bench_grading.grade(args, out, err)
+
+
 async def _suite(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     from nimbus.cli import bench_suite
 
@@ -1078,6 +1220,8 @@ async def _suite(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
 _ACTIONS = {
     "init": _init,
     "run": _run,
+    "validate": _validate,
+    "grade": _grade,
     "report": _report,
     "runs": _runs,
     "calibrate": _calibrate,

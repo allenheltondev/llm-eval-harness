@@ -703,14 +703,14 @@ def progress(bench: Mapping[str, Any], store: BenchStore) -> dict[str, int]:
 
 
 def tag_summary(report: Mapping[str, Any], task_tags: Mapping[str, list[str]]) -> dict[str, Any]:
-    """Each tag's success and merge-ready rate per arm, counted from the report's task
-    results as the report counts an arm: decided trials."""
+    """Each tag's success, merge-ready and hidden-test pass rate per arm, counted from the
+    report's task results as the report counts an arm: decided trials."""
     arms = list(report.get("arms") or [])
     tags: dict[str, dict[str, Any]] = {}
     for task in report.get("tasks") or []:
         for tag in task_tags.get(task.get("task_id")) or []:
             entry = tags.setdefault(
-                tag, {"tasks": 0, "counts": {arm: [0, 0, 0, 0] for arm in arms}}
+                tag, {"tasks": 0, "counts": {arm: [0, 0, 0, 0, 0, 0] for arm in arms}}
             )
             entry["tasks"] += 1
             for arm in arms:
@@ -724,6 +724,9 @@ def tag_summary(report: Mapping[str, Any], task_tags: Mapping[str, list[str]]) -
                     if trial.get("merge_ready") is not None:
                         counts[2] += bool(trial["merge_ready"])
                         counts[3] += 1
+                    if trial.get("hidden_tests_passed") is not None:
+                        counts[4] += bool(trial["hidden_tests_passed"])
+                        counts[5] += 1
     return {
         tag: {
             "tasks": entry["tasks"],
@@ -731,6 +734,7 @@ def tag_summary(report: Mapping[str, Any], task_tags: Mapping[str, list[str]]) -
                 arm: {
                     "success_rate": _rate(counts[0], counts[1]),
                     "merge_ready_rate": _rate(counts[2], counts[3]),
+                    "hidden_test_pass_rate": _rate(counts[4], counts[5]),
                 }
                 for arm, counts in entry["counts"].items()
             },

@@ -320,7 +320,7 @@ class TestSuite:
             ({"tasks": []}, "tasks: expected a list"),
             ({"tasks": [{"id": "t", "issue": 0}]}, "tasks[0].issue"),
             ({"tasks": [{"id": "t", "issue": 1}, {"id": "t", "issue": 2}]}, "duplicate task"),
-            ({"tasks": [{"id": "t", "issue": 1, "hidden_tests": {}}]}, "unknown key"),
+            ({"tasks": [{"id": "t", "issue": 1, "judge": {}}]}, "unknown key"),
             ({"tasks": [{"id": "t", "issue": 1, "tags": ["a", "a"]}]}, "tasks[0].tags"),
             ({"cases": []}, "unknown key 'cases'"),
             ({"judge": {"agent": "j"}}, "unknown key 'judge'"),
@@ -871,11 +871,11 @@ class TestRender:
         text = "\n".join(render.benchmark_report_lines(document))
         assert "primary metric: merge_ready_rate" in text
         assert "2 trials of each task and arm" in text
-        for header in ("MERGE READY", "SUCCESS", "ACCEPTANCE", "CI"):
+        for header in ("HIDDEN TESTS", "MERGE READY", "SUCCESS", "ACCEPTANCE", "CI"):
             assert header in text
         assert "ran: fix-pagination differs: base aaaaaaaaaaaa, cccccccccccc" in text
         assert "grading: only one reviewer" in text
-        assert "HIDDEN" not in text and "JUDGE" not in text
+        assert "JUDGE" not in text
 
     def test_every_task_comparable_is_one_line(self):
         text = "\n".join(render.benchmark_report_lines(report("b1", ALL_DONE)))

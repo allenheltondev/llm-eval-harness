@@ -361,11 +361,13 @@ report ([`GET /agent-jobs/benchmarks/{benchmark_id}`](agent-jobs.md#benchmarks))
 
 ```bash
 nimbus bench init                          # write a commented starter bench.yaml
+nimbus bench validate --suite bench.yaml [--task ID]            # qualify the hidden tests; dispatches nothing
 nimbus bench run --suite bench.yaml        # dispatch, wait, report (the id is printed first)
 nimbus bench run --suite bench.yaml --no-wait                   # dispatch, print the id, return
 nimbus bench run --suite bench.yaml --benchmark-id <id>         # resume: safe to repeat
 nimbus bench run --suite bench.yaml --preflight                 # what would run and cost; dispatch nothing
 nimbus bench run --suite bench.yaml --yes                       # dispatch despite the preflight's warnings
+nimbus bench grade <benchmark-id> --suite bench.yaml            # run the hidden tests on each job's head
 nimbus bench report <benchmark-id> [--json]  # the paired report, any time later
 nimbus bench runs                          # recent benchmarks
 nimbus bench production <benchmark-id>     # its tier routes beside production outcomes
@@ -390,10 +392,39 @@ timeout_minutes: 180           # optional; how long `run` waits (default 180)
 trials: 3                      # optional; run every task x team this many times (1-20, default 1)
 ```
 
+A task may pin its starting commit and carry hidden tests (see [Hidden tests](#hidden-tests-nimbus-bench-validate-and-nimbus-bench-grade)):
+
+```yaml
+grading:
+  remote: git@github.com:owner/benchmark-grading.git   # private; not the benchmark repository
+  image: node:22                 # the container the hidden tests run in
+  runtime: docker                # optional: docker (default) or podman
+  network: none                  # optional: the container's network (default none)
+  timeout_seconds: 600           # optional: the command's time limit, per run
+tasks:
+  - id: ogf-507
+    issue: 507
+    base: 3f9c2e...              # the full commit SHA every team starts from
+    reference: refs/nimbus/reference/ogf-507-v1   # a known-good solution, in the grading remote
+    faults: [refs/nimbus/fault/ogf-507-race]       # optional: broken solutions the tests must fail
+    hidden_tests:
+      ref: refs/nimbus/hidden/ogf-507-v1           # in the grading remote
+      sha: 8a41d0...                               # the commit the ref is frozen at
+      paths: [tests/hidden/]                       # overlaid from that commit
+      command: npm test -- tests/hidden
+      expected_total: 4                            # optional: a pass needs exactly this many tests
+```
+
+`base` is sent to Updraft as `baseSha` with the task's first request; a task with
+`hidden_tests` must name it, because its tests were validated on that commit. `reference`,
+`faults` and `hidden_tests` never leave this machine's grading: Updraft and the stack are told
+a task's id, issue and tags only.
+
 The whole file is checked before anything is dispatched: unknown keys, missing fields,
 duplicate task or team ids and ids outside `^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$` are all
 reported at once, exit 2. One benchmark holds at most 16 teams, 500 tasks and 8,000 jobs.
-Until Updraft retires benchmark mode, each issue must carry the `updraft:benchmark` label.
+Each issue must be in Updraft's benchmark repository and carry the `updraft:benchmark` label,
+applied by `actor`.
 
 Each task × trial is one `POST {updraft.url}/api/benchmark/runs` with body `{repository,
 issue, workflow, actor, teams, tags: {benchmarkId, taskId, trial}, baseSha?}`; the answer
@@ -423,8 +454,10 @@ own, see [Benchmarks](agent-jobs.md#benchmarks)): the jobs to send per team, eac
 estimated cost with its interval from the stack's stored jobs of that team
 (`GET /benchmark-cost-history`), and job time; then any blockers and warnings. Updraft's
 catalog (read with the same key) checks the repository, workflow and actor; it does not list
-teams, so Updraft checks a team name when the first run is sent. A blocker (another
-repository, a workflow gone, an actor no longer allowed, too many cells) stops `run`, exit 2; warnings (catalog unreadable, small sample, unknown cost) need a `y` at the terminal
+teams, so Updraft checks a team name when the first run is sent. The preflight also counts
+the tasks whose hidden tests are ready. A blocker (another repository, a workflow gone, an
+actor no longer allowed, too many cells, hidden tests with no `ok` validation for exactly what
+the file names) stops `run`, exit 2, and `--yes` does not override it; warnings (catalog unreadable, small sample, unknown cost) need a `y` at the terminal
 or `--yes`. If Updraft rejects the key for the catalog, `run` stops, exit 1. `--preflight`
 prints it and returns (exit 0, or 1 with a blocker). A resume counts as sent only the cells
 its record says Updraft took.
@@ -433,7 +466,7 @@ its record says Updraft took.
 
 Waiting polls the report on the signed-in stack (or with `--local`, this machine's API),
 naming every team, task and the trial count so unfinished cells show as pending. When nothing
-dispatched is pending the report prints: the table on stderr — merge-ready, success,
+dispatched is pending the report prints: the table on stderr — hidden-test pass, merge-ready, success,
 acceptance and CI rates (from each job's review and CI checks), rounds, cost per success,
 median time — then what ran and reviewed each arm, rates by model family, input size, tag and
 difficulty tier with each tier's route, each pair of arms on `success` and `merge_ready` with
@@ -447,6 +480,71 @@ stack and start time (and, as answers come, each task's base commit) in `$XDG_DA
 and a resume read it, so the report holds every cell dispatched and its window starts at the
 first dispatch. A benchmark with no record here and not stored on the stack is reported from
 what has finished alone, marked `"observation_only": true` and never `complete`.
+
+### Hidden tests: `nimbus bench validate` and `nimbus bench grade`
+
+Hidden tests are the benchmark's objective grade, and they are Nimbus's: Updraft never
+receives them ([Hidden tests](agent-jobs.md#hidden-tests)). They live in the suite's grading
+remote, and both commands run on this machine with your own git credentials.
+
+`nimbus bench validate --suite bench.yaml [--task ID] [--repeats N] [--timeout-seconds N]
+[--json]` qualifies every task with `hidden_tests` (or only `--task`, repeatable). Nothing is
+dispatched. In a scratch repository that is removed afterwards, for each task:
+
+1. fetch `base` from `https://github.com/<repository>`, and the hidden ref, `reference` and
+   `faults` from `grading.remote`; the hidden ref must be at its pinned `sha`;
+2. check that none of them can be fetched from the benchmark repository, by name or by commit;
+3. check out `base`, check out exactly the hidden `paths` over it, run `command`: it must fail;
+4. the same on `reference`: it must pass, with `expected_total` tests when the task pins one;
+5. repeat 3 and 4 `--repeats` times in all (default 3): the outcome and the counts must not change;
+6. the same on each fault: it must fail.
+
+The command runs in `grading.image` (`<runtime> run --rm --network <network>`, only the
+checkout mounted, as your user); with no image it runs here, and `validate` says so.
+
+| Status | Meaning |
+|---|---|
+| `ok` | isolated; fails on `base`, passes on `reference`, every time; fails every fault |
+| `passes_on_base` | the hidden tests pass before the fix: they would pass anything |
+| `fails_on_reference` | the hidden tests fail on the known-good solution |
+| `no_reference` | fails on `base`, but the task names no `reference`: only half checked |
+| `flaky` | the outcome or the counts changed between repeats |
+| `misses_fault` | the hidden tests pass a deliberately broken solution |
+| `not_isolated` | no `grading.remote`, or it is the benchmark repository itself |
+| `exposed` | the hidden ref, the reference or a fault can be fetched from the benchmark repository |
+| `error` | a git step failed, the hidden ref is not at its pinned `sha`, or the command could not run, timed out, found no tests or reported counts that do not add up |
+
+A run of the command reads as `passed` when it exits zero and every test it counted passed
+(none skipped; exactly `expected_total` when pinned), `failed` when it exits non-zero or
+counts a failing test, and `error` otherwise. Counts are read from the summaries of vitest,
+jest, pytest, cargo, go, mocha, rspec and TAP.
+
+It exits 0 only when every task checked is `ok`, and ends with `ready: N of M task(s)`.
+`--json` prints one `"type": "benchmark_validation"` document with each task's commits, runs,
+counts, isolation check and faults: the evidence record. An `ok` task is also recorded in
+`$XDG_DATA_HOME/nimbus/benchmarks/.validated.json`, keyed by everything it covered (the
+repository, the grading remote, the hidden ref, commit, paths, command and expected count,
+the base, reference and faults, and the image). Change any of them and the task is
+unvalidated again; `bench run` then refuses it.
+
+`nimbus bench grade BENCHMARK_ID --suite bench.yaml [--task ID] [--regrade] [--host]
+[--timeout-seconds N] [--since ISO] [--stack S] [--json]` grades the benchmark's finished
+jobs. For each trial of each task with `hidden_tests`, it fetches the job's pull request head
+from the benchmark repository and the hidden ref from the grading remote, overlays the hidden
+`paths`, and runs `command`. Then it records the grades on the stack
+(`PUT /agent-jobs/benchmarks/{id}/grades`), where `bench report` reads them.
+
+- A job already graded on the same head by the same hidden commit is skipped; `--regrade`
+  grades it again. A job with a grader `error` is always tried again.
+- A job that left no pull request head is recorded `not-run`, which counts as not passing.
+- Entrant code runs only in `grading.image`. With no image, `grade` refuses unless you pass
+  `--host`, which runs it on this machine unsandboxed.
+- It refuses a task whose hidden tests are not validated, exit 2.
+- Each job's result and the tail of its output are kept in
+  `$XDG_DATA_HOME/nimbus/benchmarks/<benchmark-id>.grades.json`. The output never leaves this
+  machine.
+- It exits 1 when any job could not be graded (`error`): such a job has no grade, and the
+  report withholds its ranking until every decided job has one.
 
 ### `nimbus bench calibrate` and `nimbus bench blind`
 

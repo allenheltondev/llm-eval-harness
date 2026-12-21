@@ -5,6 +5,11 @@
 #   nimbus bench run --suite bench.yaml --no-wait   # dispatch, print the benchmark id, return
 #   nimbus bench report <benchmark-id>              # the report, any time later
 #
+# With hidden tests (below), qualify them first and grade the jobs afterwards:
+#
+#   nimbus bench validate --suite bench.yaml        # dispatches nothing
+#   nimbus bench grade <benchmark-id> --suite bench.yaml
+#
 # Each job is an ordinary Updraft job (normal review, revisions and CI) tagged with the
 # benchmark, task, team and trial. All the jobs of a task start from the same commit.
 #
@@ -24,8 +29,8 @@ workflow: implement
 actor: octocat
 
 # The Updraft teams (pools) to compare: each is an arm of the report. A team of one
-# agent is a fixed model. Until Updraft retires benchmark mode, each issue must carry
-# the updraft:benchmark label.
+# agent is a fixed model. Each issue must carry the updraft:benchmark label, applied
+# by the actor.
 teams:
   - candidate
   - baseline
@@ -40,6 +45,28 @@ tasks:
   - id: fix-pagination
     issue: 15
     tags: [domain-catalog]
+
+# Optional. Hidden tests: the objective grade, kept and run by Nimbus. Updraft never
+# sees them. They live in a private grading remote that is NOT the benchmark
+# repository, and run in a container image on the machine that holds this file.
+# grading:
+#   remote: git@github.com:owner/benchmark-grading.git
+#   image: node:22
+#
+# A task with hidden tests then names the commit every team starts from, the frozen
+# hidden tests, a known-good solution and (optionally) broken ones they must fail:
+#
+#   - id: add-retry-backoff
+#     issue: 14
+#     base: <full commit SHA in the benchmark repository>
+#     reference: refs/nimbus/reference/add-retry-backoff-v1
+#     faults: [refs/nimbus/fault/add-retry-backoff-no-jitter]
+#     hidden_tests:
+#       ref: refs/nimbus/hidden/add-retry-backoff-v1
+#       sha: <full commit SHA the ref is frozen at>
+#       paths: [tests/hidden/]
+#       command: npm test -- tests/hidden
+#       expected_total: 4
 
 # Optional. How long `bench run` waits for every job to finish. Default 180.
 timeout_minutes: 180

@@ -775,7 +775,8 @@ def _bench_ran_lines(report: dict[str, Any]) -> list[str]:
 def benchmark_report_lines(report: dict[str, Any]) -> list[str]:
     """A paired benchmark report (``GET /agent-jobs/benchmarks/{benchmark_id}``) for a human.
 
-    One row per arm -- merge-ready, success, acceptance and CI rates -- then what ran and
+    One row per arm -- hidden-test pass, merge-ready, success, acceptance and CI rates --
+    then what ran and
     reviewed each arm and what it used, the same by model family, rates by input size, by
     task tag and by tier (each where the report has it), each pair of arms on the tasks
     both decided (by each task's majority outcome when the benchmark repeats its tasks),
@@ -783,7 +784,7 @@ def benchmark_report_lines(report: dict[str, Any]) -> list[str]:
     """
     summary = report.get("summary") or {}
     arms = list(report.get("arms") or summary)
-    headers = ["ARM", "DONE", "MERGE READY", "SUCCESS", "ACCEPTANCE", "CI"]
+    headers = ["ARM", "DONE", "HIDDEN TESTS", "MERGE READY", "SUCCESS", "ACCEPTANCE", "CI"]
     headers += ["ROUNDS", "COST/SUCCESS", "MEDIAN TIME"]
     rows: list[list[str]] = []
     for arm in arms:
@@ -795,6 +796,7 @@ def benchmark_report_lines(report: dict[str, Any]) -> list[str]:
             [
                 arm,
                 f"{completed}/{completed + pending}",
+                _bench_rate(entry.get("hidden_test_pass_rate")),
                 _bench_rate(entry.get("merge_ready_rate")),
                 _bench_rate(entry.get("success_rate")),
                 _bench_rate(entry.get("acceptance_met_rate")),

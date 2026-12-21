@@ -159,6 +159,11 @@ class AgentJobStore:
         self._table = table
         self._retention_days = retention_days
 
+    @property
+    def table(self) -> Any:
+        """The table the jobs are on: where a benchmark's grades are kept too."""
+        return self._table
+
     def put(self, event: JobFinished, *, received_at: datetime | None = None) -> dict[str, Any]:
         """Store (or idempotently re-store) one finished job. Returns the item."""
         item = build_item(event, received_at=received_at, retention_days=self._retention_days)
