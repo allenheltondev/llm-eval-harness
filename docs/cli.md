@@ -557,7 +557,10 @@ same checkout and could print or exit as it likes.
 
 It exits 0 only when every task checked is `ok`, and ends with `ready: N of M task(s)`.
 `--json` prints one `"type": "benchmark_validation"` document with each task's commits, runs,
-counts, isolation check and faults: the evidence record. An `ok` task is also recorded in
+counts, isolation check and faults: the evidence record. Each task's entry also carries
+`identity`, everything its key covers; with `validated_at` and `validated_by` added, that
+entry is what `record_bench_validation` records for a bench or suite built on the stack
+([Grading evidence](mcp-server.md#grading-evidence)). An `ok` task is also recorded in
 `$XDG_DATA_HOME/nimbus/benchmarks/.validated.json`, with the digest of the test cases the
 reference ran, keyed by everything it covered (the repository, the grading remote, the hidden
 ref, commit, paths, command, report and expected count, the base, reference and faults, and

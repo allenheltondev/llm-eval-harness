@@ -259,7 +259,11 @@ def test_a_task_regraded_for_only_some_teams_is_not_ranked():
 def test_grades_of_mixed_definitions_are_not_comparable_even_with_no_record():
     jobs = [graded("c1", "flash", "passed", V2), graded("c1", "baseline", "passed", V1)]
     report = bench.benchmark_report(jobs, "run-1")
-    assert report["grading"] == {"required_tasks": [], "mixed_tasks": ["c1"]}
+    grading = report["grading"]
+    assert (grading["required_tasks"], grading["mixed_tasks"]) == ([], ["c1"])
+    # Each job the ranking waits on is named: both were graded under no one definition.
+    assert grading["ungraded_jobs"] == []
+    assert sorted(job["arm"] for job in grading["stale_jobs"]) == ["baseline", "flash"]
     results = report["tasks"][0]["results"]
     assert results["flash"]["hidden_tests_passed"] is None
     assert results["baseline"]["hidden_tests_passed"] is None

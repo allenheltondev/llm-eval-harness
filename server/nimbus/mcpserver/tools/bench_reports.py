@@ -201,8 +201,13 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             "One benchmark's paired report, as `nimbus bench report --json` gives it: arms "
             "compared task by task on merge-readiness and success (review acceptance, "
             "findings and CI from each job), whether each task's arms ran the same base "
-            "commit and issue text, summaries, pairs, pending cells and warnings. A bench "
-            "built in the app knows its whole grid; for another benchmark name arms/tasks."
+            "commit and issue text (a task that pins its base is held to that commit), "
+            "summaries, pairs, pending cells and warnings. A benchmark with hidden tests is "
+            "ranked on hidden_test_pass_rate from recorded grades (record_bench_grades or "
+            "`nimbus bench grade`), and only once every decided job of a graded task has a "
+            "grade under its one current validation: grading.ungraded_jobs and "
+            "grading.stale_jobs name the jobs it waits on. A bench built in the app knows its "
+            "whole grid; for another benchmark name arms/tasks."
         ),
         annotations=READ,
         requires=deployed_table,

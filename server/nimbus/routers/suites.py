@@ -9,11 +9,13 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Body, Depends
+from fastapi import APIRouter, Body, Depends, Request
 
 from nimbus.agentjobs.benches import BenchStore, UpdraftClient, UpdraftUnavailableError, progress
+from nimbus.agentjobs.evidence import record_validation, recorder
 from nimbus.agentjobs.suites import (
     SuiteStore,
+    content_of,
     from_bench,
     launch_bench,
     parse_document,
@@ -21,10 +23,16 @@ from nimbus.agentjobs.suites import (
     runs_of,
     suite_id_ok,
 )
+from nimbus.agentjobs.validations import ValidationStore
 from nimbus.config import Settings, get_settings
 from nimbus.errors import BadRequestError
 from nimbus.evals.ddb_reader import build_table
-from nimbus.routers.benches import BenchesUnavailableError, get_bench_store, get_updraft
+from nimbus.routers.benches import (
+    BenchesUnavailableError,
+    get_bench_store,
+    get_updraft,
+    get_validation_store,
+)
 
 router = APIRouter(tags=["suites"])
 
@@ -88,7 +96,7 @@ def save_suite(
         version = store.require(
             suite_id_ok(origin.get("suite_id")), _revision(str(origin.get("revision", "latest")))
         )
-        content = {key: version[key] for key in ("format", "repository", "tasks")}
+        content = content_of(version)
         kind, ref = "clone", f"{version['suite_id']}@{version['revision']}"
     else:
         content, kind, ref = parse_document(spec["document"]), "import", None
@@ -141,6 +149,34 @@ def get_version_runs(
     """The benchmarks launched from this version's tasks (under any suite id)."""
     version = store.require(suite_id, _revision(revision))
     return {"hash": version["hash"], "items": runs_of(benches, version["hash"])}
+
+
+@router.post("/suites/{suite_id}/revisions/{revision}/validations")
+def post_validation(
+    suite_id: str,
+    revision: str,
+    request: Request,
+    body: dict[str, Any] = Body(...),
+    store: SuiteStore = Depends(get_suite_store),
+    validations: ValidationStore = Depends(get_validation_store),
+) -> dict[str, Any]:
+    """Record one task's validation evidence, held to the task's fixture in this version.
+    A validation is of a fixture, not of a version: every bench or version whose task has
+    exactly this fixture is validated by it. Runs nothing."""
+    version = store.require(suite_id, _revision(revision))
+    return record_validation(
+        validations,
+        repository=version["repository"],
+        default_grading=version.get("grading"),
+        tasks=version["tasks"],
+        body=body,
+        recorded_by=recorder(getattr(request.state, "user", None)),
+        recorded_for={
+            "suite_id": version["suite_id"],
+            "revision": version["revision"],
+            "hash": version["hash"],
+        },
+    )
 
 
 @router.post("/suites/{suite_id}/revisions/{revision}/launch", status_code=201)

@@ -15,7 +15,8 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Query
 
-from nimbus.agentjobs.benches import BenchStore, progress, tag_summary
+from nimbus.agentjobs import fixtures
+from nimbus.agentjobs.benches import BenchStore, pinned_base, progress, tag_summary
 from nimbus.agentjobs.benchmark import BENCHMARK_ID as BENCHMARK_ID_PATTERN
 from nimbus.agentjobs.benchmark import MAX_TRIALS, benchmark_report, comparability, list_runs
 from nimbus.agentjobs.compare import DEFAULT_KIND, GroupBy, compare_jobs
@@ -67,6 +68,17 @@ def get_grade_store(
     """Benchmark grades (nimbus.agentjobs.grades), on the jobs' own table; ``None`` without
     one."""
     return GradeStore(store.table) if store is not None else None
+
+
+def fixture_grading(bench: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Each graded task of a stored bench with the validation of its fixture, in
+    ``GradeStore.expected``'s shape."""
+    found: dict[str, dict[str, Any]] = {}
+    for task in bench["tasks"]:
+        key = fixtures.validation_key(bench["repository"], task, bench.get("grading"))
+        if key is not None:
+            found[task["id"]] = {"validation": key, "sha": task["hidden_tests"]["sha"]}
+    return found
 
 
 def _require(store: AgentJobStore | None) -> AgentJobStore:
@@ -265,11 +277,19 @@ def get_benchmark_report(
     if grades is not None:
         jobs = attach(jobs, grades.of(benchmark_id))
     described = bench is not None and not (arm or task or trials)
+    expected = grades.expected(benchmark_id) if grades is not None else None
+    pinned: dict[str, str] = {}
+    if bench is not None:
+        # A stored bench's tasks carry their fixtures: each graded task is held to the
+        # validation of exactly its fixture, and each pinned task to its base.
+        expected = {**(expected or {}), **fixture_grading(bench)}
+        pinned = {t["id"]: t["base"] for t in bench["tasks"] if pinned_base(t)}
     report = benchmark_report(
         jobs,
         benchmark_id,
         stack=stack,
-        grading=grades.expected(benchmark_id) if grades is not None else None,
+        grading=expected,
+        pinned_bases=pinned,
         arms=list(bench["teams"]) if described else arm,
         tasks=[t["id"] for t in bench["tasks"]] if described else task,
         trials=bench["trials"] if described else trials,

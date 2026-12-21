@@ -9,7 +9,11 @@ of benchmarks are launched from::
 **What a version holds** (:func:`suite_content`, what its ``hash`` covers): the repository
 and, per task, its id, issue (with the title the catalog showed, for people), tags and a
 difficulty from :data:`DIFFICULTIES`. Tasks are kept in id order, so the same tasks are the
-same hash wherever they came from.
+same hash wherever they came from. A graded task also holds its grading fixture
+(:mod:`nimbus.agentjobs.fixtures`: base, hidden tests by ref and commit, reference, faults,
+its own grading), and the version may hold a default ``grading`` (remote and image) for
+its tasks: both are covered by the hash, so changing any fixture field is a new version. A
+version with no fixture hashes exactly as it always has.
 
 **Never mutated.** A version is written once, conditionally on its key not existing. Any
 change is a new revision (``parent`` names the one it came from); saving content identical
@@ -32,6 +36,7 @@ from typing import Any
 from boto3.dynamodb.conditions import Attr, Key
 from botocore.exceptions import ClientError
 
+from nimbus.agentjobs import fixtures
 from nimbus.agentjobs.benches import (
     ID,
     MAX_TASK_TAGS,
@@ -59,7 +64,9 @@ MAX_LISTED = 1000
 #: How often saving a revision that lost a race to another is tried again.
 SAVE_ATTEMPTS = 4
 _REPOSITORY = re.compile(r"^[\w.-]{1,100}/[\w.-]{1,100}$")
-_TASK_KEYS = {"id", "issue", "issue_title", "tags", "difficulty"}
+_TASK_KEYS = {"id", "issue", "issue_title", "tags", "difficulty", *fixtures.FIXTURE_KEYS}
+#: What a version's hash covers, when present.
+_HASHED = ("format", "repository", "grading", "tasks")
 
 
 def suite_key(suite_id: str) -> str:
@@ -99,8 +106,9 @@ def _problem(task_id: Any, message: str) -> BadRequestError:
     return BadRequestError(f"tasks[{task_id}]: {message}", detail={"task": task_id})
 
 
-def suite_task(raw: Any) -> dict[str, Any]:
-    """One task of a version, checked."""
+def suite_task(raw: Any, grading: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """One task of a version, checked; its grading fixture with ``grading`` the version's
+    default."""
     if not isinstance(raw, Mapping):
         raise BadRequestError("Each task must be an object")
     task_id = raw.get("id")
@@ -125,20 +133,38 @@ def suite_task(raw: Any) -> dict[str, Any]:
     difficulty = raw.get("difficulty")
     if difficulty is not None and difficulty not in DIFFICULTIES:
         raise _problem(task_id, f"difficulty must be one of {', '.join(DIFFICULTIES)}")
+    try:
+        fixture = fixtures.task_fixture(raw, f"tasks[{task_id}]")
+    except fixtures.FixtureError as exc:
+        raise BadRequestError(str(exc), detail={"task": task_id, "problems": exc.problems}) from exc
+    if fixtures.missing_grading(fixture, grading):
+        raise _problem(
+            task_id,
+            "a task with a grading fixture needs grading (remote and image), its own or the "
+            "suite's; missing: grading",
+        )
     return {
         "id": task_id,
         "issue": issue,
         "issue_title": title,
         "tags": sorted(dict.fromkeys(tags)),
         "difficulty": difficulty,
+        # Only when the task has one: a version without fixtures hashes as before.
+        **fixture,
     }
 
 
-def suite_content(repository: Any, tasks: Iterable[Any]) -> dict[str, Any]:
-    """What a version's hash covers, checked: the repository and its tasks in id order."""
+def suite_content(repository: Any, tasks: Iterable[Any], grading: Any = None) -> dict[str, Any]:
+    """What a version's hash covers, checked: the repository, the default ``grading`` its
+    graded tasks run under (when it has one) and its tasks in id order."""
     if not isinstance(repository, str) or not _REPOSITORY.fullmatch(repository):
         raise BadRequestError("repository must be owner/name")
-    checked = [suite_task(task) for task in tasks]
+    default: dict[str, Any] | None = None
+    if grading is not None:
+        default, problems = fixtures.grading_problems(grading, "grading")
+        if problems:
+            raise BadRequestError("; ".join(problems), detail={"problems": problems})
+    checked = [suite_task(task, default) for task in tasks]
     if not checked:
         raise BadRequestError("A suite needs at least one task")
     if len(checked) > MAX_TASKS:
@@ -149,14 +175,18 @@ def suite_content(repository: Any, tasks: Iterable[Any]) -> dict[str, Any]:
     return {
         "format": SUITE_FORMAT,
         "repository": repository,
+        **({"grading": default} if default is not None else {}),
         "tasks": sorted(checked, key=lambda task: task["id"]),
     }
 
 
+def content_of(version: Mapping[str, Any]) -> dict[str, Any]:
+    """A version's (or a document's) content alone: what its hash covers."""
+    return {key: version[key] for key in _HASHED if key in version}
+
+
 def version_hash(content: Mapping[str, Any]) -> str:
-    return content_hash(
-        {key: content[key] for key in ("format", "repository", "tasks") if key in content}
-    )
+    return content_hash(content_of(content))
 
 
 def parse_document(raw: Any) -> dict[str, Any]:
@@ -169,7 +199,7 @@ def parse_document(raw: Any) -> dict[str, Any]:
     tasks = raw.get("tasks")
     if not isinstance(tasks, list):
         raise BadRequestError("A suite document needs a list of tasks")
-    content = suite_content(raw.get("repository"), tasks)
+    content = suite_content(raw.get("repository"), tasks, raw.get("grading"))
     given = raw.get("hash")
     if given is not None and given != version_hash(content):
         raise BadRequestError(
@@ -199,9 +229,11 @@ def from_bench(
                 "issue_title": titles.get(task["issue"]),
                 "tags": task.get("tags") or [],
                 "difficulty": task.get("difficulty"),
+                **fixtures.fixture_view(task),
             }
             for task in bench["tasks"]
         ],
+        bench.get("grading"),
     )
 
 
@@ -232,7 +264,7 @@ def revise(
         for task in content["tasks"]
         if task["id"] not in dropped
     ]
-    return suite_content(content["repository"], tasks)
+    return suite_content(content["repository"], tasks, content.get("grading"))
 
 
 def summary(version: Mapping[str, Any]) -> dict[str, Any]:
@@ -408,7 +440,14 @@ def launch_bench(
     teams = spec.get("teams")
     if not isinstance(teams, list) or not teams:
         raise BadRequestError("Name at least one team: a list of Updraft pools")
-    bench = new_bench(spec, catalog)
+    bench = new_bench(
+        {
+            **spec,
+            # The version's default grading travels with its tasks; a spec cannot change it.
+            "grading": version.get("grading"),
+        },
+        catalog,
+    )
     for team in teams:
         bench = add_team(bench, team)
     for task in version["tasks"]:

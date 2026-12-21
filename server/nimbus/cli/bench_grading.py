@@ -45,10 +45,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
-import hashlib
 import json
 import os
-import re
 import secrets
 import shutil
 import signal
@@ -60,7 +58,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TextIO
 
-from nimbus.agentjobs import hidden_tests
+from nimbus.agentjobs import fixtures, hidden_tests
 from nimbus.cli import bench, remote, render
 from nimbus.config import user_data_dir
 from nimbus.errors import AppError
@@ -104,11 +102,7 @@ def grading_remote(suite: bench.Suite) -> str:
 
 
 def _same_remote(a: str, b: str) -> bool:
-    def identity(url: str) -> str:
-        url = re.sub(r"^(?:https?://|ssh://|git://)(?:[^@/]+@)?|^[^@/]+@", "", url.strip())
-        return re.sub(r"(?:\.git)?/*$", "", url.replace(":", "/", 1)).lower()
-
-    return identity(a) == identity(b)
+    return fixtures.same_remote(a, b)
 
 
 def isolated(suite: bench.Suite) -> bool:
@@ -493,6 +487,8 @@ def validate_task(
         "status": ERROR,
         "ok": False,
         "key": validation_key(suite, task),
+        # What the key covers: the stack holds recorded evidence to it.
+        "identity": validation_identity(suite, task),
         "ref": hidden["ref"],
         "sha": hidden["sha"],
         "base_sha": task["base"],
@@ -616,16 +612,21 @@ def validation_key(suite: bench.Suite, task: dict[str, Any]) -> str:
     """What a validation covers: the repository, the grading remote, the hidden tests
     (ref, commit, paths, command, expected count), the base, reference and faults they
     ran on, and the image they ran in. Any change to one is another, unvalidated, thing."""
-    covered = {
-        "repository": suite.repository,
-        "remote": grading_remote(suite),
-        "hidden_tests": task["hidden_tests"],
-        "base": task["base"],
-        "reference": task.get("reference"),
-        "faults": task.get("faults") or [],
-        "sandbox": sandbox_of(suite),
-    }
-    return hashlib.sha256(json.dumps(covered, sort_keys=True).encode()).hexdigest()
+    return fixtures.key_of(validation_identity(suite, task))
+
+
+def validation_identity(suite: bench.Suite, task: dict[str, Any]) -> dict[str, Any]:
+    """Everything one validation covers (:func:`nimbus.agentjobs.fixtures.covered`): what
+    the stack holds a recorded validation to (``record_bench_validation``)."""
+    return fixtures.covered(
+        repository=suite.repository,
+        remote=grading_remote(suite),
+        hidden=task["hidden_tests"],
+        base=task["base"],
+        reference=task.get("reference"),
+        faults=task.get("faults"),
+        sandbox=sandbox_of(suite),
+    )
 
 
 def load_validated() -> dict[str, Any]:

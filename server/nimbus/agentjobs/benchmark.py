@@ -467,18 +467,29 @@ def cell_result(trials: Cell) -> dict[str, Any]:
     }
 
 
-def task_ran(row: Mapping[str, Cell]) -> dict[str, Any]:
+def task_ran(row: Mapping[str, Cell], pinned: str | None = None) -> dict[str, Any]:
     """What a task's jobs ran with, and whether its arms are comparable.
 
     ``status``: ``comparable`` (every job reported one ``baseSha`` and ``issueFingerprint``),
     ``differs`` (they did not all run the same), ``unreported`` (some job reported neither or
-    one of them), or ``pending`` (no job yet)."""
+    one of them), or ``pending`` (no job yet).
+
+    A task that pins its base (``pinned``) is held to that commit: a job that reported
+    another one is listed in ``off_base_jobs`` and the task ``differs``, even when every
+    job ran the same other commit."""
     jobs = [job for cell in row.values() for _, job in cell if job is not None]
     seen = {(_ran(j).get("base_sha"), _ran(j).get("issue_fingerprint")) for j in jobs}
     bases = sorted({b for b, _ in seen if b})
     issues = sorted({i for _, i in seen if i})
+    off_base = sorted(
+        str(j.get("id") or j.get("job_id"))
+        for j in jobs
+        if pinned and _ran(j).get("base_sha") and _ran(j).get("base_sha") != pinned
+    )
     if not jobs:
         status = "pending"
+    elif off_base:
+        status = "differs"
     elif any(b is None or i is None for b, i in seen):
         status = "unreported"
     elif len(seen) > 1:
@@ -486,13 +497,17 @@ def task_ran(row: Mapping[str, Cell]) -> dict[str, Any]:
     else:
         status = "comparable"
     single = status == "comparable"
-    return {
+    found = {
         "status": status,
         "base_sha": bases[0] if single else None,
         "issue_fingerprint": issues[0] if single else None,
         "base_shas": bases,
         "issue_fingerprints": issues,
     }
+    if pinned:
+        found["pinned_base"] = pinned
+        found["off_base_jobs"] = off_base
+    return found
 
 
 def _ordered(expected: Iterable[str] | None, seen: Iterable[str]) -> list[str]:
@@ -1135,6 +1150,47 @@ def _grading_issues(
     return issues
 
 
+def _ungraded(
+    table: list[dict[str, Cell]],
+    task_ids: list[str],
+    validations: list[str | None],
+    required: list[bool],
+    primary: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """The decided jobs with no hidden-test result (as :func:`_grading_issues` counts
+    them), each ``{task_id, arm, trial, job, head_sha}``: those with no usable grade, and
+    those graded under another validation than their task's."""
+    if primary != "hidden_test_pass_rate":
+        return [], []
+    recorded = any(required)
+    ungraded: list[dict[str, Any]] = []
+    stale: list[dict[str, Any]] = []
+    for task_id, row, validation, needs in zip(task_ids, table, validations, required, strict=True):
+        if recorded and not needs:
+            continue
+        for arm, cell in row.items():
+            for trial, (r, _) in enumerate(cell, 1):
+                if r["outcome"] not in DECIDED or r["hidden_tests_passed"] is not None:
+                    continue
+                entry = {
+                    "task_id": task_id,
+                    "arm": arm,
+                    "trial": trial,
+                    "job": r["id"],
+                    "head_sha": r["head_sha"],
+                }
+                grade = r["hidden_tests"]
+                if (
+                    isinstance(grade, dict)
+                    and validation is not None
+                    and grade.get("validation") != validation
+                ):
+                    stale.append({**entry, "graded_under": grade.get("validation")})
+                else:
+                    ungraded.append(entry)
+    return ungraded, stale
+
+
 def benchmark_report(
     jobs: Iterable[Mapping[str, Any]],
     benchmark_id: str,
@@ -1144,6 +1200,7 @@ def benchmark_report(
     tasks: Iterable[str] | None = None,
     trials: int | None = None,
     grading: Mapping[str, Mapping[str, Any]] | None = None,
+    pinned_bases: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Group a benchmark's jobs by their tags and compare its arms task by task.
 
@@ -1159,6 +1216,8 @@ def benchmark_report(
             are held to (:meth:`nimbus.agentjobs.grades.GradeStore.expected`). With any,
             the hidden tests are the metric before a job is graded, and a grade made under
             another validation is unknown, not a result.
+        pinned_bases: The base commit each task pins, by task id: every job of the task
+            must have run it (:func:`task_ran`).
 
     Raises:
         InvalidBenchmarkIdError: An ``arms``/``tasks`` entry is not a benchmark id.
@@ -1209,7 +1268,8 @@ def benchmark_report(
         )
     required = [task_id in expected for task_id in task_ids]
 
-    ran = [task_ran(row) for row in table]
+    pins = pinned_bases or {}
+    ran = [task_ran(row, pins.get(task_id)) for task_id, row in zip(task_ids, table, strict=True)]
     comparable = [r["status"] == "comparable" for r in ran]
     paired_rows = [row for row, ok in zip(table, comparable, strict=True) if ok]
     summary = {arm: _summarize([row[arm] for row in table]) for arm in arm_names}
@@ -1243,6 +1303,7 @@ def benchmark_report(
     issues = _grading_issues(
         table, current_jobs, primary, validations, required, recorded=any(required)
     )
+    ungraded, stale = _ungraded(table, task_ids, validations, required, primary)
     eligible = (
         bool(table)
         and len(arm_names) > 1
@@ -1275,6 +1336,14 @@ def benchmark_report(
                 for t, validation in zip(task_ids, validations, strict=True)
                 if validation == MIXED_VALIDATION
             ],
+            # The decided jobs the ranking waits on (a benchmark graded by hidden tests):
+            # no grade of their head under their task's validation, or one made under
+            # another validation.
+            **(
+                {"ungraded_jobs": ungraded, "stale_jobs": stale}
+                if primary == "hidden_test_pass_rate"
+                else {}
+            ),
         },
         "ranking_eligible": any(pair["ranking_eligible"] for pair in pairs),
         "arms": arm_names,
