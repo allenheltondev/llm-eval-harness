@@ -508,6 +508,25 @@ def test_a_retried_flaky_result_unvalidates_the_ok_one_it_follows():
     assert store.current(key())["status"] == "flaky"
 
 
+@pytest.mark.parametrize("first_ok", [True, False])
+def test_records_at_the_same_instant_have_a_stable_order_replays_cannot_flip(first_ok):
+    store = ValidationStore(FakeTable())
+    ok = evidence()
+    flaky = evidence(status="flaky", ok=False)  # the very same validated_at
+    first, second = (ok, flaky) if first_ok else (flaky, ok)
+    record(store, first)
+    record(store, second)
+    winner = store.current(key())["digest"]
+    # Whichever order they came in, the same one is current, and replaying either
+    # (as a retry would) leaves it there.
+    assert winner == max(
+        fixtures.evidence_digest(fixtures.ValidationEvidence.model_validate(b)) for b in (ok, flaky)
+    )
+    for replay in (ok, flaky, ok, flaky):
+        assert record(store, replay)["outcome"] == "unchanged"
+        assert store.current(key())["digest"] == winner
+
+
 # --------------------------------------------------------------------------- #
 # Grades
 # --------------------------------------------------------------------------- #
@@ -1024,6 +1043,53 @@ async def test_grades_stop_counting_once_their_fixture_loses_its_ok_validation(
     assert "invalidated_tasks" not in report["grading"]
     retry = next(t for t in report["tasks"] if t["task_id"] == "retry")
     assert retry["results"]["flash"]["hidden_tests_passed"] is True
+
+
+async def test_a_pass_of_other_test_cases_than_the_current_validation_is_stale(
+    client, app_and_table
+):
+    _, table, _ = app_and_table
+    await build(client)
+    await client.post(
+        "/api/v1/benches/gb/validations", json={"task_id": "retry", "evidence": evidence()}
+    )
+    flash, sonnet = put_job(table, "flash"), put_job(table, "sonnet")
+    await client.post(
+        "/api/v1/benches/gb/grades",
+        json={"grades": [grade_of(flash, "flash"), grade_of(sonnet, "sonnet", "failed")]},
+    )
+    # A newer ok validation of the same fixture (same key, same count) saw other cases.
+    other = "8" * 64
+    record(
+        ValidationStore(table),
+        evidence(tests_digest=other, validated_at="2026-12-21T10:00:00+00:00"),
+    )
+    report = (await client.get("/api/v1/agent-jobs/benchmarks/gb")).json()
+    assert "invalidated_tasks" not in report["grading"]
+    retry = next(t for t in report["tasks"] if t["task_id"] == "retry")
+    assert retry["results"]["flash"]["hidden_tests_passed"] is None
+    # A failure stands: the write path checks the digest of passes only.
+    assert retry["results"]["sonnet"]["hidden_tests_passed"] is False
+    assert [(j["job"], j.get("stale_because")) for j in report["grading"]["stale_jobs"]] == [
+        (flash, "tests_digest")
+    ]
+    assert any("another grading definition" in i for i in report["grading_issues"])
+    assert report["ranking_eligible"] is False
+
+    # Graded again against the cases on record now, the pass counts again.
+    regraded = await client.post(
+        "/api/v1/benches/gb/grades",
+        json={
+            "grades": [grade_of(flash, "flash", tests_digest=other)],
+            "regrade": True,
+            "justification": "the hidden tests' cases changed under the same fixture",
+        },
+    )
+    assert regraded.status_code == 200, regraded.text
+    report = (await client.get("/api/v1/agent-jobs/benchmarks/gb")).json()
+    retry = next(t for t in report["tasks"] if t["task_id"] == "retry")
+    assert retry["results"]["flash"]["hidden_tests_passed"] is True
+    assert report["grading"]["stale_jobs"] == []
 
 
 async def test_a_grade_under_another_validation_is_stale_never_merged(client, app_and_table):

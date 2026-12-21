@@ -1080,6 +1080,18 @@ def _tier_warnings(
     return warnings
 
 
+def _stale(result: Mapping[str, Any], validation: str | None) -> bool:
+    """A grade made under another grading definition than its task's: another
+    validation, or (``hidden_tests_stale``) other test cases than the current validation
+    saw pass."""
+    grade = result["hidden_tests"]
+    if not isinstance(grade, dict):
+        return False
+    if result.get("hidden_tests_stale"):
+        return True
+    return validation is not None and grade.get("validation") != validation
+
+
 def _grading_issues(
     table: list[dict[str, Cell]],
     jobs: list[Mapping[str, Any]],
@@ -1103,13 +1115,7 @@ def _grading_issues(
             for r, _ in cell
             if r["outcome"] in DECIDED and r["hidden_tests_passed"] is None
         ]
-        stale = [
-            r
-            for r, validation in needed
-            if isinstance(r["hidden_tests"], dict)
-            and validation is not None
-            and r["hidden_tests"].get("validation") != validation
-        ]
+        stale = [r for r, validation in needed if _stale(r, validation)]
         if stale:
             issues.append(
                 f"{len(stale)} decided job(s) were graded under another grading definition "
@@ -1180,12 +1186,18 @@ def _ungraded(
                     "head_sha": r["head_sha"],
                 }
                 grade = r["hidden_tests"]
-                if (
-                    isinstance(grade, dict)
-                    and validation is not None
-                    and grade.get("validation") != validation
-                ):
-                    stale.append({**entry, "graded_under": grade.get("validation")})
+                if _stale(r, validation):
+                    stale.append(
+                        {
+                            **entry,
+                            "graded_under": grade.get("validation"),
+                            **(
+                                {"stale_because": r["hidden_tests_stale"]}
+                                if r.get("hidden_tests_stale")
+                                else {}
+                            ),
+                        }
+                    )
                 else:
                     ungraded.append(entry)
     return ungraded, stale
@@ -1274,6 +1286,20 @@ def benchmark_report(
             for cell in row.values():
                 for result, _ in cell:
                     result["hidden_tests_passed"] = None
+        elif digest := (expected.get(task_id) or {}).get("tests_digest"):
+            # A pass counts only of the test cases the current validation saw pass: one
+            # graded before a newer validation of the same fixture recorded other cases is
+            # stale until graded again, as it would be refused if recorded today.
+            for cell in row.values():
+                for result, _ in cell:
+                    grade = result["hidden_tests"]
+                    if (
+                        result["hidden_tests_passed"] is True
+                        and isinstance(grade, dict)
+                        and grade.get("tests_digest") != digest
+                    ):
+                        result["hidden_tests_passed"] = None
+                        result["hidden_tests_stale"] = "tests_digest"
         table.append(row)
     required = [task_id in expected for task_id in task_ids]
 

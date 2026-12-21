@@ -163,11 +163,8 @@ class ValidationStore:
             current = ddb_items.parse_json(item.get("record"), default=None) if item else None
             if item is not None and item.get("digest") == digest:
                 return {"outcome": "current", "record": current, "current": current}
-            if current is not None:
-                theirs = parse_time(current.get("validated_at"))
-                ours = parse_time(record.get("validated_at"))
-                if theirs is not None and ours is not None and ours < theirs:
-                    return {"outcome": "historical", "record": dict(record), "current": current}
+            if current is not None and _order(record) < _order(current):
+                return {"outcome": "historical", "record": dict(record), "current": current}
             superseding = {**record, "supersedes": (current or {}).get("digest")}
             condition = Attr("digest").eq(item["digest"]) if item else Attr("pk").not_exists()
             try:
@@ -189,6 +186,14 @@ class ValidationStore:
             "Other validations of this fixture kept being recorded at the same time; try again",
             detail={"key": key},
         )
+
+
+def _order(record: Mapping[str, Any]) -> tuple[datetime, str]:
+    """Which of two records of one identity is the newer: the later ``validated_at``, and
+    of two at the same instant the greater ``digest`` -- a stable tie, so replaying either
+    record never flips CURRENT. One with no readable time sorts first."""
+    at = parse_time(record.get("validated_at")) or datetime.min.replace(tzinfo=UTC)
+    return at, str(record.get("digest") or "")
 
 
 def status_of(record: Mapping[str, Any] | None, key: str | None) -> dict[str, Any]:

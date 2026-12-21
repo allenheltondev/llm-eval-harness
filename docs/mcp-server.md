@@ -245,7 +245,9 @@ only, and nothing is deleted. A task is **validated** only when the current reco
 exactly its fixture is `ok`. The history record and the current one are two writes; if a
 call stores the first and fails before the second, sending the same evidence again
 finishes making it current (unless a newer record already is), rather than answering
-`unchanged` with an outdated current record.
+`unchanged` with an outdated current record. Newer means a later `validated_at`. Of two
+records with the same time, the one with the greater `digest` counts as newer. That rule
+is fixed, so replaying either record never changes which one is current.
 
 **Recording grades** (`record_bench_grades`): `nimbus bench grade`'s record per job (`job`
 as `{stack}#{jobId}`, optionally its `cell`, and `hidden_tests` with `status`, counts,
@@ -276,7 +278,11 @@ merged) name what it waits on. The report reads the same definitions grades are 
 against: when the current validation of a stored task's fixture is no longer `ok` (say a
 newer run of the same fixture went `flaky`), none of its grades count. The task is listed
 in `grading.invalidated_tasks` and a grading issue withholds the ranking until it is
-validated again. The grades themselves are kept.
+validated again. The grades themselves are kept. A pass recorded against other test
+cases (a `tests_digest`) than the current `ok` validation's is stale. This happens when a
+newer validation of the same fixture recorded other cases. The pass is listed in
+`grading.stale_jobs` with `stale_because: tests_digest` and doesn't count until the job is
+graded again.
 
 **Dispatch is gated** on a bench that pins a base, carries a fixture or requires
 `single_agent_teams`. `preflight_bench` then has blockers, and `dispatch_bench` refuses the
