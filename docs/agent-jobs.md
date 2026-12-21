@@ -228,6 +228,12 @@ Updraft job.
    new benchmark (`new_benchmark_needed`). When Updraft refuses one team (`invalid_team`, which also
    covers a team its workflow cannot run, such as a builder who would be the only reviewer), that team's
    jobs are refused with Updraft's `message` and the others are sent again under the same `runKey`.
+   Nimbus records each task and trial before its first request, with the config version its catalog
+   described, and names that `configVersion` in every request of it, so what was checked is what runs.
+   Only a plain refusal of the first request removes the record: after a lost answer or a crash the run
+   counts as possibly started. With `single_agent_teams`, the record also says which pools were one enabled
+   agent in that config; a team it does not show to be one is held back (`team_unverified`) and needs a
+   new benchmark, whatever the active config says.
 2. **Dispatch.** Each task and trial is one `POST {UpdraftUrl}/api/team-runs` with the
    installation's team run key: `{repository, issue, workflow, actor, teams, runKey, tags:
    {benchmarkId, taskId, trial}, baseSha?}`. The `runKey` is `benchmarkId:taskId:trial`; the

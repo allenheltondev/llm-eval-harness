@@ -23,11 +23,19 @@ from nimbus.agentjobs.benches import (
     new_bench,
     progress,
     run_bench,
+    run_state_key,
     tag_summary,
 )
+from nimbus.agentjobs.preflight import cell_blocks, preflight
 from nimbus.agentjobs.schemas import JobFinished
 from nimbus.agentjobs.store import AgentJobStore
-from nimbus.errors import BadRequestError, ConflictError, NotFoundError, register_exception_handlers
+from nimbus.errors import (
+    AppError,
+    BadRequestError,
+    ConflictError,
+    NotFoundError,
+    register_exception_handlers,
+)
 from nimbus.routers import agent_jobs, benches
 from tests.fake_table import FakeTable
 from tests.test_agentjobs_benchmark import bench_detail
@@ -227,6 +235,20 @@ class FakeUpdraft:
         self.lose = 0
         self.advance: str | None = None
 
+    @property
+    def catalog(self) -> dict[str, Any] | None:
+        return self._catalog
+
+    @catalog.setter
+    def catalog(self, value: dict[str, Any] | None) -> None:
+        """Publish a config: each is a version of its own, and stays readable."""
+        self.versions: dict[int, dict[str, Any]] = getattr(self, "versions", {})
+        if value is not None and self.versions:
+            value = {**value, "configVersion": max(self.versions) + 1}
+        if value is not None:
+            self.versions[value["configVersion"]] = value
+        self._catalog = value
+
     def handler(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
         if request.method == "GET":
@@ -236,7 +258,11 @@ class FakeUpdraft:
         body = json.loads(request.content)
         tags = body["tags"]
         pin = (tags["benchmarkId"], tags["taskId"], tags.get("trial", 1))
-        config = self.configs.get(pin, self.catalog) or {}
+        asked = body.get("configVersion")
+        active = self.versions[asked] if asked is not None else self.catalog
+        config = self.configs.get(pin, active) or {}
+        if asked is not None and asked != config["configVersion"]:
+            return httpx.Response(409, json={"disposition": "team_run_conflict"})
         pools = config.get("pools", config.get("teams"))
         for team in body["teams"]:
             found = next((p for p in pools or [] if p["name"] == team), {"agents": []})
@@ -253,7 +279,7 @@ class FakeUpdraft:
         if pin in self.pins and body.get("baseSha") not in (None, self.pins[pin]):
             return httpx.Response(409, json={"disposition": "team_run_conflict"})
         base = self.pins.setdefault(pin, body.get("baseSha", self.base))
-        self.configs.setdefault(pin, self.catalog)
+        self.configs.setdefault(pin, config)
         runs = []
         for team in body["teams"]:
             key = (tags["benchmarkId"], tags["taskId"], team, tags.get("trial", 1))
@@ -935,6 +961,183 @@ async def test_a_team_disabled_or_removed_after_its_run_started_is_still_retried
     assert "team_config_pinned" in [w["code"] for w in checked["warnings"]]
     again = (await dispatch(client, "pilot", "p-2")).json()
     assert [c["team"] for c in again["sent"]] == ["b"] and "blocked" not in again
+
+
+async def _started_without_b(client: httpx.AsyncClient, updraft: FakeUpdraft) -> None:
+    """A single-agent bench whose trial started with ``a`` alone, ``b`` having two agents."""
+    await _two_teams(client, updraft, single_agent_teams=True)
+    updraft.catalog = catalog(pools=[pool("a", True), pool("b", True, True)])
+    first = (await dispatch(client, "pilot", "p-1")).json()
+    assert [c["team"] for c in first["sent"]] == ["a"]
+    assert [c["reasons"][0]["code"] for c in first["blocked"]] == ["team_not_single_agent"]
+
+
+async def test_a_team_made_single_agent_after_its_run_started_is_not_sent(client, updraft):
+    await _started_without_b(client, updraft)
+    # The active config says b is one agent now; the run would still get the two it had.
+    updraft.catalog = catalog(pools=[pool("a", True), pool("b", True, False)])
+    posts = len(updraft.posts())
+    checked = (await client.post("/api/v1/benches/pilot/preflight")).json()
+    (blocker,) = checked["blockers"]
+    assert (blocker["code"], blocker["subjects"]) == ("team_unverified", ["b"])
+    assert "run the team in a new benchmark" in blocker["message"]
+    again = (await dispatch(client, "pilot", "p-2")).json()
+    assert [c["reasons"][0]["code"] for c in again["blocked"]] == ["team_unverified"]
+    assert again["sent"] == [] and len(updraft.posts()) == posts
+
+
+async def test_a_team_that_was_single_agent_when_its_run_started_can_still_join(client, updraft):
+    updraft.catalog = catalog(pools=[pool("a", True), pool("b", True)])
+    version = updraft.catalog["configVersion"]
+    body = {"benchmark_id": "pilot", "workflow": "build", "single_agent_teams": True}
+    await client.post("/api/v1/benches", json=body)
+    await client.post("/api/v1/benches/pilot/teams", json={"name": "a"})
+    await client.post("/api/v1/benches/pilot/tasks", json={"id": "retry", "issue": 17})
+    await dispatch(client, "pilot", "p-1")
+    # b has two agents now, but the run keeps the config in which it had one.
+    updraft.catalog = catalog(pools=[pool("a", True), pool("b", True, True)])
+    await client.post("/api/v1/benches/pilot/teams", json={"name": "b"})
+    again = (await dispatch(client, "pilot", "p-2")).json()
+    assert [c["team"] for c in again["sent"]] == ["b"] and "blocked" not in again
+    assert [p["configVersion"] for p in updraft.posts()] == [version, version]
+
+
+def test_a_pinned_run_with_no_record_of_its_config_admits_only_teams_already_accepted():
+    b = add_team(add_team(bench(single_agent_teams=True), "a"), "b")
+    b = add_task(add_team(b, "c"), {"id": "retry", "issue": 17})
+    done = {
+        cell_key("retry", "a", 1): {"status": 429, "base_sha": SHA},
+        # Refused before the run was accepted: says nothing of the config it started on.
+        cell_key("retry", "b", 1): {"status": 409, "disposition": "issue_needs_team_run_label"},
+    }
+    now = catalog(pools=[pool(name, True) for name in ("a", "b", "c")])
+    blocked = cell_blocks(b, done, catalog=now, validations={})
+    assert set(blocked) == {cell_key("retry", "b", 1), cell_key("retry", "c", 1)}
+
+
+async def test_a_config_published_after_the_check_is_not_the_one_dispatched(client, updraft):
+    await _two_teams(client, updraft, single_agent_teams=True)
+    checked = updraft.catalog["configVersion"]
+    handler = updraft.handler
+
+    def publish_first(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and len(updraft.versions) < 3:
+            updraft.catalog = catalog(pools=[pool("a", True, True), pool("b", True)])
+        return handler(request)
+
+    updraft.handler = publish_first  # type: ignore[method-assign]
+    ran = (await dispatch(client, "pilot", "p-1")).json()
+    assert len(ran["sent"]) == 2 and updraft.catalog["configVersion"] != checked
+    assert [c["configVersion"] for c in updraft.configs.values()] == [checked]
+
+
+class DyingStore(BenchStore):
+    """A store whose process dies before writing anything whose name is in ``dead``."""
+
+    dead: tuple[str, ...] = ()
+
+    def put_cell(self, *args: Any) -> None:
+        if "cell" in self.dead:
+            raise RuntimeError("died")
+        super().put_cell(*args)
+
+    def put_run(self, *args: Any) -> None:
+        if "run" in self.dead:
+            raise RuntimeError("died")
+        super().put_run(*args)
+
+    def begin_run(self, *args: Any) -> bool:
+        if "begin" in self.dead:
+            raise RuntimeError("died")
+        return super().begin_run(*args)
+
+
+def _checked(b: dict[str, Any], store: BenchStore, updraft: FakeUpdraft, **kwargs: Any) -> Any:
+    done = store.records("pilot")
+    blocked = cell_blocks(b, done, catalog=updraft.catalog, validations={})
+    return run_bench(
+        b, store, updraft.client(), blocked=blocked, catalog=updraft.catalog, done=done, **kwargs
+    )
+
+
+@pytest.mark.parametrize("dead", [("cell",), ("run",)])
+def test_a_run_accepted_before_a_crash_is_reconciled_whatever_the_config_is_now(dead):
+    store, updraft = DyingStore(FakeTable()), FakeUpdraft()
+    updraft.catalog = catalog(pools=[pool("off", True)])
+    version = updraft.catalog["configVersion"]
+    b = add_task(add_team(bench(trials=2), "off"), {"id": "retry", "issue": 17})
+    store.create(b)
+    store.dead = dead
+    with pytest.raises(RuntimeError, match="died"):
+        _checked(b, store, updraft)
+    assert len(updraft.posts()) == 1 and store.cells("pilot") == {}
+
+    store.dead = ()
+    updraft.catalog = catalog(pools=[pool("off", False)])
+    updraft.base = OTHER  # the branch moved too
+    result = preflight(
+        b, store.records("pilot"), catalog=updraft.catalog, history={}, validations={}
+    )
+    assert "team_config_pinned" in [w["code"] for w in result["warnings"]]
+    ran = _checked(b, store, updraft)
+    assert [(c["trial"], c["disposition"]) for c in ran["sent"]] == [(1, "duplicate")]
+    assert ran["sent"][0]["base_sha"] == SHA
+    assert updraft.posts()[-1]["configVersion"] == version
+    # The trial that never started is judged by the config it would start on.
+    assert [c["trial"] for c in ran["blocked"]] == [2]
+
+
+def test_nothing_is_sent_when_the_run_cannot_be_recorded_first():
+    store, updraft = DyingStore(FakeTable()), FakeUpdraft()
+    b = full()
+    store.create(b)
+    store.dead = ("begin",)
+    with pytest.raises(RuntimeError, match="died"):
+        _checked(b, store, updraft)
+    assert updraft.posts() == []
+
+
+def test_a_run_another_dispatch_just_started_is_left_to_the_next_call():
+    store, updraft = BenchStore(FakeTable()), FakeUpdraft()
+    b = full()
+    store.create(b)
+    done = store.records("pilot")
+    store.begin_run("pilot", run_state_key("retry", 1), {"state": "attempted"})
+    ran = run_bench(b, store, updraft.client(), catalog=updraft.catalog, done=done)
+    assert updraft.posts() == [] and ran["remaining"] == 2
+
+
+@pytest.mark.parametrize("status", [401, 403, 409])
+def test_a_plain_refusal_of_the_first_request_pins_nothing(status):
+    store, updraft = BenchStore(FakeTable()), FakeUpdraft()
+    b = full()
+    store.create(b)
+    said = {
+        401: {"disposition": "unauthorized"},
+        403: {"disposition": "scope_missing", "scope": "team-runs:start"},
+        409: {"disposition": "issue_needs_team_run_label"},
+    }[status]
+    updraft.answers = [httpx.Response(status, json=said)]
+    if status == 409:
+        _checked(b, store, updraft)
+    else:
+        with pytest.raises(AppError):
+            _checked(b, store, updraft)
+    assert run_state_key("retry", 1) not in store.records("pilot")
+    # So the next try is on the config as it is then.
+    updraft.catalog = catalog()
+    assert len(_checked(b, store, updraft)["sent"]) == 2
+    assert updraft.posts()[-1]["configVersion"] == updraft.catalog["configVersion"]
+
+
+def test_a_refused_key_after_an_unanswered_attempt_leaves_the_run_possibly_started():
+    store, updraft = BenchStore(FakeTable()), FakeUpdraft()
+    b = full()
+    store.create(b)
+    updraft.answers = [httpx.Response(503), httpx.Response(401, json={})]
+    with pytest.raises(AppError):
+        _checked(b, store, updraft)
+    assert run_state_key("retry", 1) in store.records("pilot")
 
 
 async def test_an_unanswered_first_request_is_replayed_whatever_the_config_is_now(client, updraft):

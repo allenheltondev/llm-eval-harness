@@ -66,6 +66,26 @@ def agents_by_state(
     )
 
 
+def config_version(catalog: Mapping[str, Any] | None) -> int | None:
+    """The published config version the catalog describes, when it says."""
+    version = (catalog or {}).get("configVersion")
+    return version if type(version) is int else None
+
+
+def single_agent_pools(catalog: Mapping[str, Any] | None) -> list[str] | None:
+    """The pools with exactly one enabled agent in the catalog's config: what a run started
+    on it is later held to. ``None`` when the catalog does not name its version or pools, so
+    it is evidence of nothing."""
+    listed = listed_teams(catalog)
+    if listed is None or config_version(catalog) is None:
+        return None
+    return sorted(
+        name
+        for name, entry in listed.items()
+        if (agents := agents_by_state(entry)) is not None and len(agents[0]) == 1
+    )
+
+
 def agent_names(agents: Iterable[Mapping[str, Any]]) -> str:
     return ", ".join(str(agent.get("name")) for agent in agents)
 

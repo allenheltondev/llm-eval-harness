@@ -292,7 +292,8 @@ cells they name: a graded task with no `ok` validation of exactly its fixture; a
 that is not a full SHA, or that Updraft answered `base_unavailable` for (Updraft's answer is
 the only fetchability evidence the stack has); an issue without the `updraft:team-run`
 label; a team that is not one enabled agent when the bench requires that (or, then, an
-unreadable catalog). A bench with none of these holds back only teams Updraft would not run, and
+unreadable catalog, or a task and trial that may have started on a config not known to have had
+the team as one agent: `team_unverified`, which needs a new benchmark). A bench with none of these holds back only teams Updraft would not run, and
 `preflight_bench` says so in a warning, code `ungated`, so a forgotten fixture is never
 mistaken for a gated bench. On a gated bench, tasks with no fixture are named in a
 `tasks_without_hidden_tests` warning: the report ranks no team on them by hidden tests.

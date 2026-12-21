@@ -1701,6 +1701,8 @@ export interface BenchTeamEstimate {
 export interface BenchPreflight {
   benchmark_id: string
   ready: boolean
+  /** The Updraft config version checked; `null` when its catalog could not be read. */
+  config_version?: number | null
   cells: {
     total: number
     dispatched: number

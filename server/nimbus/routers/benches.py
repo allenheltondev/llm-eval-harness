@@ -217,7 +217,7 @@ def _preflight(
     """The bench's preflight (:mod:`nimbus.agentjobs.preflight`). Reads only."""
     return preflight(
         bench,
-        store.cells(bench["benchmark_id"]) if done is None else done,
+        store.records(bench["benchmark_id"]) if done is None else done,
         catalog=_catalog(updraft, bench["repository"]),
         history=_history(jobs, list(bench["teams"])),
         max_cells=MAX_CELLS,
@@ -272,13 +272,18 @@ def dispatch_bench(
     if pass_id is not None and (not isinstance(pass_id, str) or not ID.fullmatch(pass_id)):
         raise BadRequestError("pass must be an id (letters, digits, '_', '.', '-')")
     bench = store.require(benchmark_id)
+    catalog = _catalog(updraft, bench["repository"])
+    # Read once: a run another dispatch starts from here on is found as it is recorded.
+    done = store.records(benchmark_id)
     blocked = cell_blocks(
         bench,
-        store.cells(benchmark_id),
-        catalog=_catalog(updraft, bench["repository"]),
+        done,
+        catalog=catalog,
         validations=_records(bench, validations),
     )
-    return run_bench(bench, store, updraft, pass_id=pass_id, blocked=blocked)
+    return run_bench(
+        bench, store, updraft, pass_id=pass_id, blocked=blocked, catalog=catalog, done=done
+    )
 
 
 @router.post("/benches/{benchmark_id}/validations")

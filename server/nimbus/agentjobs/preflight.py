@@ -54,19 +54,23 @@ from nimbus.agentjobs.benches import (
     cells,
     dispatched,
     enforced,
+    keeps_config,
+    maybe_pinned,
     maybe_started,
     pinned_base,
-    started,
+    run_state_key,
 )
 from nimbus.agentjobs.benchmark import _duration_ms, _percentile, arm_of
 from nimbus.agentjobs.schemas import is_benchmark, is_synthetic
 from nimbus.agentjobs.teams import (
     CONFIG_KEPT,
     INVALID_TEAM,
+    NEEDS_NEW_BENCHMARK,
     TEAM_DISABLED,
     TEAM_UNKNOWN,
     agent_names,
     agents_by_state,
+    config_version,
     listed_teams,
     team_problems,
 )
@@ -262,7 +266,7 @@ def _check_teams(
                 deferred,
             )
         )
-    known = started(done, bench)
+    known = keeps_config(done, bench)
     refused = [
         (task["id"], team, trial)
         for task, team, trial in waiting
@@ -354,6 +358,9 @@ BASE_UNAVAILABLE = "base_unavailable"
 NOT_LABELED = "issue_not_labeled"
 NOT_SINGLE_AGENT = "team_not_single_agent"
 TEAMS_UNCHECKED = "teams_unchecked"
+#: In a run that may have started, nothing shows the team was one agent in its config.
+TEAM_UNVERIFIED = "team_unverified"
+_TEAM_CODES = (NOT_SINGLE_AGENT, TEAMS_UNCHECKED, TEAM_UNVERIFIED)
 
 
 def task_validations(
@@ -386,9 +393,10 @@ def cell_blocks(
     (``{code, message}``): in any bench those of a team Updraft would not run, in a gated
     one also those its gates refuse.
 
-    The catalog is of the active config, so in a run that may have started it holds back
-    neither a team Updraft would not run now nor, once sent (it passed then), one that is
-    no longer a single agent."""
+    The catalog is of the active config, so it decides only for runs that cannot have
+    started. In one that may have, whether Updraft can run a team is its own to say, and a
+    team is a single agent only by what was recorded of the run's own config
+    (:func:`_verified_single`): with no such evidence it is held back."""
     task_reasons = _task_blocks(bench, done, catalog, validations) if enforced(bench) else {}
     note = f". {CONFIG_KEPT}" if len(bench["teams"]) > 1 else ""
     unrunnable = {
@@ -405,11 +413,34 @@ def cell_blocks(
         if (task["id"], trial) not in pinned:
             team_reasons = unrunnable.get(team) or not_single.get(team, [])
         else:
-            team_reasons = [] if key in done else not_single.get(team, [])
+            verified = not bench.get("single_agent_teams") or _verified_single(
+                done.get(run_state_key(task["id"], trial)), done.get(key), team
+            )
+            team_reasons = [] if verified else [_unverified(team)]
         reasons = task_reasons.get(task["id"], []) + team_reasons
         if reasons:
             blocked[key] = reasons
     return blocked
+
+
+def _verified_single(
+    run: Mapping[str, Any] | None, cell: Mapping[str, Any] | None, team: str
+) -> bool:
+    """Whether ``team`` was one enabled agent in the config its run was sent on: as recorded
+    with the run or, for a run from before that was, because the team was in a request that
+    was or may have been accepted, which it had to be checked for."""
+    pools = (run or {}).get("single_agent_teams")
+    if pools is not None:
+        return team in pools
+    return cell is not None and (bool(cell.get("base_sha")) or maybe_pinned(cell))
+
+
+def _unverified(team: str) -> dict[str, Any]:
+    return {
+        "code": TEAM_UNVERIFIED,
+        "message": f"{team}: the bench compares single agents, and nothing shows this team was "
+        f"one enabled agent in the config the run was sent on; {NEEDS_NEW_BENCHMARK}",
+    }
 
 
 def _task_blocks(
@@ -519,7 +550,7 @@ def _block_issues(
         for reason in blocked.get(cell_key(task["id"], team, trial), []):
             if reason["code"] in (NOT_LABELED, TEAM_UNKNOWN, TEAM_DISABLED):
                 continue
-            subject = team if reason["code"] in (NOT_SINGLE_AGENT, TEAMS_UNCHECKED) else task["id"]
+            subject = team if reason["code"] in _TEAM_CODES else task["id"]
             entry = by_code.setdefault(reason["code"], {"messages": {}, "subjects": set()})
             entry["messages"][subject] = reason["message"]
             entry["subjects"].add(subject)
@@ -547,7 +578,7 @@ def preflight(
 
     Args:
         bench: A stored bench, or a suite file in its shape.
-        done: Each dispatched cell's last result, by cell key (``BenchStore.cells``).
+        done: Each dispatched cell's last result and each run's record (``BenchStore.records``).
         catalog: Updraft's catalog, or ``None`` when it could not be read.
         history: :func:`team_history` of the bench's teams.
         max_cells: The most cells one benchmark holds, when checked here.
@@ -657,6 +688,8 @@ def preflight(
     return {
         "benchmark_id": bench.get("benchmark_id"),
         "ready": not blockers,
+        # The config checked: what a run not started yet is sent on.
+        "config_version": config_version(catalog),
         "cells": {
             "total": total,
             **counts,

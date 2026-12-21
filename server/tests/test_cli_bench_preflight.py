@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import types
@@ -10,7 +11,7 @@ from typing import Any
 import httpx
 import pytest
 
-from nimbus.cli import bench, bench_preflight
+from nimbus.cli import bench, bench_preflight, remote
 from tests import test_cli_bench
 from tests.test_cli_bench import KEY as SUITE_KEY
 from tests.test_cli_bench import SUITE, UPDRAFT, cli
@@ -257,7 +258,10 @@ def test_a_resume_leaves_runs_that_may_have_started_to_updraft(world, suite_file
     first = cli("bench", "run", "--suite", path, "--benchmark-id", "r1", "--no-wait", "--yes")
     assert first.code == 1
     recorded = bench.load_manifest("r1")
-    assert recorded["task_started"] == {tasks[0]: [1]}
+    assert {key: run["state"] for key, run in recorded["runs"].items()} == {
+        f"{tasks[0]}:1": "started",
+        f"{tasks[1]}:1": "attempted",
+    }
     assert recorded["task_unanswered"] == {tasks[1]: 1}
 
     world.catalog = catalog(pools=[{"name": "flash", "agents": []}, on[1]])
@@ -267,3 +271,74 @@ def test_a_resume_leaves_runs_that_may_have_started_to_updraft(world, suite_file
     # A benchmark that has not started is stopped.
     fresh = cli("bench", "run", "--suite", path, "--benchmark-id", "r2", "--no-wait", "--yes")
     assert fresh.code == 2 and "| blocker: flash: no enabled agent" in fresh.err
+
+
+def _pools(version: int, *on: str) -> dict[str, Any]:
+    return catalog(
+        configVersion=version,
+        pools=[
+            {"name": n, "agents": [{"name": n, "enabled": n in on}]} for n in ("flash", "baseline")
+        ],
+    )
+
+
+def test_a_later_trial_lost_after_the_base_is_known_is_replayed_on_its_own_config(
+    world, suite_file, monkeypatch
+):
+    world.catalog = _pools(1, "flash", "baseline")
+    task = SUITE["tasks"][0]
+    path = suite_file({**SUITE, "tasks": [task], "trials": 2})
+    handle, posts = world.handle, []
+
+    def lose_the_second(request: httpx.Request) -> httpx.Response:
+        answer = handle(request)
+        if request.url.path.endswith("/api/team-runs"):
+            posts.append(json.loads(request.content))
+            if posts[-1]["tags"]["trial"] == 2 and len(posts) <= 4:
+                raise httpx.ReadTimeout("lost", request=request)
+        return answer
+
+    monkeypatch.setattr(remote, "transport", httpx.MockTransport(lose_the_second))
+    run = ("bench", "run", "--suite", path, "--benchmark-id", "r1", "--no-wait", "--yes")
+    assert cli(*run).code == 1
+    recorded = bench.load_manifest("r1")
+    assert recorded["task_bases"] and recorded["task_unanswered"] == {}
+    assert recorded["runs"][f"{task['id']}:2"]["state"] == "attempted"
+
+    world.catalog = _pools(2, "baseline")
+    again = cli(*run)
+    assert again.code == 0, again.err
+    assert {post["configVersion"] for post in posts} == {1}
+    assert "| blocker: flash" in cli(*run[:5], "r2", *run[6:]).err
+
+
+def test_a_run_that_died_before_recording_its_answers_is_replayed(world, suite_file, monkeypatch):
+    world.catalog = _pools(1, "flash", "baseline")
+    path = suite_file({**SUITE, "tasks": SUITE["tasks"][:1], "trials": 2})
+    run = ("bench", "run", "--suite", path, "--benchmark-id", "r1", "--no-wait", "--yes")
+    send = bench._send
+
+    async def die(*args: Any) -> dict[str, Any]:
+        await send(*args)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patched:
+        patched.setattr(bench, "_send", die)
+        with contextlib.suppress(KeyboardInterrupt):
+            cli(*run)
+    assert len(world.dispatched) == 1
+    recorded = bench.load_manifest("r1")
+    assert recorded["dispatched"] == [] and len(recorded["runs"]) == 1
+
+    # Off now, and the branch moved: the accepted trial is replayed first, naming no base.
+    world.catalog = _pools(2, "baseline")
+    world.heads = ["d" * 40]
+    blocked = cli(*run)
+    # Its second trial never started, so flash still blocks that one.
+    assert blocked.code == 2 and "| blocker: flash" in blocked.err
+    assert "| warning: Updraft's current config would not run these teams" in blocked.err
+    world.catalog = _pools(3, "flash", "baseline")
+    assert cli(*run).code == 0
+    replay, second = (body for body, _ in world.dispatched[1:])
+    assert "baseSha" not in replay and replay["configVersion"] == 1
+    assert second["baseSha"] == "c" * 40 and second["configVersion"] == 3
