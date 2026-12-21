@@ -34,7 +34,7 @@ function settings(overrides: Partial<UpdraftSettings> = {}): UpdraftSettings {
     auth: 'none',
     api_key: { configured: false, valid: null, prefix: null, set_at: null, source: null },
     can_set_key: true,
-    scopes: ['benchmark:dispatch', 'benchmark:read', 'benchmark:validate'],
+    scopes: ['benchmark:dispatch', 'benchmark:read'],
     ...overrides
   }
 }

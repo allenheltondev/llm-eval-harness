@@ -125,7 +125,7 @@ unknown-tool error. A tool whose dependency this stack lacks (the deployed table
 Updraft) is not registered either.
 
 **`bench:write` is the only scope that reaches anything Updraft charges for**
-(`dispatch_bench`, `dispatch_bench_suite`, `validate_bench_case`), and a test holds it
+(`dispatch_bench`), and a test holds it
 there. So `all:read` plus `evals:write` is an assistant that can read everything and
 start evaluations, and can never dispatch a benchmark.
 
@@ -134,7 +134,7 @@ start evaluations, and can never dispatch a benchmark.
 | Tool | Scope | What it does |
 |---|---|---|
 | `whoami` | every key | This key's label, scopes, expiry and the user it acts as, and what this stack has (its table, Updraft) with the tools that lack means are not offered. |
-| `whats_running` | `history:read` | Start here. Benchmark runs with cells not yet dispatched or not finished, evaluations in flight, the few waiting longest; says which parts it skipped (scope, stack) or could not read. |
+| `whats_running` | `history:read` | Start here. Benchmarks with cells not yet dispatched or not finished, evaluations in flight, the few waiting longest; says which parts it skipped (scope, stack) or could not read. |
 | `list_runs` | `history:read` | Stored runs, newest first, as compact rows; pages with `next_cursor`. |
 | `show` | `history:read` | One run or evaluation by id, in full, as `nimbus show` gives it. |
 | `list_models` | `runs:read` | Every model this stack can run, across providers. |
@@ -144,33 +144,30 @@ start evaluations, and can never dispatch a benchmark.
 | `get_evaluation` | `evals:read` | Status and progress, and once finished the graded result; with `fail_under`, `fail_on_case_failure` or `gate`, the same verdict `nimbus eval` gates on. |
 | `list_evaluations` | `evals:read` | Evaluations newest first, by kind, status or `tags` (every one named). |
 | `compare_evaluations` | `evals:read` | Suite evaluations of the same suite as different arms, case by case and per category of work. |
-| `list_bench_runs` | `bench:read` | Benchmark runs with jobs in a window, plus every bench built in the app. |
-| `get_bench_report` | `bench:read` | One run's paired report, as `nimbus bench report --json` gives it. |
-| `get_bench_production` | `bench:read` | A run's difficulty-tier routes beside production outcomes. |
-| `list_benches` / `get_bench` | `bench:read` | Benches built in the app; one in full (arms, cases, validations, progress). |
-| `get_agent_job` | `bench:read` | One finished Updraft job as Nimbus stored it, by Updraft's `stack` and `jobId`: model, tier and how its route was chosen, cost, duration, outcome, hidden tests, merge. |
+| `list_benchmarks` | `bench:read` | Benchmarks with jobs in a window, plus every bench built in the app. |
+| `get_bench_report` | `bench:read` | One benchmark's paired report, as `nimbus bench report --json` gives it: merge-ready and success rates from each job's review and CI, and whether each task's arms (teams) ran the same base commit and issue text. |
+| `get_bench_production` | `bench:read` | A benchmark's difficulty-tier routes beside production outcomes. |
+| `list_benches` / `get_bench` | `bench:read` | Benches built in the app; one in full (teams, tasks, progress). |
+| `get_agent_job` | `bench:read` | One finished Updraft job as Nimbus stored it, by Updraft's `stack` and `jobId`: model, tier and how its route was chosen, cost, duration, outcome, review, CI, merge, tags. |
 | `list_agent_jobs` | `bench:read` | Finished Updraft jobs, newest first; pages with `next_cursor`. |
 | `compare_agent_jobs` | `bench:read` | Production jobs in a window compared by model (or effort, agent, adapter). Compare the windows before and after a routing change to measure it. |
-| `get_benchmark_catalog` | `bench:read` | What Updraft can benchmark here: workflows, agents, judges, issues, hidden-test refs. |
-| `preflight_bench` | `bench:read` | What a dispatch now would send and may cost, its blockers and warnings, and the `plan` (and `acknowledge`) a dispatch must name. Dispatches nothing. |
-| `create_bench` / `add_bench_arm` / `add_bench_cases` | `bench:write` | Build a bench. Dispatch nothing, but change its plan. |
-| `validate_bench_case` | `bench:write` | Run a case's hidden tests on Updraft at base and reference, with no agent. Spends on Updraft. |
-| `refresh_bench_case_validation` | `bench:write` | Read a validation from Updraft again. Starts nothing. |
-| `dispatch_bench` | `bench:write` | Send the cells not yet dispatched, under the preflight's `plan`. Spends on Updraft. See [Dispatching](#dispatching). |
-| `launch_bench_suite` | `bench:write` | A new run of a stored suite version with the given arms. Dispatches nothing. |
-| `dispatch_bench_suite` | `bench:write` | Dispatch a launched suite run, exactly as its manifest planned. Spends on Updraft. |
+| `get_benchmark_catalog` | `bench:read` | What Updraft can benchmark here: the repository, workflows with the logins allowed to dispatch them, issues. It does not list teams. |
+| `preflight_bench` | `bench:read` | What a dispatch now would send and may cost, its blockers and warnings. Informational; dispatches nothing. |
+| `create_bench` / `add_bench_team` / `add_bench_tasks` | `bench:write` | Build a bench: a workflow and the actor it is dispatched as, Updraft teams (pools; each is an arm) and tasks (issues). Dispatch nothing. |
+| `dispatch_bench` | `bench:write` | Send the cells not yet dispatched as ordinary Updraft jobs tagged with the benchmark, task, team and trial. Spends on Updraft. See [Dispatching](#dispatching). |
+| `launch_bench_suite` | `bench:write` | A new benchmark of a stored suite version's tasks on the given teams. Dispatches nothing. |
 | `list_bench_suites` / `get_bench_suite` | `suites:read` | Stored benchmark suites; one suite's revisions, or one version whole. |
-| `compare_bench_suites` | `suites:read` | Whether stored benchmark runs can be compared: same suite hash and grading identity. |
-| `list_suite_runs` | `suites:read` | The runs launched from a suite version, each with its grading identity. |
+| `compare_benchmarks` | `suites:read` | Whether benchmarks can be compared, decided from what their jobs ran: each task on the same base commit and issue text everywhere, and one reviewer. |
+| `list_suite_runs` | `suites:read` | The benchmarks launched from a suite version. |
 | `save_bench_suite` | `suites:write` | A new suite version from a stored bench, an earlier version (next revision or clone) or an exported document. Never changes a version; spends nothing. |
 
 ### Alongside Updraft's server
 
 Nimbus measures Updraft and never configures it. An assistant connected to both changes
-agents, workflows and label routing with Updraft's own tools, and measures here: a job
+agents, teams, workflows and label routing with Updraft's own tools, and measures here: a job
 Updraft ran is `get_agent_job` with the same `stack` and `jobId`, and a routing change is
 `compare_agent_jobs` over the window before it beside the window after it (or a
-benchmark run, for curated cases). The server's instructions tell the model the same.
+benchmark, for curated tasks). The server's instructions tell the model the same.
 
 Results come back as `structuredContent` plus the same JSON as text. A route's refusal
 (`4xx`) reaches the model as an `isError` result with the route's own message, so it can
@@ -183,15 +180,17 @@ The safety rules are the `/benches` routes' own, so the app, the API and an assi
 follow the same ones:
 
 1. `preflight_bench` returns what would be sent, the cost estimate from past jobs, any
-   blockers, any warnings, a `plan` hash and, with warnings, an `acknowledge` value. The
-   tool's description tells the assistant to show you the cost and warnings and wait for
-   your confirmation.
-2. `dispatch_bench` requires that `plan`. If the bench changed since (an arm or case
-   added, a base pinned), it is refused with `preflight_plan_changed`: preflight again.
-   With warnings, it is refused unless `acknowledge` names them as they are now.
+   blockers and any warnings. It informs and does not gate; the tool's description tells
+   the assistant to show you the cost, blockers and warnings and wait for your
+   confirmation.
+2. `dispatch_bench` sends one Updraft team run per task and trial, with the teams still
+   to send. Each team gets an ordinary job (normal review, revisions and CI) tagged with
+   the benchmark, task, team and trial. Updraft starts one job per cell however often it
+   is sent, and every request of a task after the first names the commit its first one
+   started from, so all its jobs start from one base.
 3. Cells go out in budgeted batches inside one tool call, which stops well inside the
    deployed request limit. If cells remain, the answer says to call `dispatch_bench`
-   again with the same `run_id` and `plan` and `pass_id` set to the returned `pass`: that
+   again with the same `benchmark_id` and `pass_id` set to the returned `pass`: that
    is safe to repeat and never sends a cell twice. Pass an `idempotency_key` and a retried
    call continues the same pass.
 4. A pass tries each cell once. To retry cells Updraft refused, once the cause is fixed,

@@ -1,4 +1,4 @@
-/** Suite versions (#96): snapshot, import, open, export, clone, launch, compare. */
+/** Suite versions (#96): snapshot, import, open, export, clone, launch; comparing benchmarks. */
 
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
@@ -12,10 +12,11 @@ const suites = {
   launch: vi.fn()
 }
 const benches = { catalog: vi.fn(), get: vi.fn() }
+const benchmarks = { list: vi.fn(), get: vi.fn(), compare: vi.fn() }
 
 vi.mock('../../../api', async importOriginal => {
   const actual = await importOriginal<typeof import('../../../api')>()
-  return { ...actual, api: { ...actual.api, suites, benches } }
+  return { ...actual, api: { ...actual.api, suites, benches, benchmarks } }
 })
 
 const { ApiError } = await import('../../../api')
@@ -29,7 +30,6 @@ function catalog(): BenchmarkCatalog {
   return {
     repository: 'acme/sandbox',
     private: true,
-    configVersion: 7,
     workflows: [
       {
         id: 'build',
@@ -37,21 +37,18 @@ function catalog(): BenchmarkCatalog {
           { name: 'flash', adapter: 'vibe', model: 'mistral-flash' },
           { name: 'sonnet', adapter: 'claude', model: 'sonnet' }
         ],
-        judges: [{ name: 'judge', adapter: 'codex', model: 'gpt' }],
         actors: ['allen']
       },
-      { id: 'fix', builders: [], judges: [], actors: ['allen'] }
+      { id: 'fix', builders: [], actors: ['allen', 'mallory'] }
     ],
     issues: [],
-    issuesTruncated: false,
-    hiddenRefs: [],
-    hiddenRefsTruncated: false
+    issuesTruncated: false
   }
 }
 
 function version(overrides: Partial<SuiteVersion> = {}): SuiteVersion {
   return {
-    format: 'nimbus.suite/v1',
+    format: 'nimbus.suite/v2',
     suite_id: 'core',
     revision: 2,
     hash: HASH,
@@ -61,82 +58,36 @@ function version(overrides: Partial<SuiteVersion> = {}): SuiteVersion {
     source_ref: 'core@1',
     description: 'harder',
     created_at: 'c',
-    cases: [
-      {
-        id: 'retry',
-        issue: 17,
-        issue_title: 'Retry backoff',
-        issue_fingerprint: 'sha256:f',
-        base_sha: 'c'.repeat(40),
-        hidden_tests: {
-          ref: 'refs/updraft/hidden/retry',
-          sha: 'a'.repeat(40),
-          paths: ['tests/hidden/'],
-          command: 'sh run.sh',
-          expectedTotal: 8
-        },
-        validation: {
-          id: 'val_AAAAAAAAAAAAAAAA',
-          base: 'c'.repeat(40),
-          reference: 'e'.repeat(40),
-          result: { status: 'valid' },
-          checked_at: null
-        },
-        tags: ['ui'],
-        difficulty: 'hard'
-      },
-      {
-        id: 'docs',
-        issue: 18,
-        issue_title: null,
-        issue_fingerprint: 'sha256:g',
-        base_sha: 'd'.repeat(40),
-        hidden_tests: null,
-        validation: null,
-        tags: [],
-        difficulty: null
-      }
+    tasks: [
+      { id: 'retry', issue: 17, issue_title: 'Retry backoff', tags: ['ui'], difficulty: 'hard' },
+      { id: 'docs', issue: 18, issue_title: null, tags: [], difficulty: null }
     ],
     ...overrides
   }
 }
 
-function run(runId: string, grading: string | null): SuiteRun {
+function run(benchmarkId: string): SuiteRun {
   return {
-    run_id: runId,
-    created_at: 'c',
+    benchmark_id: benchmarkId,
     suite: { suite_id: 'core', revision: 2, hash: HASH },
-    manifest_hash: 'sha256:m',
-    grading: grading
-      ? {
-          suite_hash: HASH,
-          workflow: 'build',
-          judge: null,
-          rubric_version: 1,
-          hash: grading
-        }
-      : null,
-    arms: { a: { name: 'flash', model: 'mistral-flash' }, b: { name: 'sonnet' } },
-    config_version: 7,
+    workflow: 'build',
+    teams: ['flash', 'opus'],
     trials: 1,
-    issue_drift: [],
-    task_unverified: {}
+    created_at: 'c'
   }
 }
 
 function bench(overrides: Partial<StoredBench> = {}): StoredBench {
   return {
-    run_id: 'pilot',
+    benchmark_id: 'pilot',
     repository: 'acme/sandbox',
     workflow: 'build',
     actor: 'allen',
-    config_version: 7,
     trials: 1,
-    judge: null,
-    arms: {},
-    cases: [
-      { id: 'retry', issue: 17, hidden_tests: null, base_sha: 'c'.repeat(40), tags: [] },
-      { id: 'new', issue: 19, hidden_tests: null, base_sha: null, tags: [] }
+    teams: [],
+    tasks: [
+      { id: 'retry', issue: 17, tags: [] },
+      { id: 'new', issue: 19, tags: [] }
     ],
     created_at: 'c',
     updated_at: 'u',
@@ -148,8 +99,8 @@ function bench(overrides: Partial<StoredBench> = {}): StoredBench {
 
 function summary() {
   const listed: Partial<SuiteVersion> = version()
-  delete listed.cases
-  return { ...listed, case_count: 2, revisions: 2 }
+  delete listed.tasks
+  return { ...listed, task_count: 2, revisions: 2 }
 }
 
 beforeEach(() => {
@@ -158,9 +109,9 @@ beforeEach(() => {
   useBenchmarkStore.setState({ ...INITIAL_BENCHMARK_STATE })
   suites.list.mockResolvedValue({ items: [summary()] })
   suites.get.mockResolvedValue(version())
-  suites.runs.mockResolvedValue({ hash: HASH, items: [run('run-a', 'sha256:g1')] })
+  suites.runs.mockResolvedValue({ hash: HASH, items: [run('bench-a')] })
   suites.save.mockResolvedValue({ ...version({ revision: 3 }), created: true })
-  suites.launch.mockResolvedValue({ ...bench({ run_id: 'run-new' }), warnings: [] })
+  suites.launch.mockResolvedValue(bench({ benchmark_id: 'bench-new' }))
   benches.catalog.mockResolvedValue(catalog())
 })
 
@@ -208,10 +159,10 @@ describe('SuitesPanel', () => {
     expect(await screen.findByTestId('suite-load-error')).toHaveTextContent('boom')
   })
 
-  it("snapshots the open bench's cases, defaulting the suite id to the run id", async () => {
+  it("snapshots the open bench's tasks, defaulting the suite id to the benchmark id", async () => {
     open({ bench: bench() })
     const form = await screen.findByTestId('suite-snapshot')
-    expect(form).toHaveTextContent('1 case(s) are not pinned')
+    expect(form).toHaveTextContent('Save the tasks of pilot')
     fireEvent.click(within(form).getByTestId('suite-snapshot-save'))
     await waitFor(() =>
       expect(suites.save).toHaveBeenCalledWith({ suite_id: 'pilot', bench: 'pilot' })
@@ -223,10 +174,10 @@ describe('SuitesPanel', () => {
     await waitFor(() =>
       expect(suites.save).toHaveBeenLastCalledWith({ suite_id: 'my-core', bench: 'pilot' })
     )
-    expect(await screen.findByText(/already holds exactly these cases/)).toBeInTheDocument()
+    expect(await screen.findByText(/already holds exactly these tasks/)).toBeInTheDocument()
   })
 
-  it('offers no snapshot of a run launched from a suite (its cases already are one)', async () => {
+  it('offers no snapshot of a benchmark launched from a suite (its tasks already are one)', async () => {
     open({ bench: bench({ suite: { suite_id: 'core', revision: 2, hash: HASH } }) })
     await screen.findByTestId('suite-list')
     expect(screen.queryByTestId('suite-snapshot')).toBeNull()
@@ -243,13 +194,13 @@ describe('SuitesPanel', () => {
     expect(await screen.findByTestId('suite-import-problem')).toBeInTheDocument()
     expect(suites.save).not.toHaveBeenCalled()
     fireEvent.change(screen.getByTestId('suite-import-text'), {
-      target: { value: JSON.stringify({ repository: 'acme/sandbox', cases: [] }) }
+      target: { value: JSON.stringify({ repository: 'acme/sandbox', tasks: [] }) }
     })
     fireEvent.click(go)
     await waitFor(() =>
       expect(suites.save).toHaveBeenCalledWith({
         suite_id: 'again',
-        document: { repository: 'acme/sandbox', cases: [] }
+        document: { repository: 'acme/sandbox', tasks: [] }
       })
     )
     expect(screen.queryByTestId('suite-import-problem')).toBeNull()
@@ -267,7 +218,7 @@ describe('SuitesPanel', () => {
     expect(await screen.findByTestId('suite-error')).toHaveTextContent('changed after export')
   })
 
-  it('opens a version: its pinned cases, lineage, export, and runs that compare', async () => {
+  it('opens a version: its tasks, lineage, export, and the benchmarks launched from it', async () => {
     open()
     const view = await openVersion()
     expect(suites.get).toHaveBeenCalledWith('core', 2)
@@ -275,14 +226,12 @@ describe('SuitesPanel', () => {
     expect(view).toHaveTextContent('core@2 · acme/sandbox')
     expect(view).toHaveTextContent('From clone core@1')
     expect(view).toHaveTextContent('harder')
-    const cases = within(view).getByTestId('suite-cases')
-    expect(cases).toHaveTextContent('#17 Retry backoff')
-    expect(cases).toHaveTextContent('cccccccccccc')
-    expect(cases).toHaveTextContent('valid')
-    expect(cases).toHaveTextContent('hard')
+    const tasks = within(view).getByTestId('suite-tasks')
+    expect(tasks).toHaveTextContent('#17 Retry backoff')
+    expect(tasks).toHaveTextContent('hard')
+    expect(tasks).toHaveTextContent('ui')
     expect(within(view).getByTestId('suite-export')).toHaveAttribute('download', 'core@2.json')
-    expect(screen.getByTestId('suite-runs-comparable')).toHaveTextContent('these runs compare')
-    expect(screen.getByTestId('suite-runs')).toHaveTextContent('mistral-flash, sonnet')
+    expect(screen.getByTestId('suite-runs')).toHaveTextContent('bench-a — flash, opus · build')
 
     suites.get.mockResolvedValueOnce(
       version({ revision: 1, parent: null, source: 'bench', source_ref: null, description: null })
@@ -290,41 +239,10 @@ describe('SuitesPanel', () => {
     suites.runs.mockResolvedValueOnce({ hash: HASH, items: [] })
     fireEvent.click(within(view).getByTestId('suite-parent'))
     await waitFor(() => expect(suites.get).toHaveBeenLastCalledWith('core', 1))
-    expect(await screen.findByText('No runs launched from these cases yet.')).toBeInTheDocument()
+    expect(
+      await screen.findByText('No benchmarks launched from these tasks yet.')
+    ).toBeInTheDocument()
     expect(screen.getByTestId('suite-version')).toHaveTextContent('From bench')
-  })
-
-  it('says when runs of a version are graded differently', async () => {
-    suites.runs.mockResolvedValueOnce({
-      hash: HASH,
-      items: [
-        run('a', 'sha256:g1'),
-        run('b', 'sha256:g2'),
-        {
-          ...run('c', 'sha256:g1'),
-          issue_drift: [
-            {
-              case: 'retry',
-              issue: 17,
-              captured_title: 'Retry backoff',
-              title: 'Renamed',
-              body_changed: false,
-              fingerprint: 'sha256:n'
-            }
-          ]
-        },
-        { ...run('d', 'sha256:g1'), task_unverified: { retry: 'body not shown' } }
-      ]
-    })
-    open()
-    await openVersion()
-    const verdict = await screen.findByTestId('suite-runs-comparable')
-    expect(verdict).toHaveTextContent('2 grading identities')
-    expect(verdict).toHaveTextContent('2 ran changed or unverified task text: descriptive only')
-    expect(screen.getByTestId('suite-runs')).toHaveTextContent('issue changed: not comparable')
-    expect(screen.getByTestId('suite-runs')).toHaveTextContent(
-      'task text unverified for 1 case(s): descriptive only'
-    )
   })
 
   it('says when a version cannot be opened', async () => {
@@ -351,57 +269,59 @@ describe('SuitesPanel', () => {
     )
   })
 
-  it('launches a run of the version with one arm per agent picked, and opens it', async () => {
+  it('launches a benchmark of the version on the teams typed, and opens it', async () => {
     const onLaunched = open()
     await openVersion()
     const form = await screen.findByTestId('suite-launch')
     const go = within(form).getByTestId('suite-launch-go')
     expect(go).toBeDisabled()
-    fireEvent.click(within(form).getByTestId('suite-launch-arm-flash'))
-    fireEvent.click(within(form).getByTestId('suite-launch-arm-sonnet'))
-    fireEvent.click(within(form).getByTestId('suite-launch-arm-sonnet'))
-    fireEvent.change(within(form).getByTestId('suite-launch-judge'), {
-      target: { value: 'judge' }
+    expect(within(form).getByTestId('suite-launch-actor')).toHaveValue('allen')
+    fireEvent.change(within(form).getByTestId('suite-launch-teams'), {
+      target: { value: 'not/a team' }
+    })
+    expect(go).toBeDisabled()
+    fireEvent.change(within(form).getByTestId('suite-launch-teams'), {
+      target: { value: 'flash, Opus flash' }
     })
     fireEvent.change(within(form).getByTestId('suite-launch-trials'), { target: { value: '3' } })
-    fireEvent.change(within(form).getByTestId('suite-launch-run-id'), {
-      target: { value: 'Run A' }
+    fireEvent.change(within(form).getByTestId('suite-launch-benchmark-id'), {
+      target: { value: 'Bench A' }
     })
-    fireEvent.click(within(form).getByTestId('suite-launch-accept-drift'))
     fireEvent.click(go)
-    await waitFor(() => expect(onLaunched).toHaveBeenCalledWith('run-new'))
+    await waitFor(() => expect(onLaunched).toHaveBeenCalledWith('bench-new'))
     expect(suites.launch).toHaveBeenCalledWith('core', 2, {
-      run_id: 'run-a',
+      benchmark_id: 'bench-a',
       workflow: 'build',
+      actor: 'allen',
       trials: 3,
-      judge: 'judge',
-      arms: { flash: 'flash' },
-      accept_issue_drift: true
+      teams: ['flash', 'Opus']
     })
   })
 
-  it('launches on another workflow without a judge or run id, and shows warnings', async () => {
-    suites.launch.mockResolvedValueOnce({
-      ...bench({ run_id: 'run-x' }),
-      warnings: ['retry: issue #17 is now titled "Renamed"']
-    })
+  it('launches on another workflow, as the login picked, without a benchmark id', async () => {
     open()
     await openVersion()
     const form = await screen.findByTestId('suite-launch')
-    fireEvent.click(within(form).getByTestId('suite-launch-arm-flash'))
+    fireEvent.change(within(form).getByTestId('suite-launch-teams'), {
+      target: { value: 'flash' }
+    })
     fireEvent.change(within(form).getByTestId('suite-launch-workflow'), {
       target: { value: 'fix' }
+    })
+    // Two logins may dispatch it: one must be picked.
+    expect(within(form).getByTestId('suite-launch-go')).toBeDisabled()
+    fireEvent.change(within(form).getByTestId('suite-launch-actor'), {
+      target: { value: 'mallory' }
     })
     fireEvent.click(within(form).getByTestId('suite-launch-go'))
     await waitFor(() =>
       expect(suites.launch).toHaveBeenCalledWith('core', 2, {
         workflow: 'fix',
+        actor: 'mallory',
         trials: 1,
-        judge: null,
-        arms: { flash: 'flash' }
+        teams: ['flash']
       })
     )
-    expect(await screen.findByTestId('suite-launch-warning')).toHaveTextContent('Renamed')
   })
 
   it('shows a refused launch and does not open anything', async () => {
@@ -411,13 +331,15 @@ describe('SuitesPanel', () => {
     const onLaunched = open()
     await openVersion()
     const form = await screen.findByTestId('suite-launch')
-    fireEvent.click(within(form).getByTestId('suite-launch-arm-flash'))
+    fireEvent.change(within(form).getByTestId('suite-launch-teams'), {
+      target: { value: 'flash' }
+    })
     fireEvent.click(within(form).getByTestId('suite-launch-go'))
     expect(await screen.findByTestId('suite-error')).toHaveTextContent('another repository')
     expect(onLaunched).not.toHaveBeenCalled()
   })
 
-  it('says why runs cannot be launched without the software factory', async () => {
+  it('says why benchmarks cannot be launched without the software factory', async () => {
     benches.catalog.mockRejectedValue(
       new ApiError('not connected', { code: 'updraft_unavailable', status: 400 })
     )
@@ -427,9 +349,73 @@ describe('SuitesPanel', () => {
   })
 })
 
+describe('comparing two benchmarks', () => {
+  const listed = (...ids: string[]) =>
+    ids.map(benchmark_id => ({
+      benchmark_id,
+      arms: ['a'],
+      task_count: 1,
+      trials: 1,
+      jobs: 1,
+      first_finished_at: null,
+      last_finished_at: null
+    }))
+
+  it('needs two benchmarks to offer it', async () => {
+    useBenchmarkStore.setState({ benchmarks: listed('only') })
+    open()
+    await screen.findByTestId('suite-list')
+    expect(screen.queryByTestId('benchmark-compare')).toBeNull()
+  })
+
+  it('asks whether the two picked compare, and says why not', async () => {
+    useBenchmarkStore.setState({ benchmarks: listed('a', 'b', 'c') })
+    benchmarks.compare.mockResolvedValueOnce({
+      comparable: false,
+      reasons: ['The benchmarks do not cover the same tasks.'],
+      benchmarks: [
+        { benchmark_id: 'a', tasks: {}, reviewer: 'rev', complete: true },
+        { benchmark_id: 'c', tasks: {}, reviewer: 'rev', complete: true }
+      ]
+    })
+    open()
+    const form = await screen.findByTestId('benchmark-compare')
+    fireEvent.change(within(form).getByTestId('compare-b'), { target: { value: 'c' } })
+    fireEvent.click(within(form).getByTestId('compare-go'))
+    await waitFor(() => expect(benchmarks.compare).toHaveBeenCalledWith(['a', 'c']))
+    const result = await screen.findByTestId('compare-result')
+    expect(result).toHaveTextContent('a and c do not compare.')
+    expect(result).toHaveTextContent('do not cover the same tasks')
+
+    benchmarks.compare.mockResolvedValueOnce({
+      comparable: true,
+      reasons: [],
+      benchmarks: [
+        { benchmark_id: 'a', tasks: {}, reviewer: 'rev', complete: true },
+        { benchmark_id: 'b', tasks: {}, reviewer: 'rev', complete: true }
+      ]
+    })
+    fireEvent.change(within(form).getByTestId('compare-b'), { target: { value: 'b' } })
+    fireEvent.click(within(form).getByTestId('compare-go'))
+    expect(await screen.findByText('a and b compare.')).toBeInTheDocument()
+  })
+
+  it('cannot compare a benchmark with itself, and shows a failure', async () => {
+    useBenchmarkStore.setState({ benchmarks: listed('a', 'b') })
+    benchmarks.compare.mockRejectedValueOnce(new ApiError('down', { code: 'internal_error' }))
+    open()
+    const form = await screen.findByTestId('benchmark-compare')
+    fireEvent.change(within(form).getByTestId('compare-b'), { target: { value: 'a' } })
+    expect(within(form).getByTestId('compare-go')).toBeDisabled()
+    fireEvent.change(within(form).getByTestId('compare-b'), { target: { value: 'b' } })
+    fireEvent.click(within(form).getByTestId('compare-go'))
+    expect(await screen.findByTestId('compare-error')).toHaveTextContent('down')
+  })
+})
+
 describe('useSuiteStore', () => {
   it('launches nothing with no version open, and close forgets the version', async () => {
-    expect(await useSuiteStore.getState().launch({ workflow: 'build', arms: {} })).toBeNull()
+    expect(await useSuiteStore.getState().launch({ workflow: 'build', teams: [] })).toBeNull()
     expect(suites.launch).not.toHaveBeenCalled()
     await useSuiteStore.getState().open('core', 'latest')
     expect(useSuiteStore.getState().version?.revision).toBe(2)

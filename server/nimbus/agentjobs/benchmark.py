@@ -1,118 +1,53 @@
-"""Report a benchmark run as a paired comparison of its arms.
+"""Report a benchmark as a paired comparison of its arms.
 
-Pure functions over stored jobs, like :mod:`nimbus.agentjobs.compare`: the
-router reads the jobs and hands them here.
+Pure functions over stored jobs, like :mod:`nimbus.agentjobs.compare`: the router reads the
+jobs and hands them here.
 
-**What this can claim.** A benchmark (software-factory-cli #112) dispatches the
-same cases once per arm, and each job carries ``benchmark.runId`` / ``caseId``
-/ ``arm``. Unlike the observational comparison, every arm got the same work, so
-two arms are compared *case by case*: on the cases both decided, how many only
-one of them solved. An exact McNemar test on those discordant cases says
-whether the difference is more than chance.
+**What a benchmark job is.** An ordinary Updraft job of a team run
+(``POST /api/benchmark/runs``), tagged ``benchmarkId``, ``taskId``, ``team`` and ``trial``.
+An arm is a team: an Updraft pool. Jobs of Updraft's older per-agent dispatch carry ``arm``
+in place of ``team`` and are read the same way. Each job gets the normal review, revisions
+and CI. Its Job Finished event echoes the tags and adds ``ran``: the commit it started from
+(``baseSha``) and a fingerprint of the issue's title and body as its agent was given them
+(``issueFingerprint``). Which agents and models wrote and reviewed the code are in
+``steps``. Jobs are grouped benchmark -> task -> arm -> trial by the tags alone.
+
+**Comparability is decided after the run, from ``ran``.** The arms of a task are
+comparable when every job of it ran the same ``baseSha`` and ``issueFingerprint``. A task
+whose jobs differ, or that has a job that did not report both, is shown but left out of
+the pairs and of every tier's recommendation. Two benchmarks compare
+(:func:`comparability`) when their tasks' ``(baseSha, issueFingerprint)`` and their
+reviewer (the review steps' agent and model) match.
 
 **Outcomes** follow :func:`nimbus.agentjobs.compare.outcome_class` exactly. A
-``success`` or ``failure`` is *decided*; a ``not_attributable`` or
-``unresolved`` job is ``excluded``, under that reason, and never counted either
-way. A case/arm with no stored job yet -- or whose only job was retried and the
-retry has not finished -- is ``pending``.
+``success`` or ``failure`` is *decided*; a ``not_attributable`` or ``unresolved`` job is
+``excluded``, under that reason, and never counted either way. A task/arm with no stored
+job yet -- or whose only job was retried and the retry has not finished -- is ``pending``.
 
-**Quality.** Where Updraft reports them (software-factory-cli #223, #224):
+**Grading** uses what the event already carries:
 
-* Hidden tests are the headline quality signal: a suite the agent never saw,
-  run against its final head. On a decided case, ``passed`` is a pass and
-  ``failed`` or ``not-run`` (the agent never produced a head to test) a fail;
-  ``error`` is the harness's failure, not the agent's, and is not counted.
-* Acceptance is met on a decided case when every mandatory criterion is
-  (``met == total``, ``total > 0``); ``unverified`` is not met. It is counted
-  only on jobs a judge reviewed (below).
+* the review: ``quality.acceptance`` (met when every mandatory criterion is),
+  ``quality.findings`` (``blocker`` count) and the loop's last ``verdict``;
+* CI: the job's ``verificationPassed``, ``quality.tests`` (no failed test) and
+  ``quality.checks`` (no error), each where reported;
+* ``merge_ready``: a ``success`` whose CI passed, whose review said ``ready-to-merge``
+  with no blocker and every acceptance criterion met. Any one of those known to have
+  failed makes it ``False``; otherwise it is unknown (``None``).
 
-**The judge.** A benchmark job is not reviewed unless its run names a judge
-(software-factory-cli #228): one agent, never the arm's own, that reviews the
-arm's final head once. That review is the job's ``review`` step -- a benchmark
-job has no other -- and it is where ``quality.acceptance`` comes from. Each arm
-reports who judged it. Acceptance graded by the arm's own model family, by
-different judges for different arms, or for only some of the jobs is not one
-independent verdict, and the report warns of each.
+The headline is ``merge_ready_rate`` when any job's readiness is known, else
+``success_rate``. Arms are paired on ``success`` and ``merge_ready``.
 
-A judged job's outcome is still the arm's own. Updraft reports the *event's*
-outcome -- the worst of the arm's job and the judge's -- at the job level, and
-(for a job of one arm) on the implement step too. Two things follow:
+**Trials.** Each trial is its own job. An arm's rates count *trials*; two arms are still
+compared *task by task*: McNemar on each task's majority outcome (a task where either arm's
+decided trials split evenly is a tie, left out and counted), and the mean per-task
+difference in pass rate, with a bootstrap 95% interval that resamples tasks. A task is
+paired only once every trial of it has finished on both arms.
 
-* A judge's *verdict* never changes it: a review that completes, asking for
-  changes or not, is a succeeded reviewer run, so the job is a ``success``
-  exactly when the arm's own work was. The verdict is in ``judge_verdict``
-  and the criteria in ``acceptance``, apart from the outcome.
-* A judge's *run* that fails fails the whole job, so the job's outcome no longer
-  says how the arm did. Only what the judge alone produces is lost with it:
-  ``acceptance``, ``findings`` and ``judge_verdict`` are not counted. What was
-  observed apart from the judge is kept -- the hidden tests' result, and the
-  job's cost, tokens, tool counts and duration -- and the arm's outcome is
-  decided from the arm's own step: a review is only queued once the arm
-  published a head, so a passed verification (``verificationPassed``) is a
-  ``success`` and a failed one a ``failure``. With neither reported the outcome
-  is not known: ``excluded`` as ``judge_failed``, out of the success rate and
-  the ``success`` pairs only. Each result says ``judge_failed``; each arm counts
-  them, and how many had no outcome (``judge_failed_undecided``).
-
-**Trials.** A run may repeat every case/arm (software-factory-cli #227:
-``benchmark.trial``, 1-based; a job without one is trial 1). Each trial is its
-own job and is judged like any other. An arm's rates count *trials*. Two arms
-are still compared *case by case*: McNemar on each case's majority outcome (a
-case where either arm's decided trials split evenly is a tie, left out and
-counted), and the mean per-case difference in pass rate, with a bootstrap 95%
-interval that resamples cases -- trials of one case are not independent, cases
-are. A case is paired only once *every* trial of it has finished on both arms:
-a majority over the trials in so far can reverse, so a case with a trial still
-pending on either arm is left out of the pair (counted in ``pending_cases``)
-until it is whole. An arm's own rates count the trials finished so far, and
-are provisional while any is pending.
-
-**What an arm is.** Each arm's summary names what ran it -- agent, adapter,
-model, effort, as :func:`nimbus.agentjobs.compare` describes an arm, from the
-step each job is credited to -- and its model family. Usage (tool errors,
-tokens, the input-size buckets) is that credited step's own; cost per job and
-duration are the whole job's. ``families`` is the same summary over every arm
-of one model family. Arms on different adapters differ in model *and* harness,
-and the report says so.
-
-**The starting commit.** Every arm and trial of a case must start from the same
-commit, or the arms did not get the same work (software-factory-cli #239). A case
-is *pinned* to a base commit: the stored bench's or the run's (``bases``), else the
-one its jobs were dispatched with (``benchmarkBase.sha``; ``benchmark.baseSha`` on
-older events). Each job reports the commit its workspace started from
-(``quality.startingSha``; ``benchmark.startingSha`` on older events), and Updraft
-its verdict on it (``benchmarkBase.status``), which is taken where it applies:
-``verified`` matches, ``incomparable`` mismatches. A job that started anywhere else,
-or that does not say where it started, is ``excluded`` (``base_mismatch``,
-``base_unverified``) and counted nowhere. A case with no pinned
-base is a legacy run: its results are shown but the report is descriptive only.
-Each case lists its planned base and the commits its jobs started from.
-
-**Difficulty tiers.** Updraft records on every job the tier its router gives the
-issue -- ``routing.assessedTier``: ``routine``, ``standard``, ``complex`` or
-``high-risk`` -- even on a benchmark job, whose agent is fixed by its arm
-(software-factory-cli tier routing). Each case takes the tier its jobs report
-(the most common one, should they differ; ``None`` when none reports one), and
-``tiers`` gives each tier's arm rates over its cases, counted as ``summary``
-counts them.
-
-Each tier also names an arm to route it to, but only on the evidence a quality
-ranking needs: the tier's own jobs must pass the report's grading-integrity
-checks (``grading_issues``: hidden tests on every job, pinned suites, case
-fingerprints, one judge, no excluded trials), with no trial pending and no
-duplicate or unlabelled job in the run. Otherwise the tier is descriptive only.
-The route is the tier's best arm on the headline metric unless a cheaper arm is
-*noninferior* to it: over at least ``MIN_SAMPLE`` paired cases, a conservative
-finite-sample one-sided upper bound (:func:`shortfall_bound`: exact binomial with
-one trial a case, Hoeffding's with more) on how far its per-case pass rate falls
-below the best's is within ``NONINFERIORITY_MARGIN``, Bonferroni-adjusted over
-every ordered pair of arms (the best is chosen from the same data). Failing to
-tell two arms apart is not evidence a cheaper one is good enough, so a McNemar
-p-value plays no part, and neither does the bootstrap, which reads identical
-cases as certainty: with two arms, one trial a case and no shortfall at all, 72
-cases are needed to bound it within 5 points. Arms are priced by their own
-step's cost (not a judge's), and only when every decided job of every arm
-compared reported it.
+**Difficulty tiers.** Each task takes the tier its jobs report (``routing.assessedTier``),
+and ``tiers`` gives each tier's arm rates and, on enough comparable evidence, an arm to
+route it to: the tier's best on the headline metric unless a cheaper arm is
+*noninferior* to it (:func:`shortfall_bound`, within ``NONINFERIORITY_MARGIN``,
+Bonferroni-adjusted over every ordered pair of arms). It is always advisory.
 """
 
 from __future__ import annotations
@@ -144,46 +79,39 @@ Outcome = Literal["success", "failure", "excluded", "pending"]
 
 #: A difference is ``distinguishable`` when McNemar's p is below this.
 ALPHA = 0.05
-#: Hidden-test statuses that count, and whether each is a pass. Anything else
-#: (``error``, or a status added later) is left out.
-HIDDEN_TEST_PASSES = {"passed": True, "failed": False, "not-run": False}
-#: The metrics arms are paired on: the job's outcome, and its hidden tests.
-PAIR_METRICS = ("success", "hidden_tests")
-#: A case or arm id, as Updraft's benchmark dispatch accepts it.
+#: The metrics arms are paired on: the job's outcome, and whether it was merge-ready.
+PAIR_METRICS = ("success", "merge_ready")
+#: The summary field each paired metric is the headline of.
+HEADLINES = {"success": "success_rate", "merge_ready": "merge_ready_rate"}
+#: A benchmark, task or arm id, as Nimbus sends them in a job's tags.
 BENCHMARK_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
-#: The most arms and cases one report covers -- asked for and seen together --
-#: so a request cannot make the case x arm grid, and the pairs over it, unbounded.
+#: The most arms and tasks one report covers -- asked for and seen together.
 MAX_ARMS = 16
-MAX_CASES = 500
-#: The most trials of one case/arm (Updraft's own bound on ``benchmark.trial``),
-#: and the most case x arm x trial cells one report covers: what one trial of the
-#: largest grid already is, so repeats cannot multiply it.
+MAX_TASKS = 500
+#: The most trials of one task/arm, and the most task x arm x trial cells one report covers.
 MAX_TRIALS = 20
-MAX_CELLS = MAX_ARMS * MAX_CASES
-#: The bootstrap behind a pair's pass-rate difference interval. The seed is fixed
-#: so the same jobs always report the same interval.
+MAX_CELLS = MAX_ARMS * MAX_TASKS
+#: The bootstrap behind a pair's pass-rate difference interval (seeded: deterministic).
 BOOTSTRAP_RESAMPLES = 1000
 BOOTSTRAP_SEED = 81
 DECIDED = ("success", "failure")
-#: The input-size buckets, by the credited step's input tokens: each label with
-#: its inclusive upper bound (``None``: no bound).
+#: The input-size buckets, by the credited step's input tokens.
 INPUT_BUCKETS: tuple[tuple[str, int | None], ...] = (
     ("<50k", 49_999),
     ("50-200k", 200_000),
     (">200k", None),
 )
-
-#: How far (in per-case pass rate) a cheaper arm may fall below a tier's best and
-#: still route that tier, fixed before any run is read.
+#: How far (in per-task pass rate) a cheaper arm may fall below a tier's best and still
+#: route that tier, fixed before any run is read.
 NONINFERIORITY_MARGIN = 0.05
 #: Updraft's difficulty tiers (``routing.assessedTier``), easiest first.
 TIERS = ("routine", "standard", "complex", "high-risk")
-#: What a tier's arms report: the fields of an arm's ``summary`` that say how
-#: well and how cheaply it did, without its full profile.
+#: What a tier's arms report: the fields of an arm's ``summary`` without its profile.
 TIER_FIELDS = (
     "success_rate",
-    "hidden_test_pass_rate",
+    "merge_ready_rate",
     "acceptance_met_rate",
+    "ci_pass_rate",
     "cost_per_success",
     "cost_coverage",
     "mean_cost_usd",
@@ -193,9 +121,9 @@ TIER_FIELDS = (
     "small_sample",
 )
 
-#: One trial of a case/arm: its result and the job behind it (``None`` pending).
+#: One trial of a task/arm: its result and the job behind it (``None`` pending).
 Trial = tuple[dict[str, Any], Mapping[str, Any] | None]
-#: A case/arm: its trials, in order.
+#: A task/arm: its trials, in order.
 Cell = list[Trial]
 
 
@@ -216,25 +144,25 @@ def _check_ids(kind: str, ids: Iterable[str] | None) -> None:
         )
 
 
-def _check_size(arm_names: list[str], case_ids: list[str], trials: int = 1) -> None:
-    cells = len(arm_names) * len(case_ids) * trials
+def _check_size(arm_names: list[str], task_ids: list[str], trials: int = 1) -> None:
+    cells = len(arm_names) * len(task_ids) * trials
     if (
         len(arm_names) > MAX_ARMS
-        or len(case_ids) > MAX_CASES
+        or len(task_ids) > MAX_TASKS
         or trials > MAX_TRIALS
         or cells > MAX_CELLS
     ):
         raise BenchmarkTooLargeError(
-            f"A report covers at most {MAX_ARMS} arms, {MAX_CASES} cases, {MAX_TRIALS} trials "
-            f"and {MAX_CELLS} case x arm x trial cells; this one has {len(arm_names)}, "
-            f"{len(case_ids)}, {trials} and {cells}",
+            f"A report covers at most {MAX_ARMS} arms, {MAX_TASKS} tasks, {MAX_TRIALS} trials "
+            f"and {MAX_CELLS} task x arm x trial cells; this one has {len(arm_names)}, "
+            f"{len(task_ids)}, {trials} and {cells}",
             detail={
                 "arms": len(arm_names),
-                "cases": len(case_ids),
+                "tasks": len(task_ids),
                 "trials": trials,
                 "cells": cells,
                 "max_arms": MAX_ARMS,
-                "max_cases": MAX_CASES,
+                "max_tasks": MAX_TASKS,
                 "max_trials": MAX_TRIALS,
                 "max_cells": MAX_CELLS,
             },
@@ -272,56 +200,62 @@ def bootstrap_mean_interval(
     return means[math.floor(0.025 * resamples)], means[math.ceil(0.975 * resamples) - 1]
 
 
-def _benchmark(job: Mapping[str, Any]) -> Mapping[str, Any]:
-    return job.get("benchmark") or {}
+def _tags(job: Mapping[str, Any] | None) -> Mapping[str, Any]:
+    return (job or {}).get("tags") or {}
 
 
-def _sent_base(job: Mapping[str, Any]) -> str | None:
-    """The base the job was dispatched with: ``benchmarkBase.sha``, else the older
-    ``benchmark.baseSha``."""
-    return (job.get("benchmark_base") or {}).get("sha") or _benchmark(job).get("base_sha")
+def arm_of(job: Mapping[str, Any] | None) -> str | None:
+    """A job's arm: its team, or the ``arm`` of Updraft's older per-agent dispatch."""
+    tags = _tags(job)
+    return tags.get("team") or tags.get("arm")
 
 
-def _starting_sha(job: Mapping[str, Any]) -> str | None:
-    """The commit the job started from: ``quality.startingSha``, else the older
-    ``benchmark.startingSha``."""
-    return (job.get("quality") or {}).get("starting_sha") or _benchmark(job).get("starting_sha")
-
-
-#: Updraft's verdict on a pinned job's start (``benchmarkBase.status``) as a base check.
-_UPDRAFT_BASE_CHECKS = {"verified": "match", "incomparable": "mismatch"}
+def _ran(job: Mapping[str, Any] | None) -> Mapping[str, Any]:
+    return (job or {}).get("ran") or {}
 
 
 def _in_scope(job: Mapping[str, Any], stack: str | None) -> bool:
     """A real (non-synthetic) benchmark job on the stack asked for."""
     if is_synthetic(job.get("stack")) or (stack and job.get("stack") != stack):
         return False
-    return bool(_benchmark(job).get("run_id"))
+    return bool(_tags(job).get("benchmark_id"))
 
 
-def _pinned_suite(job: Mapping[str, Any]) -> bool:
-    suite = (job.get("quality") or {}).get("hidden_tests") or {}
-    expected = suite.get("expected_total")
-    if type(expected) is not int or not 1 <= expected <= 10_000_000:
-        return False
-    # A build failure or no PR may have no observed count. A pass must have one.
-    return suite.get("total") == expected or (
-        suite.get("total") is None and suite.get("status") in {"failed", "not-run"}
-    )
+def reviewer_label(reviewer: Any) -> str | None:
+    """A reviewer as one comparable string: its name, or ``agent (model)`` from a review
+    step."""
+    if isinstance(reviewer, str):
+        return reviewer or None
+    if isinstance(reviewer, Mapping):
+        agent, model = reviewer.get("agent"), reviewer.get("model")
+        effort = reviewer.get("effort")
+        parts = [str(agent or model or "")]
+        if agent and model:
+            parts.append(f"({model}{' @ ' + str(effort) if effort else ''})")
+        label = " ".join(p for p in parts if p)
+        return label or None
+    return None
 
 
-def _hidden_pass(job: Mapping[str, Any]) -> bool | None:
-    status = ((job.get("quality") or {}).get("hidden_tests") or {}).get("status")
-    quality = job.get("quality") or {}
-    if status == "passed" and quality.get("case_fingerprint"):
-        suite = quality["hidden_tests"]
-        if (
-            not suite.get("passed")
-            or suite.get("failed") != 0
-            or suite["passed"] != suite.get("total")
-        ):
-            return None
-    return HIDDEN_TEST_PASSES.get(status) if isinstance(status, str) else None
+def _review_steps(job: Mapping[str, Any] | None) -> list[Mapping[str, Any]]:
+    return [
+        s
+        for s in (job or {}).get("steps") or []
+        if isinstance(s, Mapping) and s.get("kind") == "review"
+    ]
+
+
+def job_reviewer(job: Mapping[str, Any] | None) -> str | None:
+    """Who reviewed a job, from its review steps: one ``agent (model)``, or several joined
+    by `` + `` when its rounds were reviewed by different ones; ``None`` with no review step
+    that names one."""
+    labels = sorted({label for s in _review_steps(job) if (label := reviewer_label(s))})
+    return " + ".join(labels) or None
+
+
+def _review_models(job: Mapping[str, Any] | None) -> list[str]:
+    """The models that reviewed a job: its review steps'."""
+    return [str(s["model"]) for s in _review_steps(job) if s.get("model")]
 
 
 def _acceptance_met(job: Mapping[str, Any]) -> bool | None:
@@ -332,67 +266,31 @@ def _acceptance_met(job: Mapping[str, Any]) -> bool | None:
     return met == total
 
 
-def _judge_step(job: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
-    """The judge's review of a job: its last ``review`` step, or ``None`` unjudged."""
-    steps = (job or {}).get("steps") or []
-    reviews = [s for s in steps if isinstance(s, Mapping) and s.get("kind") == "review"]
-    return reviews[-1] if reviews else None
+def ci_passed(job: Mapping[str, Any]) -> bool | None:
+    """Whether the job's CI passed: its verification, tests and static checks, each where
+    the event reports it. ``None`` when it reports none of them."""
+    quality = job.get("quality") or {}
+    signals: list[bool] = []
+    if (verified := job.get("verification_passed")) is not None:
+        signals.append(bool(verified))
+    if (failed := (quality.get("tests") or {}).get("failed")) is not None:
+        signals.append(failed == 0)
+    if (errors := (quality.get("checks") or {}).get("errors")) is not None:
+        signals.append(errors == 0)
+    return all(signals) if signals else None
 
 
-#: A step outcome under which the step's own run did what it was asked.
-STEP_SUCCEEDED = "succeeded"
-
-
-def _judge_failed(job: Mapping[str, Any]) -> bool:
-    """Whether the judge's own run of a job did not succeed.
-
-    The review step says how that run went. One without an outcome (an event
-    from before steps carried them) says nothing, and the job keeps the outcome
-    it has.
-    """
-    review = _judge_step(job)
-    return review is not None and review.get("outcome") not in (None, STEP_SUCCEEDED)
-
-
-def _observed(result: Mapping[str, Any]) -> bool:
-    """Whether the arm's job ran to a result worth counting: its outcome is decided,
-    or only its judge failed and what the arm itself produced was still observed."""
-    return result["outcome"] in DECIDED or bool(result.get("judge_failed"))
-
-
-def _families_of(models: Iterable[Any]) -> set[str]:
-    return {model_family(str(model)) for model in models if model}
-
-
-def _judge(decided: list[Trial]) -> dict[str, Any]:
-    """Who judged an arm's decided jobs.
-
-    ``agent``, ``adapter``, ``model`` and ``effort`` are the judge's, each
-    ``None`` unless every judged job agrees; ``models`` lists every model that
-    judged. ``judged`` of ``decided`` jobs carried a completed review; ``failed``
-    of them had a judge whose run failed, and so no verdict.
-    """
-    reviews = [
-        step
-        for r, job in decided
-        if not r["judge_failed"] and (step := _judge_step(job)) is not None
-    ]
-    described: dict[str, Any] = {}
-    for attribute in ("agent", "adapter", "model", "effort"):
-        values = {step.get(attribute) for step in reviews}
-        described[attribute] = values.pop() if len(values) == 1 else None
-    models = sorted({str(step["model"]) for step in reviews if step.get("model")})
-    families = _families_of(models)
-    return {
-        **described,
-        "models": models,
-        "model_family": families.pop()
-        if len(families) == 1 and all(step.get("model") for step in reviews)
-        else None,
-        "judged": len(reviews),
-        "failed": sum(1 for r, _ in decided if r["judge_failed"]),
-        "decided": len(decided),
-    }
+def _merge_ready(
+    outcome: str, ci: bool | None, verdict: Any, blockers: Any, accepted: bool | None
+) -> bool | None:
+    """Whether a decided job left a change ready to merge (module docstring)."""
+    if outcome == "failure" or ci is False or accepted is False:
+        return False
+    if verdict == "changes-requested" or (blockers or 0) > 0:
+        return False
+    if outcome == "success" and ci is True and verdict == "ready-to-merge":
+        return True
+    return None
 
 
 def _duration_ms(job: Mapping[str, Any]) -> int | None:
@@ -405,162 +303,79 @@ def _duration_ms(job: Mapping[str, Any]) -> int | None:
 
 def _pending() -> dict[str, Any]:
     return {
-        "base_check": None,
-        "starting_sha": None,
         "job_id": None,
         "id": None,
         "outcome": "pending",
         "excluded_reason": None,
-        "hidden_tests": None,
-        "hidden_test_passed": None,
         "acceptance": None,
-        "judge_model": None,
-        "judge_verdict": None,
-        "judge_failed": False,
-        "rounds": None,
+        "acceptance_met": None,
+        "requirements_coverage": None,
+        "findings": None,
+        "verdict": None,
+        "ci_passed": None,
+        "merge_ready": None,
+        "reviewer": None,
+        "base_sha": None,
+        "issue_fingerprint": None,
         "merged": None,
+        "rounds": None,
         "cost_usd": None,
         "duration_ms": None,
     }
 
 
-def _grade(job: Mapping[str, Any], outcome: str, reviewed: bool) -> dict[str, Any]:
-    """Rubric v1. Never reweight a submission around missing evidence."""
-    q = job.get("quality") or {}
-    ac = q.get("acceptance") or {}
-    rubric = q.get("rubric") or {}
-    total, met = ac.get("total"), ac.get("met")
-    coverage = met / total if reviewed and total and met is not None and 0 <= met <= total else None
-    verified = job.get("verification_passed")
-    blockers = (q.get("findings") or {}).get("blocker")
-    verdict = (job.get("loop") or {}).get("verdict")
-    passed = _hidden_pass(job)
-    weights = {"implementation": 10, "tests": 10, "security": 5, "conventions": 5}
-    score = ready = None
-    if outcome == "failure" or passed is False or verified is False:
-        ready = False
-    if reviewed and (
-        blockers or verdict == "changes-requested" or (coverage is not None and coverage < 1)
-    ):
-        ready = False
-    if (
-        q.get("case_fingerprint")
-        and outcome in DECIDED
-        and coverage is not None
-        and verified is not None
-        and passed is not None
-        and _pinned_suite(job)
-        and blockers is not None
-        and verdict in ("ready-to-merge", "changes-requested")
-        and rubric.keys() == weights.keys()
-    ):
-        score = round(
-            40 * passed
-            + 20 * coverage
-            + 10 * verified
-            + sum(weight * rubric[key] / 4 for key, weight in weights.items()),
-            2,
-        )
-        if ready is None:
-            ready = outcome == "success" and verdict == "ready-to-merge" and blockers == 0
-    return {
-        "requirements_coverage": coverage,
-        "quality_score": score,
-        "merge_ready": ready,
-        "rubric": rubric if reviewed and rubric else None,
-    }
-
-
-def base_check(job: Mapping[str, Any], planned: str | None) -> str:
-    """How a job's start compares with its case's pinned base (module docstring):
-    ``unpinned``, ``match``, ``mismatch`` or ``unverified``."""
-    sent = _sent_base(job)
-    planned = planned or sent
-    if planned is None:
-        return "unpinned"
-    if sent is not None and sent != planned:
-        return "mismatch"
-    # Updraft's own verdict on the pin it dispatched; an unpinned (``legacy_unpinned``)
-    # or unknown status leaves it to the SHAs.
-    status = (job.get("benchmark_base") or {}).get("status")
-    if sent is not None and status in _UPDRAFT_BASE_CHECKS:
-        return _UPDRAFT_BASE_CHECKS[status]
-    started = _starting_sha(job)
-    if started is None:
-        return "unverified"
-    return "match" if started == planned else "mismatch"
-
-
-def case_result(job: Mapping[str, Any] | None, planned: str | None = None) -> dict[str, Any]:
-    """One case/arm's result from its job, or ``pending`` with none. ``planned`` is the
-    case's pinned base commit, when the caller knows it."""
+def task_result(job: Mapping[str, Any] | None) -> dict[str, Any]:
+    """One task/arm trial's result from its job, or ``pending`` with none."""
     if job is None:
         return _pending()
-    result = _case_result(job)
-    result["base_check"] = base_check(job, planned)
-    result["starting_sha"] = _starting_sha(job)
-    if result["base_check"] in ("mismatch", "unverified"):
-        # Not the same work as the other arms': counted nowhere, the judge's included.
-        result |= {
-            "outcome": "excluded",
-            "excluded_reason": f"base_{result['base_check']}",
-            "judge_failed": False,
-            "hidden_test_passed": None,
-        }
-    return result
-
-
-def _case_result(job: Mapping[str, Any]) -> dict[str, Any]:
-    verdict = outcome_class(job)
-    decided = verdict in DECIDED
+    verdict_class = outcome_class(job)
+    decided = verdict_class in DECIDED
+    outcome = verdict_class if decided else "excluded"
     quality = job.get("quality") or {}
     loop = job.get("loop") or {}
-    judge = _judge_step(job)
-    # A failed judge run fails the whole job, so the job's outcome is not the arm's:
-    # the arm's own verification says how it did, or nothing does (module docstring).
-    judge_failed = verdict != "success" and _judge_failed(job)
-    if judge_failed:
-        verified = (primary_step(job) or {}).get("verification_passed")
-        decided = verified is not None
-        verdict = "success" if verified else "failure"
-    result = {
-        **_grade(job, verdict if decided else "excluded", judge is not None and not judge_failed),
+    acceptance = quality.get("acceptance") or {}
+    total, met = acceptance.get("total"), acceptance.get("met")
+    findings = quality.get("findings")
+    ci = ci_passed(job)
+    accepted = _acceptance_met(job)
+    ran = _ran(job)
+    return {
         "job_id": job.get("job_id"),
         # The id ``GET /agent-jobs/{id}`` serves the whole job under.
         "id": job.get("id"),
-        "outcome": verdict if decided else "excluded",
+        "outcome": outcome,
         "excluded_reason": None
         if decided
-        else "judge_failed"
-        if judge_failed
-        else ("not_attributable" if verdict == "not_attributable" else "unresolved_outcome"),
-        "hidden_tests": quality.get("hidden_tests"),
+        else ("not_attributable" if verdict_class == "not_attributable" else "unresolved_outcome"),
         "acceptance": quality.get("acceptance"),
-        # The model whose review ``acceptance`` is, when a judge reviewed the job.
-        "judge_model": (judge or {}).get("model"),
-        # What the judge concluded, when its review completed. Never part of ``outcome``.
-        "judge_verdict": loop.get("verdict") if judge is not None and not judge_failed else None,
-        # The judge's run failed: no acceptance, findings or verdict from this job.
-        "judge_failed": judge_failed,
-        "rounds": loop.get("rounds"),
+        "acceptance_met": accepted,
+        "requirements_coverage": met / total
+        if total and met is not None and 0 <= met <= total
+        else None,
+        "findings": findings,
+        "verdict": loop.get("verdict"),
+        "ci_passed": ci,
+        "merge_ready": _merge_ready(
+            outcome, ci, loop.get("verdict"), (findings or {}).get("blocker"), accepted
+        )
+        if decided
+        else None,
+        "reviewer": job_reviewer(job),
+        "base_sha": ran.get("base_sha"),
+        "issue_fingerprint": ran.get("issue_fingerprint"),
         "merged": loop.get("merged"),
+        "rounds": loop.get("rounds"),
         "cost_usd": (job.get("telemetry") or {}).get("cost_usd"),
         "duration_ms": _duration_ms(job),
     }
-    # The hidden-test result as the report counts it -- a passed status with a
-    # fingerprint must also carry a complete, failure-free count -- or ``None``
-    # when the job was not observed or its suite did not grade.
-    result["hidden_test_passed"] = _hidden_pass(job) if _observed(result) else None
-    return result
 
 
 def cell_result(trials: Cell) -> dict[str, Any]:
-    """One case/arm across its trials.
+    """One task/arm across its trials.
 
-    The single-result fields stay: with one trial they are that trial's, exactly
-    as before. With several they describe the cell -- ``pending`` until every
-    trial has a result, then the majority outcome of the decided trials
-    (``excluded`` when none was decided, or, as ``tied_trials``, when they split
+    With one trial the fields are that trial's. With several they describe the cell --
+    ``pending`` until every trial has a result, then the majority outcome of the decided
+    trials (``excluded`` when none was decided, or, as ``tied_trials``, when they split
     evenly) -- and the per-job fields are ``None``: each job is in ``trials``.
     """
     results = [{**result, "trial": number} for number, (result, _) in enumerate(trials, 1)]
@@ -586,6 +401,34 @@ def cell_result(trials: Cell) -> dict[str, Any]:
         "passes": passes,
         "decided": len(decided),
         "pass_rate": passes / len(decided) if decided else None,
+    }
+
+
+def task_ran(row: Mapping[str, Cell]) -> dict[str, Any]:
+    """What a task's jobs ran with, and whether its arms are comparable.
+
+    ``status``: ``comparable`` (every job reported one ``baseSha`` and ``issueFingerprint``),
+    ``differs`` (they did not all run the same), ``unreported`` (some job reported neither or
+    one of them), or ``pending`` (no job yet)."""
+    jobs = [job for cell in row.values() for _, job in cell if job is not None]
+    seen = {(_ran(j).get("base_sha"), _ran(j).get("issue_fingerprint")) for j in jobs}
+    bases = sorted({b for b, _ in seen if b})
+    issues = sorted({i for _, i in seen if i})
+    if not jobs:
+        status = "pending"
+    elif any(b is None or i is None for b, i in seen):
+        status = "unreported"
+    elif len(seen) > 1:
+        status = "differs"
+    else:
+        status = "comparable"
+    single = status == "comparable"
+    return {
+        "status": status,
+        "base_sha": bases[0] if single else None,
+        "issue_fingerprint": issues[0] if single else None,
+        "base_shas": bases,
+        "issue_fingerprints": issues,
     }
 
 
@@ -627,7 +470,7 @@ def _family(jobs: list[Mapping[str, Any]]) -> str | None:
 
 
 def _input_size(decided: list[Trial]) -> dict[str, Any]:
-    """Success and hidden-test rates by how much input the credited step read."""
+    """Success and merge-ready rates by how much input the credited step read."""
     buckets: dict[str, list[Trial]] = {label: [] for label, _ in INPUT_BUCKETS}
     unreported = 0
     for result, job in decided:
@@ -646,15 +489,39 @@ def _input_size(decided: list[Trial]) -> dict[str, Any]:
                     sum(1 for r, _ in members if r["outcome"] == "success"),
                     sum(1 for r, _ in members if r["outcome"] in DECIDED),
                 ),
-                "hidden_test_pass_rate": _rate(
-                    sum(hidden := [p for _, j in members if (p := _hidden_pass(j)) is not None]),
-                    len(hidden),
+                "merge_ready_rate": _rate(
+                    sum(
+                        ready := [
+                            r["merge_ready"] for r, _ in members if r["merge_ready"] is not None
+                        ]
+                    ),
+                    len(ready),
                 ),
             }
             for label, members in buckets.items()
         ],
         "unreported": unreported,
     }
+
+
+def _reviewers(decided: list[Trial]) -> dict[str, Any]:
+    """Who reviewed an arm's decided jobs, as their review steps name them."""
+    labels = [r["reviewer"] for r, _ in decided]
+    named = sorted({label for label in labels if label})
+    models = sorted({m for _, job in decided for m in _review_models(job)})
+    families = _families_of(models)
+    return {
+        "reviewer": named[0] if len(named) == 1 and all(labels) else None,
+        "reviewers": named,
+        "models": models,
+        "model_family": families.pop() if len(families) == 1 else None,
+        "reviewed": sum(1 for label in labels if label),
+        "decided": len(decided),
+    }
+
+
+def _families_of(models: Iterable[Any]) -> set[str]:
+    return {model_family(str(model)) for model in models if model}
 
 
 def _profile(decided: list[Trial]) -> dict[str, Any]:
@@ -729,69 +596,49 @@ def _families(
 
 
 def _summarize(cells: list[Cell]) -> dict[str, Any]:
-    """One arm across its cases: every trial of every case counts once."""
+    """One arm across its tasks: every trial of every task counts once."""
     results = [trial for cell in cells for trial in cell]
-    decided = [(r, job) for r, job in results if job is not None and r["outcome"] != "excluded"]
-    cases_decided = sum(1 for cell in cells if any(r["outcome"] in DECIDED for r, _ in cell))
-    # Decided, plus the jobs whose judge failed with the arm's outcome unknown: what
-    # was observed of them apart from the judge (hidden tests, usage, time) counts.
-    observed = [(r, job) for r, job in results if job is not None and _observed(r)]
+    decided = [(r, job) for r, job in results if job is not None and r["outcome"] in DECIDED]
+    tasks_decided = sum(1 for cell in cells if any(r["outcome"] in DECIDED for r, _ in cell))
     succeeded = sum(1 for r, _ in decided if r["outcome"] == "success")
-    hidden = [p for _, job in observed if (p := _hidden_pass(job)) is not None]
-    # Acceptance is a judge's verdict: without a completed review nobody gave one.
-    accepted = [
-        m
-        for r, job in decided
-        if _judge_step(job) is not None
-        and not r["judge_failed"]
-        and (m := _acceptance_met(job)) is not None
+    accepted = [r["acceptance_met"] for r, _ in decided if r["acceptance_met"] is not None]
+    ci = [r["ci_passed"] for r, _ in decided if r["ci_passed"] is not None]
+    ready = [r["merge_ready"] for r, _ in decided if r["merge_ready"] is not None]
+    coverage = [
+        r["requirements_coverage"] for r, _ in decided if r["requirements_coverage"] is not None
     ]
     rounds = [float(r["rounds"]) for r, _ in decided if r["rounds"] is not None]
-    durations = [r["duration_ms"] for r, _ in observed if r["duration_ms"] is not None]
-    # Cost per success only when every decided job reported its cost: an arm
-    # whose unpriced jobs are its failures would otherwise look cheap. Coverage
-    # says how far off a null one is; pairs compare cost on a common case set.
+    durations = [r["duration_ms"] for r, _ in decided if r["duration_ms"] is not None]
+    # Cost per success only when every decided job reported its cost: an arm whose
+    # unpriced jobs are its failures would otherwise look cheap.
     costed = [r for r, _ in decided if r["cost_usd"] is not None]
     costed_successes = sum(1 for r in costed if r["outcome"] == "success")
     fully_costed = len(costed) == len(decided)
     pending = sum(1 for r, _ in results if r["outcome"] == "pending")
-    ready = [r["merge_ready"] for r, _ in decided if r["merge_ready"] is not None]
-    scores = [r["quality_score"] for r, _ in decided if r["quality_score"] is not None]
-    coverage = [
-        r["requirements_coverage"] for r, _ in decided if r["requirements_coverage"] is not None
-    ]
     return {
-        "quality_score": statistics.fmean(scores) if scores else None,
-        "scored_trials": len(scores),
+        "success_rate": _rate(succeeded, len(decided)),
+        "merge_ready_rate": _rate(sum(ready), len(ready)),
+        "acceptance_met_rate": _rate(sum(accepted), len(accepted)),
+        "ci_pass_rate": _rate(sum(ci), len(ci)),
         "requirements_coverage": statistics.fmean(coverage) if coverage else None,
         "coverage_trials": len(coverage),
-        "merge_ready_rate": _rate(sum(ready), len(ready)),
-        "cost_per_merge_ready": sum(r["cost_usd"] for r in costed) / sum(ready)
-        if fully_costed and len(ready) == len(decided) and sum(ready)
-        else None,
-        "success_rate": _rate(succeeded, len(decided)),
-        "hidden_test_pass_rate": _rate(sum(hidden), len(hidden)),
-        "acceptance_met_rate": _rate(sum(accepted), len(accepted)),
         "mean_rounds": statistics.fmean(rounds) if rounds else None,
         "cost_per_success": _cost_per_success(costed)
         if fully_costed and costed_successes
+        else None,
+        "cost_per_merge_ready": sum(r["cost_usd"] for r in costed) / sum(ready)
+        if fully_costed and len(ready) == len(decided) and sum(ready)
         else None,
         "cost_coverage": {"costed": len(costed), "decided": len(decided)},
         "median_duration_ms": statistics.median(durations) if durations else None,
         "decided": len(decided),
         "excluded": sum(1 for r, _ in results if r["outcome"] == "excluded"),
-        # Jobs whose judge's run failed: no acceptance from them, the rest counted. And
-        # those of them whose own outcome is not known (they are in ``excluded`` too).
-        "judge_failed": sum(1 for r, _ in results if r["judge_failed"]),
-        "judge_failed_undecided": sum(
-            1 for r, _ in results if r["excluded_reason"] == "judge_failed"
-        ),
         "completed": len(results) - pending,
         "pending": pending,
-        # Cases, not trials: repeating three cases ten times is still three cases.
-        "small_sample": cases_decided < MIN_SAMPLE,
-        **_profile(observed),
-        "judge": _judge(decided),
+        # Tasks, not trials: repeating three tasks ten times is still three tasks.
+        "small_sample": tasks_decided < MIN_SAMPLE,
+        **_profile(decided),
+        "review": _reviewers(decided),
     }
 
 
@@ -800,8 +647,8 @@ def _assessed_tier(job: Mapping[str, Any] | None) -> str | None:
     return tier if tier in TIERS else None
 
 
-def case_tier(row: Mapping[str, Cell]) -> tuple[str | None, bool]:
-    """The tier a case's jobs report, and whether they disagree.
+def task_tier(row: Mapping[str, Cell]) -> tuple[str | None, bool]:
+    """The tier a task's jobs report, and whether they disagree.
 
     Updraft assesses the issue the same way for every arm, so its jobs agree
     unless the issue (its labels, say) changed between dispatches. Then the most
@@ -890,7 +737,7 @@ def _recommend(
     """The arm to route a tier to (module docstring), or ``None`` with under two arms."""
     if len(arm_names) < 2:
         return None
-    metric = "hidden_tests" if primary == "hidden_test_pass_rate" else "success"
+    metric = next(m for m, field in HEADLINES.items() if field == primary)
     rates = {arm: (arms[arm].get(primary) or {}).get("rate") for arm in arm_names}
     rated = [arm for arm in arm_names if rates[arm] is not None]
     # The highest rate; of equal rates, the arm listed first.
@@ -903,7 +750,7 @@ def _recommend(
         "candidates": [],
         "basis": "no_results",
         "issues": issues,
-        # Never applied automatically: a route to suggest, until the judge behind the
+        # Never applied automatically: a route to suggest, until the reviewer behind the
         # quality calls is calibrated against people (#95, nimbus bench calibrate).
         "advisory": True,
     }
@@ -957,11 +804,11 @@ def _tiers(
     arm_names: list[str],
     table: list[dict[str, Cell]],
     tiers: list[str | None],
+    comparable: list[bool],
     primary: str,
-    hidden: bool,
     run_issues: list[str],
 ) -> dict[str, Any]:
-    """Each difficulty tier's arm rates over its cases, and the arm to route it to."""
+    """Each difficulty tier's arm rates over its tasks, and the arm to route it to."""
     out: dict[str, Any] = {}
     for tier in TIERS:
         rows = [row for row, assessed in zip(table, tiers, strict=True) if assessed == tier]
@@ -969,12 +816,19 @@ def _tiers(
             continue
         full = {arm: _summarize([row[arm] for row in rows]) for arm in arm_names}
         arms = {arm: {key: full[arm].get(key) for key in TIER_FIELDS} for arm in arm_names}
+        paired = [
+            row
+            for row, assessed, ok in zip(table, tiers, comparable, strict=True)
+            if assessed == tier and ok
+        ]
         jobs = [job for row in rows for cell in row.values() for _, job in cell if job]
-        issues = list(run_issues) + _grading_issues(rows, jobs, hidden)
+        issues = list(run_issues) + _grading_issues(rows, jobs, primary)
+        if len(paired) < len(rows):
+            issues.append("Some tasks in this tier are not comparable across arms.")
         if any(arms[arm]["pending"] for arm in arm_names):
             issues.append("Trials are still pending in this tier.")
-        recommendation = _recommend(arm_names, rows, full, primary, issues)
-        out[tier] = {"cases": len(rows), "arms": arms, "recommendation": recommendation}
+        recommendation = _recommend(arm_names, paired, full, primary, issues)
+        out[tier] = {"tasks": len(rows), "arms": arms, "recommendation": recommendation}
     return out
 
 
@@ -1012,21 +866,17 @@ def _paired_cost(a: str, b: str, cases: list[dict[str, Cell]]) -> dict[str, Any]
     return {
         "a": _cost_per_success(r for ra, _ in common for r in ra),
         "b": _cost_per_success(r for _, rb in common for r in rb),
-        "cases": len(common),
+        "tasks": len(common),
     }
 
 
 def _passed(result: Mapping[str, Any], job: Mapping[str, Any] | None, metric: str) -> bool | None:
-    """Whether a case/arm passed on ``metric``; ``None`` when it was not decided.
-
-    Hidden tests are graded apart from the judge, so they count on a job whose
-    judge failed even when the arm's own outcome is not known.
-    """
-    if job is None:
+    """Whether a task/arm trial passed on ``metric``; ``None`` when it was not decided."""
+    if job is None or result["outcome"] not in DECIDED:
         return None
-    if metric == "hidden_tests":
-        return _hidden_pass(job) if _observed(result) else None
-    return result["outcome"] == "success" if result["outcome"] in DECIDED else None
+    if metric == "merge_ready":
+        return result["merge_ready"]
+    return result["outcome"] == "success"
 
 
 def _votes(cell: Cell, metric: str) -> list[bool]:
@@ -1076,20 +926,20 @@ def _pair(
         "b": b,
         "metric": metric,
         **counts,
-        "cases": paired,
+        "tasks": paired,
         # Cases both arms decided where either's trials split evenly: no majority
         # to pair, so McNemar leaves them out. The difference below keeps them.
         "ties": ties,
         # Cases with a trial still pending on either arm: in no count, test,
         # difference or cost here until every trial of both has finished.
-        "pending_cases": pending_cases,
+        "pending_tasks": pending_cases,
         "mcnemar_p": p,
         "small_sample": paired < MIN_SAMPLE,
         # rate(a) - rate(b) per case, averaged over the cases both decided.
         "pass_rate_difference": {
             "mean": statistics.fmean(differences),
             "interval": list(interval) if interval else None,
-            "cases": len(differences),
+            "tasks": len(differences),
         }
         if differences
         else None,
@@ -1097,248 +947,8 @@ def _pair(
     }
 
 
-def _grading_issues(
-    table: list[dict[str, Cell]], jobs: list[Mapping[str, Any]], hidden: bool
-) -> list[str]:
-    issues = []
-    if not hidden or any(_hidden_pass(job) is None for job in jobs):
-        issues.append("Incomplete hidden-test coverage. No quality ranking.")
-    if hidden and any(not _pinned_suite(job) for job in jobs):
-        issues.append("Missing or mismatched expectedTotal. Hidden results are descriptive only.")
-    if any(not (j.get("quality") or {}).get("case_fingerprint") for j in jobs):
-        issues.append("Missing case fingerprints. Re-run with a grading-capable runner.")
-    judges = {
-        tuple((_judge_step(j) or {}).get(k) for k in ("agent", "adapter", "model", "effort"))
-        for j in jobs
-    }
-    if any(
-        j.get("config_version") is None or not j.get("repository") or not j.get("issue")
-        for j in jobs
-    ):
-        issues.append("Missing published configuration or issue identity.")
-    builders: dict[str, set[tuple]] = {}
-    for job in jobs:
-        builder = primary_step(job) or {}
-        identity = tuple(builder.get(key) for key in ("agent", "model", "adapter", "effort"))
-        builders.setdefault(_benchmark(job)["arm"], set()).add(identity)
-    if any(len(ids) != 1 or not all(identity[1] for identity in ids) for ids in builders.values()):
-        issues.append("Builder configuration varies or its model is unknown within an arm.")
-    if len(judges) > 1:
-        issues.append("Judge configuration varies within the run.")
-    for row in table:
-        totals = {
-            s.get("expected_total", s.get("total"))
-            for cell in row.values()
-            for _, j in cell
-            if j
-            if (s := (j.get("quality") or {}).get("hidden_tests") or {})
-        }
-        if len(totals) > 1:
-            issues.append("Hidden suite sizes differ within a case.")
-            break
-        signatures = {
-            (
-                j.get("stack"),
-                j.get("tenant_id"),
-                j.get("repository"),
-                j.get("issue"),
-                j.get("config_version"),
-                (j.get("quality") or {}).get("case_fingerprint"),
-            )
-            for cell in row.values()
-            for _, j in cell
-            if j
-        }
-        if len(signatures) > 1:
-            issues.append("Case inputs or grader configuration differ across arms or trials.")
-            break
-    checks = {r["base_check"] for row in table for cell in row.values() for r, _ in cell}
-    if "unpinned" in checks:
-        issues.append(
-            "Cases without a pinned starting commit (a legacy run). Results are descriptive only."
-        )
-    if checks & {"mismatch", "unverified"}:
-        issues.append(
-            "Jobs that did not start from their case's pinned base commit were excluded. "
-            "No quality ranking."
-        )
-    if any(r["outcome"] == "excluded" for row in table for cell in row.values() for r, _ in cell):
-        issues.append("Excluded trials prevent a complete comparison.")
-    return issues
-
-
-def benchmark_report(
-    jobs: Iterable[Mapping[str, Any]],
-    run_id: str,
-    *,
-    stack: str | None = None,
-    arms: Iterable[str] | None = None,
-    cases: Iterable[str] | None = None,
-    trials: int | None = None,
-    bases: Mapping[str, str | None] | None = None,
-) -> dict[str, Any]:
-    """Pair a benchmark run's jobs by case and compare its arms.
-
-    Args:
-        jobs: Stored jobs (:func:`nimbus.agentjobs.store.record_of` shape),
-            oldest first.
-        run_id: The benchmark run (``benchmark.run_id``).
-        stack: Keep only jobs from this Updraft stack.
-        arms, cases: What the run dispatched, when the caller knows. Each one
-            with no job yet is reported ``pending``; without them, only arms
-            and cases some job has reported are known.
-        trials: How many times the run dispatched each case/arm. Every cell
-            has that many trials -- or as many as some job has reported, if
-            more -- each ``pending`` until its job finishes. Default: 1.
-        bases: Each case's pinned base commit, when the caller recorded it; else
-            the one its jobs were dispatched with (module docstring).
-
-    Every arm is paired with every later arm, on the job's outcome and, where
-    both ran them, on hidden tests.
-
-    Raises:
-        InvalidBenchmarkIdError: An ``arms``/``cases`` entry is not an id
-            Updraft's dispatch would accept.
-        BenchmarkTooLargeError: More than :data:`MAX_ARMS` arms,
-            :data:`MAX_CASES` cases, :data:`MAX_TRIALS` trials or
-            :data:`MAX_CELLS` cells in all, counting those asked for and seen.
-    """
-    _check_ids("arm", arms)
-    _check_ids("case", cases)
-    grouped: dict[tuple[str, str, int], list[Mapping[str, Any]]] = {}
-    unlabelled = 0
-    for job in jobs:
-        if not _in_scope(job, stack) or _benchmark(job).get("run_id") != run_id:
-            continue
-        case_id, arm = _benchmark(job).get("case_id"), _benchmark(job).get("arm")
-        if not case_id or not arm:
-            unlabelled += 1
-            continue
-        # A job dispatched without a trial (a run of one) is trial 1.
-        grouped.setdefault((case_id, arm, _benchmark(job).get("trial") or 1), []).append(job)
-
-    arm_names = _ordered(arms, (arm for _, arm, _ in grouped))
-    case_ids = _ordered(cases, (case_id for case_id, _, _ in grouped))
-    trial_count = max([trials or 1, *(trial for _, _, trial in grouped)])
-    _check_size(arm_names, case_ids, trial_count)
-    duplicates = 0
-    table: list[dict[str, Cell]] = []
-    planned_bases: dict[str, str | None] = {}
-    for case_id in case_ids:
-        row: dict[str, Cell] = {}
-        planned = (bases or {}).get(case_id) or next(
-            (
-                sent
-                for (c, _, _), found in grouped.items()
-                if c == case_id
-                for job in found
-                if (sent := _sent_base(job))
-            ),
-            None,
-        )
-        planned_bases[case_id] = planned
-        for arm in arm_names:
-            cell: Cell = []
-            for trial in range(1, trial_count + 1):
-                # A job that was retried is superseded by its retry; until the retry
-                # finishes, the trial is pending. Of several current jobs (a
-                # re-dispatch), the latest finished counts.
-                current = [
-                    j for j in grouped.get((case_id, arm, trial), []) if not j.get("retried_as")
-                ]
-                duplicates += max(0, len(current) - 1)
-                job = current[-1] if current else None
-                cell.append((case_result(job, planned), job))
-            row[arm] = cell
-        table.append(row)
-
-    summary = {arm: _summarize([row[arm] for row in table]) for arm in arm_names}
-    pairs = [
-        pair
-        for metric in PAIR_METRICS
-        for a, b in itertools.combinations(arm_names, 2)
-        if (pair := _pair(a, b, metric, table)) is not None
-    ]
-    pending = sum(s["pending"] for s in summary.values())
-    current_jobs = [job for row in table for cell in row.values() for _, job in cell if job]
-    has_hidden = any((j.get("quality") or {}).get("hidden_tests") for j in current_jobs)
-    primary = "hidden_test_pass_rate" if has_hidden else "success_rate"
-    for arm_summary in summary.values():
-        arm_summary["headline"] = primary
-    assessed = [case_tier(row) for row in table]
-    case_tiers = [tier for tier, _ in assessed]
-    issues = _grading_issues(table, current_jobs, has_hidden)
-    eligible = (
-        bool(table)
-        and len(arm_names) > 1
-        and not pending
-        and not issues
-        and not duplicates
-        and not unlabelled
-    )
-    comparisons = math.comb(len(arm_names), 2)
-    for pair in pairs:
-        p = pair["mcnemar_p"]
-        pair["adjusted_p"] = min(1.0, p * comparisons) if p is not None else None
-        pair["distinguishable"] = p is not None and p * comparisons < ALPHA
-        pair["ranking_eligible"] = (
-            eligible and not pair["small_sample"] and pair["metric"] == "hidden_tests"
-        )
-    return {
-        "run_id": run_id,
-        "basis": "paired",
-        "primary_metric": primary,
-        "grading_issues": issues,
-        "ranking_eligible": any(pair["ranking_eligible"] for pair in pairs),
-        "arms": arm_names,
-        "trials": trial_count,
-        "cases": [
-            {
-                "case_id": case_id,
-                "tier": tier,
-                "base": _case_base(planned_bases[case_id], row),
-                "results": {arm: cell_result(row[arm]) for arm in arm_names},
-            }
-            for case_id, row, tier in zip(case_ids, table, case_tiers, strict=True)
-        ],
-        "summary": summary,
-        "families": _families(arm_names, summary, table),
-        "tiers": _tiers(
-            arm_names,
-            table,
-            case_tiers,
-            primary,
-            has_hidden,
-            (["Duplicate jobs in the run."] if duplicates else [])
-            + (["Jobs without a case or arm label in the run."] if unlabelled else []),
-        ),
-        "pairs": pairs,
-        "pending": pending,
-        "complete": bool(table) and pending == 0,
-        "warnings": issues
-        + _warnings(summary, pairs, pending, duplicates, unlabelled, bool(table), trial_count)
-        + _tier_warnings(case_ids, assessed, current_jobs),
-    }
-
-
-def _case_base(planned: str | None, row: Mapping[str, Cell]) -> dict[str, Any]:
-    """A case's planned base, the commits its jobs started from, and how they compare:
-    ``unpinned``, ``mismatch`` (a job started elsewhere or did not say), or ``pinned``."""
-    results = [r for cell in row.values() for r, _ in cell if r["base_check"] is not None]
-    observed = sorted({r["starting_sha"] for r in results if r["starting_sha"]})
-    checks = {r["base_check"] for r in results}
-    status = (
-        "unpinned"
-        if planned is None
-        else "mismatch"
-        if checks & {"mismatch", "unverified"}
-        else "pinned"
-    )
-    return {"planned": planned, "observed": observed, "status": status}
-
-
 def _tier_warnings(
-    case_ids: list[str],
+    task_ids: list[str],
     assessed: list[tuple[str | None, bool]],
     jobs: list[Mapping[str, Any]],
 ) -> list[str]:
@@ -1349,21 +959,212 @@ def _tier_warnings(
             "breakdown by tier: run the benchmark on an Updraft that records it."
         )
         return warnings
-    unassessed = [case for case, (tier, _) in zip(case_ids, assessed, strict=True) if not tier]
+    unassessed = [task for task, (tier, _) in zip(task_ids, assessed, strict=True) if not tier]
     if jobs and unassessed:
         warnings.append(
-            f"{len(unassessed)} case(s) have no difficulty tier and are in no tier: "
+            f"{len(unassessed)} task(s) have no difficulty tier and are in no tier: "
             + ", ".join(unassessed[:5])
             + ("..." if len(unassessed) > 5 else "")
         )
-    split = [case for case, (_, disagree) in zip(case_ids, assessed, strict=True) if disagree]
+    split = [task for task, (_, disagree) in zip(task_ids, assessed, strict=True) if disagree]
     if split:
         warnings.append(
-            f"{len(split)} case(s) were assessed at different tiers by different jobs (did the "
+            f"{len(split)} task(s) were assessed at different tiers by different jobs (did the "
             "issue change between dispatches?); each counts at its most common tier: "
             + ", ".join(split[:5])
             + ("..." if len(split) > 5 else "")
         )
+    return warnings
+
+
+def _grading_issues(
+    table: list[dict[str, Cell]], jobs: list[Mapping[str, Any]], primary: str
+) -> list[str]:
+    """What keeps a quality ranking from resting on one consistent grading."""
+    issues = []
+    if primary != "merge_ready_rate":
+        issues.append("No job reported a review verdict and CI result. No quality ranking.")
+    elif any(
+        r["merge_ready"] is None
+        for row in table
+        for cell in row.values()
+        for r, _ in cell
+        if r["outcome"] in DECIDED
+    ):
+        issues.append("Merge readiness is unknown for some decided jobs. No quality ranking.")
+    builders: dict[str, set[tuple]] = {}
+    for job in jobs:
+        builder = primary_step(job) or {}
+        identity = tuple(builder.get(key) for key in ("agent", "model", "adapter", "effort"))
+        builders.setdefault(arm_of(job), set()).add(identity)
+    if any(len(ids) != 1 or not all(identity[1] for identity in ids) for ids in builders.values()):
+        issues.append("Builder configuration varies or its model is unknown within an arm.")
+    reviewers = {job_reviewer(job) for job in jobs}
+    if None in reviewers:
+        issues.append("Some jobs report no review step naming its reviewer.")
+    if len(reviewers - {None}) > 1:
+        issues.append("Reviewer varies within the benchmark.")
+    if any(r["outcome"] == "excluded" for row in table for cell in row.values() for r, _ in cell):
+        issues.append("Excluded trials prevent a complete comparison.")
+    return issues
+
+
+def benchmark_report(
+    jobs: Iterable[Mapping[str, Any]],
+    benchmark_id: str,
+    *,
+    stack: str | None = None,
+    arms: Iterable[str] | None = None,
+    tasks: Iterable[str] | None = None,
+    trials: int | None = None,
+) -> dict[str, Any]:
+    """Group a benchmark's jobs by their tags and compare its arms task by task.
+
+    Args:
+        jobs: Stored jobs (:func:`nimbus.agentjobs.store.record_of` shape), oldest first.
+        benchmark_id: The benchmark (``tags.benchmarkId``).
+        stack: Keep only jobs from this Updraft stack.
+        arms, tasks: What was dispatched, when the caller knows. Each with no job yet is
+            ``pending``; without them, only what some job reported is known.
+        trials: How many times each task/arm was dispatched (default 1), or as many as some
+            job reported, if more.
+
+    Raises:
+        InvalidBenchmarkIdError: An ``arms``/``tasks`` entry is not a benchmark id.
+        BenchmarkTooLargeError: More than :data:`MAX_ARMS` arms, :data:`MAX_TASKS` tasks,
+            :data:`MAX_TRIALS` trials or :data:`MAX_CELLS` cells, asked for and seen.
+    """
+    _check_ids("arm", arms)
+    _check_ids("task", tasks)
+    grouped: dict[tuple[str, str, int], list[Mapping[str, Any]]] = {}
+    unlabelled = 0
+    for job in jobs:
+        tags = _tags(job)
+        if not _in_scope(job, stack) or tags.get("benchmark_id") != benchmark_id:
+            continue
+        task_id, arm = tags.get("task_id"), arm_of(job)
+        if not task_id or not arm:
+            unlabelled += 1
+            continue
+        grouped.setdefault((task_id, arm, tags.get("trial") or 1), []).append(job)
+
+    arm_names = _ordered(arms, (arm for _, arm, _ in grouped))
+    task_ids = _ordered(tasks, (task_id for task_id, _, _ in grouped))
+    trial_count = max([trials or 1, *(trial for _, _, trial in grouped)])
+    _check_size(arm_names, task_ids, trial_count)
+    duplicates = 0
+    table: list[dict[str, Cell]] = []
+    for task_id in task_ids:
+        row: dict[str, Cell] = {}
+        for arm in arm_names:
+            cell: Cell = []
+            for trial in range(1, trial_count + 1):
+                # A retried job is superseded by its retry; until the retry finishes, the
+                # trial is pending. Of several current jobs, the latest finished counts.
+                current = [
+                    j for j in grouped.get((task_id, arm, trial), []) if not j.get("retried_as")
+                ]
+                duplicates += max(0, len(current) - 1)
+                job = current[-1] if current else None
+                cell.append((task_result(job), job))
+            row[arm] = cell
+        table.append(row)
+
+    ran = [task_ran(row) for row in table]
+    comparable = [r["status"] == "comparable" for r in ran]
+    paired_rows = [row for row, ok in zip(table, comparable, strict=True) if ok]
+    summary = {arm: _summarize([row[arm] for row in table]) for arm in arm_names}
+    pairs = [
+        pair
+        for metric in PAIR_METRICS
+        for a, b in itertools.combinations(arm_names, 2)
+        if (pair := _pair(a, b, metric, paired_rows)) is not None
+    ]
+    pending = sum(s["pending"] for s in summary.values())
+    current_jobs = [job for row in table for cell in row.values() for _, job in cell if job]
+    readiness_known = any(
+        r["merge_ready"] is not None for row in table for cell in row.values() for r, _ in cell
+    )
+    primary = "merge_ready_rate" if readiness_known else "success_rate"
+    for arm_summary in summary.values():
+        arm_summary["headline"] = primary
+    assessed = [task_tier(row) for row in table]
+    task_tiers = [tier for tier, _ in assessed]
+    issues = _grading_issues(table, current_jobs, primary)
+    eligible = (
+        bool(table)
+        and len(arm_names) > 1
+        and not pending
+        and not issues
+        and not duplicates
+        and not unlabelled
+    )
+    comparisons = math.comb(len(arm_names), 2)
+    headline_metric = next(m for m, field in HEADLINES.items() if field == primary)
+    for pair in pairs:
+        p = pair["mcnemar_p"]
+        pair["adjusted_p"] = min(1.0, p * comparisons) if p is not None else None
+        pair["distinguishable"] = p is not None and p * comparisons < ALPHA
+        pair["ranking_eligible"] = (
+            eligible
+            and primary == "merge_ready_rate"
+            and not pair["small_sample"]
+            and pair["metric"] == headline_metric
+        )
+    return {
+        "benchmark_id": benchmark_id,
+        "basis": "paired",
+        "primary_metric": primary,
+        "grading_issues": issues,
+        "ranking_eligible": any(pair["ranking_eligible"] for pair in pairs),
+        "arms": arm_names,
+        "trials": trial_count,
+        "tasks": [
+            {
+                "task_id": task_id,
+                "tier": tier,
+                "ran": task_ran_entry,
+                "results": {arm: cell_result(row[arm]) for arm in arm_names},
+            }
+            for task_id, row, tier, task_ran_entry in zip(
+                task_ids, table, task_tiers, ran, strict=True
+            )
+        ],
+        "comparable_tasks": sum(comparable),
+        "summary": summary,
+        "families": _families(arm_names, summary, table),
+        "tiers": _tiers(
+            arm_names,
+            table,
+            task_tiers,
+            comparable,
+            primary,
+            (["Duplicate jobs in the benchmark."] if duplicates else [])
+            + (["Jobs without a task or arm tag in the benchmark."] if unlabelled else []),
+        ),
+        "pairs": pairs,
+        "pending": pending,
+        "complete": bool(table) and pending == 0,
+        "warnings": issues
+        + _ran_warnings(task_ids, ran)
+        + _warnings(summary, pairs, pending, duplicates, unlabelled, bool(table), trial_count)
+        + _tier_warnings(task_ids, assessed, current_jobs),
+    }
+
+
+def _ran_warnings(task_ids: list[str], ran: list[Mapping[str, Any]]) -> list[str]:
+    warnings = []
+    for status, why in (
+        ("differs", "their arms did not all run the same base commit and issue text"),
+        ("unreported", "some job did not report its base commit or issue text (ran)"),
+    ):
+        found = [t for t, r in zip(task_ids, ran, strict=True) if r["status"] == status]
+        if found:
+            warnings.append(
+                f"{len(found)} task(s) are left out of the pairs and tier routes because {why}: "
+                + ", ".join(found[:5])
+                + ("..." if len(found) > 5 else "")
+            )
     return warnings
 
 
@@ -1373,42 +1174,26 @@ def _warnings(
     pending: int,
     duplicates: int,
     unlabelled: int,
-    any_cases: bool,
+    any_tasks: bool,
     trial_count: int = 1,
 ) -> list[str]:
     warnings: list[str] = []
-    if not any_cases:
-        warnings.append("No jobs for this run yet.")
+    if not any_tasks:
+        warnings.append("No jobs for this benchmark yet.")
         return warnings
     if pending:
         warnings.append(
-            f"{pending} case/arm result(s) are still pending: every rate counts only what has "
+            f"{pending} task/arm result(s) are still pending: every rate counts only what has "
             "finished and is provisional until they do."
         )
-        waiting = [p for p in pairs if p["metric"] == "success" and p["pending_cases"]]
+        waiting = [p for p in pairs if p["metric"] == "success" and p["pending_tasks"]]
         if waiting:
             warnings.append(
-                "Cases with a trial still pending on either arm are left out of that pair ("
-                + "; ".join(f"{p['a']} vs {p['b']}: {p['pending_cases']}" for p in waiting)
-                + "): a case is compared only once every trial of it has finished on both arms."
+                "Tasks with a trial still pending on either arm are left out of that pair ("
+                + "; ".join(f"{p['a']} vs {p['b']}: {p['pending_tasks']}" for p in waiting)
+                + "): a task is compared only once every trial of it has finished on both arms."
             )
-    judge_failed = {arm: s["judge_failed"] for arm, s in summary.items() if s["judge_failed"]}
-    if judge_failed:
-        undecided = sum(s["judge_failed_undecided"] for s in summary.values())
-        warnings.append(
-            f"Acceptance is missing for {sum(judge_failed.values())} job(s) whose judge's run "
-            "failed ("
-            + ", ".join(f"{arm}: {count}" for arm, count in judge_failed.items())
-            + "). Their hidden tests, cost and usage are counted, and their outcome is the "
-            "arm's own verification"
-            + (
-                f"; {undecided} reported none and are left out of the success rate only"
-                if undecided
-                else ""
-            )
-            + ". Re-run them under a new trial or run id to have them judged."
-        )
-    excluded = sum(s["excluded"] - s["judge_failed_undecided"] for s in summary.values())
+    excluded = sum(s["excluded"] for s in summary.values())
     if excluded:
         warnings.append(
             f"{excluded} result(s) had an outcome that was not the agent's or was not known, "
@@ -1416,14 +1201,14 @@ def _warnings(
         )
     if trial_count > 1:
         warnings.append(
-            f"Each case ran up to {trial_count} times and every rate counts trials. Trials of "
-            "one case are not independent, so an arm's interval is narrower than its cases "
-            "support; compare arms on the pairs, which count cases."
+            f"Each task ran up to {trial_count} times and every rate counts trials. Trials of "
+            "one task are not independent, so an arm's interval is narrower than its tasks "
+            "support; compare arms on the pairs, which count tasks."
         )
     small = [arm for arm, s in summary.items() if s["small_sample"]]
     if small:
         warnings.append(
-            f"Fewer than {MIN_SAMPLE} decided cases: {', '.join(small)}. "
+            f"Fewer than {MIN_SAMPLE} decided tasks: {', '.join(small)}. "
             "Treat those rates as anecdotes, not measurements."
         )
     adapters = {
@@ -1438,53 +1223,42 @@ def _warnings(
             + "): a difference between them is the model and its harness together, "
             "not the model alone."
         )
-    warnings.extend(_judge_warnings(summary))
+    warnings.extend(_review_warnings(summary))
     if duplicates:
         warnings.append(
-            f"{duplicates} case/arm(s) had more than one current job; the latest finished counts."
+            f"{duplicates} task/arm(s) had more than one current job; the latest finished counts."
         )
     if unlabelled:
-        warnings.append(f"{unlabelled} job(s) in this run named no case or arm and were left out.")
-    decided_pairs = [p for p in pairs if p["metric"] == "success" and p["cases"]]
+        warnings.append(
+            f"{unlabelled} job(s) in this benchmark named no task or arm and were left out."
+        )
+    decided_pairs = [p for p in pairs if p["metric"] == "success" and p["tasks"]]
     if decided_pairs and not any(p["distinguishable"] for p in decided_pairs):
         warnings.append(
-            "No two arms' outcomes are distinguishable at 95% on the cases both decided."
+            "No two arms' outcomes are distinguishable at 95% on the tasks both decided."
         )
     return warnings
 
 
-def _judge_warnings(summary: Mapping[str, Mapping[str, Any]]) -> list[str]:
-    """What keeps the run's acceptance from being one independent judge's verdict."""
-    judges = {arm: s["judge"] for arm, s in summary.items()}
-    if not any(judge["judged"] for judge in judges.values()):
-        return []
+def _review_warnings(summary: Mapping[str, Mapping[str, Any]]) -> list[str]:
+    """What keeps the reviews from being one independent reviewer's verdict."""
+    reviews = {arm: s["review"] for arm, s in summary.items()}
     warnings: list[str] = []
-    unjudged = {
-        arm: judge["decided"] - judge["judged"] - judge["failed"]
-        for arm, judge in judges.items()
-        if judge["decided"] > judge["judged"] + judge["failed"]
-    }
-    if unjudged:
+    if len({r for review in reviews.values() for r in review["reviewers"]}) > 1:
         warnings.append(
-            f"{sum(unjudged.values())} decided job(s) have no judge review ("
-            + ", ".join(f"{arm}: {count}" for arm, count in unjudged.items())
-            + "); acceptance is reported only over the jobs that were judged."
-        )
-    if len({model for judge in judges.values() for model in judge["models"]}) > 1:
-        warnings.append(
-            "Arms were judged by different models ("
+            "Arms were reviewed by different reviewers ("
             + "; ".join(
-                f"{arm}: {', '.join(judge['models'])}"
-                for arm, judge in judges.items()
-                if judge["models"]
+                f"{arm}: {', '.join(review['reviewers'])}"
+                for arm, review in reviews.items()
+                if review["reviewers"]
             )
-            + "): their acceptance rates are not one judge's verdict."
+            + "): their acceptance and readiness are not one reviewer's verdict."
         )
-    judge_families = _families_of(model for judge in judges.values() for model in judge["models"])
+    families = _families_of(m for review in reviews.values() for m in review["models"])
     related = [
         arm
         for arm, s in summary.items()
-        if judge_families
+        if families
         & (
             {s["model_family"]}
             if s["model_family"]
@@ -1493,9 +1267,8 @@ def _judge_warnings(summary: Mapping[str, Mapping[str, Any]]) -> list[str]:
     ]
     if related:
         warnings.append(
-            f"The judge's model family ({', '.join(sorted(judge_families))}) is also that of "
-            f"{', '.join(related)}: a judge may favour its own family's work. "
-            "Judge with a model from a family no arm is in."
+            f"The reviewer's model family ({', '.join(sorted(families))}) is also that of "
+            f"{', '.join(related)}: a reviewer may favour its own family's work."
         )
     return warnings
 
@@ -1503,34 +1276,97 @@ def _judge_warnings(summary: Mapping[str, Mapping[str, Any]]) -> list[str]:
 def list_runs(
     jobs: Iterable[Mapping[str, Any]], *, stack: str | None = None
 ) -> list[dict[str, Any]]:
-    """The benchmark runs among ``jobs``, most recently finished first."""
+    """The benchmarks among ``jobs``, most recently finished first."""
     runs: dict[str, dict[str, Any]] = {}
     for job in jobs:
         if not _in_scope(job, stack):
             continue
-        bench = _benchmark(job)
+        tags = _tags(job)
         run = runs.setdefault(
-            bench["run_id"],
-            {"arms": set(), "cases": set(), "trials": 1, "jobs": 0, "finished": []},
+            tags["benchmark_id"],
+            {"arms": set(), "tasks": set(), "trials": 1, "jobs": 0, "finished": []},
         )
-        run["trials"] = max(run["trials"], bench.get("trial") or 1)
-        if bench.get("arm"):
-            run["arms"].add(bench["arm"])
-        if bench.get("case_id"):
-            run["cases"].add(bench["case_id"])
+        run["trials"] = max(run["trials"], tags.get("trial") or 1)
+        if arm_of(job):
+            run["arms"].add(arm_of(job))
+        if tags.get("task_id"):
+            run["tasks"].add(tags["task_id"])
         run["jobs"] += 1
         if job.get("finished_at"):
             run["finished"].append(job["finished_at"])
     listed = [
         {
-            "run_id": run_id,
+            "benchmark_id": benchmark_id,
             "arms": sorted(run["arms"]),
-            "case_count": len(run["cases"]),
+            "task_count": len(run["tasks"]),
             "trials": run["trials"],
             "jobs": run["jobs"],
             "first_finished_at": min(run["finished"], default=None),
             "last_finished_at": max(run["finished"], default=None),
         }
-        for run_id, run in runs.items()
+        for benchmark_id, run in runs.items()
     ]
     return sorted(listed, key=lambda r: r["last_finished_at"] or "", reverse=True)
+
+
+def run_identity(report: Mapping[str, Any]) -> dict[str, Any]:
+    """What a benchmark ran, for comparing it with another: each task's
+    ``(baseSha, issueFingerprint)`` (``None`` unless its arms are comparable) and its
+    reviewer (``None`` unless one reviewer reviewed every decided job)."""
+    reviews = [(s.get("review") or {}) for s in (report.get("summary") or {}).values()]
+    named = {r for review in reviews for r in review.get("reviewers") or []}
+    unreviewed = any(review.get("reviewed") != review.get("decided") for review in reviews)
+    return {
+        "benchmark_id": report.get("benchmark_id"),
+        "tasks": {
+            t["task_id"]: [t["ran"]["base_sha"], t["ran"]["issue_fingerprint"]]
+            if t["ran"]["status"] == "comparable"
+            else None
+            for t in report.get("tasks") or []
+        },
+        "reviewer": named.pop() if len(named) == 1 and not unreviewed else None,
+        "complete": bool(report.get("complete")),
+    }
+
+
+def comparability(reports: list[Mapping[str, Any]]) -> dict[str, Any]:
+    """Whether benchmarks compare: the same tasks, each run on the same base commit and
+    issue text in every benchmark, and one reviewer for all of them."""
+    identities = [run_identity(report) for report in reports]
+    reasons: list[str] = []
+    for identity in identities:
+        name = identity["benchmark_id"]
+        open_tasks = sorted(t for t, ran in identity["tasks"].items() if ran is None)
+        if open_tasks:
+            reasons.append(
+                f"{name}: {len(open_tasks)} task(s) without one base commit and issue text "
+                f"across their arms: {', '.join(open_tasks[:5])}"
+            )
+        if identity["reviewer"] is None:
+            reasons.append(f"{name}: no single reviewer reviewed every decided job.")
+    if len(identities) > 1:
+        task_sets = {frozenset(identity["tasks"]) for identity in identities}
+        if len(task_sets) > 1:
+            reasons.append("The benchmarks do not cover the same tasks.")
+        else:
+            changed = sorted(
+                task
+                for task in identities[0]["tasks"]
+                if len({tuple(i["tasks"][task] or ()) for i in identities}) > 1
+                and all(i["tasks"][task] for i in identities)
+            )
+            if changed:
+                reasons.append(
+                    "These tasks ran on another base commit or issue text in one benchmark: "
+                    + ", ".join(changed[:10])
+                )
+        reviewers = {identity["reviewer"] for identity in identities if identity["reviewer"]}
+        if len(reviewers) > 1:
+            reasons.append(
+                f"The benchmarks were reviewed by different reviewers: {sorted(reviewers)}"
+            )
+    return {
+        "comparable": len(identities) > 1 and not reasons,
+        "reasons": reasons if len(identities) > 1 else ["Name at least two benchmarks."] + reasons,
+        "benchmarks": identities,
+    }

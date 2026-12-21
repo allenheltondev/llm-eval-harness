@@ -40,7 +40,7 @@ from tests.fake_mcp_backend import FakeBackend
 from tests.fake_table import FakeTable
 from tests.test_agentjobs_benchmark import bench_detail
 from tests.test_benches import BASE, KEY, FakeUpdraft, dispatch
-from tests.test_suites import stored_bench, verified
+from tests.test_suites import stored_bench, titled
 
 #: A fixed window end, so a tool's answer and the route's have the same window.
 UNTIL = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
@@ -64,7 +64,7 @@ def table() -> FakeTable:
 @pytest.fixture
 def updraft() -> FakeUpdraft:
     fake = FakeUpdraft()
-    fake.catalog = verified()
+    fake.catalog = titled()
     return fake
 
 
@@ -140,11 +140,11 @@ def finish(table: FakeTable, case: str, arm: str, *, run: str, ok: bool = True) 
     AgentJobStore(table).put(event, received_at=now)
 
 
-async def build_bench(api: httpx.AsyncClient, run_id: str, cases: list[str]) -> None:
-    await api.post("/api/v1/benches", json={"run_id": run_id, "workflow": "build"})
-    await api.post(f"/api/v1/benches/{run_id}/arms", json={"name": "flash", "agent": "flash"})
-    for case in cases:
-        await api.post(f"/api/v1/benches/{run_id}/cases", json={"id": case, "issue": 17})
+async def build_bench(api: httpx.AsyncClient, benchmark_id: str, tasks: list[str]) -> None:
+    await api.post("/api/v1/benches", json={"benchmark_id": benchmark_id, "workflow": "build"})
+    await api.post(f"/api/v1/benches/{benchmark_id}/teams", json={"name": "flash"})
+    for task in tasks:
+        await api.post(f"/api/v1/benches/{benchmark_id}/tasks", json={"id": task, "issue": 17})
 
 
 # --------------------------------------------------------------------------- #
@@ -168,9 +168,18 @@ async def test_suite_tools_answer_as_the_suite_routes_do(stack, settings, table,
     for revision in (1, "latest"):
         whole = await call(server, "get_bench_suite", {"suite_id": "core", "revision": revision})
         assert whole == await route(api, "/suites/core/revisions/1")
-        assert whole["cases"]
-    compared = await call(server, "compare_bench_suites", {"run_ids": ["pilot", "pilot-2"]})
-    assert compared == await route(api, "/suites/compare", [("run", "pilot"), ("run", "pilot-2")])
+        assert whole["tasks"]
+    finish(table, "retry", "flash-low", run="pilot")
+    finish(table, "retry", "flash-low", run="pilot-2")
+    compared = await call(server, "compare_benchmarks", {"benchmark_ids": ["pilot", "pilot-2"]})
+    assert timeless(compared) == timeless(
+        await route(
+            api,
+            "/agent-jobs/benchmark-comparison",
+            [("benchmark", "pilot"), ("benchmark", "pilot-2")],
+        )
+    )
+    assert [b["benchmark_id"] for b in compared["benchmarks"]] == ["pilot", "pilot-2"]
 
 
 async def test_a_suite_route_refusal_is_the_routes_message(stack, settings):
@@ -180,14 +189,14 @@ async def test_a_suite_route_refusal_is_the_routes_message(stack, settings):
     message = await refused(server, "get_bench_suite", {"suite_id": "core", "revision": 0})
     assert "revision must be a number" in message
     with pytest.raises(SdkToolError, match="at least 2"):
-        await server.call_tool("compare_bench_suites", {"run_ids": ["only-one"]})
+        await server.call_tool("compare_benchmarks", {"benchmark_ids": ["only-one"]})
 
 
 @pytest.mark.parametrize("bad", ["a/b", "..", ".", "has space", "q?x", ""])
 async def test_an_id_is_one_path_segment(stack, settings, bad):
     server = server_on(stack, settings)
-    with pytest.raises(SdkToolError, match="run_id"):
-        await server.call_tool("get_bench", {"run_id": bad})
+    with pytest.raises(SdkToolError, match="benchmark_id"):
+        await server.call_tool("get_bench", {"benchmark_id": bad})
 
 
 def test_a_segment_is_quoted():
@@ -204,16 +213,16 @@ async def test_bench_tools_answer_as_the_bench_routes_do(stack, settings, table,
     finish(table, "c1", "flash", run="run-1")
     server = server_on(stack, settings)
 
-    assert timeless(await call(server, "list_bench_runs")) == timeless(
+    assert timeless(await call(server, "list_benchmarks")) == timeless(
         await route(api, "/agent-jobs/benchmarks")
     )
     now = datetime.now(UTC)
     window = {"since": (now - timedelta(days=2)).isoformat(), "until": now.isoformat()}
-    assert await call(server, "list_bench_runs", window) == await route(
+    assert await call(server, "list_benchmarks", window) == await route(
         api, "/agent-jobs/benchmarks", window
     )
 
-    report = await call(server, "get_bench_report", {"run_id": "run-1"})
+    report = await call(server, "get_bench_report", {"benchmark_id": "run-1"})
     expected = await route(api, "/agent-jobs/benchmarks/run-1")
     assert timeless(report) == {
         "type": "benchmark_report",
@@ -222,12 +231,14 @@ async def test_bench_tools_answer_as_the_bench_routes_do(stack, settings, table,
     }
     assert report["stored"] is True and report["pending"] == 1
 
-    production = await call(server, "get_bench_production", {"run_id": "run-1", "kind": "review"})
+    production = await call(
+        server, "get_bench_production", {"benchmark_id": "run-1", "kind": "review"}
+    )
     assert timeless(production) == timeless(
         await route(api, "/agent-jobs/benchmarks/run-1/production", {"kind": "review"})
     )
 
-    bench = await call(server, "get_bench", {"run_id": "run-1"})
+    bench = await call(server, "get_bench", {"benchmark_id": "run-1"})
     assert bench == await route(api, "/benches/run-1")
     listed = await call(server, "list_benches")
     stored = (await route(api, "/benches"))["items"][0]
@@ -235,15 +246,14 @@ async def test_bench_tools_answer_as_the_bench_routes_do(stack, settings, table,
         "count": 1,
         "items": [
             {
-                "run_id": "run-1",
+                "benchmark_id": "run-1",
                 "repository": stored["repository"],
                 "workflow": "build",
                 "trials": 1,
-                "judge": None,
-                "arms": {"flash": "flash"},
+                "teams": ["flash"],
                 "created_at": stored["created_at"],
                 "updated_at": stored["updated_at"],
-                "case_count": 2,
+                "task_count": 2,
             }
         ],
     }
@@ -251,22 +261,22 @@ async def test_bench_tools_answer_as_the_bench_routes_do(stack, settings, table,
     assert catalog == await route(api, "/benchmark-catalog")
 
 
-async def test_a_run_not_built_in_the_app_is_reported_as_an_observation(
+async def test_a_benchmark_not_built_in_the_app_is_reported_as_an_observation(
     stack, settings, table, api
 ):
     finish(table, "c1", "a", run="cli-run")
     finish(table, "c1", "b", run="cli-run", ok=False)
     server = server_on(stack, settings)
 
-    report = await call(server, "get_bench_report", {"run_id": "cli-run"})
+    report = await call(server, "get_bench_report", {"benchmark_id": "cli-run"})
     expected = await route(api, "/agent-jobs/benchmarks/cli-run")
     assert expected["complete"] is True
     assert report["observation_only"] is True and report["complete"] is False
     assert report["warnings"] == [*expected["warnings"], bench_reports.OBSERVATION_ONLY_WARNING]
 
-    grid = {"run_id": "cli-run", "arms": ["a", "b"], "cases": ["c1", "c2"], "trials": 2}
+    grid = {"benchmark_id": "cli-run", "arms": ["a", "b"], "tasks": ["c1", "c2"], "trials": 2}
     named = await call(server, "get_bench_report", {**grid, "until": UNTIL})
-    query = [("trials", "2"), ("arm", "a"), ("arm", "b"), ("case", "c1"), ("case", "c2")]
+    query = [("trials", "2"), ("arm", "a"), ("arm", "b"), ("task", "c1"), ("task", "c2")]
     assert named == {
         "type": "benchmark_report",
         **await route(api, "/agent-jobs/benchmarks/cli-run", [*query, ("until", UNTIL)]),
@@ -274,7 +284,7 @@ async def test_a_run_not_built_in_the_app_is_reported_as_an_observation(
     }
     assert named["pending"] > 0
 
-    assert "not found" in await refused(server, "get_bench_report", {"run_id": "nobody"})
+    assert "not found" in await refused(server, "get_bench_report", {"benchmark_id": "nobody"})
 
 
 def test_the_report_query_is_the_one_nimbus_bench_report_sends():
@@ -285,7 +295,7 @@ def test_the_report_query_is_the_one_nimbus_bench_report_sends():
         until=None,
         stack="prod",
         arms=None,
-        cases=["c1"],
+        tasks=["c1"],
         trials=1,
         now=now,
     )
@@ -293,12 +303,12 @@ def test_the_report_query_is_the_one_nimbus_bench_report_sends():
         "since": "2026-12-10T11:50:00+00:00",
         "until": None,
         "stack": "prod",
-        "trials": None,
+        "trials": 1,
         "arm": None,
-        "case": ["c1"],
+        "task": ["c1"],
     }
     given = bench_reports.report_query(
-        "x", since="2026-12-01", until="2026-12-02", stack=None, arms=["a"], cases=None,
+        "x", since="2026-12-01", until="2026-12-02", stack=None, arms=["a"], tasks=None,
         trials=3, now=now,
     )  # fmt: skip
     assert (given["since"], given["trials"], given["arm"]) == ("2026-12-01", 3, ["a"])
@@ -308,7 +318,7 @@ def test_without_a_table_or_updraft_the_bench_and_suite_tools_are_not_offered(ap
     bare = Settings(db_path=str(tmp_path / "h.db"), history_backend="sqlite")
     names = {tool.name for tool in server_on(app, bare).list_tools()}
     assert not names & {
-        "list_bench_runs",
+        "list_benchmarks",
         "get_bench_report",
         "get_bench_production",
         "list_benches",
@@ -316,7 +326,7 @@ def test_without_a_table_or_updraft_the_bench_and_suite_tools_are_not_offered(ap
         "get_benchmark_catalog",
         "list_bench_suites",
         "get_bench_suite",
-        "compare_bench_suites",
+        "compare_benchmarks",
         "list_suite_runs",
         "save_bench_suite",
         "get_agent_job",
@@ -423,7 +433,7 @@ async def test_whats_running_shows_unfinished_benches_and_evaluations(stack, set
     await build_bench(api, "done", ["c1"])
     finish(table, "c1", "flash", run="done")
     # Empty: nothing to run.
-    await api.post("/api/v1/benches", json={"run_id": "empty", "workflow": "build"})
+    await api.post("/api/v1/benches", json={"benchmark_id": "empty", "workflow": "build"})
 
     old = datetime.now(UTC) - timedelta(days=3)
     local = make_evaluation(settings, status="running", ts=old)
@@ -434,13 +444,13 @@ async def test_whats_running_shows_unfinished_benches_and_evaluations(stack, set
 
     body = await call(server_on(stack, settings), "whats_running")
 
-    runs = {r["run_id"]: r for r in body["benchmarks"]["in_progress"]}
+    runs = {r["benchmark_id"]: r for r in body["benchmarks"]["in_progress"]}
     assert set(runs) == {"unsent", "sent"}
     assert runs["unsent"] | {"started_at": None} == {
-        "run_id": "unsent",
+        "benchmark_id": "unsent",
         "stored": True,
         "arms": 1,
-        "cases": 2,
+        "tasks": 2,
         "trials": 1,
         "pending": 2,
         "unsent": 2,
@@ -464,7 +474,7 @@ async def test_whats_running_shows_unfinished_benches_and_evaluations(stack, set
         "progress": {"done": 1, "total": 4},
         "run_count": 1,
     }
-    # Oldest first, benchmark runs among them: the benches were built before `queued`.
+    # Oldest first, benchmarks among them: the benches were built before `queued`.
     assert [w["id"] for w in body["waiting_longest"]] == ["cloud-eval-1", local.id, "unsent"]
     assert body["waiting_longest"][0]["kind"] == "evaluation"
     assert body["skipped"] == []
@@ -511,7 +521,7 @@ def empty_page(call) -> dict:
 
 
 async def test_whats_running_says_what_it_could_not_read_or_did_not_check(monkeypatch, settings):
-    monkeypatch.setattr(history, "MAX_BENCH_RUNS_CHECKED", 2)
+    monkeypatch.setattr(history, "MAX_BENCHMARKS_CHECKED", 2)
     now = datetime.now(UTC)
     # Naive timestamps (no offset), a day ago: read as UTC, and newer than "old".
     naive_start = (now - timedelta(days=1)).replace(tzinfo=None, microsecond=0)
@@ -519,12 +529,16 @@ async def test_whats_running_says_what_it_could_not_read_or_did_not_check(monkey
     naive_last = (naive_start + timedelta(hours=1)).isoformat()
     listed = {
         "items": [
-            {"run_id": "old", "case_count": 1, "created_at": (now - timedelta(days=9)).isoformat()},
-            {"run_id": "broken", "case_count": 1, "last_finished_at": now.isoformat()},
-            {"run_id": "fresh", "case_count": 1, "created_at": "not a time"},
             {
-                "run_id": "naive",
-                "case_count": 1,
+                "benchmark_id": "old",
+                "task_count": 1,
+                "created_at": (now - timedelta(days=9)).isoformat(),
+            },
+            {"benchmark_id": "broken", "task_count": 1, "last_finished_at": now.isoformat()},
+            {"benchmark_id": "fresh", "task_count": 1, "created_at": "not a time"},
+            {
+                "benchmark_id": "naive",
+                "task_count": 1,
                 "first_finished_at": naive_first,
                 "last_finished_at": naive_last,
             },
@@ -532,7 +546,7 @@ async def test_whats_running_says_what_it_could_not_read_or_did_not_check(monkey
         "truncated": True,
         "window": {"since": "a", "until": "b"},
     }
-    report = {"pending": 1, "complete": False, "arms": ["a"], "cases": [{}], "trials": 1}
+    report = {"pending": 1, "complete": False, "arms": ["a"], "tasks": [{}], "trials": 1}
     backend = (
         FakeBackend()
         .on("GET", "/api/v1/agent-jobs/benchmarks", listed)
@@ -545,18 +559,18 @@ async def test_whats_running_says_what_it_could_not_read_or_did_not_check(monkey
     checked = [c.path.rsplit("/", 1)[-1] for c in backend.calls if c.path.count("/") == 5]
     assert checked == ["broken", "naive"]
     assert body["benchmarks"] == {
-        "in_progress": [history.bench_run_row(listed["items"][3], report)],
+        "in_progress": [history.benchmark_row(listed["items"][3], report)],
         "checked": 2,
         "window": {"since": "a", "until": "b"},
     }
     assert body["benchmarks"]["in_progress"][0]["awaiting"] == 1
     assert body["waiting_longest"] == [
-        {"kind": "benchmark_run", "id": "naive", "started_at": naive_first}
+        {"kind": "benchmark", "id": "naive", "started_at": naive_first}
     ]
     notes = body["notes"]
-    assert "Benchmark run broken: its report could not be read: table on fire" in notes
+    assert "Benchmark broken: its report could not be read: table on fire" in notes
     assert any(n.startswith("Checked the 2 most recently active of 4") for n in notes)
-    assert "The benchmark run listing was truncated; some runs may be missing." in notes
+    assert "The benchmark listing was truncated; some benchmarks may be missing." in notes
     pages = [n for n in notes if n.startswith("More ")]
     assert len(pages) == 4 and "More cloud evaluations" in pages[-1]
     queries = [c.query for c in backend.calls if c.path == "/api/v1/evaluations"]
@@ -571,7 +585,7 @@ def test_a_time_that_is_not_one_sorts_as_never():
     assert history._latest(None, "x") == history._NEVER
     assert (
         history.waiting_longest(
-            [{"run_id": "r", "started_at": None}], [{"id": "e", "started_at": "bad"}]
+            [{"benchmark_id": "r", "started_at": None}], [{"id": "e", "started_at": "bad"}]
         )
         == []
     )
@@ -650,7 +664,7 @@ async def test_a_stack_or_job_id_is_one_segment_part(stack, settings, bad):
 
 
 # --------------------------------------------------------------------------- #
-# Saving suites and their runs
+# Saving suites and their benchmarks
 # --------------------------------------------------------------------------- #
 
 
@@ -664,21 +678,21 @@ async def test_save_bench_suite_saves_as_the_suite_route_does(stack, settings, t
     again = await call(server, "save_bench_suite", {"suite_id": "core", "bench": "pilot"})
     assert again["created"] is False and again["revision"] == 1
 
-    case = first["cases"][0]["id"]
+    task = first["tasks"][0]["id"]
     revised = await call(
         server,
         "save_bench_suite",
         {
             "suite_id": "core",
             "from_suite_id": "core",
-            "difficulty": {case: "hard"},
-            "tags": {case: ["flaky"]},
+            "difficulty": {task: "hard"},
+            "tags": {task: ["flaky"]},
             "description": "harder",
         },
     )
     assert revised["created"] is True and revised["revision"] == 2
     assert revised == {**await route(api, "/suites/core/revisions/2"), "created": True}
-    changed = next(c for c in revised["cases"] if c["id"] == case)
+    changed = next(t for t in revised["tasks"] if t["id"] == task)
     assert changed["difficulty"] == "hard" and changed["tags"] == ["flaky"]
 
     clone = await call(
@@ -703,7 +717,7 @@ async def test_save_bench_suite_saves_as_the_suite_route_does(stack, settings, t
     [
         {},
         {"bench": "pilot", "from_suite_id": "core"},
-        {"bench": "pilot", "document": {"cases": []}},
+        {"bench": "pilot", "document": {"tasks": []}},
     ],
 )
 async def test_save_bench_suite_takes_exactly_one_source(stack, settings, arguments):
@@ -739,14 +753,14 @@ async def test_list_suite_runs_answers_as_the_route_does(stack, settings, table,
     BenchStore(table).create(stored_bench("pilot"))
     server = server_on(stack, settings)
     await call(server, "save_bench_suite", {"suite_id": "core", "bench": "pilot"})
-    spec = {"run_id": "run-a", "workflow": "build", "judge": "judge", "arms": {"a": "flash"}}
+    spec = {"benchmark_id": "run-a", "workflow": "build", "teams": ["a"]}
     launched = await api.post("/api/v1/suites/core/revisions/1/launch", json=spec)
     assert launched.status_code == 201
 
     for revision in (1, "latest"):
         runs = await call(server, "list_suite_runs", {"suite_id": "core", "revision": revision})
         assert runs == await route(api, "/suites/core/revisions/1/runs")
-    assert "run-a" in {run["run_id"] for run in runs["items"]}
+    assert "run-a" in {run["benchmark_id"] for run in runs["items"]}
     missing = await refused(server, "list_suite_runs", {"suite_id": "none", "revision": 1})
     assert missing == "No such suite version"
 

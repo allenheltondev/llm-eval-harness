@@ -576,48 +576,87 @@ describe('api.guardrails', () => {
 })
 
 describe('api.benchmarks', () => {
-  it('lists runs and fetches one report, the run id escaped', async () => {
+  it('lists benchmarks and fetches one report, the benchmark id escaped', async () => {
     const spy = mockFetch(
       jsonResponse({ items: [], window: { since: 'a', until: 'b' }, truncated: false }),
-      jsonResponse({ run_id: 'pilot/1', arms: [], cases: [], summary: {}, pairs: [] })
+      jsonResponse({ benchmark_id: 'pilot/1', arms: [], tasks: [], summary: {}, pairs: [] })
     )
 
-    const runs = await api.benchmarks.list()
+    const listed = await api.benchmarks.list()
     const report = await api.benchmarks.get('pilot/1')
 
     expect(urlOf(spy, 0)).toBe(`${BASE}/agent-jobs/benchmarks`)
     expect(urlOf(spy, 1)).toBe(`${BASE}/agent-jobs/benchmarks/pilot%2F1`)
     expect(methodsOf(spy)).toEqual(['GET', 'GET'])
-    expect(runs.truncated).toBe(false)
-    expect(report.run_id).toBe('pilot/1')
+    expect(listed.truncated).toBe(false)
+    expect(report.benchmark_id).toBe('pilot/1')
   })
 
-  it('fetches a run compared with production, the run id escaped', async () => {
-    const spy = mockFetch(jsonResponse({ run_id: 'pilot/1', rows: [], proposals: [] }))
+  it('fetches a benchmark compared with production, the benchmark id escaped', async () => {
+    const spy = mockFetch(jsonResponse({ benchmark_id: 'pilot/1', rows: [], proposals: [] }))
 
     const comparison = await api.benchmarks.production('pilot/1')
 
     expect(urlOf(spy, 0)).toBe(`${BASE}/agent-jobs/benchmarks/pilot%2F1/production`)
     expect(methodsOf(spy)).toEqual(['GET'])
-    expect(comparison.run_id).toBe('pilot/1')
+    expect(comparison.benchmark_id).toBe('pilot/1')
+  })
+
+  it('asks whether benchmarks compare, one query parameter each', async () => {
+    const spy = mockFetch(jsonResponse({ comparable: true, reasons: [], benchmarks: [] }))
+
+    const answer = await api.benchmarks.compare(['a/1', 'b'])
+
+    expect(urlOf(spy, 0)).toBe(`${BASE}/agent-jobs/benchmark-comparison?benchmark=a%2F1&benchmark=b`)
+    expect(answer.comparable).toBe(true)
+  })
+})
+
+describe('api.benches', () => {
+  it('adds teams and tasks and dispatches with only a pass', async () => {
+    const spy = mockFetch(
+      jsonResponse({ benchmark_id: 'pilot' }),
+      jsonResponse({ benchmark_id: 'pilot' }),
+      jsonResponse({ benchmark_id: 'pilot' }),
+      jsonResponse({ benchmark_id: 'pilot', sent: [], refused: [], remaining: 0, total: 2 })
+    )
+
+    await api.benches.addTeam('pilot', { name: 'claude-opus' })
+    await api.benches.addTask('pilot', { id: 'issue-7', issue: 7, tags: ['api'] })
+    await api.benches.preflight('pilot')
+    await api.benches.dispatch('pilot', 'pass-1')
+
+    expect(urlsOf(spy)).toEqual([
+      `${BASE}/benches/pilot/teams`,
+      `${BASE}/benches/pilot/tasks`,
+      `${BASE}/benches/pilot/preflight`,
+      `${BASE}/benches/pilot/dispatch`
+    ])
+    expect(bodyOf(spy, 0)).toEqual({ name: 'claude-opus' })
+    expect(bodyOf(spy, 1)).toEqual({ id: 'issue-7', issue: 7, tags: ['api'] })
+    expect(bodyOf(spy, 3)).toEqual({ pass: 'pass-1' })
   })
 })
 
 describe('api.suites', () => {
-  it('lists, reads, saves, lists runs of and launches suite versions', async () => {
+  it('lists, reads, saves, lists benchmarks of and launches suite versions', async () => {
     const spy = mockFetch(
       jsonResponse({ items: [] }),
-      jsonResponse({ suite_id: 'core', revision: 2, cases: [] }),
-      jsonResponse({ suite_id: 'core', revision: 3, cases: [], created: true }),
+      jsonResponse({ suite_id: 'core', revision: 2, tasks: [] }),
+      jsonResponse({ suite_id: 'core', revision: 3, tasks: [], created: true }),
       jsonResponse({ hash: 'sha256:x', items: [] }),
-      jsonResponse({ run_id: 'run-a', warnings: [] })
+      jsonResponse({ benchmark_id: 'bench-a' })
     )
 
     await api.suites.list()
     await api.suites.get('core/x', 'latest')
     const saved = await api.suites.save({ suite_id: 'core', bench: 'pilot' })
     await api.suites.runs('core', 2)
-    const run = await api.suites.launch('core', 2, { workflow: 'build', arms: { a: 'flash' } })
+    const launched = await api.suites.launch('core', 2, {
+      workflow: 'build',
+      actor: 'allen',
+      teams: ['flash', 'opus']
+    })
 
     expect(urlsOf(spy)).toEqual([
       `${BASE}/suites`,
@@ -627,9 +666,10 @@ describe('api.suites', () => {
       `${BASE}/suites/core/revisions/2/launch`
     ])
     expect(methodsOf(spy)).toEqual(['GET', 'GET', 'POST', 'GET', 'POST'])
-    expect(bodyOf(spy, 4)).toEqual({ workflow: 'build', arms: { a: 'flash' } })
+    expect(bodyOf(spy, 4)).toEqual({ workflow: 'build', actor: 'allen',
+      teams: ['flash', 'opus'] })
     expect(saved.created).toBe(true)
-    expect(run.run_id).toBe('run-a')
+    expect(launched.benchmark_id).toBe('bench-a')
   })
 })
 

@@ -16,6 +16,7 @@ definition not additive, so reading it as v1 could store wrong numbers.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Annotated, Any, Literal
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, StringConstraints
@@ -37,6 +38,15 @@ SYNTHETIC_TTL_SECONDS = 24 * 60 * 60
 def is_synthetic(stack: object) -> bool:
     """Whether a job's stack marks it as a smoke test's, not Updraft's."""
     return isinstance(stack, str) and stack.startswith(SYNTHETIC_STACK_PREFIX)
+
+
+def is_benchmark(job: Mapping[str, Any] | None) -> bool:
+    """Whether a benchmark dispatched a stored job: tagged with a benchmark, or carrying the
+    ``benchmark.run_id`` of Updraft's dispatch before tags. Either way it is not production."""
+    job = job or {}
+    return bool((job.get("tags") or {}).get("benchmark_id")) or bool(
+        (job.get("benchmark") or {}).get("run_id")
+    )
 
 
 #: Bounds on what one event may carry, so a malformed or hostile event cannot
@@ -160,33 +170,38 @@ class Telemetry(Usage):
     """The whole job's usage, across every step."""
 
 
-class Benchmark(_Lenient):
-    """Set when a benchmark dispatched the job (software-factory-cli #112)."""
+_SHA = r"^[0-9a-f]{40}$"
+_TAG_ID = Field(default=None, max_length=128)
+
+
+class Tags(_Lenient):
+    """The tags a benchmark job was started with, echoed as sent: the benchmark, its task, the
+    team (an Updraft pool) and the trial (1-based). Jobs of Updraft's older per-agent dispatch
+    carry ``arm`` in place of ``team``."""
+
+    benchmark_id: str | None = Field(default=None, max_length=128, alias="benchmarkId")
+    task_id: str | None = Field(default=None, max_length=256, alias="taskId")
+    team: str | None = _NAME
+    arm: str | None = _NAME
+    trial: int | None = Field(default=None, ge=1)
+
+
+class LegacyBenchmark(_Lenient):
+    """The marker of Updraft's dispatch before tags: only its run id is kept, so a delayed or
+    replayed event of that era still reads as a benchmark's and stays out of production."""
 
     run_id: str | None = Field(default=None, max_length=128, alias="runId")
-    case_id: str | None = Field(default=None, max_length=256, alias="caseId")
-    arm: str | None = _NAME
-    #: Which repeat of the case/arm this is (software-factory-cli #227): 1-based,
-    #: and absent on a run that dispatched each once.
-    trial: int | None = Field(default=None, ge=1)
-    #: The commit the case is pinned to start from, as dispatched (software-factory-cli
-    #: #239): every arm and trial of a case starts here. Absent on a legacy, unpinned run.
-    base_sha: str | None = Field(default=None, alias="baseSha", pattern=r"^[0-9a-f]{40}$")
-    #: The commit the job's workspace actually started from, as the runner observed it.
-    starting_sha: str | None = Field(default=None, alias="startingSha", pattern=r"^[0-9a-f]{40}$")
 
 
-class BenchmarkBase(_Lenient):
-    """A benchmark job's pinned base and Updraft's verdict on it (software-factory-cli
-    #239): ``sha`` as dispatched, absent when unpinned; ``status`` is ``verified``,
-    ``incomparable`` or ``legacy_unpinned``. These supersede ``benchmark.baseSha``.
+class Ran(_Lenient):
+    """What a benchmark job ran with: the commit it started from and a fingerprint of the
+    issue's title and body as its agent was given them. Whether two jobs are comparable is
+    decided from these, after the run."""
 
-    ``status`` is kept as a string so a status Updraft adds later does not fail
-    ingestion; the report compares SHAs for one it does not know.
-    """
-
-    sha: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}$")
-    status: str | None = Field(default=None, max_length=32)
+    base_sha: str | None = Field(default=None, alias="baseSha", pattern=_SHA)
+    issue_fingerprint: str | None = Field(
+        default=None, alias="issueFingerprint", pattern=r"^[0-9a-f]{16}$"
+    )
 
 
 _COUNT = Field(default=None, ge=0)
@@ -224,36 +239,9 @@ class Checks(_Lenient):
     warnings: int | None = _COUNT
 
 
-class HiddenTests(_Lenient):
-    """A benchmark case's hidden tests, run against the job's final head (#224).
-
-    ``status`` is kept as a string so a status Updraft adds later does not fail
-    ingestion; the report only counts the ones it knows.
-    """
-
-    expected_total: int | None = Field(
-        default=None, alias="expectedTotal", strict=True, ge=1, le=10_000_000
-    )
-    status: str | None = Field(default=None, max_length=32)
-    passed: int | None = _COUNT
-    failed: int | None = _COUNT
-    total: int | None = _COUNT
-    duration_ms: int | None = Field(default=None, ge=0, alias="durationMs")
-
-
 class Quality(_Lenient):
     """Updraft's quality signals for the job: counts only, never text (#223)."""
 
-    #: The commit the job's workspace started from (software-factory-cli #239); supersedes
-    #: ``benchmark.startingSha``.
-    starting_sha: str | None = Field(default=None, alias="startingSha", pattern=r"^[0-9a-f]{40}$")
-
-    case_fingerprint: str | None = Field(
-        default=None, alias="caseFingerprint", pattern=r"^[a-f0-9]{64}$"
-    )
-    rubric: dict[_Severity, Annotated[int, Field(strict=True, ge=0, le=4)]] | None = Field(
-        default=None, max_length=4
-    )
     acceptance: Acceptance | None = None
     #: Open findings on the final review, by severity as Updraft names them.
     findings: dict[_Severity, _Count] | None = Field(
@@ -261,7 +249,6 @@ class Quality(_Lenient):
     )
     tests: SuiteCounts | None = None
     checks: Checks | None = None
-    hidden_tests: HiddenTests | None = Field(default=None, alias="hiddenTests")
 
 
 class JobFinished(_Lenient):
@@ -293,8 +280,9 @@ class JobFinished(_Lenient):
     routing: Routing | None = None
     telemetry: Telemetry | None = None
     retried_as: str | None = Field(default=None, max_length=128, alias="retriedAs")
-    benchmark: Benchmark | None = None
-    benchmark_base: BenchmarkBase | None = Field(default=None, alias="benchmarkBase")
+    tags: Tags | None = None
+    ran: Ran | None = None
+    benchmark: LegacyBenchmark | None = None
     quality: Quality | None = None
     #: Nimbus's own field, set only on synthetic events: the one Nimbus stack
     #: that should store it.

@@ -19,7 +19,6 @@ from nimbus.agentjobs import updraft as contract
 from nimbus.agentjobs import updraft_key
 from nimbus.agentjobs.benches import (
     UpdraftClient,
-    UpdraftRefusedError,
     UpdraftUnavailableError,
 )
 from nimbus.agentjobs.updraft import UpdraftKeyRejectedError, UpdraftScopeMissingError
@@ -41,7 +40,7 @@ SECRET = "arn:aws:secretsmanager:us-east-1:111122223333:secret:/nimbus/s/updraft
 
 def test_the_base_url_comes_from_either_form():
     assert contract.base_url("https://updraft.example.com/") == URL
-    assert contract.base_url(f"{URL}/api/benchmark/jobs") == URL
+    assert contract.base_url(f"{URL}/api/benchmark/runs") == URL
     assert contract.base_url(f"{URL}/api/benchmark/catalog/") == URL
     assert contract.base_url("https://abc.execute-api.us-east-1.amazonaws.com/prod") == (
         "https://abc.execute-api.us-east-1.amazonaws.com/prod"
@@ -50,9 +49,7 @@ def test_the_base_url_comes_from_either_form():
 
 def test_each_route_names_its_scope():
     assert contract.scope_for(contract.CATALOG_PATH) == "benchmark:read"
-    assert contract.scope_for(contract.JOBS_PATH) == "benchmark:dispatch"
-    assert contract.scope_for(contract.VALIDATIONS_PATH) == "benchmark:validate"
-    assert contract.scope_for(contract.validation_path("val_x")) == "benchmark:validate"
+    assert contract.scope_for(contract.RUNS_PATH) == "benchmark:dispatch"
     assert contract.scope_for("/api/other") is None
 
 
@@ -78,7 +75,7 @@ def test_auth_errors_are_the_keys_and_never_name_it():
     rejected = contract.auth_error(401, contract.CATALOG_PATH)
     assert isinstance(rejected, UpdraftKeyRejectedError)
     assert rejected.status_code == 502 and rejected.code == "updraft_key_rejected"
-    scope = contract.auth_error(403, contract.JOBS_PATH, {"message": "Forbidden"})
+    scope = contract.auth_error(403, contract.RUNS_PATH, {"message": "Forbidden"})
     assert isinstance(scope, UpdraftScopeMissingError)
     assert scope.detail == {"status": 403, "scope": "benchmark:dispatch"}
     assert "benchmark:dispatch" in scope.message
@@ -88,26 +85,26 @@ def test_auth_errors_are_the_keys_and_never_name_it():
     assert "required scope" in contract.auth_error(403, "/x", None).message
     # Another 403 is Updraft refusing the request, as before.
     refused = {"disposition": "actor_not_allowed"}
-    assert contract.auth_error(403, contract.JOBS_PATH, refused) is None
-    assert contract.auth_error(409, contract.JOBS_PATH) is None
+    assert contract.auth_error(403, contract.RUNS_PATH, refused) is None
+    assert contract.auth_error(409, contract.RUNS_PATH) is None
 
 
 def test_updraft_242_error_bodies_map_to_key_errors():
     """The bodies software-factory-cli #242 answers with."""
     scope = contract.auth_error(
         403,
-        contract.VALIDATIONS_PATH + "/v-1",
-        {"disposition": "scope_missing", "scope": "benchmark:validate"},
+        contract.RUNS_PATH,
+        {"disposition": "scope_missing", "scope": "benchmark:dispatch"},
     )
     assert isinstance(scope, UpdraftScopeMissingError)
-    assert scope.detail == {"status": 403, "scope": "benchmark:validate"}
+    assert scope.detail == {"status": 403, "scope": "benchmark:dispatch"}
     other = contract.auth_error(
         403, contract.CATALOG_PATH, {"disposition": "installation_not_enabled"}
     )
     assert isinstance(other, UpdraftKeyRejectedError)
     assert "benchmark installation" in other.message
     assert isinstance(
-        contract.auth_error(401, contract.JOBS_PATH, {"disposition": "unauthorized"}),
+        contract.auth_error(401, contract.RUNS_PATH, {"disposition": "unauthorized"}),
         UpdraftKeyRejectedError,
     )
     key = "updraft_bk_12345678_" + "a" * 16 + "_" + "b" * 64
@@ -121,7 +118,7 @@ def test_updraft_242_error_bodies_map_to_key_errors():
 
 def test_updrafts_url_is_its_https_base():
     assert Settings(updraft_url=f"{URL}/").updraft_url == URL
-    assert Settings(updraft_url=f"{URL}/api/benchmark/jobs").updraft_url == URL
+    assert Settings(updraft_url=f"{URL}/api/benchmark/runs").updraft_url == URL
     assert Settings(updraft_url="  ").updraft_url is None
     assert Settings(updraft_url="http://localhost:3000").updraft_url == "http://localhost:3000"
     with pytest.raises(ValidationError, match="https://"):
@@ -278,10 +275,10 @@ def test_a_keyed_client_sends_the_key_to_updrafts_url():
     recorder = Recorder()
     client = keyed(recorder, f"{URL}/")
     assert client.catalog() == {"repository": "acme/sandbox"}
-    assert client.dispatch({"benchmark": {}})["status"] == 202
+    assert client.dispatch({"tags": {}})["status"] == 202
     get, post = recorder.requests
     assert str(get.url) == f"{URL}/api/benchmark/catalog"
-    assert str(post.url) == f"{URL}/api/benchmark/jobs"
+    assert str(post.url) == f"{URL}/api/benchmark/runs"
     for request in recorder.requests:
         assert request.headers["x-api-key"] == KEY
         assert "authorization" not in request.headers
@@ -294,9 +291,6 @@ def test_a_keyed_client_sends_the_key_to_updrafts_url():
     [
         ("catalog", 401, UpdraftKeyRejectedError, None),
         ("catalog", 403, UpdraftScopeMissingError, "benchmark:read"),
-        ("validate", 401, UpdraftKeyRejectedError, None),
-        ("validate", 403, UpdraftScopeMissingError, "benchmark:validate"),
-        ("validation", 403, UpdraftScopeMissingError, "benchmark:validate"),
         ("dispatch", 401, UpdraftKeyRejectedError, None),
         ("dispatch", 403, UpdraftScopeMissingError, "benchmark:dispatch"),
     ],
@@ -304,7 +298,7 @@ def test_a_keyed_client_sends_the_key_to_updrafts_url():
 def test_a_refused_key_is_said_as_such(call, status, error, scope):
     recorder = Recorder(httpx.Response(status, json={"message": "no"}))
     client = keyed(recorder)
-    args = {"catalog": (), "validate": ({},), "validation": ("val_x",), "dispatch": ({},)}[call]
+    args = {"catalog": (), "dispatch": ({},)}[call]
     with pytest.raises(error) as raised:
         getattr(client, call)(*args)
     assert raised.value.detail.get("scope") == scope
@@ -319,9 +313,9 @@ def test_another_403_to_a_keyed_call_is_still_a_refusal():
     )
     client = keyed(recorder)
     with pytest.raises(UpdraftScopeMissingError):
-        client.validate({})
-    with pytest.raises(UpdraftRefusedError):
-        client.validate({})
+        client.dispatch({})
+    refused = client.dispatch({})
+    assert refused["status"] == 403 and refused["disposition"] == "actor_not_allowed"
 
 
 def test_a_client_cannot_be_built_without_a_key():
@@ -434,7 +428,7 @@ async def test_a_deployed_stack_shows_and_sets_its_key_write_only(deployed, secr
             "source": None,
         },
         "can_set_key": True,
-        "scopes": ["benchmark:dispatch", "benchmark:read", "benchmark:validate"],
+        "scopes": ["benchmark:dispatch", "benchmark:read"],
     }
     answer = await deployed.put("/api/v1/settings/updraft/api-key", json={"api_key": f" {KEY} "})
     assert answer.status_code == 200
@@ -538,7 +532,7 @@ def test_https_or_exact_loopback_is_accepted(url):
 
 
 def test_same_updraft_compares_origin_and_base_not_prefixes():
-    assert contract.same_updraft(f"{URL}/api/benchmark/jobs", f"{URL}/")
+    assert contract.same_updraft(f"{URL}/api/benchmark/runs", f"{URL}/")
     assert contract.same_updraft("https://UPDRAFT.example.com:443", URL)
     assert not contract.same_updraft("https://updraft.example.com.evil.example", URL)
     assert not contract.same_updraft("http://updraft.example.com", URL)

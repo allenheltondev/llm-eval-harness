@@ -97,7 +97,7 @@ def test_rows_join_tier_and_model_and_keep_the_populations_apart():
     assert routine_cheap["population"] == "benchmark_only"
     assert routine_cheap["benchmark"]["decided"] == 72
     assert routine_cheap["benchmark"]["success_rate"]["rate"] == 1.0
-    assert routine_cheap["benchmark"]["quality"]["metric"] == "hidden_test_pass_rate"
+    assert routine_cheap["benchmark"]["quality"]["metric"] == "merge_ready_rate"
     assert routine_cheap["production"] is None
     assert routine_cheap["difference"] is None
     assert "sparse" in routine_cheap["flags"]
@@ -167,6 +167,17 @@ def test_a_new_route_with_no_production_history_rolls_back_against_the_benchmark
         "No decided production jobs with a tier and a model in this window." in (result["warnings"])
     )
     assert result["coverage"]["rate"] is None
+
+
+def test_legacy_and_tagged_benchmark_jobs_never_count_as_production():
+    legacy = stored(**(production_detail(0, "routine", "m-dear") | {"benchmark": {"runId": "old"}}))
+    tagged = stored(
+        **(production_detail(1, "routine", "m-dear") | {"tags": {"benchmarkId": "other"}})
+    )
+    real = production(2, "routine", "m-dear")
+    result = compare(tier_run(n=72), [legacy, tagged, real])
+    assert result["production"]["excluded"]["benchmark"] == 2
+    assert result["coverage"]["decided"] == 1
 
 
 def test_missing_production_data_is_counted_and_never_guessed():
@@ -265,8 +276,10 @@ def test_an_unknown_benchmark_config_cannot_rule_out_drift():
     assert result["benchmark"]["config_versions"] == []
     assert "config_drift" in row(result, "routine", "m-dear")["flags"]
     assert any("config version is unknown" in w for w in result["warnings"])
-    # A stored bench pins it.
-    pinned = compare(jobs, many(25, "routine", "m-dear"), bench={"config_version": 7})
+    # Once the jobs report the version they ran, it is known.
+    for job in jobs:
+        job["config_version"] = 7
+    pinned = compare(jobs, many(25, "routine", "m-dear"))
     assert pinned["benchmark"]["config_versions"] == [7]
     assert "config_drift" not in row(pinned, "routine", "m-dear")["flags"]
 
@@ -332,7 +345,7 @@ def test_two_arms_on_one_model_are_an_ambiguous_join_and_an_arm_without_one_is_n
     assert "ambiguous_join" in same["flags"]
 
     for job in jobs:
-        if job["benchmark"]["arm"] == "b":
+        if job["tags"]["team"] == "b":
             del job["steps"][0]["model"]
     unknown = compare(jobs, [], arms=["a", "b"])
     assert any("no single model" in w and "b" in w for w in unknown["warnings"])
@@ -384,12 +397,12 @@ def test_a_recommendation_without_a_model_or_an_arm_is_not_proposed():
 
 
 def test_a_descriptive_only_tier_proposes_nothing_and_says_why():
-    jobs = tier_run(n=72, hidden=False)
+    jobs = tier_run(n=72, graded=False)
     result = compare(jobs, many(25, "routine", "m-dear"))
     routine = proposal(result, "routine")
     assert routine["recommended"]["basis"] == "descriptive_only"
     assert routine["status"] == "none"
-    assert any("hidden-test" in reason for reason in routine["reasons"])
+    assert any("Merge readiness" in reason for reason in routine["reasons"])
 
 
 def test_a_benchmark_without_tiers_has_nothing_to_compare():
@@ -443,10 +456,10 @@ async def test_the_api_compares_a_run_with_production_in_its_window(client, tabl
             {
                 **detail(jobId=job["job_id"]),
                 "routing": {"source": "fixed", "assessedTier": job["routing"]["assessed_tier"]},
-                "benchmark": {
-                    "runId": "run-1",
-                    "caseId": job["benchmark"]["case_id"],
-                    "arm": job["benchmark"]["arm"],
+                "tags": {
+                    "benchmarkId": "run-1",
+                    "taskId": job["tags"]["task_id"],
+                    "team": job["tags"]["team"],
                 },
                 "steps": [{"kind": "implement", "model": job["steps"][0]["model"]}],
             }
@@ -463,7 +476,7 @@ async def test_the_api_compares_a_run_with_production_in_its_window(client, tabl
     )
     assert response.status_code == 200
     body = response.json()
-    assert body["run_id"] == "run-1"
+    assert body["benchmark_id"] == "run-1"
     assert body["window"]["since"] == "2026-11-01T00:00:00+00:00"
     assert body["benchmark_window"]["until"]
     assert body["truncated"] is False

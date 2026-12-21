@@ -1,6 +1,6 @@
-"""``nimbus bench production``: a benchmark run's tier routes beside production (#98).
+"""``nimbus bench production``: a benchmark's tier routes beside production (#98).
 
-Reads ``GET /agent-jobs/benchmarks/{run_id}/production`` from the signed-in stack, or
+Reads ``GET /agent-jobs/benchmarks/{benchmark_id}/production`` from the signed-in stack, or
 this machine's own API with ``--local``, and prints it: JSON on stdout, the human table
 on stderr (as ``bench report`` does). Read-only -- the proposals it prints are for a
 person to approve and apply; nothing here changes a routing config.
@@ -36,7 +36,7 @@ def production_lines(result: dict[str, Any]) -> list[str]:
     coverage = result.get("coverage") or {}
     rate = coverage.get("rate")
     lines = [
-        f"benchmark {result.get('run_id')} vs production ({result.get('kind')} jobs)",
+        f"benchmark {result.get('benchmark_id')} vs production ({result.get('kind')} jobs)",
         f"note: {result.get('caveat')}",
         f"coverage: {coverage.get('benchmarked', 0)} of {coverage.get('joinable', 0)} "
         "joinable production jobs ran a model the benchmark tested at their tier"
@@ -84,7 +84,7 @@ async def production(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     async with bench.report_api(args, err) as api:
         try:
             result = await api.get(
-                f"/agent-jobs/benchmarks/{args.run_id}/production",
+                f"/agent-jobs/benchmarks/{args.benchmark_id}/production",
                 {
                     "since": args.since,
                     "until": args.until,
@@ -94,7 +94,7 @@ async def production(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
                 },
             )
         except remote.RemoteNotFoundError:
-            raise AppError(f"no benchmark run {args.run_id!r} has reported yet") from None
+            raise AppError(f"no benchmark {args.benchmark_id!r} has reported yet") from None
     if args.json:
         bench._write(out, json.dumps({"type": "production_comparison", **result}) + "\n")
         return bench.EXIT_OK

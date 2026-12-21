@@ -13,7 +13,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, Query
 
 from nimbus.agentjobs.benches import BenchStore, progress, tag_summary
-from nimbus.agentjobs.benchmark import MAX_TRIALS, benchmark_report, list_runs
+from nimbus.agentjobs.benchmark import MAX_TRIALS, benchmark_report, comparability, list_runs
 from nimbus.agentjobs.compare import DEFAULT_KIND, GroupBy, compare_jobs
 from nimbus.agentjobs.production import benchmark_context, production_comparison
 from nimbus.agentjobs.store import AgentJobStore
@@ -141,23 +141,23 @@ def list_benchmark_runs(
     store: AgentJobStore | None = Depends(get_agent_job_store),
     benches: BenchStore | None = Depends(get_optional_bench_store),
 ) -> dict[str, Any]:
-    """Benchmark runs with jobs finished in a window (default: the last 30 days), and
-    the benches built in the app, finished jobs or not."""
+    """Benchmarks with jobs finished in a window (default: the last 30 days), and the
+    benches built in the app, finished jobs or not."""
     store = _require(store)
     start, end = _window(since, until)
     jobs, truncated = store.between(start, end)
     items = list_runs(jobs, stack=stack)
-    # Benches built in the app are runs too, before any of their jobs has finished.
-    known = {item["run_id"]: item for item in items}
+    # Benches built in the app are benchmarks too, before any of their jobs has finished.
+    known = {item["benchmark_id"]: item for item in items}
     for bench in benches.list() if benches is not None else []:
-        if bench["run_id"] in known:
-            known[bench["run_id"]]["stored"] = True
+        if bench["benchmark_id"] in known:
+            known[bench["benchmark_id"]]["stored"] = True
             continue
         items.append(
             {
-                "run_id": bench["run_id"],
-                "arms": sorted(bench["arms"]),
-                "case_count": len(bench["cases"]),
+                "benchmark_id": bench["benchmark_id"],
+                "arms": sorted(bench["teams"]),
+                "task_count": len(bench["tasks"]),
                 "trials": bench["trials"],
                 "jobs": 0,
                 "first_finished_at": None,
@@ -173,40 +173,70 @@ def list_benchmark_runs(
     }
 
 
-@router.get("/agent-jobs/benchmarks/{run_id}")
+@router.get("/agent-jobs/benchmark-comparison")
+def compare_benchmarks(
+    benchmark: list[str] = Query(
+        default=[], description="A benchmark id (repeat for each); at least two are compared."
+    ),
+    stack: str | None = None,
+    store: AgentJobStore | None = Depends(get_agent_job_store),
+    benches: BenchStore | None = Depends(get_optional_bench_store),
+) -> dict[str, Any]:
+    """Whether benchmarks compare: the same tasks, each run on the same base commit and
+    issue text (``ran``) everywhere, and one reviewer for all of them."""
+    if len(dict.fromkeys(benchmark)) < 2:
+        raise BadRequestError("Name at least two benchmarks to compare")
+    reports = [
+        get_benchmark_report(
+            benchmark_id,
+            since=None,
+            until=None,
+            stack=stack,
+            arm=[],
+            task=[],
+            trials=None,
+            store=store,
+            benches=benches,
+        )
+        for benchmark_id in dict.fromkeys(benchmark)
+    ]
+    return comparability(reports)
+
+
+@router.get("/agent-jobs/benchmarks/{benchmark_id}")
 def get_benchmark_report(
-    run_id: str,
+    benchmark_id: str,
     since: datetime | None = None,
     until: datetime | None = None,
     stack: str | None = None,
     arm: list[str] = Query(
         default=[],
-        description="An arm the run dispatched (repeat the parameter for each); "
+        description="An arm the benchmark dispatched (repeat the parameter for each); "
         "reported pending until its job finishes.",
     ),
-    case: list[str] = Query(
+    task: list[str] = Query(
         default=[],
-        description="A case the run dispatched (repeat the parameter for each); "
+        description="A task the benchmark dispatched (repeat the parameter for each); "
         "reported pending until its job finishes.",
     ),
     trials: int | None = Query(
         default=None,
         ge=1,
         le=MAX_TRIALS,
-        description="How many times the run dispatched each case and arm (default 1); "
+        description="How many times each task and arm was dispatched (default 1); "
         "each trial is reported pending until its job finishes.",
     ),
     store: AgentJobStore | None = Depends(get_agent_job_store),
     benches: BenchStore | None = Depends(get_optional_bench_store),
 ) -> dict[str, Any]:
-    """A benchmark run's arms, compared case by case (jobs finished in the window).
+    """A benchmark's arms, compared task by task (jobs finished in the window).
 
-    For a bench built in the app the stored bench says what was dispatched -- every
-    arm, case and trial, pending until its job finishes -- and its tags group the
-    cases (``tags``), unless the request names arms, cases or trials itself.
+    For a bench built in the app the stored bench says what was dispatched -- every arm,
+    task and trial, pending until its job finishes -- and its tags group the tasks
+    (``tags``), unless the request names arms, tasks or trials itself.
     """
     store = _require(store)
-    bench = benches.get(run_id) if benches is not None else None
+    bench = benches.get(benchmark_id) if benches is not None else None
     if bench is not None and since is None:
         # From the bench's creation (a day of slack), however long ago, up to the longest window.
         created = datetime.fromisoformat(bench["created_at"]) - timedelta(days=1)
@@ -214,61 +244,63 @@ def get_benchmark_report(
         since = max(created, latest_start)
     start, end = _window(since, until)
     jobs, truncated = store.between(start, end)
-    described = bench is not None and not (arm or case or trials)
+    described = bench is not None and not (arm or task or trials)
     report = benchmark_report(
         jobs,
-        run_id,
+        benchmark_id,
         stack=stack,
-        arms=list(bench["arms"]) if described else arm,
-        cases=[c["id"] for c in bench["cases"]] if described else case,
+        arms=list(bench["teams"]) if described else arm,
+        tasks=[t["id"] for t in bench["tasks"]] if described else task,
         trials=bench["trials"] if described else trials,
-        bases={c["id"]: c.get("base_sha") for c in bench["cases"]} if bench is not None else None,
     )
     if bench is not None:
         report["stored"] = True
         report["progress"] = progress(bench, benches)
-        report["tags"] = tag_summary(report, {c["id"]: c.get("tags") or [] for c in bench["cases"]})
-    # A run nothing has reported and nobody described is not one this server knows.
-    if not report["cases"]:
-        raise NotFoundError("Benchmark run not found in the window", detail={"run_id": run_id})
+        report["tags"] = tag_summary(report, {t["id"]: t.get("tags") or [] for t in bench["tasks"]})
+    # A benchmark nothing has reported and nobody described is not one this server knows.
+    if not report["tasks"]:
+        raise NotFoundError(
+            "Benchmark not found in the window", detail={"benchmark_id": benchmark_id}
+        )
     report["window"] = {"since": start.isoformat(), "until": end.isoformat()}
     report["truncated"] = truncated
     if truncated:
         report["warnings"].append(
             "The window held more jobs than one read takes; the newest were left out, "
-            "so some cases may show as pending. Narrow it with since/until."
+            "so some tasks may show as pending. Narrow it with since/until."
         )
     return report
 
 
-@router.get("/agent-jobs/benchmarks/{run_id}/production")
+@router.get("/agent-jobs/benchmarks/{benchmark_id}/production")
 def compare_benchmark_with_production(
-    run_id: str,
+    benchmark_id: str,
     since: datetime | None = None,
     until: datetime | None = None,
     stack: str | None = None,
     repository: str | None = None,
     kind: Literal["implement", "revision", "review"] | None = Query(
         default=None,
-        description="Production job kind to compare (default: the kind the run's jobs ran as).",
+        description="Production job kind to compare (default: the kind the benchmark's "
+        "jobs ran as).",
     ),
     store: AgentJobStore | None = Depends(get_agent_job_store),
     benches: BenchStore | None = Depends(get_optional_bench_store),
 ) -> dict[str, Any]:
-    """A benchmark run's difficulty-tier routes beside production outcomes (#98).
+    """A benchmark's difficulty-tier routes beside production outcomes (#98).
 
     ``since``/``until`` bound the *production* window (default: the last 30 days); the
-    run's own jobs are read over its report's window. Read-only: proposals are
+    benchmark's own jobs are read over its report's window. Read-only: proposals are
     suggestions for a person to approve, never applied.
     """
     store = _require(store)
     report = get_benchmark_report(
-        run_id,
+        benchmark_id,
         since=None,
         until=None,
         stack=stack,
         arm=[],
-        case=[],
+        task=[],
         trials=None,
         store=store,
         benches=benches,
@@ -283,7 +315,7 @@ def compare_benchmark_with_production(
         for job in jobs
         if job.get("finished_at") and start <= datetime.fromisoformat(job["finished_at"]) <= end
     ]
-    bench = benches.get(run_id) if benches is not None else None
+    bench = benches.get(benchmark_id) if benches is not None else None
     comparison = production_comparison(
         report,
         production,

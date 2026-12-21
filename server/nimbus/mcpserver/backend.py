@@ -1,8 +1,8 @@
 """How tools reach Nimbus: the API's own routes, called in-process as the key's user.
 
-A tool holds no business logic. ``dispatch_benchmark`` is ``POST
-/agent-jobs/benchmarks``, with that route's validation, idempotency, records and
-errors, because it *is* that route. The call never leaves the process: the ASGI app
+A tool holds no business logic. ``dispatch_bench`` is ``POST
+/benches/{benchmark_id}/dispatch``, with that route's validation, idempotency, records
+and errors, because it *is* that route. The call never leaves the process: the ASGI app
 is invoked directly, so there is no network hop, no second key check and no header
 that could carry an identity.
 

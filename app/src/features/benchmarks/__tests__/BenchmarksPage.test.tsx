@@ -1,13 +1,13 @@
 /**
- * BenchmarksPage against a mocked API: which run opens, the states around a
+ * BenchmarksPage against a mocked API: which benchmark opens, the states around a
  * report, and that every card renders the report it is given. What the numbers
  * mean is benchmarkView's to test; this checks the page shows them.
  */
 
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import type { BenchmarkRunList } from '../../../api'
-import { report } from './fixtures'
+import type { BenchmarkList } from '../../../api'
+import { ran, report } from './fixtures'
 
 const listMock = vi.fn()
 const getMock = vi.fn()
@@ -15,8 +15,8 @@ const benches = {
   catalog: vi.fn(),
   get: vi.fn(),
   create: vi.fn(),
-  addArm: vi.fn(),
-  addCase: vi.fn(),
+  addTeam: vi.fn(),
+  addTask: vi.fn(),
   dispatch: vi.fn()
 }
 
@@ -33,12 +33,12 @@ const pageModule = await import('../BenchmarksPage')
 const BenchmarksPage = pageModule.default
 const { useBenchmarkStore } = await import('../../../stores')
 
-function listing(...ids: string[]): BenchmarkRunList {
+function listing(...ids: string[]): BenchmarkList {
   return {
-    items: ids.map(run_id => ({
-      run_id,
+    items: ids.map(benchmark_id => ({
+      benchmark_id,
       arms: ['baseline', 'flash', 'nano'],
-      case_count: 2,
+      task_count: 2,
       trials: 1,
       jobs: 6,
       first_finished_at: null,
@@ -59,68 +59,69 @@ beforeEach(() => {
 })
 
 describe('BenchmarksPage', () => {
-  it('opens the most recent run when the address names none', async () => {
+  it('opens the most recent benchmark when the address names none', async () => {
     listMock.mockResolvedValueOnce(listing('latest', 'older'))
-    getMock.mockResolvedValueOnce(report({ run_id: 'latest' }))
+    getMock.mockResolvedValueOnce(report({ benchmark_id: 'latest' }))
 
-    render(<BenchmarksPage runId={null} onSelectRun={vi.fn()} />)
+    render(<BenchmarksPage benchmarkId={null} onSelectBenchmark={vi.fn()} />)
 
     await screen.findByTestId('card-quality')
     expect(getMock).toHaveBeenCalledWith('latest', expect.anything())
-    expect(screen.getByTestId('benchmark-run')).toHaveValue('latest')
+    expect(screen.getByTestId('benchmark-select')).toHaveValue('latest')
   })
 
-  it('opens the run in the address, even one the listing does not have', async () => {
+  it('opens the benchmark in the address, even one the listing does not have', async () => {
     listMock.mockResolvedValueOnce(listing('latest'))
-    getMock.mockResolvedValueOnce(report({ run_id: 'from-link' }))
+    getMock.mockResolvedValueOnce(report({ benchmark_id: 'from-link' }))
 
-    render(<BenchmarksPage runId="from-link" onSelectRun={vi.fn()} />)
+    render(<BenchmarksPage benchmarkId="from-link" onSelectBenchmark={vi.fn()} />)
 
     await screen.findByTestId('card-quality')
     expect(getMock).toHaveBeenCalledWith('from-link', expect.anything())
-    expect(screen.getByTestId('benchmark-run')).toHaveValue('from-link')
+    expect(screen.getByTestId('benchmark-select')).toHaveValue('from-link')
   })
 
-  it('picking a run asks to navigate to it', async () => {
+  it('picking a benchmark asks to navigate to it', async () => {
     listMock.mockResolvedValueOnce(listing('a', 'b'))
     getMock.mockResolvedValue(report())
-    const onSelectRun = vi.fn()
+    const onSelectBenchmark = vi.fn()
 
-    render(<BenchmarksPage runId="a" onSelectRun={onSelectRun} />)
+    render(<BenchmarksPage benchmarkId="a" onSelectBenchmark={onSelectBenchmark} />)
     await screen.findByTestId('card-quality')
-    fireEvent.change(screen.getByTestId('benchmark-run'), { target: { value: 'b' } })
+    fireEvent.change(screen.getByTestId('benchmark-select'), { target: { value: 'b' } })
 
-    expect(onSelectRun).toHaveBeenCalledWith('b')
+    expect(onSelectBenchmark).toHaveBeenCalledWith('b')
   })
 
   it('draws a card for each question the brief asks', async () => {
     listMock.mockResolvedValueOnce(listing('pilot'))
     getMock.mockResolvedValueOnce(report())
 
-    render(<BenchmarksPage runId={null} onSelectRun={vi.fn()} />)
+    render(<BenchmarksPage benchmarkId={null} onSelectBenchmark={vi.fn()} />)
 
-    for (const card of ['quality', 'versus', 'cost', 'time', 'tools', 'size', 'tiers', 'cases']) {
+    for (const card of ['quality', 'versus', 'cost', 'time', 'tools', 'size', 'tiers', 'tasks']) {
       expect(await screen.findByTestId(`card-${card}`)).toBeInTheDocument()
     }
-    expect(screen.getByRole('img', { name: 'Hidden-test pass rate per arm' })).toBeInTheDocument()
+    expect(screen.getByRole('img', { name: 'Merge-ready rate per arm' })).toBeInTheDocument()
+    expect(screen.getByTestId('benchmark-comparable')).toHaveTextContent('1')
     expect(screen.getByTestId('benchmark-warnings')).toHaveTextContent('different adapters')
     expect(screen.getByTestId('tier-recommendations')).toHaveTextContent(
-      'complex: route to baseline (model-x) — best arm; too few cases'
+      'complex: route to baseline (model-x) — best arm; too few tasks'
     )
     expect(screen.getByTestId('tier-recommendations')).toHaveTextContent(
       'routine: none: descriptive only'
     )
-    // Never applied until the judge is calibrated (#95).
+    // Never applied until the reviewer is calibrated (#95).
     expect(screen.getByTestId('tier-advisory')).toHaveTextContent('nimbus bench calibrate')
-    // Every case/arm cell names its result for a screen reader.
-    const cases = screen.getByTestId('card-cases')
-    expect(within(cases).getAllByText('passed', { selector: '.sr-only' })).toHaveLength(3)
+    // Every task/arm cell names its result for a screen reader.
+    const tasks = screen.getByTestId('card-tasks')
+    expect(within(tasks).getAllByText('passed', { selector: '.sr-only' })).toHaveLength(3)
   })
 
   it('swaps a chart for the same numbers as a table', async () => {
     listMock.mockResolvedValueOnce(listing('pilot'))
     getMock.mockResolvedValueOnce(report())
-    render(<BenchmarksPage runId={null} onSelectRun={vi.fn()} />)
+    render(<BenchmarksPage benchmarkId={null} onSelectBenchmark={vi.fn()} />)
 
     const card = await screen.findByTestId('card-quality')
     fireEvent.click(within(card).getByRole('button', { name: 'Table' }))
@@ -128,12 +129,15 @@ describe('BenchmarksPage', () => {
     const table = within(card).getByRole('table')
     expect(within(table).getByRole('rowheader', { name: 'flash' })).toBeInTheDocument()
     expect(within(table).getByText('7/10')).toBeInTheDocument()
+    // Acceptance and CI beside the headline.
+    expect(within(table).getAllByText('70%').length).toBeGreaterThan(0)
+    expect(within(table).getAllByText('100%').length).toBeGreaterThan(0)
   })
 
   it('compares against the arm the reader picks', async () => {
     listMock.mockResolvedValueOnce(listing('pilot'))
     getMock.mockResolvedValueOnce(report())
-    render(<BenchmarksPage runId={null} onSelectRun={vi.fn()} />)
+    render(<BenchmarksPage benchmarkId={null} onSelectBenchmark={vi.fn()} />)
 
     await screen.findByText('Against baseline')
     fireEvent.change(screen.getByTestId('benchmark-baseline'), { target: { value: 'nano' } })
@@ -148,7 +152,7 @@ describe('BenchmarksPage', () => {
       ...base,
       pairs: base.pairs.map(p => ({ ...p, distinguishable: true, ranking_eligible: false }))
     })
-    render(<BenchmarksPage runId={null} onSelectRun={vi.fn()} />)
+    render(<BenchmarksPage benchmarkId={null} onSelectBenchmark={vi.fn()} />)
 
     const card = await screen.findByTestId('card-versus')
     expect(card).toHaveTextContent('Descriptive only')
@@ -160,7 +164,7 @@ describe('BenchmarksPage', () => {
   it('marks a called difference where the report allows ranking', async () => {
     listMock.mockResolvedValueOnce(listing('pilot'))
     getMock.mockResolvedValueOnce(report())
-    render(<BenchmarksPage runId={null} onSelectRun={vi.fn()} />)
+    render(<BenchmarksPage benchmarkId={null} onSelectBenchmark={vi.fn()} />)
 
     const card = await screen.findByTestId('card-versus')
     expect(card).toHaveTextContent('−40 pts ✱')
@@ -170,33 +174,31 @@ describe('BenchmarksPage', () => {
   it('shows how many jobs priced a step that was not fully priced', async () => {
     listMock.mockResolvedValueOnce(listing('pilot'))
     getMock.mockResolvedValueOnce(report())
-    render(<BenchmarksPage runId={null} onSelectRun={vi.fn()} />)
+    render(<BenchmarksPage benchmarkId={null} onSelectBenchmark={vi.fn()} />)
 
     const card = await screen.findByTestId('card-cost')
     fireEvent.click(within(card).getByRole('button', { name: 'Table' }))
     expect(within(card).getByText('— (7 of 10 priced)')).toBeInTheDocument()
   })
 
-  it('marks a case whose trials were not all graded', async () => {
+  it('marks a task whose trials were not all graded', async () => {
     listMock.mockResolvedValueOnce(listing('pilot'))
     const base = report()
-    const trial = (hidden_test_passed: boolean | null) => ({
-      outcome: 'success',
-      hidden_test_passed
-    })
-    const cases = [
+    const trial = (merge_ready: boolean | null) => ({ outcome: 'success', merge_ready })
+    const tasks = [
       {
-        case_id: 'c-1',
+        task_id: 't-1',
         tier: 'routine',
+        ran: ran(),
         results: {
           baseline: { outcome: 'success', trials: [trial(true), trial(null), trial(null)] }
         }
       }
     ]
-    getMock.mockResolvedValueOnce({ ...base, arms: ['baseline'], cases, trials: 3 })
-    render(<BenchmarksPage runId={null} onSelectRun={vi.fn()} />)
+    getMock.mockResolvedValueOnce({ ...base, arms: ['baseline'], tasks, trials: 3 })
+    render(<BenchmarksPage benchmarkId={null} onSelectBenchmark={vi.fn()} />)
 
-    const card = await screen.findByTestId('card-cases')
+    const card = await screen.findByTestId('card-tasks')
     expect(card).toHaveTextContent('* Not every trial of that cell was graded')
     expect(
       within(card).getByText('passed, 1/1 passed (1 of 3 trials graded)', { selector: '.sr-only' })
@@ -206,12 +208,12 @@ describe('BenchmarksPage', () => {
   it('shows the grading issues that stop a ranking', async () => {
     listMock.mockResolvedValueOnce(listing('pilot'))
     getMock.mockResolvedValueOnce(
-      report({ grading_issues: ['Judge configuration varies within the run.'] })
+      report({ grading_issues: ['Reviewer varies within the benchmark.'] })
     )
-    render(<BenchmarksPage runId={null} onSelectRun={vi.fn()} />)
+    render(<BenchmarksPage benchmarkId={null} onSelectBenchmark={vi.fn()} />)
 
     expect(await screen.findByTestId('benchmark-grading-issues')).toHaveTextContent(
-      'Judge configuration varies'
+      'Reviewer varies'
     )
   })
 
@@ -225,7 +227,7 @@ describe('BenchmarksPage', () => {
       ])
     )
     getMock.mockResolvedValueOnce({ ...base, summary })
-    render(<BenchmarksPage runId={null} onSelectRun={vi.fn()} />)
+    render(<BenchmarksPage benchmarkId={null} onSelectBenchmark={vi.fn()} />)
 
     await screen.findByTestId('card-quality')
     expect(screen.queryByTestId('card-tiers')).not.toBeInTheDocument()
@@ -233,19 +235,19 @@ describe('BenchmarksPage', () => {
     expect(screen.getByTestId('card-cost')).toHaveTextContent('No arm reported its cost.')
   })
 
-  it('says a run is still in progress', async () => {
+  it('says a benchmark is still in progress', async () => {
     listMock.mockResolvedValueOnce(listing('pilot'))
     getMock.mockResolvedValueOnce(report({ complete: false, pending: 4 }))
-    render(<BenchmarksPage runId={null} onSelectRun={vi.fn()} />)
+    render(<BenchmarksPage benchmarkId={null} onSelectBenchmark={vi.fn()} />)
 
     expect(await screen.findByTestId('benchmark-status')).toHaveTextContent('4 pending')
   })
 
   it('explains an empty listing', async () => {
     listMock.mockResolvedValueOnce(listing())
-    render(<BenchmarksPage runId={null} onSelectRun={vi.fn()} />)
+    render(<BenchmarksPage benchmarkId={null} onSelectBenchmark={vi.fn()} />)
 
-    expect(await screen.findByText('No benchmark runs yet')).toBeInTheDocument()
+    expect(await screen.findByText('No benchmarks yet')).toBeInTheDocument()
     expect(getMock).not.toHaveBeenCalled()
   })
 
@@ -253,7 +255,7 @@ describe('BenchmarksPage', () => {
     listMock
       .mockRejectedValueOnce(new ApiError('table missing', { code: 'agent_jobs_unavailable' }))
       .mockResolvedValueOnce(listing())
-    render(<BenchmarksPage runId={null} onSelectRun={vi.fn()} />)
+    render(<BenchmarksPage benchmarkId={null} onSelectBenchmark={vi.fn()} />)
 
     expect(await screen.findByText('table missing')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
@@ -263,11 +265,11 @@ describe('BenchmarksPage', () => {
   it('offers a retry when a report fails', async () => {
     listMock.mockResolvedValueOnce(listing('pilot'))
     getMock
-      .mockRejectedValueOnce(new ApiError('no such run', { code: 'benchmark_run_not_found' }))
+      .mockRejectedValueOnce(new ApiError('no such benchmark', { code: 'internal_error' }))
       .mockResolvedValueOnce(report())
-    render(<BenchmarksPage runId={null} onSelectRun={vi.fn()} />)
+    render(<BenchmarksPage benchmarkId={null} onSelectBenchmark={vi.fn()} />)
 
-    expect(await screen.findByText('no such run')).toBeInTheDocument()
+    expect(await screen.findByText('no such benchmark')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
     expect(await screen.findByTestId('card-quality')).toBeInTheDocument()
   })
@@ -280,50 +282,44 @@ describe('building in the app', () => {
     benches.catalog.mockResolvedValue({
       repository: 'acme/sandbox',
       private: true,
-      configVersion: 3,
-      workflows: [{ id: 'build', builders: [], judges: [], actors: ['allen'] }],
+      workflows: [{ id: 'build', builders: [], actors: ['allen'] }],
       issues: [],
-      issuesTruncated: false,
-      hiddenRefs: [],
-      hiddenRefsTruncated: false
+      issuesTruncated: false
     })
-    benches.create.mockResolvedValueOnce({ run_id: 'okra' })
-    const onSelectRun = vi.fn()
-    render(<BenchmarksPage runId={null} onSelectRun={onSelectRun} />)
+    benches.create.mockResolvedValueOnce({ benchmark_id: 'okra' })
+    const onSelectBenchmark = vi.fn()
+    render(<BenchmarksPage benchmarkId={null} onSelectBenchmark={onSelectBenchmark} />)
 
     fireEvent.click(await screen.findByTestId('new-bench-open'))
     expect(await screen.findByTestId('new-bench')).toBeInTheDocument()
     expect(screen.getByTestId('new-bench-open')).toBeDisabled()
     fireEvent.click(await screen.findByRole('button', { name: 'Create' }))
 
-    await waitFor(() => expect(onSelectRun).toHaveBeenCalledWith('okra'))
+    await waitFor(() => expect(onSelectBenchmark).toHaveBeenCalledWith('okra'))
     expect(screen.queryByTestId('new-bench')).not.toBeInTheDocument()
   })
 
-  it('offers a new benchmark when there are no runs at all, and closes it on Cancel', async () => {
+  it('offers a new benchmark when there are none at all, and closes it on Cancel', async () => {
     listMock.mockResolvedValueOnce(listing())
     benches.catalog.mockResolvedValue({
       repository: 'acme/sandbox',
       private: true,
-      configVersion: 3,
-      workflows: [{ id: 'build', builders: [], judges: [], actors: ['allen'] }],
+      workflows: [{ id: 'build', builders: [], actors: ['allen'] }],
       issues: [],
-      issuesTruncated: false,
-      hiddenRefs: [],
-      hiddenRefsTruncated: false
+      issuesTruncated: false
     })
-    render(<BenchmarksPage runId={null} onSelectRun={vi.fn()} />)
+    render(<BenchmarksPage benchmarkId={null} onSelectBenchmark={vi.fn()} />)
     fireEvent.click(await screen.findByTestId('new-bench-open'))
     expect(await screen.findByTestId('new-bench')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
     expect(screen.queryByTestId('new-bench')).not.toBeInTheDocument()
   })
 
-  it('offers a new benchmark beside an open run', async () => {
+  it('offers a new benchmark beside an open one', async () => {
     listMock.mockResolvedValue(listing('pilot'))
     getMock.mockResolvedValue(report())
-    render(<BenchmarksPage runId="pilot" onSelectRun={vi.fn()} />)
-    await screen.findByTestId('card-cases')
+    render(<BenchmarksPage benchmarkId="pilot" onSelectBenchmark={vi.fn()} />)
+    await screen.findByTestId('card-tasks')
     fireEvent.click(screen.getByTestId('new-bench-open'))
     expect(await screen.findByTestId('new-bench')).toBeInTheDocument()
   })
@@ -332,38 +328,36 @@ describe('building in the app', () => {
     listMock.mockResolvedValueOnce(listing('okra'))
     getMock.mockRejectedValue(new ApiError('nothing yet', { code: 'not_found', status: 404 }))
     benches.get.mockReset().mockResolvedValue({
-      run_id: 'okra',
+      benchmark_id: 'okra',
       repository: 'acme/sandbox',
       workflow: 'build',
-      actor: 'allen',
-      config_version: 3,
       trials: 1,
-      judge: null,
-      arms: {},
-      cases: [],
+      actor: 'allen',
+      teams: [],
+      tasks: [],
       created_at: 'c',
       updated_at: 'u',
       version: 0,
       progress: { dispatched: 0, refused: 0, unsent: 0 }
     })
-    render(<BenchmarksPage runId="okra" onSelectRun={vi.fn()} />)
+    render(<BenchmarksPage benchmarkId="okra" onSelectBenchmark={vi.fn()} />)
 
     expect(await screen.findByTestId('bench-editor')).toBeInTheDocument()
     expect(screen.queryByText('nothing yet')).not.toBeInTheDocument()
   })
 
-  it('says nothing has finished instead of drawing empty charts, and still lists the cases', async () => {
+  it('says nothing has finished instead of drawing empty charts, and still lists the tasks', async () => {
     listMock.mockResolvedValueOnce(listing('pilot'))
     const base = report()
     const summary = Object.fromEntries(
       Object.entries(base.summary).map(([name, arm]) => [name, { ...arm, decided: 0 }])
     )
     getMock.mockResolvedValueOnce({ ...base, summary })
-    render(<BenchmarksPage runId={null} onSelectRun={vi.fn()} />)
+    render(<BenchmarksPage benchmarkId={null} onSelectBenchmark={vi.fn()} />)
 
     expect(await screen.findByTestId('benchmark-nothing-finished')).toBeInTheDocument()
     expect(screen.queryByTestId('card-quality')).not.toBeInTheDocument()
-    expect(screen.getByTestId('card-cases')).toBeInTheDocument()
+    expect(screen.getByTestId('card-tasks')).toBeInTheDocument()
   })
 
   it('draws each tag’s rates when the report has them', async () => {
@@ -373,22 +367,22 @@ describe('building in the app', () => {
       report({
         tags: {
           payments: {
-            cases: 2,
-            arms: { baseline: { success_rate: rate, hidden_test_pass_rate: rate } }
+            tasks: 2,
+            arms: { baseline: { success_rate: rate, merge_ready_rate: rate } }
           }
         }
       })
     )
-    render(<BenchmarksPage runId={null} onSelectRun={vi.fn()} />)
+    render(<BenchmarksPage benchmarkId={null} onSelectBenchmark={vi.fn()} />)
     const card = await screen.findByTestId('card-tags')
     expect(card).toHaveTextContent('payments (2)')
     expect(card).toHaveTextContent('50%')
   })
 
-  it('counts arms and cases in the run picker', () => {
-    expect(pageModule.count(1, 'case')).toBe('1 case')
+  it('counts arms and tasks in the benchmark picker', () => {
+    expect(pageModule.count(1, 'task')).toBe('1 task')
     expect(pageModule.count(3, 'arm')).toBe('3 arms')
-    expect(pageModule.count(0, 'case')).toBe('0 cases')
+    expect(pageModule.count(0, 'task')).toBe('0 tasks')
   })
 })
 
@@ -405,43 +399,43 @@ it('says nothing of calibration where no recommendation is advisory (an older se
     ])
   )
   getMock.mockResolvedValueOnce({ ...base, tiers })
-  render(<BenchmarksPage runId={null} onSelectRun={vi.fn()} />)
+  render(<BenchmarksPage benchmarkId={null} onSelectBenchmark={vi.fn()} />)
   await screen.findByTestId('tier-recommendations')
   expect(screen.queryByTestId('tier-advisory')).not.toBeInTheDocument()
 })
 
-describe('the starting commit (#94)', () => {
-  it('shows each case base beside it, and why a trial was excluded', async () => {
-    const a = 'a'.repeat(40)
+describe('what each task ran', () => {
+  it('shows each task’s ran status beside it, and why a trial was excluded', async () => {
     listMock.mockResolvedValueOnce(listing('pilot'))
     const base = report()
     getMock.mockResolvedValueOnce({
       ...base,
-      cases: [
+      tasks: [
         {
-          ...base.cases[0],
-          base: { planned: a, observed: [a, 'b'.repeat(40)], status: 'mismatch' as const },
+          ...base.tasks[0],
+          ran: ran({
+            status: 'differs',
+            base_sha: null,
+            base_shas: ['a'.repeat(40), 'c'.repeat(40)]
+          }),
           results: {
-            ...base.cases[0].results,
-            flash: { outcome: 'excluded', excluded_reason: 'base_mismatch', base_check: 'mismatch' }
+            ...base.tasks[0].results,
+            flash: { outcome: 'excluded', excluded_reason: 'not_attributable' }
           }
         },
-        { ...base.cases[1], base: { planned: null, observed: [], status: 'unpinned' as const } }
+        base.tasks[1]
       ]
     })
-    render(<BenchmarksPage runId={null} onSelectRun={vi.fn()} />)
-    expect(await screen.findByTestId('case-base-c-2')).toHaveTextContent('base mismatch')
-    expect(screen.getByTestId('case-base-c-1')).toHaveTextContent('unpinned')
-    expect(
-      screen.getByText('excluded: started from another commit than its case')
-    ).toBeInTheDocument()
+    render(<BenchmarksPage benchmarkId={null} onSelectBenchmark={vi.fn()} />)
+    expect(await screen.findByTestId('task-ran-t-2')).toHaveTextContent('differs')
+    expect(screen.getByTestId('task-ran-t-1')).toHaveTextContent('unreported')
+    expect(screen.getByText('excluded: the failure was not the agent’s')).toBeInTheDocument()
   })
 
-  it('shows nothing beside a case from a server that predates bases', async () => {
+  it('names a comparable task by its starting commit', async () => {
     listMock.mockResolvedValueOnce(listing('pilot'))
     getMock.mockResolvedValueOnce(report())
-    render(<BenchmarksPage runId={null} onSelectRun={vi.fn()} />)
-    await screen.findByTestId('card-cases')
-    expect(screen.queryByTestId('case-base-c-2')).not.toBeInTheDocument()
+    render(<BenchmarksPage benchmarkId={null} onSelectBenchmark={vi.fn()} />)
+    expect(await screen.findByTestId('task-ran-t-2')).toHaveTextContent('aaaaaaa')
   })
 })

@@ -1,8 +1,8 @@
-"""Bench tools that build, validate, preflight and dispatch benchmarks (#134).
+"""Bench tools that build, preflight and dispatch benchmarks (#134).
 
 The tools call the real ``/benches`` and ``/suites`` routes in-process, on a fake table
-and a fake Updraft: the safety rules under test are the routes' own (the preflight's
-``plan`` and ``acknowledge``, passes that never send a cell twice), reached through MCP.
+and a fake Updraft: the safety rules under test are the routes' own (passes that never
+send a cell twice, one Updraft team run per task and trial), reached through MCP.
 """
 
 from __future__ import annotations
@@ -25,8 +25,8 @@ from nimbus.mcpserver.tools import bench_dispatch
 from nimbus.routers import benches
 from tests.fake_mcp_backend import FakeBackend
 from tests.fake_table import FakeTable
-from tests.test_benches import HIDDEN, VAL, FakeUpdraft
-from tests.test_suites import make_app, stored_bench, verified
+from tests.test_benches import FakeUpdraft
+from tests.test_suites import make_app, stored_bench, titled
 
 
 class Clock:
@@ -57,7 +57,7 @@ def table() -> FakeTable:
 @pytest.fixture
 def updraft() -> FakeUpdraft:
     fake = FakeUpdraft()
-    fake.catalog = verified()
+    fake.catalog = titled()
     return fake
 
 
@@ -93,20 +93,24 @@ async def refused(server, name: str, arguments: dict[str, Any]) -> str:
     return result.content[0].text
 
 
-def jobs_sent(updraft: FakeUpdraft) -> list[dict[str, Any]]:
+def runs_sent(updraft: FakeUpdraft) -> list[dict[str, Any]]:
     return [
         json.loads(r.content)
         for r in updraft.requests
-        if r.method == "POST" and r.url.path.endswith("/api/benchmark/jobs")
+        if r.method == "POST" and r.url.path.endswith("/api/benchmark/runs")
     ]
 
 
-async def build(server, cases: int = 1, arms: int = 1) -> None:
-    await call(server, "create_bench", {"run_id": "b1", "workflow": "build", "judge": "judge"})
-    for agent in ("flash", "sonnet")[:arms]:
-        await call(server, "add_bench_arm", {"run_id": "b1", "name": agent, "agent": agent})
-    batch = [{"id": f"c{i}", "issue": 17} for i in range(cases)]
-    await call(server, "add_bench_cases", {"run_id": "b1", "cases": batch})
+def cells_sent(updraft: FakeUpdraft) -> list[tuple[str, str]]:
+    return [(b["tags"]["taskId"], team) for b in runs_sent(updraft) for team in b["teams"]]
+
+
+async def build(server, tasks: int = 1, teams: int = 1) -> None:
+    await call(server, "create_bench", {"benchmark_id": "b1", "workflow": "build"})
+    for team in ("flash", "sonnet")[:teams]:
+        await call(server, "add_bench_team", {"benchmark_id": "b1", "name": team})
+    batch = [{"id": f"t{i}", "issue": 17} for i in range(tasks)]
+    await call(server, "add_bench_tasks", {"benchmark_id": "b1", "tasks": batch})
 
 
 # --------------------------------------------------------------------------- #
@@ -119,20 +123,19 @@ def test_every_tool_is_bench_write_but_the_preflight():
     tools = {t.name: t for t in catalog.list_tools() if t.name != "whoami"}
     assert set(tools) == {
         "create_bench",
-        "add_bench_arm",
-        "add_bench_cases",
-        "validate_bench_case",
-        "refresh_bench_case_validation",
+        "add_bench_team",
+        "add_bench_tasks",
         "preflight_bench",
         "dispatch_bench",
         "launch_bench_suite",
-        "dispatch_bench_suite",
     }
+    assert bench_dispatch.SPENDING_TOOLS == ("dispatch_bench",)
     assert tools.pop("preflight_bench").annotations == READ
     assert all(tool.annotations == WRITE for tool in tools.values())
     assert {catalog.areas[name] for name in tools} == {"bench"}
     schema = tools["dispatch_bench"].inputSchema
-    assert set(schema["required"]) == {"run_id", "plan"}
+    assert set(schema["required"]) == {"benchmark_id"}
+    assert set(schema["properties"]) == {"benchmark_id", "pass_id", "idempotency_key"}
     # The Updraft key is the stack's configuration, never an argument.
     for tool in tools.values():
         names = set(tool.inputSchema["properties"])
@@ -159,76 +162,37 @@ def test_without_a_table_or_updraft_no_tool_is_offered(monkeypatch):
 
 
 async def test_a_bench_is_built_preflighted_and_dispatched(server, updraft):
-    await build(server, cases=2)
-    case = {"id": "hid", "issue": 17, "hidden_tests": HIDDEN, "tags": ["ui"]}
-    added = await call(server, "add_bench_cases", {"run_id": "b1", "cases": [case]})
-    assert added["added"] == ["hid"]
-    assert added["bench"]["cases"][-1]["hidden_tests"]["sha"]
-
-    checked = await call(server, "preflight_bench", {"run_id": "b1"})
-    assert checked["cells"]["to_send"] == 3 and checked["warnings"] and checked["acknowledge"]
-    assert jobs_sent(updraft) == []
-
-    ran = await call(
+    await build(server, tasks=2)
+    added = await call(
         server,
-        "dispatch_bench",
-        {"run_id": "b1", "plan": checked["plan"], "acknowledge": checked["acknowledge"]},
+        "add_bench_tasks",
+        {"benchmark_id": "b1", "tasks": [{"id": "tagged", "issue": 18, "tags": ["ui"]}]},
     )
-    assert ran["pass"].startswith("mcp-") and ran["plan"] == checked["plan"]
-    assert (len(ran["sent"]), ran["remaining"], ran["total"], ran["done"]) == (3, 0, 3, True)
+    assert added["added"] == ["tagged"]
+    assert added["bench"]["tasks"][-1] == {"id": "tagged", "issue": 18, "tags": ["ui"]}
+    await call(server, "add_bench_team", {"benchmark_id": "b1", "name": "routed"})
+
+    checked = await call(server, "preflight_bench", {"benchmark_id": "b1"})
+    assert checked["cells"]["to_send"] == 6 and checked["warnings"]
+    assert checked["cells"]["per_team"]["routed"] == {"total": 3, "to_send": 3}
+    assert "availability" not in checked and "plan" not in checked
+    assert runs_sent(updraft) == []
+
+    ran = await call(server, "dispatch_bench", {"benchmark_id": "b1"})
+    assert ran["pass"].startswith("mcp-") and ran["benchmark_id"] == "b1"
+    assert (len(ran["sent"]), ran["remaining"], ran["total"], ran["done"]) == (6, 0, 6, True)
     assert "next" not in ran and ran["calls"] == 1
-    assert len(jobs_sent(updraft)) == 3
-
-
-async def test_a_dispatch_without_a_plan_is_refused_before_anything_is_sent(server, updraft):
-    await build(server)
-    with pytest.raises(SdkToolError, match="plan"):
-        await server.call_tool("dispatch_bench", {"run_id": "b1"})
-    with pytest.raises(SdkToolError, match="plan"):
-        await server.call_tool("dispatch_bench", {"run_id": "b1", "plan": ""})
-    assert jobs_sent(updraft) == []
-
-
-async def test_a_stale_plan_is_refused_with_what_to_do(server, updraft):
-    await build(server)
-    checked = await call(server, "preflight_bench", {"run_id": "b1"})
-    await call(server, "add_bench_arm", {"run_id": "b1", "name": "sonnet", "agent": "sonnet"})
-    message = await refused(
-        server,
-        "dispatch_bench",
-        {"run_id": "b1", "plan": checked["plan"], "acknowledge": checked["acknowledge"]},
-    )
-    assert "changed since its preflight" in message
-    assert jobs_sent(updraft) == []
-    tool = {t.name: t for t in server.list_tools()}["dispatch_bench"]
-    assert "call preflight_bench again" in tool.description
-
-
-async def test_unacknowledged_warnings_are_refused_until_acknowledged(server, updraft):
-    await build(server)
-    checked = await call(server, "preflight_bench", {"run_id": "b1"})
-    plan = checked["plan"]
-    for acknowledge in (None, "0" * 16):
-        arguments = {"run_id": "b1", "plan": plan}
-        if acknowledge:
-            arguments["acknowledge"] = acknowledge
-        message = await refused(server, "dispatch_bench", arguments)
-        assert "Review the preflight's warnings" in message
-    assert jobs_sent(updraft) == []
-    tool = {t.name: t for t in server.list_tools()}["preflight_bench"]
-    assert "acknowledge" in tool.description and "cost" in tool.description
-    ran = await call(
-        server,
-        "dispatch_bench",
-        {"run_id": "b1", "plan": plan, "acknowledge": checked["acknowledge"]},
-    )
-    assert len(ran["sent"]) == 1
+    sent = runs_sent(updraft)
+    assert len(sent) == 3  # one request per task, with both teams
+    assert all(body["teams"] == ["flash", "routed"] for body in sent)
+    assert all(body["actor"] == "allen" and "idempotencyKey" not in body for body in sent)
+    assert sorted(b["tags"]["taskId"] for b in sent) == ["t0", "t1", "tagged"]
 
 
 async def test_a_budget_spent_mid_run_resumes_with_the_same_pass_and_never_resends(
     server, updraft, clock
 ):
-    await build(server, cases=6, arms=2)
+    await build(server, tasks=6, teams=2)
     handler = updraft.handler
 
     def slow(request: httpx.Request) -> httpx.Response:
@@ -237,12 +201,7 @@ async def test_a_budget_spent_mid_run_resumes_with_the_same_pass_and_never_resen
         return handler(request)
 
     updraft.handler = slow
-    checked = await call(server, "preflight_bench", {"run_id": "b1"})
-    first = await call(
-        server,
-        "dispatch_bench",
-        {"run_id": "b1", "plan": checked["plan"], "acknowledge": checked["acknowledge"]},
-    )
+    first = await call(server, "dispatch_bench", {"benchmark_id": "b1"})
     assert first["remaining"] > 0 and not first["done"] and first["calls"] == 1
     # The continuation names the argument the tool takes, set to the returned pass.
     assert f"pass_id {first['pass']!r} (this result's pass)" in first["next"]
@@ -250,39 +209,24 @@ async def test_a_budget_spent_mid_run_resumes_with_the_same_pass_and_never_resen
     results = [first]
     while results[-1]["remaining"]:
         results.append(
-            await call(
-                server,
-                "dispatch_bench",
-                {"run_id": "b1", "plan": checked["plan"], "pass_id": first["pass"]},
-            )
+            await call(server, "dispatch_bench", {"benchmark_id": "b1", "pass_id": first["pass"]})
         )
-    assert len(results) > 2
-    sent = [(c["case_id"], c["arm"]) for r in results for c in r["sent"]]
+    assert len(results) >= 2
+    sent = [(c["task_id"], c["team"]) for r in results for c in r["sent"]]
     assert len(sent) == len(set(sent)) == 12
-    keys = [(j["benchmark"]["caseId"], j["benchmark"]["arm"]) for j in jobs_sent(updraft)]
-    assert sorted(keys) == sorted(sent)
+    assert sorted(cells_sent(updraft)) == sorted(sent)
 
-    # A finished pass, repeated, sends nothing; so does a fresh pass (cleared by a fresh
-    # preflight: with nothing left to send, its warnings are not the first one's).
-    fresh = await call(server, "preflight_bench", {"run_id": "b1"})
-    assert fresh["cells"]["to_send"] == 0
-    for again in ({"pass_id": first["pass"]}, {"acknowledge": fresh["acknowledge"]}):
-        repeat = await call(
-            server, "dispatch_bench", {"run_id": "b1", "plan": checked["plan"], **again}
-        )
+    # A finished pass, repeated, sends nothing; so does a fresh pass.
+    for again in ({"pass_id": first["pass"]}, {}):
+        repeat = await call(server, "dispatch_bench", {"benchmark_id": "b1", **again})
         assert (repeat["sent"], repeat["remaining"], repeat["done"]) == ([], 0, True)
-    assert len(jobs_sent(updraft)) == 12
+    assert len(cells_sent(updraft)) == 12
 
 
 async def test_the_tool_keeps_calling_while_it_has_time(server, updraft, monkeypatch):
     monkeypatch.setattr(benches, "run_bench", _small_batches(benches.run_bench))
-    await build(server, cases=5)
-    checked = await call(server, "preflight_bench", {"run_id": "b1"})
-    ran = await call(
-        server,
-        "dispatch_bench",
-        {"run_id": "b1", "plan": checked["plan"], "acknowledge": checked["acknowledge"]},
-    )
+    await build(server, tasks=5)
+    ran = await call(server, "dispatch_bench", {"benchmark_id": "b1"})
     assert (ran["calls"], len(ran["sent"]), ran["remaining"]) == (3, 5, 0)
 
 
@@ -295,81 +239,60 @@ def _small_batches(run_bench):
 
 async def test_an_idempotency_key_continues_the_same_pass(server, updraft):
     await build(server)
-    checked = await call(server, "preflight_bench", {"run_id": "b1"})
-    arguments = {
-        "run_id": "b1",
-        "plan": checked["plan"],
-        "acknowledge": checked["acknowledge"],
-        "idempotency_key": "retry-me-0001",
-    }
+    arguments = {"benchmark_id": "b1", "idempotency_key": "retry-me-0001"}
     first = await call(server, "dispatch_bench", arguments)
     second = await call(server, "dispatch_bench", arguments)
     assert first["pass"] == second["pass"] and len(first["sent"]) == 1
-    assert second["sent"] == [] and len(jobs_sent(updraft)) == 1
+    assert second["sent"] == [] and len(runs_sent(updraft)) == 1
 
 
 async def test_updraft_refusing_a_cell_is_listed_and_retried_by_a_new_pass(server, updraft):
     await build(server)
-    updraft.answers.append(httpx.Response(409, json={"disposition": "issue_not_labeled"}))
-    checked = await call(server, "preflight_bench", {"run_id": "b1"})
-    arguments = {"run_id": "b1", "plan": checked["plan"], "acknowledge": checked["acknowledge"]}
-    first = await call(server, "dispatch_bench", arguments)
+    updraft.answers.append(httpx.Response(409, json={"disposition": "issue_needs_benchmark_label"}))
+    first = await call(server, "dispatch_bench", {"benchmark_id": "b1"})
     assert first["refused"][0]["status"] == 409
-    assert first["refused"][0]["disposition"] == "issue_not_labeled"
+    assert first["refused"][0]["disposition"] == "issue_needs_benchmark_label"
     assert "without pass_id" in first["next"]
     assert "without idempotency_key or with a new one" in first["next"]
-    same_pass = await call(server, "dispatch_bench", {**arguments, "pass_id": first["pass"]})
-    assert same_pass["sent"] == [] and len(jobs_sent(updraft)) == 1
-    checked = await call(server, "preflight_bench", {"run_id": "b1"})
-    retried = await call(
-        server,
-        "dispatch_bench",
-        {"run_id": "b1", "plan": checked["plan"], "acknowledge": checked["acknowledge"]},
+    same_pass = await call(
+        server, "dispatch_bench", {"benchmark_id": "b1", "pass_id": first["pass"]}
     )
-    assert len(retried["sent"]) == 1 and len(jobs_sent(updraft)) == 2
+    assert same_pass["sent"] == [] and len(runs_sent(updraft)) == 1
+    retried = await call(server, "dispatch_bench", {"benchmark_id": "b1"})
+    assert len(retried["sent"]) == 1 and len(runs_sent(updraft)) == 2
 
 
 async def test_retrying_refused_cells_follows_the_next_instructions_with_a_key(server, updraft):
     """The trap the instructions steer around: the same idempotency_key names the finished
     pass, so reusing it sends nothing; a new pass (a new key) retries the refused cell."""
     await build(server)
-    updraft.answers.append(httpx.Response(409, json={"disposition": "issue_not_labeled"}))
-    checked = await call(server, "preflight_bench", {"run_id": "b1"})
-    arguments = {"run_id": "b1", "plan": checked["plan"], "acknowledge": checked["acknowledge"]}
+    updraft.answers.append(httpx.Response(409, json={"disposition": "issue_needs_benchmark_label"}))
+    arguments = {"benchmark_id": "b1"}
     first = await call(server, "dispatch_bench", {**arguments, "idempotency_key": "attempt-0001"})
     assert len(first["refused"]) == 1 and first["done"]
     assert "Do not reuse this call's idempotency_key" in first["next"]
 
     reused = await call(server, "dispatch_bench", {**arguments, "idempotency_key": "attempt-0001"})
     assert reused["pass"] == first["pass"] and reused["sent"] == []
-    assert len(jobs_sent(updraft)) == 1
+    assert len(runs_sent(updraft)) == 1
 
-    checked = await call(server, "preflight_bench", {"run_id": "b1"})
-    rotated = await call(
-        server,
-        "dispatch_bench",
-        {
-            "run_id": "b1",
-            "plan": checked["plan"],
-            "acknowledge": checked["acknowledge"],
-            "idempotency_key": "attempt-0002",
-        },
-    )
+    rotated = await call(server, "dispatch_bench", {**arguments, "idempotency_key": "attempt-0002"})
     assert rotated["pass"] != first["pass"] and len(rotated["sent"]) == 1
-    assert len(jobs_sent(updraft)) == 2
+    assert len(runs_sent(updraft)) == 2
 
 
-def test_both_dispatch_tools_name_the_arguments_their_answers_ask_for():
+def test_the_dispatch_tool_names_the_arguments_its_answers_ask_for():
     tools = {
         t.name: t
         for t in build_server(
             local_grant(), ServerDeps(Settings(), FakeBackend(), "cid")
         ).list_tools()
     }
-    for name in ("dispatch_bench", "dispatch_bench_suite"):
-        assert "pass_id" in tools[name].inputSchema["properties"]
-        assert "pass_id set to the" in tools[name].description, name
-        assert "retry refused cells" in tools[name].description, name
+    tool = tools["dispatch_bench"]
+    assert "pass_id" in tool.inputSchema["properties"]
+    assert "pass_id set to the" in tool.description
+    assert "retry refused cells" in tool.description
+    assert "preflight_bench" in tool.description
 
 
 @pytest.mark.parametrize(
@@ -385,13 +308,8 @@ def test_both_dispatch_tools_name_the_arguments_their_answers_ask_for():
 )
 async def test_updraft_rejecting_the_key_is_a_readable_error(server, updraft, answer, says):
     await build(server)
-    checked = await call(server, "preflight_bench", {"run_id": "b1"})
     updraft.answers.append(answer)
-    message = await refused(
-        server,
-        "dispatch_bench",
-        {"run_id": "b1", "plan": checked["plan"], "acknowledge": checked["acknowledge"]},
-    )
+    message = await refused(server, "dispatch_bench", {"benchmark_id": "b1"})
     assert says in message and "Try again later" not in message
 
 
@@ -418,9 +336,10 @@ def fake_server(backend: FakeBackend):
 
 async def test_a_later_batch_refused_says_what_was_already_sent(clock):
     answers = [
-        {"run_id": "b1", "sent": [{"case_id": "c"}], "refused": [], "remaining": 3, "total": 4},
-        ToolError("The benchmark changed since its preflight was confirmed; check it again"),
-    ]
+        {"benchmark_id": "b1", "sent": [{"task_id": "t"}], "refused": [], "remaining": 3,
+         "total": 4},
+        ToolError("Updraft could not be reached"),
+    ]  # fmt: skip
 
     def route(call):
         answer = answers.pop(0)
@@ -429,68 +348,45 @@ async def test_a_later_batch_refused_says_what_was_already_sent(clock):
         return answer
 
     backend = FakeBackend().on("POST", "/api/v1/benches/b1/dispatch", route)
-    message = await refused(fake_server(backend), "dispatch_bench", {"run_id": "b1", "plan": "p"})
-    assert "changed since its preflight" in message
+    message = await refused(fake_server(backend), "dispatch_bench", {"benchmark_id": "b1"})
+    assert "could not be reached" in message
     assert "1 cells were sent and 0 refused in pass mcp-" in message
 
 
 async def test_a_call_that_makes_no_progress_is_not_repeated(clock):
-    stuck = {"run_id": "b1", "sent": [], "refused": [], "remaining": 4, "total": 4}
+    stuck = {"benchmark_id": "b1", "sent": [], "refused": [], "remaining": 4, "total": 4}
     backend = FakeBackend().on("POST", "/api/v1/benches/b1/dispatch", stuck)
     ran = await call(
-        fake_server(backend), "dispatch_bench", {"run_id": "b1", "plan": "p", "pass_id": "p-1"}
+        fake_server(backend), "dispatch_bench", {"benchmark_id": "b1", "pass_id": "p-1"}
     )
     assert ran["calls"] == 1 and ran["pass"] == "p-1" and "4 cells remain" in ran["next"]
-    assert backend.calls[0].json == {"plan": "p", "pass": "p-1"}
+    assert backend.calls[0].json == {"pass": "p-1"}
 
 
 async def test_ids_never_leave_their_path_segment(clock):
     backend = FakeBackend().on("POST", "/api/v1/benches/..%2Fsuites/preflight", {"ok": True})
-    assert await call(fake_server(backend), "preflight_bench", {"run_id": "../suites"}) == {
+    assert await call(fake_server(backend), "preflight_bench", {"benchmark_id": "../suites"}) == {
         "ok": True
     }
 
 
-async def test_a_refused_case_keeps_the_ones_before_it(server):
-    await call(server, "create_bench", {"run_id": "b1", "workflow": "build"})
-    cases = [{"id": "ok", "issue": 17}, {"id": "bad", "issue": 17, "base_sha": "nope"}]
-    message = await refused(server, "add_bench_cases", {"run_id": "b1", "cases": cases})
-    assert message.startswith("Case bad was refused: base_sha must be a full commit SHA")
-    assert "Added ok; fix that case" in message
-    first = await refused(server, "add_bench_cases", {"run_id": "b1", "cases": cases[1:]})
+async def test_a_refused_task_keeps_the_ones_before_it(server):
+    await call(server, "create_bench", {"benchmark_id": "b1", "workflow": "build"})
+    tasks = [{"id": "ok", "issue": 17}, {"id": "bad id", "issue": 17}]
+    message = await refused(server, "add_bench_tasks", {"benchmark_id": "b1", "tasks": tasks})
+    assert message.startswith("Task bad id was refused: task id must be")
+    assert "Added ok; fix that task" in message
+    first = await refused(server, "add_bench_tasks", {"benchmark_id": "b1", "tasks": tasks[1:]})
     assert "Nothing was added; " in first
 
 
-# --------------------------------------------------------------------------- #
-# Validating a case
-# --------------------------------------------------------------------------- #
-
-
-async def test_a_case_is_validated_and_refreshed(server, updraft):
-    await call(server, "create_bench", {"run_id": "b1", "workflow": "build"})
-    case = {"id": "hid", "issue": 17, "hidden_tests": HIDDEN}
-    await call(server, "add_bench_cases", {"run_id": "b1", "cases": [case]})
-    asked = await call(
-        server,
-        "validate_bench_case",
-        {"run_id": "b1", "case_id": "hid", "base": "main", "reference": "fix"},
-    )
-    assert asked["cases"][0]["validation"]["id"] == VAL
-    sent = json.loads(updraft.requests[-1].content)
-    assert (sent["base"], sent["reference"]) == ("main", "fix")
-    updraft.validation = {"state": "pending", "base": "b" * 40, "reference": "c" * 40}
-    refreshed = await call(
-        server, "refresh_bench_case_validation", {"run_id": "b1", "case_id": "hid"}
-    )
-    assert refreshed["cases"][0]["validation"]["base"] == "b" * 40
-
-    updraft.answers.append(httpx.Response(409, json={"disposition": "commit_not_found"}))
-    message = await refused(
-        server,
-        "validate_bench_case",
-        {"run_id": "b1", "case_id": "hid", "base": "main", "reference": "nope"},
-    )
-    assert "isn't a branch, tag or commit" in message
+async def test_a_task_carries_only_an_id_an_issue_and_tags(server):
+    await call(server, "create_bench", {"benchmark_id": "b1", "workflow": "build"})
+    with pytest.raises(SdkToolError, match="hidden_tests"):
+        await server.call_tool(
+            "add_bench_tasks",
+            {"benchmark_id": "b1", "tasks": [{"id": "t", "issue": 17, "hidden_tests": {}}]},
+        )
 
 
 # --------------------------------------------------------------------------- #
@@ -507,60 +403,30 @@ async def test_a_suite_version_is_launched_preflighted_and_dispatched(server, ap
     launched = await call(
         server,
         "launch_bench_suite",
-        {"suite_id": "core", "workflow": "build", "judge": "judge", "arms": {"a": "flash"}},
+        {"suite_id": "core", "workflow": "build", "teams": ["a", "routed"]},
     )
-    run_id = launched["run_id"]
+    benchmark_id = launched["benchmark_id"]
     assert launched["suite"]["revision"] == 1 and "preflight_bench" in launched["next"]
-    assert jobs_sent(updraft) == []
+    assert launched["teams"] == ["a", "routed"] and launched["actor"] == "allen"
+    assert runs_sent(updraft) == []
 
-    checked = await call(server, "preflight_bench", {"run_id": run_id})
-    unacknowledged = await refused(
-        server, "dispatch_bench_suite", {"run_id": run_id, "plan": checked["plan"]}
-    )
-    assert "Review the preflight's warnings" in unacknowledged
-    ran = await call(
-        server,
-        "dispatch_bench_suite",
-        {"run_id": run_id, "plan": checked["plan"], "acknowledge": checked["acknowledge"]},
-    )
-    assert (len(ran["sent"]), ran["remaining"]) == (2, 0)
-    assert "task_unverified" in ran
+    checked = await call(server, "preflight_bench", {"benchmark_id": benchmark_id})
+    assert checked["cells"]["to_send"] == 4
+    ran = await call(server, "dispatch_bench", {"benchmark_id": benchmark_id})
+    assert (len(ran["sent"]), ran["remaining"]) == (4, 0)
+    assert len(runs_sent(updraft)) == 2 and len(cells_sent(updraft)) == 4
 
-    # An issue retitled since capture: refused, or dispatched on record when accepted.
-    retitled = verified()
-    retitled["issues"][0]["title"] = "Renamed"
-    updraft.catalog = retitled
-    drift = await refused(
-        server,
-        "dispatch_bench_suite",
-        {"run_id": run_id, "plan": checked["plan"], "acknowledge": checked["acknowledge"]},
-    )
-    assert "accept_issue_drift" in drift
-    # With every cell sent, the preflight's warnings are another set: acknowledged afresh.
-    rechecked = await call(server, "preflight_bench", {"run_id": run_id})
-    assert rechecked["plan"] == checked["plan"]
-    again = {"run_id": run_id, "plan": rechecked["plan"], "acknowledge": rechecked["acknowledge"]}
-    accepted = await call(server, "dispatch_bench_suite", {**again, "accept_issue_drift": True})
-    assert accepted["sent"] == [] and accepted["done"]
-    assert len(jobs_sent(updraft)) == 2
-
-    drifted = await refused(
-        server,
-        "launch_bench_suite",
-        {"suite_id": "core", "revision": 1, "workflow": "build", "arms": {"a": "flash"}},
-    )
-    assert "issue" in drifted.lower()
-    launched = await call(
+    named = await call(
         server,
         "launch_bench_suite",
         {
             "suite_id": "core",
             "revision": 1,
             "workflow": "build",
-            "arms": {"a": "flash"},
-            "run_id": "run-d",
-            "trials": 1,
-            "accept_issue_drift": True,
+            "teams": ["a"],
+            "actor": "allen",
+            "benchmark_id": "run-d",
+            "trials": 2,
         },
     )
-    assert launched["run_id"] == "run-d" and launched["issue_drift"]
+    assert named["benchmark_id"] == "run-d" and named["trials"] == 2

@@ -1237,14 +1237,14 @@ export interface GuardrailVersionCreateRequest {
 }
 
 /* -------------------------------------------------------------------------- */
-/* Agent-job benchmarks (Updraft benchmark runs, `GET /agent-jobs/benchmarks`) */
+/* Agent-job benchmarks (Updraft jobs tagged with a benchmark, `GET /agent-jobs/benchmarks`) */
 /* -------------------------------------------------------------------------- */
 
-/** One benchmark run among the jobs finished in a window. */
-export interface BenchmarkRunSummary {
-  run_id: string
+/** One benchmark among the jobs finished in a window. */
+export interface BenchmarkSummary {
+  benchmark_id: string
   arms: string[]
-  case_count: number
+  task_count: number
   trials: number
   jobs: number
   first_finished_at: string | null
@@ -1254,8 +1254,8 @@ export interface BenchmarkRunSummary {
   created_at?: string
 }
 
-export interface BenchmarkRunList {
-  items: BenchmarkRunSummary[]
+export interface BenchmarkList {
+  items: BenchmarkSummary[]
   window: { since: string; until: string }
   truncated: boolean
 }
@@ -1268,20 +1268,25 @@ export interface BenchmarkRate {
   trials: number
 }
 
+/** The report's headline: merge readiness where the jobs report it, else success. */
+export type BenchmarkHeadline = 'merge_ready_rate' | 'success_rate'
+
 export interface BenchmarkInputBucket {
   bucket: string
   jobs: number
   success_rate: BenchmarkRate | null
-  hidden_test_pass_rate: BenchmarkRate | null
+  merge_ready_rate: BenchmarkRate | null
 }
 
-/** One arm over the run (or a tier's cases): rates, cost, speed and what ran it. */
+/** One arm over the benchmark (or a tier's tasks): rates, cost, speed and what ran it. */
 export interface BenchmarkArmSummary {
-  headline?: 'hidden_test_pass_rate' | 'success_rate'
+  headline?: BenchmarkHeadline
   success_rate: BenchmarkRate | null
-  hidden_test_pass_rate: BenchmarkRate | null
+  merge_ready_rate: BenchmarkRate | null
   acceptance_met_rate?: BenchmarkRate | null
+  ci_pass_rate?: BenchmarkRate | null
   cost_per_success: number | null
+  cost_per_merge_ready?: number | null
   cost_coverage?: { costed: number; decided: number }
   mean_cost_usd?: number | null
   mean_step_cost_usd?: number | null
@@ -1307,49 +1312,45 @@ export interface BenchmarkArmSummary {
 export interface BenchmarkPair {
   a: string
   b: string
-  metric: 'success' | 'hidden_tests' | string
+  metric: 'success' | 'merge_ready'
   a_only: number
   b_only: number
   both: number
   neither: number
-  cases: number
+  tasks: number
+  ties?: number
+  pending_tasks?: number
   mcnemar_p: number | null
   adjusted_p?: number | null
   distinguishable?: boolean
   small_sample: boolean
   ranking_eligible?: boolean
-  /** rate(a) - rate(b) per case, averaged, with a bootstrap 95% interval. */
-  pass_rate_difference: { mean: number; interval: [number, number] | null; cases: number } | null
+  /** rate(a) - rate(b) per task, averaged, with a bootstrap 95% interval. */
+  pass_rate_difference: { mean: number; interval: [number, number] | null; tasks: number } | null
+  cost_per_success?: { a: number | null; b: number | null; tasks: number }
 }
 
 export interface BenchmarkTrialResult {
-  outcome: 'success' | 'failure' | 'pending' | 'excluded' | string
-  hidden_tests?: { status: string; passed?: number; failed?: number; total?: number } | null
-  /**
-   * The hidden-test result as the report counts it (status, fingerprint and counts
-   * checked); `null` when ungraded. Absent from servers that predate it.
-   */
-  hidden_test_passed?: boolean | null
+  outcome: 'success' | 'failure' | 'pending' | 'excluded'
+  job_id?: string | null
+  id?: string | null
+  /** Why the report left it out, when it did (`not_attributable`, `tied_trials`, ...). */
+  excluded_reason?: string | null
+  acceptance?: Record<string, number> | null
+  acceptance_met?: boolean | null
+  requirements_coverage?: number | null
+  findings?: Record<string, number> | null
+  verdict?: string | null
+  ci_passed?: boolean | null
+  /** Decided, CI passed, the review ready to merge and its acceptance met; `null` when unknown. */
+  merge_ready?: boolean | null
+  reviewer?: string | null
+  base_sha?: string | null
+  issue_fingerprint?: string | null
+  rounds?: number | null
   cost_usd?: number | null
   duration_ms?: number | null
-  job_id?: string | null
   trial?: number
-  /** Why the report left it out, when it did (`base_mismatch`, `judge_failed`, ...). */
-  excluded_reason?: string | null
-  /**
-   * How the job's start compares with its case's pinned base (software-factory-cli #239):
-   * `match`, `mismatch`, `unverified` (it did not say), or `unpinned` (a legacy case).
-   */
-  base_check?: 'match' | 'mismatch' | 'unverified' | 'unpinned' | null
-  /** The commit the job's workspace started from, as its runner reported it. */
-  starting_sha?: string | null
-}
-
-/** Where a case's arms were meant to start, where they did, and how that went. */
-export interface BenchmarkCaseBase {
-  planned: string | null
-  observed: string[]
-  status: 'pinned' | 'mismatch' | 'unpinned'
 }
 
 export interface BenchmarkCellResult extends BenchmarkTrialResult {
@@ -1359,16 +1360,27 @@ export interface BenchmarkCellResult extends BenchmarkTrialResult {
   pass_rate?: number | null
 }
 
-export interface BenchmarkCase {
-  case_id: string
+/**
+ * What a task's jobs reported they ran with (`ran.baseSha`, `ran.issueFingerprint`): its arms
+ * compare when every job started from one commit and was given one issue title and body.
+ */
+export interface BenchmarkTaskRan {
+  status: 'comparable' | 'differs' | 'unreported' | 'pending'
+  base_sha: string | null
+  issue_fingerprint: string | null
+  base_shas: string[]
+  issue_fingerprints: string[]
+}
+
+export interface BenchmarkTask {
+  task_id: string
   tier?: string | null
-  /** Absent from servers that predate pinned bases. */
-  base?: BenchmarkCaseBase
+  ran: BenchmarkTaskRan
   results: Record<string, BenchmarkCellResult>
 }
 
 export interface BenchmarkTierRecommendation {
-  metric: string
+  metric: 'success' | 'merge_ready'
   margin?: number
   best: string | null
   arm: string | null
@@ -1376,29 +1388,31 @@ export interface BenchmarkTierRecommendation {
   basis: string
   issues?: string[]
   shortfall_bounds?: Record<string, number>
-  /** Never applied automatically until the judge is calibrated (#95). */
+  /** Never applied automatically until the reviewer is calibrated (#95). */
   advisory?: boolean
   cost_usd?: number | null
   model?: string | null
 }
 
 export interface BenchmarkTier {
-  cases: number
-  arms: Record<string, BenchmarkArmSummary>
+  tasks: number
+  arms: Record<string, Partial<BenchmarkArmSummary>>
   recommendation: BenchmarkTierRecommendation | null
 }
 
 export interface BenchmarkReport {
-  run_id: string
-  primary_metric: 'hidden_test_pass_rate' | 'success_rate'
+  benchmark_id: string
+  basis?: 'paired'
+  primary_metric: BenchmarkHeadline
   grading_issues?: string[]
   ranking_eligible?: boolean
   arms: string[]
   trials: number
-  cases: BenchmarkCase[]
+  tasks: BenchmarkTask[]
+  /** Tasks whose arms all ran one base and one issue body. */
+  comparable_tasks?: number
   summary: Record<string, BenchmarkArmSummary>
   families?: Record<string, BenchmarkArmSummary & { arms: string[] }>
-  /** Present on servers that record each job's difficulty tier. */
   tiers?: Record<string, BenchmarkTier>
   pairs: BenchmarkPair[]
   pending: number
@@ -1410,17 +1424,30 @@ export interface BenchmarkReport {
   tags?: Record<
     string,
     {
-      cases: number
+      tasks: number
       arms: Record<
         string,
-        { success_rate: BenchmarkRate | null; hidden_test_pass_rate: BenchmarkRate | null }
+        { success_rate: BenchmarkRate | null; merge_ready_rate: BenchmarkRate | null }
       >
     }
   >
 }
 
+/** `GET /agent-jobs/benchmark-comparison?benchmark=A&benchmark=B`: whether they compare. */
+export interface BenchmarkComparison {
+  comparable: boolean
+  reasons: string[]
+  benchmarks: {
+    benchmark_id: string
+    /** Each task's `[baseSha, issueFingerprint]`, `null` when its jobs did not agree on one. */
+    tasks: Record<string, [string, string] | null>
+    reviewer: string | null
+    complete: boolean
+  }[]
+}
+
 /* -------------------------------------------------------------------------- */
-/* Benchmark vs production (`/agent-jobs/benchmarks/{run}/production`, #98)    */
+/* Benchmark vs production (`/agent-jobs/benchmarks/{id}/production`, #98)     */
 /* -------------------------------------------------------------------------- */
 
 /** A mean and median over the jobs that reported the value, and how many did. */
@@ -1439,7 +1466,7 @@ export interface ProductionDifference {
 
 export interface ProductionBenchmarkSide {
   arm: string
-  cases: number
+  tasks: number
   decided: number
   pending: number
   success_rate: BenchmarkRate | null
@@ -1521,10 +1548,10 @@ export interface ProductionProposal {
 export interface ProductionComparison {
   basis: 'observational'
   caveat: string
-  run_id: string
+  benchmark_id: string
   kind: string
   benchmark: {
-    run_id: string
+    benchmark_id: string
     jobs: number
     config_versions: number[]
     repositories: string[]
@@ -1562,133 +1589,74 @@ export interface CatalogAgent {
 export interface BenchmarkCatalog {
   repository: string
   private: boolean
-  configVersion: number
-  workflows: { id: string; builders: CatalogAgent[]; judges: CatalogAgent[]; actors: string[] }[]
+  /** `actors`: the logins allowed to dispatch the workflow. */
+  workflows: { id: string; builders: CatalogAgent[]; actors: string[] }[]
   issues: { number: number; title: string }[]
-  issuesTruncated: boolean
-  hiddenRefs: { ref: string; sha: string }[]
-  hiddenRefsTruncated: boolean
+  issuesTruncated?: boolean
 }
 
-export interface BenchHiddenTests {
-  ref: string
-  sha?: string
-  paths: string[]
-  command: string
-  expectedTotal?: number
-}
-
-export interface BenchCase {
+export interface BenchTask {
   id: string
   issue: number
-  hidden_tests: BenchHiddenTests | null
-  /**
-   * The commit every arm and trial starts from (software-factory-cli #239); `null` for a
-   * case not pinned yet, whose results are descriptive only.
-   */
-  base_sha?: string | null
   tags: string[]
-  /** The last validation of its hidden tests (software-factory-cli #236), when there was one. */
-  validation?: BenchValidation
-}
-
-/** One run of a case's hidden tests in a validation: its status and counts. */
-export interface BenchValidationRun {
-  status: 'passed' | 'failed' | 'error' | 'not-run'
-  passed?: number
-  failed?: number
-  total?: number
-}
-
-export type BenchValidationStatus =
-  | 'valid'
-  | 'passes_on_base'
-  | 'fails_on_reference'
-  | 'count_mismatch'
-  | 'error'
-
-/**
- * A case's hidden tests run with no agent at `base` (they must fail) and at `reference` (they
- * must pass every expected test). `base` and `reference` are the names asked for until Updraft
- * says which commits they were.
- */
-export interface BenchValidation {
-  id: string
-  state: 'pending' | 'finished'
-  base: string | null
-  reference: string | null
-  /** The hidden tests' commit it ran: it holds only for that suite and that base. */
-  hidden_sha?: string
-  checked_at: string
-  result?:
-    | { status: BenchValidationStatus; base: BenchValidationRun; reference: BenchValidationRun }
-    | { status: 'error'; reason: string }
+  difficulty?: SuiteDifficulty | null
 }
 
 /** A benchmark stored on the stack, and how far dispatching it got. */
 export interface StoredBench {
-  run_id: string
+  benchmark_id: string
   repository: string
   workflow: string
+  /** The login Updraft dispatches as. */
   actor: string
-  config_version: number
   trials: number
-  judge: string | null
-  arms: Record<string, string>
-  cases: BenchCase[]
+  /** The Updraft teams (pools) it runs: each is an arm of the report. */
+  teams: string[]
+  tasks: BenchTask[]
   created_at: string
   updated_at: string
   version: number
   progress: { dispatched: number; refused: number; unsent: number }
-  /** The suite version a run was launched from (#96): its plan is frozen. */
+  /** The suite version a benchmark was launched from (#96): nothing can be added to it. */
   suite?: SuiteRef
-  /** The frozen experiment plan of a run launched from a suite version. */
-  manifest?: ExperimentManifest
-  /** Issues changed since their cases were captured, run anyway: the run does not compare. */
-  issue_drift?: IssueDrift[]
-  /** Cases whose task text could not be verified (by case id, why): the run is descriptive only. */
-  task_unverified?: Record<string, string>
 }
 
 export interface BenchCreate {
-  run_id?: string
+  benchmark_id?: string
   workflow: string
+  /** Required unless the workflow allows exactly one login. */
   actor?: string
   trials?: number
-  judge?: string | null
 }
 
-export interface BenchCaseCreate {
+export interface BenchTaskCreate {
   id: string
   issue: number
-  /** The full commit every arm and trial starts from; else pinned by a valid validation. */
-  base_sha?: string | null
-  hidden_tests?: Omit<BenchHiddenTests, 'sha'> | null
   tags?: string[]
 }
 
 export interface BenchCellResult {
-  case_id: string
-  arm: string
+  task_id: string
+  team: string
   trial: number | null
   status: number | null
   disposition: string | null
   job_id?: string | null
+  base_sha?: string | null
 }
 
-/** One thing the preflight found: what it is, in words, and the cases or arms it is about. */
+/** One thing the preflight found: what it is, in words, and the tasks or teams it is about. */
 export interface BenchPreflightIssue {
   code: string
   message: string
   subjects: string[]
 }
 
-/** One arm's share of a preflight's estimate (`null` costs are unknown, never zero). */
-export interface BenchArmEstimate {
-  agent: string
+/** One team's share of a preflight's estimate (`null` costs are unknown, never zero). */
+export interface BenchTeamEstimate {
   cells: number
   cost_usd: number | null
-  /** A 95% interval for the arm's cost; `null` from fewer than two costed jobs. */
+  /** A 95% interval for the team's cost; `null` from fewer than two costed jobs. */
   interval: [number, number] | null
   /** The stored jobs it rests on, and how many of them reported a cost. */
   coverage: { jobs: number; costed: number }
@@ -1699,9 +1667,9 @@ export interface BenchArmEstimate {
   duration_ms_p90: number | null
 }
 
-/** `POST /benches/{run_id}/preflight`: what a dispatch now would do. Reads only. */
+/** `POST /benches/{benchmark_id}/preflight`: what a dispatch now would do. Informational. */
 export interface BenchPreflight {
-  run_id: string
+  benchmark_id: string
   ready: boolean
   cells: {
     total: number
@@ -1709,46 +1677,32 @@ export interface BenchPreflight {
     refused: number
     unsent: number
     to_send: number
-    per_arm: Record<string, { agent: string; total: number; to_send: number }>
+    per_team: Record<string, { total: number; to_send: number }>
   }
-  sample: { cases: number; arms: number; trials: number; trials_per_arm: number }
-  validation: { coverage: Record<string, number>; cases: Record<string, string> }
-  availability: {
-    config_version: { pinned: number | null; active: number | null }
-    arms: Record<string, 'available' | 'missing' | 'unknown'>
-    judge: 'available' | 'missing' | 'unknown' | null
-  }
+  sample: { tasks: number; teams: number; trials: number; trials_per_team: number }
   estimates: {
     total: {
       cost_usd: number | null
       known_cost_usd: number
-      unknown_arms: string[]
+      unknown_teams: string[]
       interval: [number, number] | null
     }
-    per_arm: Record<string, BenchArmEstimate>
+    per_team: Record<string, BenchTeamEstimate>
     coverage: { cells: number; cells_estimated: number; jobs: number; costed: number }
     job_ms: number | null
     history_days: number
   }
   blockers: BenchPreflightIssue[]
   warnings: BenchPreflightIssue[]
-  /** A fingerprint of the plan checked: a dispatch names it, and is refused once it changes. */
-  plan: string
-  /** What a dispatch names to confirm these warnings, for this plan; `null` when there are none. */
-  acknowledge: string | null
-}
-
-/** What a dispatch was cleared for: the preflight's plan, and its warnings confirmed. */
-export interface BenchClearance {
-  plan: string
-  acknowledge: string | null
 }
 
 export interface BenchDispatchResult {
-  run_id: string
+  benchmark_id: string
   sent: BenchCellResult[]
   refused: BenchCellResult[]
   remaining: number
+  /** Cells waiting for an unanswered trial of their task to name its base: sent in a later pass. */
+  held: number
   total: number
 }
 
@@ -1765,30 +1719,16 @@ export interface SuiteRef {
   hash: string
 }
 
-/** One case of a suite version: everything that starts and grades it, pinned. */
-export interface SuiteCase {
+/** One task of a suite version. */
+export interface SuiteTask {
   id: string
   issue: number
   issue_title: string | null
-  issue_fingerprint: string
-  /** A digest of the issue's body, when the catalog showed it at capture. */
-  issue_body_sha256?: string | null
-  base_sha: string
-  hidden_tests: BenchHiddenTests | null
-  /** A finished validation at exactly this base and these hidden tests, when there was one. */
-  validation: {
-    id: string
-    base: string
-    reference: string | null
-    hidden_sha?: string
-    result: { status: string }
-    checked_at: string | null
-  } | null
   tags: string[]
   difficulty: SuiteDifficulty | null
 }
 
-/** An immutable suite version, as listed (no cases). */
+/** An immutable suite version, as listed (no tasks). */
 export interface SuiteSummary extends SuiteRef {
   format: string
   repository: string
@@ -1797,14 +1737,14 @@ export interface SuiteSummary extends SuiteRef {
   source_ref: string | null
   description: string | null
   created_at: string
-  case_count: number
+  task_count: number
   /** How many revisions the suite has (the listing only). */
   revisions?: number
 }
 
 /** A whole suite version: also its export document. */
-export interface SuiteVersion extends Omit<SuiteSummary, 'case_count' | 'revisions'> {
-  cases: SuiteCase[]
+export interface SuiteVersion extends Omit<SuiteSummary, 'task_count' | 'revisions'> {
+  tasks: SuiteTask[]
   /** On a save: `false` when the content was already the latest revision. */
   created?: boolean
 }
@@ -1822,62 +1762,19 @@ export interface SuiteSave {
 }
 
 export interface SuiteLaunch extends BenchCreate {
-  arms: Record<string, string>
-  /** Launch even if an issue changed since its case was captured; the run then does not compare. */
-  accept_issue_drift?: boolean
+  /** The Updraft teams (pools) to run. */
+  teams: string[]
 }
 
-/** A case whose issue is no longer the task its suite version captured. */
-export interface IssueDrift {
-  case: string
-  issue: number
-  captured_title: string | null
-  title: string | null
-  body_changed: boolean
-  fingerprint: string
-}
-
-export interface ExperimentManifest {
-  format: string
-  run_id: string
+/** A benchmark launched from a suite version. */
+export interface SuiteRun {
+  benchmark_id: string
   suite: SuiteRef
   workflow: string
-  config_version: number
-  rubric_version: number
-  judge: Partial<CatalogAgent> | null
-  arms: Record<string, Partial<CatalogAgent>>
-  plan: { cases: string[]; arms: string[]; trials: number; cells: number }
-  hash: string
+  teams: string[]
+  trials: number
+  created_at: string
 }
-
-/** What grades a run: runs with the same one (and suite) compare. */
-export interface GradingIdentity {
-  suite_hash: string
-  workflow: string
-  judge: Partial<CatalogAgent> | null
-  rubric_version: number
-  hash: string
-}
-
-export interface SuiteRun {
-  run_id: string
-  created_at: string | null
-  suite: SuiteRef | null
-  manifest_hash: string | null
-  grading: GradingIdentity | null
-  arms: Record<string, Partial<CatalogAgent>>
-  config_version: number | null
-  trials: number | null
-  issue_drift: IssueDrift[]
-  task_unverified: Record<string, string>
-}
-
-export interface SuiteComparability {
-  comparable: boolean
-  reasons: string[]
-  runs: SuiteRun[]
-}
-
 /* -------------------------------------------------------------------------- */
 /* Installation settings (#105)                                               */
 /* -------------------------------------------------------------------------- */

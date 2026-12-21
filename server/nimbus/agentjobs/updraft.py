@@ -28,14 +28,12 @@ API_KEY_HEADER = "x-api-key"
 
 #: The benchmark routes, relative to Updraft's base URL.
 CATALOG_PATH = "/api/benchmark/catalog"
-JOBS_PATH = "/api/benchmark/jobs"
-VALIDATIONS_PATH = "/api/benchmark/validations"
+RUNS_PATH = "/api/benchmark/runs"
 
-#: The scope a key needs for each route (a validation is read with the scope that starts it).
+#: The scope a key needs for each route.
 SCOPE_READ = "benchmark:read"
 SCOPE_DISPATCH = "benchmark:dispatch"
-SCOPE_VALIDATE = "benchmark:validate"
-SCOPES = {CATALOG_PATH: SCOPE_READ, JOBS_PATH: SCOPE_DISPATCH, VALIDATIONS_PATH: SCOPE_VALIDATE}
+SCOPES = {CATALOG_PATH: SCOPE_READ, RUNS_PATH: SCOPE_DISPATCH}
 
 #: How many leading characters of a key are shown (the Settings screen, ``nimbus`` output).
 KEY_PREFIX_LENGTH = 8
@@ -60,10 +58,6 @@ class UpdraftScopeMissingError(AppError):
     code = "updraft_scope_missing"
 
 
-def validation_path(validation_id: str) -> str:
-    return f"{VALIDATIONS_PATH}/{validation_id}"
-
-
 def scope_for(path: str) -> str | None:
     """The scope a key needs to call ``path`` (one of the paths above)."""
     for prefix, scope in SCOPES.items():
@@ -74,9 +68,9 @@ def scope_for(path: str) -> str | None:
 
 def base_url(url: str) -> str:
     """Updraft's base URL from ``url``: either the base itself (``https://updraft.<domain>``)
-    or, as suite files written before #241 name it, the full jobs route."""
+    or the full route of one of the paths above."""
     url = url.strip().rstrip("/")
-    for path in (JOBS_PATH, CATALOG_PATH):
+    for path in (RUNS_PATH, CATALOG_PATH):
         if url.endswith(path):
             return url[: -len(path)]
     return url

@@ -458,7 +458,7 @@ def build_parser() -> argparse.ArgumentParser:
         parents=[output],
         help="run a paired Updraft benchmark: dispatch, wait, report",
         description=(
-            "Dispatch every case x arm of a benchmark file to Updraft (with its API key), "
+            "Dispatch every task x arm of a benchmark file to Updraft (with its API key), "
             "wait for the jobs, and print the paired report. The "
             "report is read from the signed-in stack, or here with --local."
         ),
@@ -481,10 +481,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--suite", type=Path, required=True, metavar="FILE", help="the benchmark file"
     )
     bench_run.add_argument(
-        "--run-id", help="resume this run: cells already dispatched are not run again"
+        "--benchmark-id",
+        help="resume this benchmark: cells already dispatched start no new job",
     )
     bench_run.add_argument(
-        "--no-wait", action="store_true", help="dispatch, print the run id, and return"
+        "--no-wait", action="store_true", help="dispatch, print the benchmark id, and return"
     )
     bench_run.add_argument(
         "--timeout-minutes",
@@ -496,32 +497,16 @@ def build_parser() -> argparse.ArgumentParser:
     bench_run.add_argument(
         "--preflight",
         action="store_true",
-        help="print what would be dispatched, its checks and estimated cost; dispatch nothing",
+        help="print what would be dispatched, its blockers, warnings and estimated cost; "
+        "dispatch nothing",
     )
     bench_run.add_argument(
         "--yes", action="store_true", help="dispatch despite the preflight's warnings"
     )
-    bench_validate = bench_actions.add_parser(
-        "validate",
-        parents=[output],
-        help="check hidden tests locally: they must fail on base and pass on reference",
-    )
-    bench_validate.add_argument(
-        "--suite", type=Path, required=True, metavar="FILE", help="the benchmark file"
-    )
-    bench_validate.add_argument(
-        "--case", action="append", metavar="ID", help="only this case (repeatable)"
-    )
-    bench_validate.add_argument(
-        "--timeout-seconds",
-        type=float,
-        metavar="N",
-        help="the time limit of each run of a case's command (default: 600)",
-    )
     bench_report = bench_actions.add_parser(
-        "report", parents=[output], help="print a benchmark run's paired report"
+        "report", parents=[output], help="print a benchmark's paired report"
     )
-    bench_report.add_argument("run_id", metavar="RUN_ID", help="the benchmark run id")
+    bench_report.add_argument("benchmark_id", metavar="BENCHMARK_ID", help="the benchmark id")
     bench_report.add_argument(
         "--since", help="read jobs finished after this ISO time (default: the last 30 days)"
     )
@@ -529,7 +514,7 @@ def build_parser() -> argparse.ArgumentParser:
     bench_calibrate = bench_actions.add_parser(
         "calibrate",
         parents=[output],
-        help="measure the benchmark judge against human reviews of the same patches",
+        help="measure the automated review against human reviews of the same patches",
     )
     bench_calibrate.add_argument(
         "dataset", type=Path, metavar="FILE", help="the calibration dataset (YAML or JSON)"
@@ -549,9 +534,9 @@ def build_parser() -> argparse.ArgumentParser:
     bench_production = bench_actions.add_parser(
         "production",
         parents=[output],
-        help="compare a run's difficulty-tier routes with production outcomes (read-only)",
+        help="compare a benchmark's difficulty-tier routes with production outcomes (read-only)",
     )
-    bench_production.add_argument("run_id", metavar="RUN_ID", help="the benchmark run id")
+    bench_production.add_argument("benchmark_id", metavar="BENCHMARK_ID", help="the benchmark id")
     bench_production.add_argument(
         "--since", help="production jobs finished after this ISO time (default: the last 30 days)"
     )
@@ -561,13 +546,11 @@ def build_parser() -> argparse.ArgumentParser:
     bench_production.add_argument(
         "--kind",
         choices=["implement", "revision", "review"],
-        help="the production job kind (default: the kind the run's jobs ran as)",
+        help="the production job kind (default: the kind the benchmark's jobs ran as)",
     )
-    bench_runs = bench_actions.add_parser(
-        "runs", parents=[output], help="list recent benchmark runs"
-    )
-    bench_runs.add_argument("--since", help="only runs finishing after this ISO time")
-    bench_runs.add_argument("--until", help="only runs finishing before this ISO time")
+    bench_runs = bench_actions.add_parser("runs", parents=[output], help="list recent benchmarks")
+    bench_runs.add_argument("--since", help="only benchmarks finishing after this ISO time")
+    bench_runs.add_argument("--until", help="only benchmarks finishing before this ISO time")
     bench_runs.add_argument("--stack", help=stack_help)
     bench_suite.add_parser(bench_actions, output)
 
@@ -677,9 +660,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     login.add_argument("--url", help="the stack's URL (default: the one you last signed in to)")
     login.add_argument("--email", help="your email (prompted for when omitted)")
-    login.add_argument(
-        "--password-stdin", action="store_true", help="read the password from stdin"
-    )
+    login.add_argument("--password-stdin", action="store_true", help="read the password from stdin")
     subparsers.add_parser(
         "logout", parents=[output], help="sign out; commands run on this machine again"
     )
@@ -829,20 +810,13 @@ def _prepare_suite(args: argparse.Namespace) -> None:
 
 
 def _prepare_bench(args: argparse.Namespace) -> None:
-    """``bench run``: check the run id and the whole suite file before dispatching anything."""
-    if args.bench_command == "validate":
-        if args.timeout_seconds is not None and args.timeout_seconds <= 0:
-            raise UsageError("--timeout-seconds must be positive")
-        try:
-            args.bench_suite = bench.load_suite(args.suite)
-        except bench.BenchSuiteError as exc:
-            raise UsageError(f"--suite {args.suite}: {exc}") from None
-        return
+    """``bench run``: check the benchmark id and the whole suite file before dispatching
+    anything."""
     if args.bench_command != "run":
         return
-    if args.run_id is not None and not bench.ID.match(args.run_id):
+    if args.benchmark_id is not None and not bench.ID.match(args.benchmark_id):
         raise UsageError(
-            f"--run-id {args.run_id!r}: 1-64 letters, digits, '_', '.', '-', "
+            f"--benchmark-id {args.benchmark_id!r}: 1-64 letters, digits, '_', '.', '-', "
             "starting with a letter or digit"
         )
     if args.timeout_minutes is not None and args.timeout_minutes <= 0:

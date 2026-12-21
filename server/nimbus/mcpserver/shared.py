@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 
 #: Reads nothing but this stack's own records. The only tools a ``<area>:read`` key gets.
 READ = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
-#: Creates or changes something: a dispatch, a draft, a validation record.
+#: Creates or changes something: a dispatch, a draft, a stored bench.
 WRITE = ToolAnnotations(
     readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False
 )

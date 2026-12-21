@@ -103,7 +103,7 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
         title="Get an agent job",
         description=(
             "One finished Updraft job as Nimbus stored it: model and effort, difficulty tier "
-            "and how its route was chosen, cost, duration, outcome, hidden tests, merge. Give "
+            "and how its route was chosen, cost, duration, outcome, review, CI, merge, tags. Give "
             "Updraft's stack and jobId; a listed job's id is '{stack}#{jobId}'."
         ),
         annotations=READ,

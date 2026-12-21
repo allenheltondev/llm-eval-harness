@@ -1,43 +1,20 @@
 /**
- * Building a benchmark in the app: a new bench, then arms and cases added to it and
+ * Building a benchmark in the app: a new bench, then Updraft teams and tasks added to it and
  * dispatched, from Updraft's catalog (what it can run).
  *
- * Every picker is filled from the catalog, so what can be chosen is what Updraft will
- * accept. The server keeps the rules a resumed run keeps: an arm's agent and a case's
- * grading never change once added, so this only ever adds.
+ * A team is an Updraft pool (a "team" in its console), and each team is an arm of the
+ * report. The catalog lists workflows, the logins allowed to dispatch them and the issues,
+ * but not teams: a team is named in free text, and Updraft checks it on dispatch
+ * (`invalid_team`). A task's issue never changes once added, so this only ever adds. Each job
+ * is tagged with its benchmark, task, team and trial; whether arms compare is decided after
+ * the run, from what each job reports it ran.
  */
 
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
-import {
-  Alert,
-  Button,
-  Card,
-  CardBody,
-  CardHeader,
-  Input,
-  Select,
-  StatusBadge
-} from '@readysetcloud/ui'
-import type {
-  BenchCase,
-  BenchmarkCatalog,
-  BenchPreflight,
-  BenchValidation,
-  CatalogAgent,
-  StoredBench
-} from '../../api'
+import { Alert, Button, Card, CardBody, CardHeader, Input, Select } from '@readysetcloud/ui'
+import type { BenchmarkCatalog, BenchPreflight, StoredBench } from '../../api'
 import { useBenchmarkStore } from '../../stores'
 import { catalogProblem, updraftKeyProblem } from './updraftProblem'
-
-/** Where hidden tests usually live and how they run, offered as a starting point. */
-export const DEFAULT_HIDDEN_PATHS = 'tests/hidden/'
-export const DEFAULT_HIDDEN_COMMAND = 'sh tests/hidden/run.sh'
-
-export function agentLabel(agent: CatalogAgent): string {
-  return [agent.name, agent.model, agent.effort && `${agent.effort} effort`]
-    .filter(Boolean)
-    .join(' · ')
-}
 
 /** An id Updraft accepts, made from free text: `Flash (low)` -> `flash-low`. */
 export function slug(text: string): string {
@@ -95,7 +72,7 @@ export function NewBenchForm({
   onCreated,
   onCancel
 }: {
-  onCreated: (runId: string) => void
+  onCreated: (benchmarkId: string) => void
   onCancel: () => void
 }) {
   const { catalog, problem } = useCatalog()
@@ -103,24 +80,25 @@ export function NewBenchForm({
   const saving = useBenchmarkStore(state => state.saving)
   const [name, setName] = useState('')
   const [workflowId, setWorkflowId] = useState('')
-  const [judge, setJudge] = useState('')
   const [actor, setActor] = useState('')
   const [trials, setTrials] = useState('1')
 
   const workflow =
     catalog?.workflows.find(w => w.id === workflowId) ?? catalog?.workflows[0] ?? null
+  const actors = workflow?.actors ?? []
+  // With exactly one login allowed, it is the one; with several, the reader picks.
+  const chosenActor = actors.length === 1 ? actors[0] : actors.includes(actor) ? actor : ''
 
   async function submit(event: FormEvent) {
     event.preventDefault()
-    if (!workflow) return
-    const runId = await createBench({
-      ...(name.trim() ? { run_id: slug(name) } : {}),
+    if (!workflow || !chosenActor) return
+    const benchmarkId = await createBench({
+      ...(name.trim() ? { benchmark_id: slug(name) } : {}),
       workflow: workflow.id,
-      ...(actor || workflow.actors.length === 1 ? { actor: actor || workflow.actors[0] } : {}),
-      trials: Number(trials),
-      judge: judge || null
+      actor: chosenActor,
+      trials: Number(trials)
     })
-    if (runId) onCreated(runId)
+    if (benchmarkId) onCreated(benchmarkId)
   }
 
   return (
@@ -128,8 +106,8 @@ export function NewBenchForm({
       <CardHeader>
         <h3 className="text-sm font-semibold">New benchmark</h3>
         <p className="text-xs text-muted-foreground">
-          Pick what every arm is run through. Arms and cases are added next, and more can be added
-          any time.
+          Pick what every team is run through and who dispatches it. Teams and tasks are added next,
+          and more can be added any time.
         </p>
       </CardHeader>
       <CardBody className="space-y-3">
@@ -145,7 +123,7 @@ export function NewBenchForm({
             <Input
               label="Name"
               placeholder="mistral-5 (optional)"
-              hint={name.trim() ? `Run id: ${slug(name)}` : 'Leave empty for a generated id'}
+              hint={name.trim() ? `Benchmark id: ${slug(name)}` : 'Leave empty for a generated id'}
               value={name}
               onChange={event => setName(event.target.value)}
               data-testid="new-bench-name"
@@ -163,53 +141,41 @@ export function NewBenchForm({
               ))}
             </Select>
             <Select
-              label="Judge"
-              hint="Reviews every arm's change once against the issue's criteria"
-              value={judge}
-              onChange={event => setJudge(event.target.value)}
-              data-testid="new-bench-judge"
+              label="Dispatch as"
+              hint="A login allowed to dispatch this workflow"
+              value={chosenActor}
+              disabled={actors.length <= 1}
+              onChange={event => setActor(event.target.value)}
+              data-testid="new-bench-actor"
             >
-              <option value="">No judge</option>
-              {workflow.judges.map(agent => (
-                <option key={agent.name} value={agent.name}>
-                  {agentLabel(agent)}
+              {actors.length !== 1 && <option value="">Pick a login</option>}
+              {actors.map(login => (
+                <option key={login} value={login}>
+                  {login}
                 </option>
               ))}
             </Select>
             <Input
-              label="Trials per case"
+              label="Trials per task"
               type="number"
               min={1}
               max={10}
-              hint="1 is right for comparing arms; repeat only to measure consistency"
+              hint="1 is right for comparing teams; repeat only to measure consistency"
               value={trials}
               onChange={event => setTrials(event.target.value)}
               data-testid="new-bench-trials"
             />
-            {workflow.actors.length > 1 && (
-              <Select
-                label="Dispatch as"
-                hint="The login that applied the benchmark label to the issues"
-                value={actor}
-                onChange={event => setActor(event.target.value)}
-                data-testid="new-bench-actor"
-              >
-                <option value="">Pick a login</option>
-                {workflow.actors.map(login => (
-                  <option key={login} value={login}>
-                    {login}
-                  </option>
-                ))}
-              </Select>
-            )}
-            <p className="text-xs text-muted-foreground sm:col-span-2">
-              {catalog.repository} · config version {catalog.configVersion} (pinned for every arm)
-            </p>
+            <p className="text-xs text-muted-foreground sm:col-span-2">{catalog.repository}</p>
             <div className="sm:col-span-2">
               <EditError />
             </div>
             <div className="flex gap-2 sm:col-span-2">
-              <Button type="submit" loading={saving} data-testid="new-bench-create">
+              <Button
+                type="submit"
+                loading={saving}
+                disabled={!chosenActor}
+                data-testid="new-bench-create"
+              >
                 Create
               </Button>
               <Button type="button" variant="ghost" onClick={onCancel}>
@@ -229,18 +195,16 @@ export function NewBenchForm({
 
 export function BenchEditor({ bench }: { bench: StoredBench }) {
   const { catalog, problem } = useCatalog()
-  const workflow = catalog?.workflows.find(w => w.id === bench.workflow) ?? null
-  // A run launched from a suite version has its plan frozen: nothing can be added (#96).
+  // A benchmark launched from a suite version runs exactly its tasks: nothing is added (#96).
   const frozen = Boolean(bench.suite)
   return (
     <Card data-testid="bench-editor">
       <CardHeader>
         <h3 className="text-sm font-semibold">Build this benchmark</h3>
         <p className="text-xs text-muted-foreground">
-          {bench.repository} · {bench.workflow} · config v{bench.config_version} ·{' '}
-          {bench.judge ? `judged by ${bench.judge}` : 'no judge'} · {bench.trials}{' '}
-          {bench.trials === 1 ? 'trial' : 'trials'} per case. A new arm runs every case; a new case
-          runs on every arm.
+          {bench.repository} · {bench.workflow} · dispatched as {bench.actor} · {bench.trials}{' '}
+          {bench.trials === 1 ? 'trial' : 'trials'} per task. A new team runs every task; a new task
+          runs on every team.
         </p>
       </CardHeader>
       <CardBody className="space-y-4">
@@ -248,28 +212,14 @@ export function BenchEditor({ bench }: { bench: StoredBench }) {
         <EditError />
         {bench.suite && (
           <Alert variant="info" data-testid="bench-frozen">
-            Launched from suite {bench.suite.suite_id}@{bench.suite.revision} with manifest{' '}
-            <code>{bench.manifest?.hash.replace(/^sha256:/, '').slice(0, 12)}</code>: its plan is
-            frozen, so arms and cases cannot be added. Run resumes whatever was not dispatched.
-            {bench.issue_drift?.length
-              ? ` It ran issues that changed since capture (${bench.issue_drift.map(d => d.case).join(', ')}), so it compares with no other run.`
-              : ''}
-            {Object.keys(bench.task_unverified ?? {}).length
-              ? ` Task text unverified for ${Object.keys(bench.task_unverified ?? {}).length} case(s) (${Object.keys(
-                  bench.task_unverified ?? {}
-                )
-                  .sort()
-                  .join(', ')}): descriptive only.`
-              : ''}
+            Launched from suite {bench.suite.suite_id}@{bench.suite.revision}: it runs exactly that
+            version&apos;s tasks, so teams and tasks cannot be added. Run resumes whatever was not
+            dispatched.
           </Alert>
         )}
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-          <ArmsSection
-            bench={bench}
-            builders={workflow?.builders ?? []}
-            ready={Boolean(catalog) && !frozen}
-          />
-          <CasesSection bench={bench} catalog={frozen ? null : catalog} />
+          <TeamsSection bench={bench} ready={!frozen} />
+          <TasksSection bench={bench} catalog={frozen ? null : catalog} />
         </div>
         <RunSection bench={bench} />
       </CardBody>
@@ -277,77 +227,65 @@ export function BenchEditor({ bench }: { bench: StoredBench }) {
   )
 }
 
-function ArmsSection({
-  bench,
-  builders,
-  ready
-}: {
-  bench: StoredBench
-  builders: CatalogAgent[]
-  ready: boolean
-}) {
-  const addArm = useBenchmarkStore(state => state.addArm)
+/** A team id as Updraft names its pools (case kept): 1-64 letters, digits, `_`, `.` or `-`. */
+export const TEAM_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/
+
+/** Comma- or space-separated team ids, as typed (case kept), once each; `null` if one is not an id. */
+export function parseTeams(text: string): string[] | null {
+  const teams = [...new Set(text.split(/[\s,]+/).filter(Boolean))]
+  return teams.every(team => TEAM_ID.test(team)) ? teams : null
+}
+
+function TeamsSection({ bench, ready }: { bench: StoredBench; ready: boolean }) {
+  const addTeam = useBenchmarkStore(state => state.addTeam)
   const saving = useBenchmarkStore(state => state.saving)
-  const [agent, setAgent] = useState('')
   const [name, setName] = useState('')
-  const chosen = builders.find(b => b.name === agent) ?? builders[0]
-  const suggested = chosen
-    ? slug(chosen.effort ? `${chosen.name}-${chosen.effort}` : chosen.name)
-    : ''
+  const team = name.trim()
+  const valid = TEAM_ID.test(team)
 
   async function submit(event: FormEvent) {
     event.preventDefault()
-    if (!chosen) return
-    if (await addArm(slug(name) || suggested, chosen.name)) setName('')
+    if (!valid) return
+    if (await addTeam(team)) setName('')
   }
 
   return (
-    <section aria-labelledby="arms-heading" className="space-y-2">
+    <section aria-labelledby="teams-heading" className="space-y-2">
       <h4
-        id="arms-heading"
+        id="teams-heading"
         className="text-xs font-semibold uppercase tracking-wide text-muted-foreground"
       >
-        Arms ({Object.keys(bench.arms).length})
+        Teams ({bench.teams.length})
       </h4>
-      <ul className="space-y-1 text-sm" data-testid="bench-arms">
-        {Object.entries(bench.arms).map(([arm, agentName]) => {
-          const known = builders.find(b => b.name === agentName)
-          return (
-            <li key={arm}>
-              <span className="font-medium">{arm}</span>{' '}
-              <span className="text-muted-foreground">
-                — {known ? agentLabel(known) : agentName}
-              </span>
-            </li>
-          )
-        })}
+      <ul className="space-y-1 text-sm" data-testid="bench-teams">
+        {bench.teams.map(team => (
+          <li key={team} className="font-medium">
+            {team}
+          </li>
+        ))}
       </ul>
-      {ready && builders.length > 0 && (
+      {ready && (
         <form
-          className="grid grid-cols-1 gap-2 sm:grid-cols-[2fr_1fr_auto] sm:items-end"
+          className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_auto] sm:items-end"
           onSubmit={submit}
         >
-          <Select
-            label="Agent"
-            value={chosen?.name ?? ''}
-            onChange={event => setAgent(event.target.value)}
-            data-testid="add-arm-agent"
-          >
-            {builders.map(b => (
-              <option key={b.name} value={b.name}>
-                {agentLabel(b)}
-              </option>
-            ))}
-          </Select>
           <Input
-            label="Arm name"
-            placeholder={suggested}
+            label="Team"
+            placeholder="claude-opus"
+            hint="An Updraft team (pool) id. A one-agent team is a fixed model. Updraft checks the name when it dispatches."
             value={name}
             onChange={event => setName(event.target.value)}
-            data-testid="add-arm-name"
+            error={team && !valid ? "Letters, digits, '_', '.' or '-'" : undefined}
+            data-testid="add-team-name"
           />
-          <Button type="submit" variant="secondary" loading={saving} data-testid="add-arm">
-            Add arm
+          <Button
+            type="submit"
+            variant="secondary"
+            loading={saving}
+            disabled={!valid}
+            data-testid="add-team"
+          >
+            Add team
           </Button>
         </form>
       )}
@@ -355,87 +293,55 @@ function ArmsSection({
   )
 }
 
-function CasesSection({
+function TasksSection({
   bench,
   catalog
 }: {
   bench: StoredBench
   catalog: BenchmarkCatalog | null
 }) {
-  const addCase = useBenchmarkStore(state => state.addCase)
-  const refreshValidations = useBenchmarkStore(state => state.refreshValidations)
+  const addTask = useBenchmarkStore(state => state.addTask)
   const saving = useBenchmarkStore(state => state.saving)
-  const used = new Set(bench.cases.map(c => c.issue))
-  const validating = bench.cases.some(c => c.validation?.state === 'pending')
-  // A validation takes minutes: look again now and then while one runs.
-  useEffect(() => {
-    if (!validating) return
-    const timer = setInterval(() => void refreshValidations(), VALIDATION_POLL_MS)
-    return () => clearInterval(timer)
-  }, [validating, refreshValidations])
+  const used = new Set(bench.tasks.map(t => t.issue))
   const issues = (catalog?.issues ?? []).filter(issue => !used.has(issue.number))
   const [issue, setIssue] = useState('')
-  const [caseId, setCaseId] = useState('')
-  const [ref, setRef] = useState('')
-  const [paths, setPaths] = useState(DEFAULT_HIDDEN_PATHS)
-  const [command, setCommand] = useState(DEFAULT_HIDDEN_COMMAND)
-  const [expected, setExpected] = useState('')
+  const [taskId, setTaskId] = useState('')
   const [tags, setTags] = useState('')
-  const [baseSha, setBaseSha] = useState('')
-  const baseOk = baseSha === '' || FULL_SHA.test(baseSha.trim())
   const chosen = issues.find(i => String(i.number) === issue) ?? issues[0]
   const suggested = chosen ? `issue-${chosen.number}` : ''
 
   async function submit(event: FormEvent) {
     event.preventDefault()
     if (!chosen) return
-    const added = await addCase({
-      id: slug(caseId) || suggested,
+    const added = await addTask({
+      id: slug(taskId) || suggested,
       issue: chosen.number,
-      hidden_tests: ref
-        ? {
-            ref,
-            paths: paths.split(/[\s,]+/).filter(Boolean),
-            command,
-            ...(expected ? { expectedTotal: Number(expected) } : {})
-          }
-        : null,
-      tags: parseTags(tags),
-      ...(baseSha.trim() ? { base_sha: baseSha.trim() } : {})
+      tags: parseTags(tags)
     })
     if (added) {
-      setCaseId('')
+      setTaskId('')
       setIssue('')
-      setRef('')
-      setExpected('')
       setTags('')
-      setBaseSha('')
     }
   }
 
   return (
-    <section aria-labelledby="cases-heading-build" className="space-y-2">
+    <section aria-labelledby="tasks-heading-build" className="space-y-2">
       <h4
-        id="cases-heading-build"
+        id="tasks-heading-build"
         className="text-xs font-semibold uppercase tracking-wide text-muted-foreground"
       >
-        Cases ({bench.cases.length})
+        Tasks ({bench.tasks.length})
       </h4>
-      {bench.cases.length > 0 && (
-        <ul className="max-h-80 space-y-2 overflow-auto text-sm" data-testid="bench-cases">
-          {bench.cases.map(c => (
-            <li key={c.id} data-testid={`bench-case-${c.id}`}>
-              <span className="font-medium">{c.id}</span>{' '}
+      {bench.tasks.length > 0 && (
+        <ul className="max-h-80 space-y-1 overflow-auto text-sm" data-testid="bench-tasks">
+          {bench.tasks.map(t => (
+            <li key={t.id} data-testid={`bench-task-${t.id}`}>
+              <span className="font-medium">{t.id}</span>{' '}
               <span className="text-muted-foreground">
-                — #{c.issue}
-                {c.hidden_tests
-                  ? ` · ${c.hidden_tests.ref.replace('refs/updraft/hidden/', '')}`
-                  : ' · no hidden tests'}
-                {c.hidden_tests?.expectedTotal ? ` (${c.hidden_tests.expectedTotal} tests)` : ''}
-                {c.tags.length > 0 ? ` · ${c.tags.join(', ')}` : ''}
+                — #{t.issue}
+                {t.tags.length > 0 ? ` · ${t.tags.join(', ')}` : ''}
               </span>
-              <CaseStart benchCase={c} />
-              {c.hidden_tests?.expectedTotal ? <CaseValidation benchCase={c} /> : null}
             </li>
           ))}
         </ul>
@@ -443,7 +349,7 @@ function CasesSection({
       {catalog && issues.length === 0 && (
         <p className="text-xs text-muted-foreground">
           Every open issue labeled <code>updraft:benchmark</code> in {catalog.repository} is already
-          a case. Label another to add it.
+          a task. Label another to add it.
         </p>
       )}
       {catalog && chosen && (
@@ -452,7 +358,7 @@ function CasesSection({
             label="Issue"
             value={String(chosen.number)}
             onChange={event => setIssue(event.target.value)}
-            data-testid="add-case-issue"
+            data-testid="add-task-issue"
           >
             {issues.map(i => (
               <option key={i.number} value={i.number}>
@@ -461,244 +367,28 @@ function CasesSection({
             ))}
           </Select>
           <Input
-            label="Case id"
+            label="Task id"
             placeholder={suggested}
-            value={caseId}
-            onChange={event => setCaseId(event.target.value)}
-            data-testid="add-case-id"
-          />
-          <Select
-            label="Hidden tests"
-            hint={
-              catalog.private
-                ? 'A ref under refs/updraft/hidden/, pinned to its current commit'
-                : 'The benchmark repository is public: hidden tests are refused'
-            }
-            value={ref}
-            onChange={event => setRef(event.target.value)}
-            data-testid="add-case-ref"
-          >
-            <option value="">None</option>
-            {catalog.hiddenRefs.map(r => (
-              <option key={r.ref} value={r.ref}>
-                {r.ref.replace('refs/updraft/hidden/', '')} ({r.sha.slice(0, 7)})
-              </option>
-            ))}
-          </Select>
-          <Input
-            label="Expected tests"
-            type="number"
-            min={1}
-            hint="How many tests the suite has; needed to rank on hidden tests"
-            value={expected}
-            disabled={!ref}
-            onChange={event => setExpected(event.target.value)}
-            data-testid="add-case-expected"
-          />
-          {ref && (
-            <>
-              <Input
-                label="Test paths"
-                value={paths}
-                onChange={event => setPaths(event.target.value)}
-                data-testid="add-case-paths"
-              />
-              <Input
-                label="Test command"
-                value={command}
-                onChange={event => setCommand(event.target.value)}
-                data-testid="add-case-command"
-              />
-            </>
-          )}
-          <Input
-            label="Base commit"
-            placeholder="Optional: a full 40-character SHA"
-            hint="Where every arm starts. Leave it empty to pin it when the case validates."
-            value={baseSha}
-            onChange={event => setBaseSha(event.target.value)}
-            error={baseOk ? undefined : 'A full commit SHA: 40 hex characters'}
-            data-testid="add-case-base"
+            value={taskId}
+            onChange={event => setTaskId(event.target.value)}
+            data-testid="add-task-id"
           />
           <Input
             label="Tags"
             placeholder="payments, long-context"
-            hint="Group cases in the report: domain, size, anything you want a rate for"
+            hint="Group tasks in the report: domain, size, anything you want a rate for"
             value={tags}
             onChange={event => setTags(event.target.value)}
-            data-testid="add-case-tags"
+            data-testid="add-task-tags"
           />
           <div className="flex items-end">
-            <Button
-              type="submit"
-              variant="secondary"
-              loading={saving}
-              disabled={!baseOk}
-              data-testid="add-case"
-            >
-              Add case
+            <Button type="submit" variant="secondary" loading={saving} data-testid="add-task">
+              Add task
             </Button>
           </div>
         </form>
       )}
     </section>
-  )
-}
-
-/** How often a pending validation is read again. */
-export const VALIDATION_POLL_MS = 15_000
-
-const shortRef = (ref: string | null) => (ref && /^[0-9a-f]{40}$/.test(ref) ? ref.slice(0, 7) : ref)
-
-/** What a case's validation says, in words, and the tone to show it in. */
-export function validationText(
-  validation: BenchValidation,
-  expectedTotal: number
-): { tone: 'success' | 'warning' | 'error' | 'neutral'; text: string } {
-  if (validation.state === 'pending') return { tone: 'neutral', text: 'Validating…' }
-  const result = validation.result
-  if (!result) return { tone: 'error', text: 'Finished with no result' }
-  if (!('reference' in result)) return { tone: 'error', text: `Could not run (${result.reason})` }
-  const ref = result.reference
-  switch (result.status) {
-    case 'valid':
-      return {
-        tone: 'success',
-        text: `Valid at base ${shortRef(validation.base)}: fails there, passes all ${expectedTotal} on the reference`
-      }
-    case 'passes_on_base':
-      return { tone: 'error', text: 'Passes on the base already, so it grades nothing' }
-    case 'fails_on_reference':
-      return {
-        tone: 'error',
-        text: `Fails on the reference${ref.total !== undefined ? ` (${ref.passed ?? 0} of ${ref.total} passed)` : ''}`
-      }
-    case 'count_mismatch':
-      return {
-        tone: 'warning',
-        text: `The reference ran ${ref.total} tests, not the expected ${expectedTotal}`
-      }
-    default:
-      return { tone: 'error', text: 'Could not run the hidden tests; see the job log' }
-  }
-}
-
-/** A case's validation: its last result, and a form to run one. */
-function CaseValidation({ benchCase }: { benchCase: BenchCase }) {
-  const validateCase = useBenchmarkStore(state => state.validateCase)
-  const saving = useBenchmarkStore(state => state.saving)
-  const validation = benchCase.validation
-  const [open, setOpen] = useState(false)
-  const pinned = benchCase.base_sha ?? null
-  const [base, setBase] = useState(
-    pinned ?? (validation?.base && !FULL_SHA.test(validation.base) ? validation.base : 'main')
-  )
-  // A validation holds only for the base and the hidden suite it ran.
-  const applies =
-    !validation ||
-    ((!pinned || validation.base === pinned) &&
-      (!validation.hidden_sha || validation.hidden_sha === benchCase.hidden_tests?.sha))
-  const [reference, setReference] = useState('')
-  const said = !validation
-    ? null
-    : applies
-      ? validationText(validation, benchCase.hidden_tests!.expectedTotal!)
-      : ({ tone: 'warning', text: 'For another base or suite: validate again' } as const)
-
-  async function submit(event: FormEvent) {
-    event.preventDefault()
-    if (await validateCase(benchCase.id, base.trim(), reference.trim())) setOpen(false)
-  }
-
-  return (
-    <div className="mt-1 space-y-1 pl-3" data-testid={`validation-${benchCase.id}`}>
-      <div className="flex flex-wrap items-center gap-2">
-        {said && (
-          <StatusBadge tone={said.tone} data-testid={`validation-status-${benchCase.id}`}>
-            {said.text}
-          </StatusBadge>
-        )}
-        {validation && (
-          <span className="text-xs text-muted-foreground">
-            base {shortRef(validation.base)} · reference {shortRef(validation.reference)}
-          </span>
-        )}
-        {validation?.state !== 'pending' && !open && (
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => setOpen(true)}
-            data-testid={`validate-open-${benchCase.id}`}
-          >
-            {validation ? 'Validate again' : 'Validate'}
-          </Button>
-        )}
-      </div>
-      {validation?.state === 'finished' &&
-        validation.result?.status === 'valid' &&
-        applies &&
-        !pinned && (
-          <p
-            className="text-xs text-muted-foreground"
-            data-testid={`validation-scope-${benchCase.id}`}
-          >
-            Valid at base {shortRef(validation.base)}, but this case was dispatched before it was
-            pinned, so its arms may have started elsewhere. Its results are descriptive only.
-          </p>
-        )}
-      {open && (
-        <form className="flex flex-wrap items-end gap-2" onSubmit={submit}>
-          <Input
-            label="Base"
-            value={base}
-            onChange={event => setBase(event.target.value)}
-            disabled={pinned !== null}
-            hint={
-              pinned
-                ? 'The commit this case is pinned to: every arm starts here'
-                : 'Where every arm will start; the tests must fail here'
-            }
-          />
-          <Input
-            label="Reference"
-            value={reference}
-            onChange={event => setReference(event.target.value)}
-            placeholder="solution/issue-17"
-            hint="A known-good solution; they must pass here"
-          />
-          <Button
-            type="submit"
-            size="sm"
-            loading={saving}
-            disabled={!base.trim() || !reference.trim()}
-            data-testid={`validate-run-${benchCase.id}`}
-          >
-            Run validation
-          </Button>
-          <Button type="button" variant="ghost" size="sm" onClick={() => setOpen(false)}>
-            Cancel
-          </Button>
-        </form>
-      )}
-    </div>
-  )
-}
-
-const FULL_SHA = /^[0-9a-f]{40}$/
-
-/** Where the case's arms start: its pinned commit, or why its results are descriptive. */
-function CaseStart({ benchCase }: { benchCase: BenchCase }) {
-  return (
-    <p
-      className={`pl-3 text-xs ${benchCase.base_sha ? 'text-muted-foreground' : 'text-warning-600'}`}
-      data-testid={`case-start-${benchCase.id}`}
-    >
-      {benchCase.base_sha
-        ? `Every arm starts from ${benchCase.base_sha.slice(0, 7)}`
-        : benchCase.hidden_tests?.expectedTotal
-          ? 'Not pinned yet: a valid validation pins it to the base it ran on'
-          : 'Not pinned: its results are descriptive only'}
-    </p>
   )
 }
 
@@ -711,48 +401,31 @@ function minutes(ms: number | null): string {
   return ms === null ? '–' : `${Math.round(ms / 60000)} min`
 }
 
-const AVAILABILITY_TONE = { available: 'success', missing: 'error', unknown: 'neutral' } as const
-
 /**
- * What a dispatch now would send, what it rests on and what it may cost: confirmed before
- * anything is sent. Blockers stop it; warnings must be confirmed.
+ * What a dispatch now would send and what it may cost, shown before anything is sent. It
+ * informs: what it finds is for the reader, and Updraft refuses what it cannot run.
  */
 function PreflightPanel({ preflight }: { preflight: BenchPreflight }) {
   const dispatch = useBenchmarkStore(state => state.dispatch)
   const dismiss = useBenchmarkStore(state => state.dismissPreflight)
   const saving = useBenchmarkStore(state => state.saving)
-  const [confirmed, setConfirmed] = useState(false)
-  const { cells, sample, validation, availability, estimates, blockers, warnings } = preflight
-  const hidden = Object.entries(validation.coverage)
-    .filter(([status]) => status !== 'no_hidden_tests')
-    .reduce((sum, [, n]) => sum + n, 0)
-  const version = availability.config_version
+  const { cells, sample, estimates, blockers, warnings } = preflight
   const total = estimates.total
-  const blocked = blockers.length > 0
-  const canSend = !blocked && cells.to_send > 0 && (warnings.length === 0 || confirmed) && !saving
+  const notes = [...blockers, ...warnings]
   return (
     <div className="space-y-2 rounded border border-border p-3" data-testid="bench-preflight">
       <p className="text-sm font-medium">Before dispatching</p>
-      <ul className="space-y-0.5 text-sm" data-testid="preflight-summary">
-        <li>
-          {cells.to_send} of {cells.total} {cells.total === 1 ? 'job' : 'jobs'} to send
-          {cells.dispatched > 0 && ` (${cells.dispatched} already dispatched)`} · {sample.cases}{' '}
-          {sample.cases === 1 ? 'case' : 'cases'} × {sample.arms}{' '}
-          {sample.arms === 1 ? 'arm' : 'arms'}
-          {sample.trials > 1 && ` × ${sample.trials} trials`}
-        </li>
-        <li>
-          Validation: {validation.coverage.valid ?? 0} of {hidden} cases with hidden tests valid
-        </li>
-        <li>
-          Config: pinned {version.pinned ?? 'active'}, Updraft on {version.active ?? 'unknown'}
-          {availability.judge && ` · judge ${availability.judge}`}
-        </li>
-      </ul>
+      <p className="text-sm" data-testid="preflight-summary">
+        {cells.to_send} of {cells.total} {cells.total === 1 ? 'job' : 'jobs'} to send
+        {cells.dispatched > 0 && ` (${cells.dispatched} already dispatched)`} · {sample.tasks}{' '}
+        {sample.tasks === 1 ? 'task' : 'tasks'} × {sample.teams}{' '}
+        {sample.teams === 1 ? 'team' : 'teams'}
+        {sample.trials > 1 && ` × ${sample.trials} trials`}
+      </p>
       <table className="w-full text-left text-sm" data-testid="preflight-estimates">
         <thead className="text-xs text-muted-foreground">
           <tr>
-            <th className="pr-3 font-normal">Arm</th>
+            <th className="pr-3 font-normal">Team</th>
             <th className="pr-3 font-normal">Jobs</th>
             <th className="pr-3 font-normal">Est. cost</th>
             <th className="pr-3 font-normal">From</th>
@@ -760,14 +433,9 @@ function PreflightPanel({ preflight }: { preflight: BenchPreflight }) {
           </tr>
         </thead>
         <tbody>
-          {Object.entries(estimates.per_arm).map(([arm, row]) => (
-            <tr key={arm} data-testid={`preflight-arm-${arm}`}>
-              <td className="pr-3">
-                {arm}{' '}
-                <StatusBadge tone={AVAILABILITY_TONE[availability.arms[arm] ?? 'unknown']}>
-                  {availability.arms[arm] ?? 'unknown'}
-                </StatusBadge>
-              </td>
+          {Object.entries(estimates.per_team).map(([team, row]) => (
+            <tr key={team} data-testid={`preflight-team-${team}`}>
+              <td className="pr-3">{team}</td>
               <td className="pr-3">{row.cells}</td>
               <td className="pr-3">
                 {usd(row.cost_usd)}
@@ -797,7 +465,7 @@ function PreflightPanel({ preflight }: { preflight: BenchPreflight }) {
         ) : (
           <>
             Total not known: {usd(total.known_cost_usd)} estimated, no cost history for{' '}
-            {total.unknown_arms.join(', ')}
+            {total.unknown_teams.join(', ')}
           </>
         )}
         <span className="text-xs text-muted-foreground">
@@ -805,45 +473,21 @@ function PreflightPanel({ preflight }: { preflight: BenchPreflight }) {
           · from the last {estimates.history_days} days of stored jobs
         </span>
       </p>
-      {blocked && (
-        <Alert variant="error" data-testid="preflight-blockers">
-          <p className="font-medium">Nothing can be dispatched until these are fixed:</p>
-          <ul className="mt-1 list-disc space-y-0.5 pl-5 text-sm">
-            {blockers.map(issue => (
-              <li key={issue.code}>{issue.message}</li>
-            ))}
-          </ul>
-        </Alert>
-      )}
-      {warnings.length > 0 && (
-        <Alert variant="info" data-testid="preflight-warnings">
+      {notes.length > 0 && (
+        <Alert variant={blockers.length > 0 ? 'error' : 'info'} data-testid="preflight-notes">
           <ul className="list-disc space-y-0.5 pl-5 text-sm">
-            {warnings.map(issue => (
+            {notes.map(issue => (
               <li key={issue.code}>{issue.message}</li>
             ))}
           </ul>
-          {!blocked && (
-            <label className="mt-2 flex items-center gap-2 text-sm">
-              <input
-                type="checkbox"
-                className="h-4 w-4 rounded border-border text-primary-600"
-                checked={confirmed}
-                onChange={event => setConfirmed(event.target.checked)}
-                data-testid="preflight-confirm"
-              />
-              I’ve read these warnings and want to dispatch anyway
-            </label>
-          )}
         </Alert>
       )}
       <div className="flex gap-2">
         <Button
           size="sm"
           loading={saving}
-          disabled={!canSend}
-          onClick={() =>
-            void dispatch({ plan: preflight.plan, acknowledge: preflight.acknowledge })
-          }
+          disabled={cells.to_send === 0 || saving}
+          onClick={() => void dispatch()}
           data-testid="preflight-dispatch"
         >
           Dispatch {cells.to_send} {cells.to_send === 1 ? 'job' : 'jobs'}
@@ -865,7 +509,7 @@ function RunSection({ bench }: { bench: StoredBench }) {
   const unfinished = useBenchmarkStore(state => state.unfinished)
   const { dispatched, refused: refusedCount, unsent } = bench.progress
   const toSend = unsent + refusedCount
-  const ready = Object.keys(bench.arms).length > 0 && bench.cases.length > 0
+  const ready = bench.teams.length > 0 && bench.tasks.length > 0
   return (
     <section aria-label="Run" className="space-y-2 border-t border-border pt-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -891,13 +535,10 @@ function RunSection({ bench }: { bench: StoredBench }) {
         </Button>
       </div>
       {!ready && (
-        <p className="text-xs text-muted-foreground">Add at least one arm and one case to run.</p>
+        <p className="text-xs text-muted-foreground">Add at least one team and one task to run.</p>
       )}
-      {preflight && preflight.run_id === bench.run_id && (
-        <PreflightPanel
-          key={`${preflight.plan}/${preflight.acknowledge ?? ''}`}
-          preflight={preflight}
-        />
+      {preflight && preflight.benchmark_id === bench.benchmark_id && (
+        <PreflightPanel preflight={preflight} />
       )}
       {unfinished > 0 && (
         <Alert variant="info" data-testid="bench-unfinished">
@@ -910,8 +551,8 @@ function RunSection({ bench }: { bench: StoredBench }) {
           <p className="font-medium">The software factory refused {refused.length}:</p>
           <ul className="mt-1 list-disc space-y-0.5 pl-5 text-sm">
             {refused.slice(0, 10).map(cell => (
-              <li key={`${cell.case_id}/${cell.arm}/${cell.trial ?? 1}`}>
-                {cell.case_id} × {cell.arm}: {refusalText(cell.disposition, cell.status)}
+              <li key={`${cell.task_id}/${cell.team}/${cell.trial ?? 1}`}>
+                {cell.task_id} × {cell.team}: {refusalText(cell.disposition, cell.status)}
               </li>
             ))}
           </ul>
@@ -928,14 +569,12 @@ function RunSection({ bench }: { bench: StoredBench }) {
 /** What a refusal means, for the ones a person can fix. */
 export function refusalText(disposition: string | null, status: number | null): string {
   const known: Record<string, string> = {
-    issue_needs_benchmark_label:
-      'the issue is closed or not labeled updraft:benchmark by the dispatching login',
-    hidden_tests_need_private_repo: 'the benchmark repository must be private for hidden tests',
+    issue_needs_benchmark_label: 'the issue is closed or not labeled updraft:benchmark',
+    invalid_team: 'Updraft has no team by that name',
+    invalid_team_run: 'Updraft refused the request as malformed',
     actor_not_allowed: 'the dispatching login is not allowed for this workflow',
-    invalid_benchmark_agent: 'that agent can no longer build for this workflow',
-    invalid_benchmark_judge: 'the judge can no longer review this workflow',
-    benchmark_identity_conflict: 'a job with this id was dispatched differently before',
-    no_config: 'the pinned config version is gone',
+    benchmark_workflow_not_found: 'the workflow is not a benchmark workflow in Updraft',
+    base_unavailable: 'the commit the task started from is no longer available',
     unreachable: 'the software factory could not be reached'
   }
   return known[disposition ?? ''] ?? `${disposition ?? 'refused'}${status ? ` (${status})` : ''}`

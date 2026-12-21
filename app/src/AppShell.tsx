@@ -113,7 +113,7 @@ export const TABS: TabDef[] = [
     label: 'Benchmarks',
     section: 'Review',
     description:
-      'Software factory benchmark runs: quality, cost, speed and reliability, arm against arm.',
+      'Software factory benchmarks: quality, cost, speed and reliability, arm against arm.',
     icon: (
       <Icon>
         <path d="M4 20V10" />
@@ -208,8 +208,8 @@ function TabPage({ route, navigate }: { route: Route; navigate: (next: Route) =>
     case 'benchmarks':
       return (
         <BenchmarksPage
-          runId={route.benchmarkRunId ?? null}
-          onSelectRun={id => navigate({ tab: 'benchmarks', benchmarkRunId: id ?? undefined })}
+          benchmarkId={route.benchmarkId ?? null}
+          onSelectBenchmark={id => navigate({ tab: 'benchmarks', benchmarkId: id ?? undefined })}
         />
       )
     case 'guardrails':

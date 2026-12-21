@@ -62,7 +62,7 @@ import statistics
 from collections.abc import Iterable, Mapping
 from typing import Any, Literal
 
-from nimbus.agentjobs.schemas import is_synthetic
+from nimbus.agentjobs.schemas import is_benchmark, is_synthetic
 from nimbus.agentjobs.store import primary_step
 
 GroupBy = Literal["model", "model_effort", "agent", "adapter"]
@@ -395,7 +395,7 @@ def compare_jobs(
         if not include_routed and (job.get("routing") or {}).get("source") in BIASED_ROUTING:
             excluded["routed"] += 1
             continue
-        if not include_benchmarks and job.get("benchmark"):
+        if not include_benchmarks and is_benchmark(job):
             excluded["benchmark"] += 1
             continue
         label = arm_label(job, group_by)

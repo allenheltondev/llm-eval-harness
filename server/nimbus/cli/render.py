@@ -21,6 +21,7 @@ rendering is tested directly rather than through a captured terminal.
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from typing import Any
 
 from nimbus.engine.events import (
@@ -509,19 +510,19 @@ def _bench_cost(entry: dict[str, Any]) -> str:
 
 
 def _pair_cost(pair: dict[str, Any]) -> str:
-    """A pair's cost per success over the cases both arms have costed."""
+    """A pair's cost per success over the tasks both arms have costed."""
     cost = pair.get("cost_per_success")
     if not isinstance(cost, dict):
         return ""
     a, b = pair.get("a"), pair.get("b")
     return (
-        f"; cost/success on {cost.get('cases', 0)} common costed case(s): "
+        f"; cost/success on {cost.get('tasks', 0)} common costed task(s): "
         f"{a} {usd(cost.get('a'))}, {b} {usd(cost.get('b'))}"
     )
 
 
 def _pair_difference(pair: dict[str, Any]) -> str:
-    """A pair's mean per-case pass-rate difference (a - b), with its bootstrap interval."""
+    """A pair's mean per-task pass-rate difference (a - b), with its bootstrap interval."""
     difference = pair.get("pass_rate_difference")
     if not isinstance(difference, dict) or not isinstance(difference.get("mean"), int | float):
         return ""
@@ -539,11 +540,11 @@ def _bench_tool_errors(entry: dict[str, Any]) -> str:
     return f"{tools.get('tool_errors', 0)}/{tools.get('tool_calls', 0)} {tools['rate']:.1%}"
 
 
-def _bench_judge(entry: dict[str, Any]) -> str:
-    """The model that judged an arm, and how many of its decided jobs it judged."""
-    judge = entry.get("judge") or {}
-    models = ",".join(judge.get("models") or []) or "-"
-    return f"{models} {judge.get('judged', 0)}/{judge.get('decided', 0)}"
+def _bench_reviewer(entry: dict[str, Any]) -> str:
+    """Who reviewed an arm's decided jobs, and how many of them it reviewed."""
+    review = entry.get("review") or {}
+    who = ",".join(review.get("reviewers") or review.get("models") or []) or "-"
+    return f"{who} {review.get('reviewed', 0)}/{review.get('decided', 0)}"
 
 
 def _bench_tokens(entry: dict[str, Any]) -> str:
@@ -572,82 +573,90 @@ _IDENTITY = ("model", "model_family", "adapter", "effort")
 _USAGE_HEADERS = ["TOOL ERRORS", "TOKENS IN/OUT/CACHED", "COST/JOB", "P50", "P90"]
 
 
-def _bench_profile_lines(report: dict[str, Any], arms: list[str], hidden: bool) -> list[str]:
-    """What ran each arm and what it used; the same by model family; then success by
-    input size and by case tag. Each table only where the report carries it."""
+_GRADED = ["SUCCESS", "MERGE READY"]
+
+
+def _bench_rates(entry: dict[str, Any]) -> list[str]:
+    return [_bench_rate(entry.get("success_rate")), _bench_rate(entry.get("merge_ready_rate"))]
+
+
+def _bench_profile_lines(report: dict[str, Any], arms: list[str]) -> list[str]:
+    """What ran and reviewed each arm and what it used; the same by model family; then
+    success and merge-readiness by input size and by task tag. Each table only where the
+    report carries it."""
     summary = report.get("summary") or {}
     lines: list[str] = []
     described = [arm for arm in arms if "model_family" in (summary.get(arm) or {})]
-    judged = any((summary[arm].get("judge") or {}).get("judged") for arm in described)
     if described:
         rows = [
             [
                 arm,
                 *(str(summary[arm].get(key) or "-") for key in _IDENTITY),
-                *([_bench_judge(summary[arm])] if judged else []),
+                _bench_reviewer(summary[arm]),
                 *_bench_usage(summary[arm]),
             ]
             for arm in described
         ]
-        headers = ["ARM", "MODEL", "FAMILY", "ADAPTER", "EFFORT"]
-        headers += [*(["JUDGED BY"] if judged else []), *_USAGE_HEADERS]
-        lines += table(rows, headers).splitlines()
+        headers = ["ARM", "MODEL", "FAMILY", "ADAPTER", "EFFORT", "REVIEWED BY"]
+        lines += table(rows, headers + _USAGE_HEADERS).splitlines()
     families = report.get("families")
     if isinstance(families, dict) and families:
-        rows = []
-        for family, entry in families.items():
-            cells = [str(family), ",".join(entry.get("arms") or [])]
-            cells += [_bench_rate(entry.get("success_rate"))]
-            cells += [_bench_rate(entry.get("hidden_test_pass_rate"))] if hidden else []
-            rows.append(cells + _bench_usage(entry))
-        headers = ["FAMILY", "ARMS", "SUCCESS", *(["HIDDEN TESTS"] if hidden else [])]
-        lines += table(rows, headers + _USAGE_HEADERS).splitlines()
-    graded = ["SUCCESS", *(["HIDDEN TESTS"] if hidden else [])]
-
-    def rates(entry: dict[str, Any]) -> list[str]:
-        return [_bench_rate(entry.get("success_rate"))] + (
-            [_bench_rate(entry.get("hidden_test_pass_rate"))] if hidden else []
-        )
-
+        rows = [
+            [str(family), ",".join(entry.get("arms") or []), *_bench_rates(entry)]
+            + _bench_usage(entry)
+            for family, entry in families.items()
+        ]
+        lines += table(rows, ["FAMILY", "ARMS", *_GRADED, *_USAGE_HEADERS]).splitlines()
     rows = [
-        [arm, str(bucket.get("bucket")), str(bucket.get("jobs")), *rates(bucket)]
+        [arm, str(bucket.get("bucket")), str(bucket.get("jobs")), *_bench_rates(bucket)]
         for arm in described
         for bucket in (summary[arm].get("input_size") or {}).get("buckets") or []
         if bucket.get("jobs")
     ]
-    lines += table(rows, ["ARM", "INPUT TOKENS", "JOBS", *graded]).splitlines()
+    lines += table(rows, ["ARM", "INPUT TOKENS", "JOBS", *_GRADED]).splitlines()
     tags = report.get("tags")
     rows = [
-        [str(tag), str(arm), str(entry.get("cases", "-")), *rates(result)]
+        [str(tag), str(arm), str(entry.get("tasks", "-")), *_bench_rates(result)]
         for tag, entry in (tags.items() if isinstance(tags, dict) else [])
         for arm, result in (entry.get("arms") or {}).items()
     ]
-    lines += table(rows, ["TAG", "ARM", "CASES", *graded]).splitlines()
-    return lines + _bench_tier_lines(report, rates, graded)
+    lines += table(rows, ["TAG", "ARM", "TASKS", *_GRADED]).splitlines()
+    return lines + _bench_tier_lines(report)
 
 
 #: How a tier's recommended arm was chosen, for a person.
 _TIER_BASIS = {
     "cheapest_noninferior": "cheapest of {candidates}, each within {margin} of {best}",
     "best_none_noninferior": "best; no cheaper arm shown within {margin} of it",
-    "best_too_few_cases": "best; too few cases to show a cheaper arm within {margin}",
+    "best_too_few_cases": "best; too few tasks to show a cheaper arm within {margin}",
     "best_unpriced": "best; {candidates} within {margin} but not every step priced",
     "descriptive_only": "none; descriptive only ({issues})",
     "no_results": "no results yet",
 }
 
 
-def _bench_tier_lines(report: dict[str, Any], rates: Any, graded: list[str]) -> list[str]:
-    """Each difficulty tier's rates per arm, then the arm each tier would route to."""
+def _bench_tier_lines(
+    report: dict[str, Any],
+    rates: Callable[[dict[str, Any]], list[str]] = _bench_rates,
+    graded: list[str] = _GRADED,
+) -> list[str]:
+    """Each difficulty tier's rates per arm (``rates``, under the ``graded`` headers), then
+    the arm each tier would route to."""
     tiers = report.get("tiers")
     if not isinstance(tiers, dict) or not tiers:
         return []
     rows = [
-        [str(tier), str(arm), str(entry.get("cases", "-")), *rates(result), _bench_cost(result)]
+        [
+            str(tier),
+            str(arm),
+            str(entry.get("tasks", "-")),
+            *rates(result),
+            _bench_cost(result),
+        ]
         for tier, entry in tiers.items()
         for arm, result in (entry.get("arms") or {}).items()
     ]
-    lines = table(rows, ["TIER", "ARM", "CASES", *graded, "COST/SUCCESS"]).splitlines()
+    lines = table(rows, ["TIER", "ARM", "TASKS", *graded, "COST/SUCCESS"]).splitlines()
     for tier, entry in tiers.items():
         rec = entry.get("recommendation")
         if not isinstance(rec, dict):
@@ -738,71 +747,71 @@ def calibration_report_lines(report: dict[str, Any]) -> list[str]:
     return lines
 
 
-def _bench_base_lines(report: dict[str, Any]) -> list[str]:
-    """Where each case's arms started: one line for a run that is all pinned and kept to
-    it, else a line for each case that is not (software-factory-cli #239)."""
-    cases = [c for c in report.get("cases") or [] if isinstance(c.get("base"), dict)]
-    if not cases:
+def _bench_ran_lines(report: dict[str, Any]) -> list[str]:
+    """Whether each task's arms ran the same base commit and issue text (``ran``): one line
+    when every task did, else a line for each task that did not."""
+    tasks = [t for t in report.get("tasks") or [] if isinstance(t.get("ran"), dict)]
+    if not tasks:
         return []
-    off = [c for c in cases if c["base"].get("status") != "pinned"]
+    off = [t for t in tasks if t["ran"].get("status") != "comparable"]
     if not off:
-        shas = {c["base"].get("planned") for c in cases}
-        where = f"{next(iter(shas))[:12]}" if len(shas) == 1 else f"{len(shas)} pinned commits"
-        return [f"start: every case started from its pinned base ({where})"]
+        return [f"ran: every task's arms ran the same base commit and issue text ({len(tasks)})"]
     lines = []
-    for case in off:
-        base = case["base"]
-        observed = ", ".join(sha[:12] for sha in base.get("observed") or []) or "not reported"
-        if base.get("status") == "unpinned":
-            lines.append(f"start: {case['case_id']} has no pinned base (legacy; descriptive only)")
+    for task in off:
+        ran = task["ran"]
+        status = ran.get("status")
+        if status == "differs":
+            bases = ", ".join(str(sha)[:12] for sha in ran.get("base_shas") or []) or "-"
+            issues = len(ran.get("issue_fingerprints") or [])
+            detail = f"differs: base {bases}; {issues} issue text(s); left out of the pairs"
+        elif status == "unreported":
+            detail = "unreported: a job did not say what it ran; left out of the pairs"
         else:
-            lines.append(
-                f"start: {case['case_id']} planned {str(base.get('planned'))[:12]}, "
-                f"started from {observed}; jobs elsewhere are excluded"
-            )
+            detail = str(status or "pending")
+        lines.append(f"ran: {task.get('task_id')} {detail}")
     return lines
 
 
 def benchmark_report_lines(report: dict[str, Any]) -> list[str]:
-    """A paired benchmark report (``GET /agent-jobs/benchmarks/{run_id}``) for a human.
+    """A paired benchmark report (``GET /agent-jobs/benchmarks/{benchmark_id}``) for a human.
 
-    One row per arm -- the headline quality rate next to the success rate -- then
-    what ran each arm and what it used, the same by model family, success by input
-    size and by case tag (each where the report has it), each pair of arms on the
-    cases both decided (by each case's majority outcome when the run repeats its
-    cases), then the report's warnings.
+    One row per arm -- merge-ready, success, acceptance and CI rates -- then what ran and
+    reviewed each arm and what it used, the same by model family, rates by input size, by
+    task tag and by tier (each where the report has it), each pair of arms on the tasks
+    both decided (by each task's majority outcome when the benchmark repeats its tasks),
+    whether each task's arms ran the same work, then the report's warnings.
     """
     summary = report.get("summary") or {}
     arms = list(report.get("arms") or summary)
-    hidden = any((summary.get(arm) or {}).get("hidden_test_pass_rate") is not None for arm in arms)
-    headers = ["ARM", "DONE", "SUCCESS"]
-    headers += ["HIDDEN TESTS"] if hidden else []
-    headers += ["ACCEPTANCE", "ROUNDS", "COST/SUCCESS", "MEDIAN TIME"]
+    headers = ["ARM", "DONE", "MERGE READY", "SUCCESS", "ACCEPTANCE", "CI"]
+    headers += ["ROUNDS", "COST/SUCCESS", "MEDIAN TIME"]
     rows: list[list[str]] = []
     for arm in arms:
         entry = summary.get(arm) or {}
         completed, pending = entry.get("completed") or 0, entry.get("pending") or 0
         rounds = entry.get("mean_rounds")
         duration = entry.get("median_duration_ms")
-        cells = [
-            arm,
-            f"{completed}/{completed + pending}",
-            _bench_rate(entry.get("success_rate")),
-        ]
-        cells += [_bench_rate(entry.get("hidden_test_pass_rate"))] if hidden else []
-        cells += [
-            _bench_rate(entry.get("acceptance_met_rate")),
-            "-" if not isinstance(rounds, int | float) else f"{rounds:.1f}",
-            _bench_cost(entry),
-            "-" if not isinstance(duration, int | float) else _duration(int(duration)),
-        ]
-        rows.append(cells)
-    lines = [f"benchmark {report.get('run_id', '')}".rstrip()]
+        rows.append(
+            [
+                arm,
+                f"{completed}/{completed + pending}",
+                _bench_rate(entry.get("merge_ready_rate")),
+                _bench_rate(entry.get("success_rate")),
+                _bench_rate(entry.get("acceptance_met_rate")),
+                _bench_rate(entry.get("ci_pass_rate")),
+                "-" if not isinstance(rounds, int | float) else f"{rounds:.1f}",
+                _bench_cost(entry),
+                "-" if not isinstance(duration, int | float) else _duration(int(duration)),
+            ]
+        )
+    lines = [f"benchmark {report.get('benchmark_id', '')}".rstrip()]
+    if report.get("primary_metric"):
+        lines.append(f"primary metric: {report['primary_metric']}")
     trials = report.get("trials")
     if isinstance(trials, int) and trials > 1:
-        lines.append(f"{trials} trials of each case and arm; DONE and the rates count trials")
+        lines.append(f"{trials} trials of each task and arm; DONE and the rates count trials")
     lines += table(rows, headers).splitlines()
-    lines += _bench_profile_lines(report, arms, hidden)
+    lines += _bench_profile_lines(report, arms)
     for pair in report.get("pairs") or []:
         a, b = pair.get("a"), pair.get("b")
         p = pair.get("mcnemar_p")
@@ -813,13 +822,15 @@ def benchmark_report_lines(report: dict[str, Any]) -> list[str]:
             f"{b} only {pair.get('b_only', 0)}, "
             f"both {pair.get('both', 0)}, neither {pair.get('neither', 0)}"
             + (f", tied {pair['ties']}" if pair.get("ties") else "")
-            + (f", waiting {pair['pending_cases']}" if pair.get("pending_cases") else "")
+            + (f", waiting {pair['pending_tasks']}" if pair.get("pending_tasks") else "")
             + (f"; McNemar p={p:.2f}" if isinstance(p, int | float) else "")
             + f" ({verdict})"
             + _pair_difference(pair)
             + _pair_cost(pair)
         )
-    lines += _bench_base_lines(report)
+    lines += _bench_ran_lines(report)
+    for issue in report.get("grading_issues") or []:
+        lines.append(f"grading: {issue}")
     for warning in report.get("warnings") or []:
         message = warning.get("message") if isinstance(warning, dict) else warning
         lines.append(f"warning: {message}")

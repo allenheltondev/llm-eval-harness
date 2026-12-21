@@ -1,7 +1,7 @@
 /**
  * A benchmark report, reshaped for the Benchmarks tab's charts.
  *
- * Pure: every function takes the server's report (`GET /agent-jobs/benchmarks/{run}`)
+ * Pure: every function takes the server's report (`GET /agent-jobs/benchmarks/{id}`)
  * and returns plain rows. Nothing here decides anything the server did not: rates,
  * intervals, distinguishability and tier recommendations are the report's own; this
  * only picks the headline metric, lines pairs up against the baseline, and orders
@@ -10,16 +10,17 @@
 
 import type {
   BenchmarkArmSummary,
-  BenchmarkCaseBase,
   BenchmarkCellResult,
+  BenchmarkHeadline,
   BenchmarkPair,
   BenchmarkRate,
   BenchmarkReport,
+  BenchmarkTaskRan,
   BenchmarkTierRecommendation,
   BenchmarkTrialResult
 } from '../../api'
 
-export type Headline = 'hidden_test_pass_rate' | 'success_rate'
+export type Headline = BenchmarkHeadline
 
 /** The categorical slots a family can take; any family past them is `other`. */
 export const FAMILY_SLOTS = 3
@@ -31,16 +32,16 @@ export const INPUT_BUCKETS = ['<50k', '50-200k', '>200k']
 export const TIERS = ['routine', 'standard', 'complex', 'high-risk']
 
 export function headlineOf(report: BenchmarkReport): Headline {
-  return report.primary_metric === 'success_rate' ? 'success_rate' : 'hidden_test_pass_rate'
+  return report.primary_metric === 'merge_ready_rate' ? 'merge_ready_rate' : 'success_rate'
 }
 
 export function headlineLabel(headline: Headline): string {
-  return headline === 'hidden_test_pass_rate' ? 'Hidden-test pass rate' : 'Success rate'
+  return headline === 'merge_ready_rate' ? 'Merge-ready rate' : 'Success rate'
 }
 
 /** The pair metric that matches the headline. */
-export function pairMetric(headline: Headline): string {
-  return headline === 'hidden_test_pass_rate' ? 'hidden_tests' : 'success'
+export function pairMetric(headline: Headline): BenchmarkPair['metric'] {
+  return headline === 'merge_ready_rate' ? 'merge_ready' : 'success'
 }
 
 /**
@@ -74,6 +75,9 @@ export interface ArmRow {
   high: number | null
   successes: number
   trials: number
+  /** The final review's acceptance criteria all met, and CI passing: rates of decided jobs. */
+  acceptanceRate: number | null
+  ciPassRate: number | null
   costPerSuccess: number | null
   /** The arm's own step, per job; `null` unless every decided job reported it. */
   stepCost: number | null
@@ -123,6 +127,8 @@ export function armRows(report: BenchmarkReport): ArmRow[] {
       effort: summary.effort ?? null,
       adapter: summary.adapter ?? null,
       ...rateParts(summary[headline]),
+      acceptanceRate: summary.acceptance_met_rate?.rate ?? null,
+      ciPassRate: summary.ci_pass_rate?.rate ?? null,
       costPerSuccess: summary.cost_per_success ?? null,
       stepCost: stepFullyCosted(summary) ? (summary.mean_step_cost_usd ?? null) : null,
       stepCostCoverage: summary.step_cost_coverage ?? null,
@@ -139,17 +145,17 @@ export function armRows(report: BenchmarkReport): ArmRow[] {
 
 export interface VersusRow {
   arm: string
-  /** rate(arm) - rate(baseline), per case, averaged. */
+  /** rate(arm) - rate(baseline), per task, averaged. */
   mean: number
   low: number | null
   high: number | null
-  cases: number
-  /** Cases only the arm passed, and only the baseline passed. */
+  tasks: number
+  /** Tasks only the arm passed, and only the baseline passed. */
   armOnly: number
   baselineOnly: number
   /** The server's distinguishability, shown only when the pair may be ranked. */
   distinguishable: boolean
-  /** The report allows ranking on this pair (sound grading, nothing pending, enough cases). */
+  /** The report allows ranking on this pair (sound grading, nothing pending, enough tasks). */
   rankingEligible: boolean
   adjustedP: number | null
 }
@@ -185,7 +191,7 @@ function fromPair(pair: BenchmarkPair, arm: string): VersusRow | null {
     mean: sign * difference.mean,
     low,
     high,
-    cases: pair.cases,
+    tasks: pair.tasks,
     armOnly: sign === 1 ? pair.a_only : pair.b_only,
     baselineOnly: sign === 1 ? pair.b_only : pair.a_only,
     // A difference is called only where the report allows ranking: otherwise the
@@ -247,8 +253,8 @@ export function inputSizeMatrix(report: BenchmarkReport): Matrix {
   }
 }
 
-/** Headline rate by tag (domain, size, anything a case was tagged with): arms by tags. */
-export function tagMatrix(report: BenchmarkReport): (Matrix & { cases: number[] }) | null {
+/** Headline rate by tag (domain, size, anything a task was tagged with): arms by tags. */
+export function tagMatrix(report: BenchmarkReport): (Matrix & { tasks: number[] }) | null {
   const tags = report.tags
   if (!tags) return null
   const columns = Object.keys(tags).sort()
@@ -256,7 +262,7 @@ export function tagMatrix(report: BenchmarkReport): (Matrix & { cases: number[] 
   const headline = headlineOf(report)
   return {
     columns,
-    cases: columns.map(tag => tags[tag].cases),
+    tasks: columns.map(tag => tags[tag].tasks),
     rows: report.arms.map(arm => ({
       arm,
       cells: columns.map(tag => {
@@ -269,7 +275,7 @@ export function tagMatrix(report: BenchmarkReport): (Matrix & { cases: number[] 
 
 export interface TierView {
   columns: string[]
-  cases: number[]
+  tasks: number[]
   rows: { arm: string; cells: MatrixCell[] }[]
   recommendations: { tier: string; recommendation: BenchmarkTierRecommendation | null }[]
 }
@@ -283,7 +289,7 @@ export function tierView(report: BenchmarkReport): TierView | null {
   const headline = headlineOf(report)
   return {
     columns,
-    cases: columns.map(tier => tiers[tier].cases),
+    tasks: columns.map(tier => tiers[tier].tasks),
     rows: report.arms.map(arm => ({
       arm,
       cells: columns.map(tier => {
@@ -301,13 +307,10 @@ export function tierView(report: BenchmarkReport): TierView | null {
 const BASIS: Record<string, string> = {
   cheapest_noninferior: 'cheapest arm within {margin} of {best}',
   best_none_noninferior: 'best arm; no cheaper arm shown within {margin} of it',
-  best_too_few_cases: 'best arm; too few cases to show a cheaper arm within {margin}',
+  best_too_few_cases: 'best arm; too few tasks to show a cheaper arm within {margin}',
   best_unpriced: 'best arm; a cheaper arm is within {margin} but not every step was priced',
   descriptive_only: 'none: descriptive only',
-  no_results: 'no results yet',
-  // Servers before the noninferiority rule.
-  cheapest_not_distinguishable: 'cheapest arm not distinguishable from {best}',
-  best_distinguishable: 'best arm; every other arm is distinguishably worse'
+  no_results: 'no results yet'
 }
 
 /** A tier recommendation's basis, said plainly. */
@@ -326,7 +329,7 @@ export interface CellView {
   status: CellStatus
   /** With repeated trials: graded trials that passed, of those graded (`3/4`). */
   label: string | null
-  /** Why a single excluded trial was left out (`base_mismatch`, ...). */
+  /** Why a single excluded trial was left out (`not_attributable`, ...). */
   reason?: string | null
   /** Trials graded on the headline, and trials run. */
   graded: number
@@ -335,11 +338,9 @@ export interface CellView {
 
 /** How one trial went on the headline: `true`/`false`, or `null` when ungraded. */
 function vote(trial: BenchmarkTrialResult, headline: Headline): boolean | null {
-  if (headline === 'hidden_test_pass_rate') {
-    // The server's own count of it (fingerprint and counts checked), never the
-    // raw status: a "passed" with a short or failing count is not a pass.
-    return trial.hidden_test_passed ?? null
-  }
+  if (trial.outcome !== 'success' && trial.outcome !== 'failure') return null
+  // The server's own call (CI, review verdict, blockers and acceptance), `null` when unknown.
+  if (headline === 'merge_ready_rate') return trial.merge_ready ?? null
   if (trial.outcome === 'success') return true
   if (trial.outcome === 'failure') return false
   return null
@@ -353,7 +354,7 @@ function unvoted(trial: BenchmarkTrialResult): CellStatus {
 }
 
 /**
- * What one case/arm cell shows. One trial: its result. Several: pending until all
+ * What one task/arm cell shows. One trial: its result. Several: pending until all
  * have run, then the majority of the graded ones -- `tie` when they split evenly,
  * as the report's pairing leaves those out -- with how many were graded, so one
  * pass among nine grading errors never reads as a clean pass.
@@ -389,26 +390,26 @@ export function cellStatus(cell: BenchmarkCellResult | undefined, headline: Head
   return { status, label: `${passes}/${graded.length}`, ...view }
 }
 
-export interface CaseRow {
-  caseId: string
+export interface TaskRow {
+  taskId: string
   tier: string | null
-  base: BenchmarkCaseBase | null
+  ran: BenchmarkTaskRan | null
   cells: ({ arm: string } & CellView)[]
 }
 
-/** Cases by tier (easiest first, untiered last), then id; each with a cell per arm. */
-export function caseRows(report: BenchmarkReport): CaseRow[] {
+/** Tasks by tier (easiest first, untiered last), then id; each with a cell per arm. */
+export function taskRows(report: BenchmarkReport): TaskRow[] {
   const headline = headlineOf(report)
   const order = (tier: string | null | undefined) => {
     const index = tier ? TIERS.indexOf(tier) : -1
     return index === -1 ? TIERS.length : index
   }
-  return [...report.cases]
-    .sort((x, y) => order(x.tier) - order(y.tier) || x.case_id.localeCompare(y.case_id))
+  return [...report.tasks]
+    .sort((x, y) => order(x.tier) - order(y.tier) || x.task_id.localeCompare(y.task_id))
     .map(row => ({
-      caseId: row.case_id,
+      taskId: row.task_id,
       tier: row.tier ?? null,
-      base: row.base ?? null,
+      ran: row.ran ?? null,
       cells: report.arms.map(arm => ({ arm, ...cellStatus(row.results[arm], headline) }))
     }))
 }
@@ -416,40 +417,39 @@ export function caseRows(report: BenchmarkReport): CaseRow[] {
 /** A commit as people read it: its first 7 characters. */
 export const shortSha = (sha: string | null | undefined): string => (sha ? sha.slice(0, 7) : '—')
 
-/** What a case's starting commit says beside its id, and how loudly. */
-export function baseLabel(base: BenchmarkCaseBase | null): {
+/** What a task's jobs ran with (`ran`), beside its id, and how loudly. */
+export function ranLabel(ran: BenchmarkTaskRan | null): {
   text: string
   tone: 'muted' | 'error' | 'warning'
   title: string
 } | null {
-  if (!base) return null
-  if (base.status === 'unpinned') {
-    return {
-      text: 'unpinned',
-      tone: 'warning',
-      title: 'No pinned starting commit (a legacy case): its results are descriptive only'
-    }
-  }
-  if (base.status === 'mismatch') {
-    const seen = base.observed.map(shortSha).join(', ') || 'not reported'
-    return {
-      text: 'base mismatch',
-      tone: 'error',
-      title: `Planned ${shortSha(base.planned)}; jobs started from ${seen}. Jobs that started elsewhere are excluded.`
-    }
-  }
-  return {
-    text: shortSha(base.planned),
-    tone: 'muted',
-    title: `Every arm and trial started from ${base.planned}`
+  if (!ran) return null
+  switch (ran.status) {
+    case 'comparable':
+      return {
+        text: shortSha(ran.base_sha),
+        tone: 'muted',
+        title: `Every arm started from ${ran.base_sha} with the same issue title and body: comparable`
+      }
+    case 'differs':
+      return {
+        text: 'differs',
+        tone: 'error',
+        title: `Its jobs started from ${ran.base_shas.map(shortSha).join(', ') || 'unreported commits'} with ${ran.issue_fingerprints.length} issue text(s): its arms do not compare`
+      }
+    case 'unreported':
+      return {
+        text: 'unreported',
+        tone: 'warning',
+        title: 'Some jobs did not report their base commit or issue text: descriptive only'
+      }
+    default:
+      return { text: 'pending', tone: 'muted', title: 'No job of this task has finished yet' }
   }
 }
 
 /** Why the report excluded a trial, in words. */
 export const EXCLUDED_REASONS: Record<string, string> = {
-  base_mismatch: 'started from another commit than its case',
-  base_unverified: 'did not report the commit it started from',
-  judge_failed: "the judge's run failed",
   not_attributable: 'the failure was not the agent’s',
   unresolved_outcome: 'its outcome is not known',
   tied_trials: 'its trials tied'

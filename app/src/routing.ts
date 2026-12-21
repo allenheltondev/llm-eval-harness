@@ -11,7 +11,7 @@
  *   #/evals/<evaluation id>
  *   #/evals/compare/<id>,<id>[,<id>...]   (suite evaluations of different models, side by side)
  *   #/runs/<run id>          (the History tab, with that run open)
- *   #/benchmarks/<run id>    (the Benchmarks tab, with that benchmark run open)
+ *   #/benchmarks/<benchmark id>  (the Benchmarks tab, with that benchmark open)
  */
 
 import { useCallback, useEffect, useState } from 'react'
@@ -38,8 +38,8 @@ export interface Route {
   compareIds?: string[]
   /** With `tab: 'history'` — the run to open. */
   runId?: string
-  /** With `tab: 'benchmarks'` — the benchmark run to open. */
-  benchmarkRunId?: string
+  /** With `tab: 'benchmarks'` — the benchmark to open. */
+  benchmarkId?: string
 }
 
 export const DEFAULT_ROUTE: Route = { tab: 'workbench' }
@@ -72,8 +72,8 @@ export function parseRoute(hash: string): Route {
     return compareIds.length >= 2 ? { tab: 'evals', compareIds } : { tab: 'evals' }
   }
   if (first === 'benchmarks') {
-    const benchmarkRunId = decode(second)
-    return benchmarkRunId ? { tab: 'benchmarks', benchmarkRunId } : { tab: 'benchmarks' }
+    const benchmarkId = decode(second)
+    return benchmarkId ? { tab: 'benchmarks', benchmarkId } : { tab: 'benchmarks' }
   }
   if (first && isTab(first)) {
     const evaluationId = first === 'evals' ? decode(second) : undefined
@@ -89,8 +89,8 @@ export function routeHash(route: Route): string {
   }
   if (route.tab === 'evals' && route.evaluationId) return evaluationHref(route.evaluationId)
   if (route.tab === 'history' && route.runId) return runHref(route.runId)
-  if (route.tab === 'benchmarks' && route.benchmarkRunId) {
-    return benchmarkHref(route.benchmarkRunId)
+  if (route.tab === 'benchmarks' && route.benchmarkId) {
+    return benchmarkHref(route.benchmarkId)
   }
   return `#/${route.tab}`
 }
@@ -108,8 +108,8 @@ export function runHref(runId: string): string {
   return `#/runs/${encodeURIComponent(runId)}`
 }
 
-export function benchmarkHref(runId: string): string {
-  return `#/benchmarks/${encodeURIComponent(runId)}`
+export function benchmarkHref(benchmarkId: string): string {
+  return `#/benchmarks/${encodeURIComponent(benchmarkId)}`
 }
 
 /**
