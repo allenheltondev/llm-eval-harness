@@ -396,7 +396,8 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             "sent": sent,
             "refused": refused,
             "remaining": remaining,
-            # Cells waiting for an unanswered trial of their task to name its base.
+            # Cells waiting for an unanswered trial of their task to name its base, or that
+            # another dispatch is sending.
             "held": held,
             "total": answer.get("total"),
             "calls": calls,
@@ -413,9 +414,10 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             )
         elif held:
             result["next"] = (
-                f"{held} cells wait for a trial whose request got no answer: a new pass replays "
-                "it and then sends them. Call this tool again with benchmark_id "
-                f"{benchmark_id!r}, without pass_id, and without idempotency_key or with a new one."
+                f"{held} cells wait for a trial whose request got no answer, or are being sent by "
+                "another dispatch: a new pass, a minute from now, settles them. Call this "
+                f"tool again with benchmark_id {benchmark_id!r}, without pass_id, and without "
+                "idempotency_key or with a new one."
             )
         elif blocked:
             result["next"] = (

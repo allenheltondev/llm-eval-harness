@@ -232,7 +232,16 @@ class FakeTable:
         self.puts.append(dict(Item))
         return {}
 
-    def delete_item(self, Key: dict[str, str]) -> dict[str, Any]:  # noqa: N803 - boto3 spelling
+    def delete_item(  # noqa: N803 - boto3 spelling
+        self, Key: dict[str, str], ConditionExpression: Any = None
+    ) -> dict[str, Any]:
+        if ConditionExpression is not None and not _condition(
+            ConditionExpression, self._current(Key)
+        ):
+            raise ClientError(
+                {"Error": {"Code": "ConditionalCheckFailedException", "Message": "failed"}},
+                "DeleteItem",
+            )
         self.deletes.append(dict(Key))
         self.items = [
             item for item in self.items if (item["pk"], item["sk"]) != (Key["pk"], Key["sk"])

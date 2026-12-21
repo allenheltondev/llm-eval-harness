@@ -244,7 +244,8 @@ Updraft job.
    before the task's base is known, Updraft may have pinned that trial anyway, so the task's
    other trials are held (`held`) until a later pass replays it, with the same run key and no
    `baseSha`, and learns the pin. A refused replay (a 429 included) keeps the task held: only
-   an answer naming the base releases it. Jobs get the normal review,
+   an answer naming the base releases it. One dispatch at a time sends a task and trial: jobs another one
+   is sending are `held` too, for at most a minute if that one died. Jobs get the normal review,
    revisions and CI, and are never merged. The issue must carry `updraft:team-run`, applied by the actor. A task that names a `base`
    in its suite file sends it as `baseSha` with its first request.
 3. **Ingest.** Each `Job Finished` event is stored with its `tags` (`{benchmarkId, taskId, team,

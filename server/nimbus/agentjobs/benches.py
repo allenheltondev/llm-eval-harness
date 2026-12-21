@@ -29,6 +29,12 @@ the run names the same version. The record is removed only when Updraft plainly 
 first request, which pins nothing; whatever else happens, a crash included, the run counts
 as possibly started (:func:`maybe_started`).
 
+One dispatch at a time sends a run: it claims the record (:meth:`BenchStore.claim_run`), and
+another leaves that run alone until the claim is given up or, after a crash, runs out
+(:data:`RUN_CLAIM_SECONDS`). A dispatch that outlives its claim can still not undo what a
+later one learned: only the claim's holder may remove the record, ``started`` is never taken
+back, and a refusal never replaces a cell whose job was dispatched.
+
 A task may carry a **grading fixture** (:mod:`nimbus.agentjobs.fixtures`): its base, where
 its hidden tests live and run, and their ref and commit -- never their content. A bench may
 name a default ``grading`` (remote and image) its tasks share. A graded task is dispatched
@@ -47,6 +53,7 @@ A pass tries each cell at most once, so cells Updraft refuses never hold back th
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import secrets
@@ -58,7 +65,7 @@ from typing import Any
 
 import httpx
 from boto3.dynamodb.conditions import Attr, Key
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 
 from nimbus.agentjobs import fixtures
 from nimbus.agentjobs import updraft as contract
@@ -92,6 +99,9 @@ DISPATCH_CONCURRENCY = 6
 DISPATCH_RETRY_SECONDS = (1.0, 3.0)
 #: No cell starts after this long in one call, so the call ends inside the API's timeout.
 DISPATCH_BUDGET_SECONDS = 20.0
+#: How long a dispatch has a run to itself: longer than one call takes, so a claim runs out
+#: only when its call died.
+RUN_CLAIM_SECONDS = 60.0
 #: How long one attempt at one cell may take.
 DISPATCH_ATTEMPT_SECONDS = 10.0
 #: The most of Updraft's own words kept with a refused cell.
@@ -540,7 +550,8 @@ class UpdraftClient:
         """One team run. The answer's ``runs`` say how each team went; teams Updraft
         throttled (429) are sent again, alone, with the same tags and base, while retries
         and ``deadline`` (on :attr:`clock`) allow. A ``401``/``403`` about the key stops
-        the pass.
+        the pass; when it came after the run was accepted, the error's ``accepted`` is the
+        answer so far, and its ``unheard`` says whether an earlier request went unanswered.
 
         A team Updraft cannot run refuses the whole request, so it is taken out and the
         others are sent again under the same run key. ``rejected`` then has each such
@@ -550,7 +561,17 @@ class UpdraftClient:
         rejected: dict[str, dict[str, Any]] = {}
         unheard = False
         while True:
-            result = self._dispatch_teams({**body, "teams": teams} if rejected else body, deadline)
+            try:
+                result = self._dispatch_teams(
+                    {**body, "teams": teams} if rejected else body, deadline
+                )
+            except AppError as exc:
+                # Said with it: what the requests before it did to the run.
+                exc.unheard = unheard or getattr(exc, "unheard", False)  # type: ignore[attr-defined]
+                accepted = getattr(exc, "accepted", None)
+                if accepted and rejected:
+                    accepted.update(rejected=rejected, unsent=[])
+                raise
             unheard = unheard or bool(result.get("unheard"))
             team = rejected_team(result, teams)
             if team is None:
@@ -574,9 +595,13 @@ class UpdraftClient:
             throttled = [team for team, run in runs.items() if run.get("status") == 429]
             if not throttled or not self._wait(attempt, deadline):
                 break
-            again = self._post_runs(
-                {**body, "teams": throttled, **({"baseSha": base} if base else {})}, deadline
-            )
+            try:
+                again = self._post_runs(
+                    {**body, "teams": throttled, **({"baseSha": base} if base else {})}, deadline
+                )
+            except AppError as exc:
+                exc.accepted = {**result, "runs": list(runs.values())}  # type: ignore[attr-defined]
+                raise
             if again.get("status") != 200:
                 break
             runs.update({run["team"]: run for run in again["runs"] if run["team"] in runs})
@@ -591,8 +616,9 @@ class UpdraftClient:
 class BenchStore:
     """Benches and their dispatched cells on the shared table."""
 
-    def __init__(self, table: Any) -> None:
+    def __init__(self, table: Any, *, clock: Callable[[], float] = time.time) -> None:
         self._table = table
+        self._clock = clock
 
     @property
     def table(self) -> Any:
@@ -631,7 +657,7 @@ class BenchStore:
                 Item=self._item(bench), ConditionExpression=Attr("pk").not_exists()
             )
         except ClientError as exc:
-            if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            if _condition_failed(exc):
                 raise ConflictError(
                     "A benchmark with that id already exists",
                     detail={"benchmark_id": bench["benchmark_id"]},
@@ -647,7 +673,7 @@ class BenchStore:
                 Item=self._item(updated), ConditionExpression=Attr("version").eq(expected_version)
             )
         except ClientError as exc:
-            if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            if _condition_failed(exc):
                 raise ConflictError(
                     "The benchmark changed while you were editing it; reload and try again",
                     detail={"benchmark_id": bench["benchmark_id"]},
@@ -696,44 +722,111 @@ class BenchStore:
             if not start:
                 return found
 
-    def begin_run(self, benchmark_id: str, key: str, record: Mapping[str, Any]) -> bool:
-        """Record a run before its first request; ``False`` when someone else just did."""
+    def claim_run(
+        self,
+        benchmark_id: str,
+        key: str,
+        record: Mapping[str, Any],
+        seen: Mapping[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        """Take a run for this dispatch, before any request of it: its record, written with
+        a new ``claim``. ``seen`` is the record as last read (``None``: there was none).
+        ``None`` when another dispatch has the run, or changed its record since."""
+        if seen is not None and (seen.get("claimed_until") or 0) > self._clock():
+            return None
+        claimed = {
+            **record,
+            "claim": secrets.token_hex(8),
+            "claimed_until": self._clock() + RUN_CLAIM_SECONDS,
+        }
+        if seen is None:
+            unchanged = Attr("pk").not_exists()
+        elif seen.get("claim"):
+            unchanged = Attr("claim").eq(seen["claim"])
+        else:
+            unchanged = Attr("claim").not_exists()
         try:
-            self._table.put_item(
-                Item=self._run_item(benchmark_id, key, record),
-                ConditionExpression=Attr("pk").not_exists(),
+            self._put_run(benchmark_id, key, claimed, ConditionExpression=unchanged)
+        except ClientError as exc:
+            if _condition_failed(exc):
+                return None
+            raise
+        return claimed
+
+    def start_run(
+        self, benchmark_id: str, key: str, record: Mapping[str, Any], base_sha: str | None
+    ) -> None:
+        """Record that Updraft accepted a run, and give up the claim. Unconditional: it is
+        true whoever has the run by now."""
+        started = {**record, "state": STARTED, "base_sha": base_sha}
+        self._put_run(
+            benchmark_id, key, {**started, "claim": secrets.token_hex(8), "claimed_until": 0}
+        )
+
+    def release_run(self, benchmark_id: str, key: str, claimed: Mapping[str, Any]) -> None:
+        """Give up a claim, the run's record otherwise as it was; nothing when it is no
+        longer this dispatch's. A claim that cannot be given up runs out by itself."""
+        with contextlib.suppress(ClientError, BotoCoreError):
+            self._put_run(
+                benchmark_id,
+                key,
+                {**claimed, "claimed_until": 0},
+                ConditionExpression=Attr("claim").eq(claimed["claim"]),
+            )
+
+    def clear_run(self, benchmark_id: str, key: str, claimed: Mapping[str, Any]) -> None:
+        """Remove a run's record, unless another dispatch has taken the run since."""
+        try:
+            self._table.delete_item(
+                Key={"pk": bench_key(benchmark_id), "sk": key},
+                ConditionExpression=Attr("claim").eq(claimed["claim"]),
             )
         except ClientError as exc:
-            if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
-                return False
-            raise
-        return True
+            if not _condition_failed(exc):
+                raise
 
-    def put_run(self, benchmark_id: str, key: str, record: Mapping[str, Any]) -> None:
-        self._table.put_item(Item=self._run_item(benchmark_id, key, record))
-
-    def clear_run(self, benchmark_id: str, key: str) -> None:
-        self._table.delete_item(Key={"pk": bench_key(benchmark_id), "sk": key})
-
-    def _run_item(self, benchmark_id: str, key: str, record: Mapping[str, Any]) -> dict[str, Any]:
-        return {
+    def _put_run(
+        self, benchmark_id: str, key: str, record: Mapping[str, Any], **condition: Any
+    ) -> None:
+        item = {
             "pk": bench_key(benchmark_id),
             "sk": key,
+            "claim": record["claim"],
             "result": ddb_items.dump_json(
                 {**record, "transport": contract.TRANSPORT, "at": _now()}
             ),
         }
+        self._table.put_item(Item=item, **condition)
 
-    def put_cell(self, benchmark_id: str, key: str, result: Mapping[str, Any]) -> None:
-        self._table.put_item(
-            Item={
-                "pk": bench_key(benchmark_id),
-                "sk": key,
-                "result": ddb_items.dump_json(
-                    {**result, "transport": contract.TRANSPORT, "at": _now()}
-                ),
-            }
-        )
+    def put_cell(self, benchmark_id: str, key: str, result: Mapping[str, Any]) -> dict[str, Any]:
+        """Record how dispatching a cell went; returns what is on record for it. A cell
+        whose job was dispatched keeps that result: a refusal another dispatch was given
+        says nothing of it."""
+        item = {
+            "pk": bench_key(benchmark_id),
+            "sk": key,
+            "result": ddb_items.dump_json(
+                {**result, "transport": contract.TRANSPORT, "at": _now()}
+            ),
+        }
+        if dispatched(result):
+            self._table.put_item(Item={**item, "dispatched": True})
+            return dict(result)
+        try:
+            self._table.put_item(Item=item, ConditionExpression=Attr("dispatched").not_exists())
+        except ClientError as exc:
+            if not _condition_failed(exc):
+                raise
+            stored = self._table.get_item(
+                Key={"pk": item["pk"], "sk": key}, ConsistentRead=True
+            ).get("Item")
+            kept = ddb_items.parse_json((stored or {}).get("result"), default={}) or {}
+            return {k: v for k, v in kept.items() if k not in ("transport", "at")}
+        return dict(result)
+
+
+def _condition_failed(exc: ClientError) -> bool:
+    return exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException"
 
 
 # --------------------------------------------------------------------------- #
@@ -863,7 +956,8 @@ def run_bench(
     start it from a later commit, and a retry carrying that commit would conflict with the
     first pin. So the task is held: only the unanswered trial is replayed, with the same tags
     and no base, until an answer names the commit. Held cells count in ``held``, not
-    ``remaining``: they wait for a later pass. A task that pins its base is never held:
+    ``remaining``: they wait for a later pass, as do those of a run another dispatch is
+    sending now. A task that pins its base is never held:
     every request names that commit.
 
     A team Updraft cannot run (``invalid_team``) is refused alone, with Updraft's reason:
@@ -942,106 +1036,135 @@ def run_bench(
 
     def one_task(requests: list[Request]) -> tuple[list[dict[str, Any]], int]:
         out: list[dict[str, Any]] = []
+        busy = 0
         base = _task_base(done, bench, requests[0][0]["id"])
         for n, (task, trial, teams) in enumerate(requests):
             if updraft.clock() >= deadline:
                 break
             run_key = run_state_key(task["id"], trial)
-            record = done.get(run_key)
+            seen = done.get(run_key)
             fresh = (task["id"], trial) not in sent_before
-            if fresh:
-                record = {
-                    "state": ATTEMPTED,
-                    "config_version": config_version(catalog),
-                    "single_agent_teams": single_agent_pools(catalog),
-                }
-                if not store.begin_run(bench["benchmark_id"], run_key, record):
-                    # Another dispatch is sending it, maybe on another config: the next call
-                    # reads its record and checks the teams against that.
-                    break
-            version = (record or {}).get("config_version")
+            record = seen or {
+                # Not fresh: sent before runs were recorded, on a config nobody wrote down.
+                "state": STARTED if (task["id"], trial) in pinned else ATTEMPTED,
+                "config_version": config_version(catalog) if fresh else None,
+                "single_agent_teams": single_agent_pools(catalog) if fresh else None,
+            }
+            claimed = store.claim_run(bench["benchmark_id"], run_key, record, seen)
+            if claimed is None:
+                # Another dispatch is sending it, maybe on another config: a later pass reads
+                # what became of it. Until the task's base is known, its other trials wait too.
+                busy += len(teams)
+                if base is None:
+                    return out, busy + sum(len(later) for _, _, later in requests[n + 1 :])
+                continue
             try:
-                answer = updraft.dispatch(
-                    dispatch_body(bench, task, teams, trial, base, version), deadline=deadline
-                )
-            except AppError as exc:
-                if fresh and not getattr(exc, "unheard", False):
-                    store.clear_run(bench["benchmark_id"], run_key)
-                raise
-            if record is not None and answer.get("status") == 200:
-                store.put_run(
-                    bench["benchmark_id"],
-                    run_key,
-                    {**record, "state": STARTED, "base_sha": answer.get("base_sha")},
-                )
-            free = fresh and nothing_started(answer)
-            #: Sent before with no answer known: what is refused now says nothing of that.
-            lost = not fresh and (record or {}).get("state") == ATTEMPTED
-            unknown = base is None
-            base = base or answer.get("base_sha")
-            runs = {run["team"]: run for run in answer.get("runs") or []}
-            rejected = answer.get("rejected") or {}
-            for team in teams:
-                if team in (answer.get("unsent") or ()):
-                    # No time to send it without the rejected one: it stays in `remaining`.
-                    continue
-                earlier = done.get(cell_key(task["id"], team, trial))
-                unheard = (
-                    lost or maybe_pinned(answer) or (earlier is not None and maybe_pinned(earlier))
-                )
-                if team in rejected:
-                    accepted = answer.get("base_sha")
-                    message = refusal_message(
-                        rejected[team].get("message"),
-                        started=bool(accepted)
-                        or (task["id"], trial) in pinned
-                        or (version is not None and not free),
-                    )
-                    result = {
-                        "status": rejected[team]["status"],
-                        "disposition": rejected[team]["disposition"],
-                        "job_id": None,
-                        "team": team,
-                        **({"message": message} if message else {}),
-                        # The others were accepted: the run is pinned for this team too.
-                        **({"base_sha": accepted} if accepted else {}),
-                    }
-                    if not accepted and unheard:
-                        result["unheard"] = True
-                elif answer.get("status") == 200:
-                    run = runs.get(team) or {"status": None, "disposition": "not_answered"}
-                    result = {
-                        "status": run.get("status"),
-                        "disposition": run.get("disposition"),
-                        "job_id": run.get("job_id"),
-                        "base_sha": answer.get("base_sha"),
-                    }
-                else:
-                    result = {
-                        "status": answer.get("status"),
-                        "disposition": answer.get("disposition"),
-                        "job_id": None,
-                        **({"team": answer["team"]} if answer.get("team") else {}),
-                        **(
-                            {"message": str(answer["message"])[:MAX_MESSAGE]}
-                            if answer.get("message")
-                            else {}
-                        ),
-                    }
-                    if unheard:
-                        result["unheard"] = True
-                if pass_id:
-                    result["pass"] = pass_id
-                store.put_cell(bench["benchmark_id"], cell_key(task["id"], team, trial), result)
-                out.append({"task_id": task["id"], "team": team, "trial": trial, **result})
-            if free:
-                # Last: until here a crash leaves the run counted as possibly started.
-                store.clear_run(bench["benchmark_id"], run_key)
-            if unknown and any(r.get("unheard") for r in out if r["trial"] == trial):
+                base, stop = send_run(out, task, trial, teams, base, claimed, fresh)
+            finally:
+                # Does nothing once the run was recorded as started, or removed.
+                store.release_run(bench["benchmark_id"], run_key, claimed)
+            if stop:
                 # This trial may be pinned to a commit not heard yet: hold the task's
                 # other trials until a replay names it.
-                return out, sum(len(later) for _, _, later in requests[n + 1 :])
-        return out, 0
+                return out, busy + sum(len(later) for _, _, later in requests[n + 1 :])
+        return out, busy
+
+    def send_run(
+        out: list[dict[str, Any]],
+        task: dict[str, Any],
+        trial: int,
+        teams: list[str],
+        base: str | None,
+        record: dict[str, Any],
+        fresh: bool,
+    ) -> tuple[str | None, bool]:
+        """Send one claimed run and record how it went, in ``out`` too. The task's base as
+        known now, and whether its other trials must wait for it."""
+        run_key = run_state_key(task["id"], trial)
+        version = record.get("config_version")
+        refused_key: AppError | None = None
+        try:
+            answer = updraft.dispatch(
+                dispatch_body(bench, task, teams, trial, base, version), deadline=deadline
+            )
+        except AppError as exc:
+            accepted = getattr(exc, "accepted", None)
+            if accepted is None:
+                if fresh and not getattr(exc, "unheard", False):
+                    store.clear_run(bench["benchmark_id"], run_key, record)
+                raise
+            # The key was refused only once the run had started: recorded, then raised.
+            answer, refused_key = accepted, exc
+        if answer.get("status") == 200:
+            store.start_run(bench["benchmark_id"], run_key, record, answer.get("base_sha"))
+        free = fresh and nothing_started(answer)
+        #: Sent before with no answer known: what is refused now says nothing of that.
+        lost = not fresh and record.get("state") == ATTEMPTED
+        unknown = base is None
+        base = base or answer.get("base_sha")
+        runs = {run["team"]: run for run in answer.get("runs") or []}
+        rejected = answer.get("rejected") or {}
+        for team in teams:
+            if team in (answer.get("unsent") or ()):
+                # No time to send it without the rejected one: it stays in `remaining`.
+                continue
+            earlier = done.get(cell_key(task["id"], team, trial))
+            unheard = (
+                lost or maybe_pinned(answer) or (earlier is not None and maybe_pinned(earlier))
+            )
+            if team in rejected:
+                accepted = answer.get("base_sha")
+                message = refusal_message(
+                    rejected[team].get("message"),
+                    started=bool(accepted)
+                    or (task["id"], trial) in pinned
+                    or (version is not None and not free),
+                )
+                result = {
+                    "status": rejected[team]["status"],
+                    "disposition": rejected[team]["disposition"],
+                    "job_id": None,
+                    "team": team,
+                    **({"message": message} if message else {}),
+                    # The others were accepted: the run is pinned for this team too.
+                    **({"base_sha": accepted} if accepted else {}),
+                }
+                if not accepted and unheard:
+                    result["unheard"] = True
+            elif answer.get("status") == 200:
+                run = runs.get(team) or {"status": None, "disposition": "not_answered"}
+                result = {
+                    "status": run.get("status"),
+                    "disposition": run.get("disposition"),
+                    "job_id": run.get("job_id"),
+                    "base_sha": answer.get("base_sha"),
+                }
+            else:
+                result = {
+                    "status": answer.get("status"),
+                    "disposition": answer.get("disposition"),
+                    "job_id": None,
+                    **({"team": answer["team"]} if answer.get("team") else {}),
+                    **(
+                        {"message": str(answer["message"])[:MAX_MESSAGE]}
+                        if answer.get("message")
+                        else {}
+                    ),
+                }
+                if unheard:
+                    result["unheard"] = True
+            if pass_id:
+                result["pass"] = pass_id
+            result = store.put_cell(
+                bench["benchmark_id"], cell_key(task["id"], team, trial), result
+            )
+            out.append({"task_id": task["id"], "team": team, "trial": trial, **result})
+        if free:
+            # Last: until here a crash leaves the run counted as possibly started.
+            store.clear_run(bench["benchmark_id"], run_key, record)
+        if refused_key is not None:
+            raise refused_key
+        return base, unknown and any(r.get("unheard") for r in out if r["trial"] == trial)
 
     with ThreadPoolExecutor(max_workers=DISPATCH_CONCURRENCY) as pool:
         answers = list(pool.map(one_task, by_task.values()))

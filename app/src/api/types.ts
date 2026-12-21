@@ -1741,7 +1741,8 @@ export interface BenchDispatchResult {
   sent: BenchCellResult[]
   refused: BenchCellResult[]
   remaining: number
-  /** Cells waiting for an unanswered trial of their task to name its base: sent in a later pass. */
+  /** Cells waiting for an unanswered trial of their task to name its base, or that another
+   *  dispatch is sending: settled in a later pass. */
   held: number
   total: number
   /** Cells Nimbus did not send, the same ones on every call of a pass; absent with none. */

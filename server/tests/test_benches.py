@@ -13,6 +13,7 @@ from fastapi import FastAPI
 
 from nimbus.agentjobs import benches as bench_mod
 from nimbus.agentjobs.benches import (
+    RUN_CLAIM_SECONDS,
     BenchStore,
     UpdraftClient,
     add_task,
@@ -1036,20 +1037,24 @@ class DyingStore(BenchStore):
 
     dead: tuple[str, ...] = ()
 
-    def put_cell(self, *args: Any) -> None:
+    def put_cell(self, *args: Any) -> dict[str, Any]:
         if "cell" in self.dead:
             raise RuntimeError("died")
-        super().put_cell(*args)
+        return super().put_cell(*args)
 
-    def put_run(self, *args: Any) -> None:
+    def start_run(self, *args: Any) -> None:
         if "run" in self.dead:
             raise RuntimeError("died")
-        super().put_run(*args)
+        super().start_run(*args)
 
-    def begin_run(self, *args: Any) -> bool:
-        if "begin" in self.dead:
+    def claim_run(self, *args: Any) -> dict[str, Any] | None:
+        if "claim" in self.dead:
             raise RuntimeError("died")
-        return super().begin_run(*args)
+        return super().claim_run(*args)
+
+    def release_run(self, *args: Any) -> None:
+        if not self.dead:
+            super().release_run(*args)
 
 
 def _checked(b: dict[str, Any], store: BenchStore, updraft: FakeUpdraft, **kwargs: Any) -> Any:
@@ -1062,7 +1067,8 @@ def _checked(b: dict[str, Any], store: BenchStore, updraft: FakeUpdraft, **kwarg
 
 @pytest.mark.parametrize("dead", [("cell",), ("run",)])
 def test_a_run_accepted_before_a_crash_is_reconciled_whatever_the_config_is_now(dead):
-    store, updraft = DyingStore(FakeTable()), FakeUpdraft()
+    now = [1000.0]
+    store, updraft = DyingStore(FakeTable(), clock=lambda: now[0]), FakeUpdraft()
     updraft.catalog = catalog(pools=[pool("off", True)])
     version = updraft.catalog["configVersion"]
     b = add_task(add_team(bench(trials=2), "off"), {"id": "retry", "issue": 17})
@@ -1073,6 +1079,7 @@ def test_a_run_accepted_before_a_crash_is_reconciled_whatever_the_config_is_now(
     assert len(updraft.posts()) == 1 and store.cells("pilot") == {}
 
     store.dead = ()
+    now[0] += RUN_CLAIM_SECONDS + 1  # the dead call's claim has run out
     updraft.catalog = catalog(pools=[pool("off", False)])
     updraft.base = OTHER  # the branch moved too
     result = preflight(
@@ -1091,20 +1098,20 @@ def test_nothing_is_sent_when_the_run_cannot_be_recorded_first():
     store, updraft = DyingStore(FakeTable()), FakeUpdraft()
     b = full()
     store.create(b)
-    store.dead = ("begin",)
+    store.dead = ("claim",)
     with pytest.raises(RuntimeError, match="died"):
         _checked(b, store, updraft)
     assert updraft.posts() == []
 
 
-def test_a_run_another_dispatch_just_started_is_left_to_the_next_call():
+def test_a_run_another_dispatch_just_started_is_left_to_a_later_pass():
     store, updraft = BenchStore(FakeTable()), FakeUpdraft()
     b = full()
     store.create(b)
     done = store.records("pilot")
-    store.begin_run("pilot", run_state_key("retry", 1), {"state": "attempted"})
+    assert store.claim_run("pilot", run_state_key("retry", 1), {"state": "attempted"}, None)
     ran = run_bench(b, store, updraft.client(), catalog=updraft.catalog, done=done)
-    assert updraft.posts() == [] and ran["remaining"] == 2
+    assert updraft.posts() == [] and (ran["remaining"], ran["held"]) == (0, 2)
 
 
 @pytest.mark.parametrize("status", [401, 403, 409])
@@ -1128,6 +1135,131 @@ def test_a_plain_refusal_of_the_first_request_pins_nothing(status):
     updraft.catalog = catalog()
     assert len(_checked(b, store, updraft)["sent"]) == 2
     assert updraft.posts()[-1]["configVersion"] == updraft.catalog["configVersion"]
+
+
+def test_a_key_refused_after_the_run_was_accepted_keeps_its_config():
+    store, updraft = BenchStore(FakeTable()), FakeUpdraft()
+    updraft.catalog = catalog(pools=[pool("a", True), pool("b", True)])
+    version = updraft.catalog["configVersion"]
+    b = add_task(add_team(add_team(bench(), "a"), "b"), {"id": "retry", "issue": 17})
+    store.create(b)
+    updraft.throttle = {"b"}
+    handler = updraft.handler
+
+    def then_refuse_the_key(request: httpx.Request) -> httpx.Response:
+        answer = handler(request)
+        updraft.answers = [httpx.Response(401, json={})]
+        return answer
+
+    updraft.handler = then_refuse_the_key  # type: ignore[method-assign]
+    with pytest.raises(AppError):
+        _checked(b, store, updraft)
+    updraft.handler, updraft.answers = handler, []  # type: ignore[method-assign]
+    done = store.records("pilot")
+    assert done[run_state_key("retry", 1)]["state"] == "started"
+    assert done[cell_key("retry", "a", 1)]["job_id"] == "j-a"
+    assert done[cell_key("retry", "b", 1)]["status"] == 429
+
+    # The key works again; meanwhile b was turned off and the branch moved.
+    updraft.catalog = catalog(pools=[pool("a", True), pool("b", False)])
+    updraft.base = OTHER
+    ran = _checked(b, store, updraft)
+    assert [(c["team"], c["base_sha"]) for c in ran["sent"]] == [("b", SHA)]
+    assert updraft.posts()[-1]["configVersion"] == version
+
+
+def test_a_key_refused_after_a_team_was_taken_out_reports_what_went_before():
+    updraft = FakeUpdraft()
+    updraft.incompatible = {"bad": "no reviewer"}
+    updraft.throttle = {"b"}
+    handler = updraft.handler
+
+    def refuse_the_third(request: httpx.Request) -> httpx.Response:
+        if len(updraft.requests) == 2:
+            return httpx.Response(401, json={})
+        return handler(request)
+
+    updraft.handler = refuse_the_third  # type: ignore[method-assign]
+    with pytest.raises(AppError) as caught:
+        updraft.client().dispatch(_run(["bad", "a", "b"]))
+    accepted = caught.value.accepted  # type: ignore[attr-defined]
+    assert accepted["base_sha"] == SHA and list(accepted["rejected"]) == ["bad"]
+    assert [(r["team"], r["status"]) for r in accepted["runs"]] == [("a", 202), ("b", 429)]
+
+
+def test_a_key_refused_after_an_unanswered_request_with_a_rejected_team_says_so():
+    updraft = FakeUpdraft()
+    refusal = {"disposition": "invalid_team", "team": "bad", "message": "no"}
+    updraft.answers = [
+        httpx.Response(503),
+        httpx.Response(400, json=refusal),
+        httpx.Response(401, json={}),
+    ]
+    with pytest.raises(AppError) as caught:
+        updraft.client().dispatch(_run(["bad", "a"]))
+    assert caught.value.unheard is True  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize("outlived", [False, True])
+@pytest.mark.parametrize("accepted", ["first", "second"])
+def test_overlapping_dispatches_of_one_run_keep_what_was_accepted(accepted, outlived):
+    """The second call runs whole while the first waits for its answer; ``outlived``, after
+    the first's claim ran out."""
+    now = [1000.0]
+    store, updraft = BenchStore(FakeTable(), clock=lambda: now[0]), FakeUpdraft()
+    b = full()
+    store.create(b)
+    version = updraft.catalog["configVersion"]
+    handler, seconds = updraft.handler, []
+    refusal = httpx.Response(409, json={"disposition": "issue_needs_team_run_label"})
+
+    def overlap(request: httpx.Request) -> httpx.Response:
+        updraft.handler = handler  # type: ignore[method-assign]
+        now[0] += RUN_CLAIM_SECONDS + 1 if outlived else 0
+        if accepted == "first":
+            updraft.answers = [refusal]
+        seconds.append(_checked(b, store, updraft))
+        updraft.answers = [] if accepted == "first" else [refusal]
+        return handler(request)
+
+    updraft.handler = overlap  # type: ignore[method-assign]
+    first = _checked(b, store, updraft)
+    (second,) = seconds
+    done = store.records("pilot")
+    run = done.get(run_state_key("retry", 1))
+    if not outlived:
+        # Only the first sent anything, so its word is the whole story.
+        assert len(updraft.posts()) == 1 and second["held"] == 2 and second["sent"] == []
+    if accepted == "second" and not outlived:
+        assert run is None and first["sent"] == []
+        return
+    assert (run["state"], run["config_version"], run["base_sha"]) == ("started", version, SHA)
+    cells = [done[cell_key("retry", team, 1)] for team in b["teams"]]
+    assert [c["status"] for c in cells] == [202, 202]
+    # Whichever was refused, the first call reports the jobs that are running.
+    assert len(first["sent"]) == 2 and first["refused"] == []
+
+
+def test_a_refused_first_request_leaves_a_run_another_dispatch_took_over_on_record():
+    now = [1000.0]
+    store, updraft = BenchStore(FakeTable(), clock=lambda: now[0]), FakeUpdraft()
+    b = full()
+    store.create(b)
+    key = run_state_key("retry", 1)
+    handler = updraft.handler
+    updraft.answers = [httpx.Response(409, json={"disposition": "issue_needs_team_run_label"})]
+
+    def taken_over(request: httpx.Request) -> httpx.Response:
+        now[0] += RUN_CLAIM_SECONDS + 1
+        seen = store.records("pilot")[key]
+        assert store.claim_run("pilot", key, seen, seen)
+        return handler(request)
+
+    updraft.handler = taken_over  # type: ignore[method-assign]
+    _checked(b, store, updraft)
+    # The other's request is still out: its run may have started.
+    assert store.records("pilot")[key]["state"] == "attempted"
+    assert store.records("pilot")[key]["claimed_until"] > now[0]
 
 
 def test_a_refused_key_after_an_unanswered_attempt_leaves_the_run_possibly_started():

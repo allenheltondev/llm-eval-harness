@@ -209,7 +209,8 @@ async def dispatch_all(
             break
     _write(err, f"| {benchmark_id}: {sent} cell(s) sent this pass of {total}")
     _write(err, (f"; {len(refused)} refused" if refused else ""))
-    _write(err, (f"; {held} held for a trial's base, sent next run" if held else "") + "\n")
+    waiting = "a trial's base is unknown, or another dispatch is sending them"
+    _write(err, (f"; {held} held ({waiting}): run again in a minute" if held else "") + "\n")
     for cell in refused:
         _write(
             err,
