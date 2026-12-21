@@ -1148,7 +1148,7 @@ class TestGrade:
         spec["tasks"][0]["hidden_tests"]["command"] = "sh run-tests.sh"
         result = cli("bench", "validate", "--suite", write(spec))
         assert result.code == 2
-        assert "it runs run-tests.sh, a file of the checkout under test" in result.err
+        assert "it runs run-tests.sh, which the checkout under test defines" in result.err
 
     def test_a_report_directory_linked_out_of_the_checkout_is_never_touched(
         self, tmp_path, monkeypatch, write, world

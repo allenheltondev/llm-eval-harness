@@ -15,6 +15,7 @@ command reads, and the grade's shape. Nothing here runs a process.
 from __future__ import annotations
 
 import hashlib
+import posixpath
 import re
 import shlex
 from collections import Counter
@@ -32,15 +33,16 @@ _SEGMENT = re.compile(r"^[A-Za-z0-9_@+=,.-]+$")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
 HIDDEN_KEYS = {"ref", "sha", "paths", "command", "report", "expected_total"}
-#: A command that runs a script the checkout defines, and the file that defines it. The
-#: hidden commit must supply that file, or the code under test chooses what "the tests" are.
-_SCRIPT_RUNNERS = (
-    (
-        re.compile(r"(?:^|[\s;&|(])(?:npm|pnpm|yarn)\s+(?:run(?:-script)?|test|t)\b"),
-        ("package.json",),
-    ),
-    (re.compile(r"(?:^|[\s;&|(])make\b"), ("Makefile", "makefile", "GNUmakefile")),
-)
+#: Package managers that run a script their manifest defines, the subcommands that do,
+#: and the options that name the directory the manifest is in.
+_PACKAGE_MANAGERS = frozenset({"npm", "pnpm", "yarn"})
+_SCRIPT_VERBS = frozenset({"run", "run-script", "test", "t"})
+_PACKAGE_DIR_OPTIONS = frozenset({"--prefix", "-C", "--dir", "--cwd"})
+_MAKES = frozenset({"make", "gmake"})
+_MAKEFILES = ("Makefile", "makefile", "GNUmakefile")
+#: Words before a program's name that leave it the program run.
+_PREFIXES = frozenset({"env", "exec", "time", "command", "nice"})
+_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 #: Programs that run the file named after them: that file is the command's entrypoint.
 _INTERPRETERS = re.compile(
     r"^(?:\.|source|sh|bash|dash|zsh|ksh|python[0-9.]*|node|nodejs|deno|bun|ruby|perl|php|pwsh|tsx|ts-node)$"
@@ -119,21 +121,17 @@ def spec_problems(raw: Any, where: str) -> list[str]:
     ):
         problems.append(f"{where}.command: expected one shell command line")
     elif isinstance(paths, list):
-        for pattern, manifests in _SCRIPT_RUNNERS:
-            if pattern.search(command) and not any(
-                covers(paths, name, command) for name in manifests
-            ):
+        for what, files in starts_from(command):
+            if files is None:
                 problems.append(
-                    f"{where}.command: it runs a script the checkout defines; add "
-                    f"{manifests[0]} (the one the command runs, by its exact path) to paths "
-                    "so the hidden commit's own is the one run, or call the test runner directly"
+                    f"{where}.command: it runs {what} in a directory that cannot be told from "
+                    "the command; `cd` only to a plain path inside the checkout"
                 )
-        problems += [
-            f"{where}.command: it runs {script}, a file of the checkout under test; add it "
-            "to paths so the hidden commit's own is the one run"
-            for script in entrypoints(command)
-            if not supplies(paths, script)
-        ]
+            elif not any(supplies(paths, file) for file in files):
+                problems.append(
+                    f"{where}.command: it runs {what}, which the checkout under test defines; "
+                    f"add {files[0]} to paths so the hidden commit's own is the one run"
+                )
     report = raw.get("report")
     if not path_ok(report) or str(report).endswith("/"):
         problems.append(
@@ -175,49 +173,110 @@ def supplies(paths: list[Any], file: str) -> bool:
     )
 
 
-def covers(paths: list[Any], name: str, command: str = "") -> bool:
-    """Whether the overlaid ``paths`` bring the manifest ``name`` the command runs from
-    the hidden commit: the one at the checkout's root, where the command starts, or one in
-    a directory the command itself names (``cd web && npm test``, ``make -C build``). A
-    manifest somewhere else in the tree is not the one run, and does not count."""
-    if supplies(paths, name):
-        return True
-    named = {_clean(word) for word in _words(command)}
-    return any(
-        isinstance(path, str)
-        and "/" in _clean(path)
-        and _clean(path).rsplit("/", 1)[1] == name
-        and _clean(path).rsplit("/", 1)[0] in named
-        for path in paths
-    )
+def _within(directory: str | None, path: str) -> str | None:
+    """``path`` taken from ``directory`` (both from the checkout's root), or ``None`` when
+    it cannot be told or is not inside the checkout."""
+    if directory is None or not path or path.startswith(("/", "~")) or "$" in path or "`" in path:
+        return None
+    joined = posixpath.normpath(posixpath.join(directory, path))
+    if joined == ".." or joined.startswith("../"):
+        return None
+    return "" if joined == "." else joined
 
 
-def entrypoints(command: str) -> list[str]:
-    """The files of the checkout the command runs as programs: one given to an interpreter
-    (``sh run-tests.sh``, ``python tools/check.py``) or run by its path (``./run-tests``).
+def _option(words: list[str], names: frozenset[str]) -> tuple[str | None, list[str]]:
+    """The value of the first of the options ``names`` among ``words`` (``-C dir``,
+    ``--prefix=dir``), and the words left without it."""
+    for index, word in enumerate(words):
+        if word in names and index + 1 < len(words):
+            return words[index + 1], words[:index] + words[index + 2 :]
+        name, eq, value = word.partition("=")
+        if eq and name in names:
+            return value, words[:index] + words[index + 1 :]
+    return None, words
+
+
+def starts_from(command: str) -> list[tuple[str, tuple[str, ...] | None]]:
+    """The files of the checkout the command starts from, each as ``(what runs it, the
+    file's possible paths from the checkout's root)``; ``None`` for the paths when the
+    directory it runs in cannot be told.
 
     The code under test owns every file the hidden commit does not overlay, so a command
-    that starts from one of them runs whatever the submission put there. Absolute paths
-    are the image's, not the checkout's, and are left alone.
+    that starts from one of them runs whatever the submission put there. Three kinds are
+    found, each resolved against the directory the command is in by then (``cd web &&
+    ...``), not the checkout's root:
+
+    * a package manager running a script (``npm test``, ``pnpm run x``, ``yarn run x``):
+      the ``package.json`` of that directory, or of the one ``--prefix``/``-C``/``--cwd``
+      names;
+    * ``make``: the makefile ``-f`` names, else a ``Makefile`` of that directory or of
+      the one ``-C`` names;
+    * a file run as a program: given to an interpreter (``sh run-tests.sh``, ``python
+      tools/check.py``) or run by its path (``./run-tests``). Absolute paths are the
+      image's, not the checkout's, and are left alone.
     """
-    found: list[str] = []
-    words = _words(command)
-    for index, word in enumerate(words):
-        if word.startswith("./") and (index == 0 or words[index - 1] in _SHELL_BREAKS):
-            found.append(_clean(word))
-            continue
-        if not _INTERPRETERS.match(word.rsplit("/", 1)[-1]):
-            continue
-        skip = False
-        for argument in words[index + 1 :]:
-            if argument in _SHELL_BREAKS or argument in _INLINE:
+    found: list[tuple[str, tuple[str, ...] | None]] = []
+    directory: str | None = ""
+    saved: list[str | None] = []
+    segment: list[str] = []
+
+    def one(path: str, what: str, base: str | None) -> None:
+        at = _within(base, path)
+        found.append((what, None if at is None else (at,)))
+
+    def close() -> None:
+        nonlocal directory
+        words = list(segment)
+        segment.clear()
+        while words and (_ASSIGNMENT.match(words[0]) or words[0] in _PREFIXES):
+            words.pop(0)
+        if not words:
+            return
+        head, rest = words[0], words[1:]
+        program = head.rsplit("/", 1)[-1]
+        if head == "cd":
+            target = next((word for word in rest if not word.startswith("-")), None)
+            directory = _within(directory, target) if target else None
+        elif program in _PACKAGE_MANAGERS:
+            named, rest = _option(rest, _PACKAGE_DIR_OPTIONS)
+            verb = next((word for word in rest if not word.startswith("-")), None)
+            if verb in _SCRIPT_VERBS:
+                base = directory if named is None else _within(directory, named)
+                one("package.json", f"`{program} {verb}`", base)
+        elif program in _MAKES:
+            named, rest = _option(rest, frozenset({"-C", "--directory"}))
+            file, rest = _option(rest, frozenset({"-f", "--file", "--makefile"}))
+            base = directory if named is None else _within(directory, named)
+            if base is None or (file is not None and _within(base, file) is None):
+                found.append(("`make`", None))
+            else:
+                names = (file,) if file is not None else _MAKEFILES
+                found.append(("`make`", tuple(_within(base, name) or name for name in names)))
+        elif head.startswith("./"):
+            one(head, head, directory)
+        elif _INTERPRETERS.match(program):
+            skip = False
+            for argument in rest:
+                if argument in _INLINE:
+                    break
+                if skip or argument.startswith("-"):
+                    skip = argument in _TAKES_VALUE
+                    continue
+                if not argument.startswith("/"):
+                    one(argument, argument, directory)
                 break
-            if skip or argument.startswith("-"):
-                skip = argument in _TAKES_VALUE
-                continue
-            if not argument.startswith("/"):
-                found.append(_clean(argument))
-            break
+
+    for word in _words(command):
+        if word not in _SHELL_BREAKS:
+            segment.append(word)
+            continue
+        close()
+        if word == "(":
+            saved.append(directory)
+        elif word == ")" and saved:
+            # A `cd` in a subshell ends with it.
+            directory = saved.pop()
+    close()
     return list(dict.fromkeys(found))
 
 

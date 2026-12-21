@@ -69,21 +69,63 @@ def test_a_spec_that_is_not_a_mapping_is_one_problem():
 
 
 @pytest.mark.parametrize(
-    ("command", "paths", "manifest"),
+    ("command", "paths", "missing"),
     [
+        # A script the manifest defines: the manifest of the directory the command is in.
         ("npm test -- tests/hidden", ["tests/hidden/"], "package.json"),
         ("npm run test:hidden", ["tests/hidden/"], "package.json"),
-        ("cd web && pnpm test", ["tests/hidden/"], "package.json"),
         ("yarn run hidden", ["tests/hidden/", "web/"], "package.json"),
+        ("CI=1 env npm test", ["tests/hidden/"], "package.json"),
+        ("npm test", ["tests/hidden/package.json"], "package.json"),
         ("make hidden-test", ["tests/hidden/"], "Makefile"),
+        ("make -f ci.mk hidden-test", ["Makefile"], "ci.mk"),
+        # ...which is not the root's once the command has changed directory.
+        ("cd web && pnpm test", ["tests/hidden/", "package.json"], "web/package.json"),
+        ("cd web && npm test", ["docs/package.json"], "web/package.json"),
+        (
+            "cd packages && cd api && npm test",
+            ["packages/package.json"],
+            "packages/api/package.json",
+        ),
+        ("npm --prefix ./web test", ["package.json"], "web/package.json"),
+        ("npm --prefix=web run hidden", ["package.json"], "web/package.json"),
+        ("cd apps; yarn --cwd web run hidden", ["apps/package.json"], "apps/web/package.json"),
+        ("make -C build check", ["Makefile"], "build/Makefile"),
+        ("(cd web && npm ci) && npm test", ["web/package.json"], "package.json"),
+        # A file run as a program.
+        ("sh run-tests.sh", ["tests/hidden/"], "run-tests.sh"),
+        ("bash -eu ./scripts/check.sh --fast", ["tests/"], "scripts/check.sh"),
+        ("python3 tools/run.py && node --test tests/hidden", ["tests/hidden/"], "tools/run.py"),
+        ("python -X dev -W error tools/run.py", ["tests/"], "tools/run.py"),
+        (". ./env.sh; pytest tests/hidden", ["tests/hidden/"], "env.sh"),
+        ("cd web && ./run-tests", ["run-tests", "web/tests/"], "web/run-tests"),
+        ("cd web && sh ../run.sh", ["web/run.sh"], "run.sh"),
     ],
 )
-def test_a_command_that_runs_the_checkouts_own_script_needs_that_script_overlaid(
-    command, paths, manifest
+def test_a_command_that_starts_from_the_checkouts_own_file_needs_that_file_overlaid(
+    command, paths, missing
 ):
-    """`npm test` runs whatever the pull request's package.json says it is."""
+    """`npm test` runs whatever the pull request's package.json says it is, and that is
+    the package.json of the directory the command is in by then."""
     problems = hidden.spec_problems({**SPEC, "command": command, "paths": paths}, "t")
-    assert any("t.command" in line and manifest in line for line in problems), problems
+    assert len(problems) == 1 and "which the checkout under test defines" in problems[0]
+    assert f"add {missing} to paths" in problems[0], problems
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cd $WORKDIR && npm test",
+        "cd /srv/app && make check",
+        "cd .. && sh run.sh",
+        "cd && ./run-tests",
+        "npm --prefix ../other test",
+        "make -C /opt/build",
+    ],
+)
+def test_a_command_whose_directory_cannot_be_told_is_refused(command):
+    problems = hidden.spec_problems({**SPEC, "command": command, "paths": ["tests/"]}, "t")
+    assert len(problems) == 1 and "cannot be told from the command" in problems[0]
 
 
 @pytest.mark.parametrize(
@@ -91,10 +133,25 @@ def test_a_command_that_runs_the_checkouts_own_script_needs_that_script_overlaid
     [
         ("npm test -- tests/hidden", ["tests/hidden/", "package.json"]),
         ("make hidden-test", ["tests/hidden/", "GNUmakefile"]),
+        ("make -f ci.mk hidden-test", ["ci.mk"]),
         ("cd web && pnpm test", ["web/tests/hidden/", "web/package.json"]),
+        ("cd web && npm test", ["web/"]),
+        ("npm --prefix ./web test", ["web/package.json"]),
+        ("make -C build check", ["build/Makefile"]),
+        ("(cd web && npm test); npm test", ["web/package.json", "package.json"]),
+        ("cd web && ./run-tests", ["web/run-tests"]),
+        ("cd web && sh ../run.sh", ["run.sh"]),
+        ("sh tests/hidden/run.sh", ["tests/hidden/"]),
+        ("./tests/hidden/run", ["tests/hidden"]),
+        # The image's, or no file at all.
+        ("sh /opt/runner/run.sh", ["tests/hidden/"]),
         ("npx vitest run tests/hidden", ["tests/hidden/"]),
         ("python -m pytest tests/hidden --junitxml=hidden-report.xml", ["tests/hidden/"]),
+        ("sh -c 'pytest tests/hidden'", ["tests/hidden/"]),
         ("npm ci && npx vitest run", ["tests/hidden/"]),
+        ("cd $WORKDIR && npx vitest run", ["tests/hidden/"]),
+        ("go test ./... 2>&1 | go-junit-report > report.xml", ["hidden_test.go"]),
+        ("pytest 'unbalanced", ["tests/"]),
     ],
 )
 def test_a_command_run_from_the_hidden_commits_own_files_is_fine(command, paths):
@@ -226,54 +283,6 @@ def test_an_errored_case_or_one_the_reference_never_ran_is_no_such_evidence():
     assert not hidden.failed_a_test(stray)
     real = run(1, [("a", "failed"), ("collect", "failed")], known=known)
     assert real["failed_known"] == 1 and hidden.failed_a_test(real)
-
-
-@pytest.mark.parametrize(
-    ("command", "paths", "found"),
-    [
-        ("sh run-tests.sh", ["tests/hidden/"], ["run-tests.sh"]),
-        ("bash -eu ./scripts/check.sh --fast", ["tests/"], ["scripts/check.sh"]),
-        ("python3 tools/run.py && node --test tests/hidden", ["tests/hidden/"], ["tools/run.py"]),
-        ("cd web && ./run-tests", ["web/tests/"], ["run-tests"]),
-        (". ./env.sh; pytest tests/hidden", ["tests/hidden/"], ["env.sh"]),
-        ("python -X dev -W error tools/run.py", ["tests/"], ["tools/run.py"]),
-        # The hidden commit's own, the image's, or no file at all.
-        ("sh tests/hidden/run.sh", ["tests/hidden/"], []),
-        ("./tests/hidden/run", ["tests/hidden"], []),
-        ("sh /opt/runner/run.sh", ["tests/hidden/"], []),
-        ("python -m pytest tests/hidden --junitxml=report.xml", ["tests/hidden/"], []),
-        ("sh -c 'pytest tests/hidden'", ["tests/hidden/"], []),
-        ("go test ./... 2>&1 | go-junit-report > report.xml", ["hidden_test.go"], []),
-        ("pytest 'unbalanced", ["tests/"], []),
-    ],
-)
-def test_a_command_may_only_start_from_a_file_the_hidden_commit_supplies(command, paths, found):
-    missing = [f for f in hidden.entrypoints(command) if not hidden.supplies(paths, f)]
-    assert missing == found
-    problems = hidden.spec_problems({**SPEC, "command": command, "paths": paths}, "t")
-    assert [p for p in problems if "a file of the checkout under test" in p] == [
-        f"t.command: it runs {name}, a file of the checkout under test; add it to paths so "
-        "the hidden commit's own is the one run"
-        for name in found
-    ]
-
-
-@pytest.mark.parametrize(
-    ("command", "paths", "ok"),
-    [
-        ("npm test", ["package.json", "tests/hidden/"], True),
-        ("cd web && npm test", ["web/package.json"], True),
-        ("make -C build check", ["build/Makefile"], True),
-        ("npm --prefix ./web test", ["web/package.json"], True),
-        # A manifest somewhere the command does not run is not the one it runs.
-        ("npm test", ["tests/hidden/package.json"], False),
-        ("npm test", ["tests/hidden/"], False),
-        ("cd web && npm test", ["docs/package.json"], False),
-    ],
-)
-def test_the_manifest_a_script_command_runs_must_be_the_overlaid_one(command, paths, ok):
-    problems = hidden.spec_problems({**SPEC, "command": command, "paths": paths}, "t")
-    assert (not any("a script the checkout defines" in p for p in problems)) is ok
 
 
 HEAD = "b" * 40

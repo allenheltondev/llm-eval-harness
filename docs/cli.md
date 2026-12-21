@@ -420,10 +420,12 @@ tasks:
 the command printed or how it exited. A `command` that runs a script the checkout defines
 (`npm test`, `npm run`, `pnpm`/`yarn run`, `make`) is refused unless the file defining it
 (`package.json`, `Makefile`) is among `paths`, so that the hidden commit's own is the one run:
-the one at the checkout's root, or the one in a directory the command names (`cd web && npm
-test` needs `web/package.json`). A `command` that starts from a file of the checkout
-(`sh run-tests.sh`, `python tools/check.py`, `./run-tests`) is refused the same way unless
-`paths` supplies that file. `report` may sit in a subdirectory; if any directory of its path
+the manifest of the directory the command is in by then. `cd web && npm test`, `npm --prefix
+web test` and `make -C web` need `web/package.json` or `web/Makefile`; the root one does not
+count. A `command` that starts from a file of the checkout (`sh run-tests.sh`, `python
+tools/check.py`, `./run-tests`) is refused the same way, resolved against that directory,
+unless `paths` supplies that file. A `cd`, `--prefix` or `-C` that leaves the checkout or
+uses a variable cannot be resolved, and is refused when such a file follows it. `report` may sit in a subdirectory; if any directory of its path
 is a link in the checkout under test, the command is not run and the job is an `error`.
 
 `base` is sent to Updraft as `baseSha` with the task's first request; a task with
