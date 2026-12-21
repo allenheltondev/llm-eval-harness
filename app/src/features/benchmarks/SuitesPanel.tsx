@@ -355,20 +355,28 @@ function VersionView({
           </Button>
         </form>
       </div>
-      <LaunchForm onLaunched={onLaunched} />
+      <LaunchForm repository={version.repository} onLaunched={onLaunched} />
       <RunsList />
     </section>
   )
 }
 
-function LaunchForm({ onLaunched }: { onLaunched: (benchmarkId: string) => void }) {
+function LaunchForm({
+  repository,
+  onLaunched
+}: {
+  repository: string
+  onLaunched: (benchmarkId: string) => void
+}) {
   const catalog = useBenchmarkStore(state => state.catalog)
   const catalogLoading = useBenchmarkStore(state => state.catalogLoading)
   const catalogError = useBenchmarkStore(state => state.catalogError)
   const loadCatalog = useBenchmarkStore(state => state.loadCatalog)
   useEffect(() => {
-    if (!catalog && !catalogLoading && !catalogError) void loadCatalog()
-  }, [catalog, catalogLoading, catalogError, loadCatalog])
+    if (catalogLoading || catalogError) return
+    // A version runs in its own repository: that is the one whose workflows are offered.
+    if (catalog?.repository !== repository) void loadCatalog(repository)
+  }, [catalog, catalogLoading, catalogError, loadCatalog, repository])
   if (catalogError) {
     return (
       <Alert variant="info" data-testid="suite-launch-unavailable">
@@ -377,15 +385,16 @@ function LaunchForm({ onLaunched }: { onLaunched: (benchmarkId: string) => void 
       </Alert>
     )
   }
-  if (!catalog) return null
-  return <LaunchFields catalog={catalog} onLaunched={onLaunched} />
+  const workflows = catalog?.repository === repository ? (catalog.workflows ?? []) : []
+  if (workflows.length === 0) return null
+  return <LaunchFields workflows={workflows} onLaunched={onLaunched} />
 }
 
 function LaunchFields({
-  catalog,
+  workflows,
   onLaunched
 }: {
-  catalog: BenchmarkCatalog
+  workflows: NonNullable<BenchmarkCatalog['workflows']>
   onLaunched: (benchmarkId: string) => void
 }) {
   const launch = useSuiteStore(state => state.launch)
@@ -395,7 +404,7 @@ function LaunchFields({
   const [benchmarkId, setBenchmarkId] = useState('')
   const [actor, setActor] = useState('')
   const [teamText, setTeamText] = useState('')
-  const workflow = catalog.workflows.find(w => w.id === workflowId) ?? catalog.workflows[0]
+  const workflow = workflows.find(w => w.id === workflowId) ?? workflows[0]
   const actors = workflow.actors
   const chosenActor = actors.length === 1 ? actors[0] : actors.includes(actor) ? actor : ''
   const teams = parseTeams(teamText)
@@ -425,7 +434,7 @@ function LaunchFields({
           onChange={event => setWorkflowId(event.target.value)}
           data-testid="suite-launch-workflow"
         >
-          {catalog.workflows.map(w => (
+          {workflows.map(w => (
             <option key={w.id} value={w.id}>
               {w.id}
             </option>

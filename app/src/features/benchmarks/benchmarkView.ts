@@ -32,15 +32,20 @@ export const INPUT_BUCKETS = ['<50k', '50-200k', '>200k']
 export const TIERS = ['routine', 'standard', 'complex', 'high-risk']
 
 export function headlineOf(report: BenchmarkReport): Headline {
-  return report.primary_metric === 'merge_ready_rate' ? 'merge_ready_rate' : 'success_rate'
+  const primary = report.primary_metric
+  return primary === 'hidden_test_pass_rate' || primary === 'merge_ready_rate'
+    ? primary
+    : 'success_rate'
 }
 
 export function headlineLabel(headline: Headline): string {
+  if (headline === 'hidden_test_pass_rate') return 'Hidden-test pass rate'
   return headline === 'merge_ready_rate' ? 'Merge-ready rate' : 'Success rate'
 }
 
 /** The pair metric that matches the headline. */
 export function pairMetric(headline: Headline): BenchmarkPair['metric'] {
+  if (headline === 'hidden_test_pass_rate') return 'hidden_tests'
   return headline === 'merge_ready_rate' ? 'merge_ready' : 'success'
 }
 

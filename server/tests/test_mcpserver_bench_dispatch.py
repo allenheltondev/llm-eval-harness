@@ -97,7 +97,7 @@ def runs_sent(updraft: FakeUpdraft) -> list[dict[str, Any]]:
     return [
         json.loads(r.content)
         for r in updraft.requests
-        if r.method == "POST" and r.url.path.endswith("/api/benchmark/runs")
+        if r.method == "POST" and r.url.path.endswith("/api/team-runs")
     ]
 
 
@@ -248,10 +248,10 @@ async def test_an_idempotency_key_continues_the_same_pass(server, updraft):
 
 async def test_updraft_refusing_a_cell_is_listed_and_retried_by_a_new_pass(server, updraft):
     await build(server)
-    updraft.answers.append(httpx.Response(409, json={"disposition": "issue_needs_benchmark_label"}))
+    updraft.answers.append(httpx.Response(409, json={"disposition": "issue_needs_team_run_label"}))
     first = await call(server, "dispatch_bench", {"benchmark_id": "b1"})
     assert first["refused"][0]["status"] == 409
-    assert first["refused"][0]["disposition"] == "issue_needs_benchmark_label"
+    assert first["refused"][0]["disposition"] == "issue_needs_team_run_label"
     assert "without pass_id" in first["next"]
     assert "without idempotency_key or with a new one" in first["next"]
     same_pass = await call(
@@ -266,7 +266,7 @@ async def test_retrying_refused_cells_follows_the_next_instructions_with_a_key(s
     """The trap the instructions steer around: the same idempotency_key names the finished
     pass, so reusing it sends nothing; a new pass (a new key) retries the refused cell."""
     await build(server)
-    updraft.answers.append(httpx.Response(409, json={"disposition": "issue_needs_benchmark_label"}))
+    updraft.answers.append(httpx.Response(409, json={"disposition": "issue_needs_team_run_label"}))
     arguments = {"benchmark_id": "b1"}
     first = await call(server, "dispatch_bench", {**arguments, "idempotency_key": "attempt-0001"})
     assert len(first["refused"]) == 1 and first["done"]
@@ -300,10 +300,6 @@ def test_the_dispatch_tool_names_the_arguments_its_answers_ask_for():
     [
         (httpx.Response(401, json={}), "rejected the API key"),
         (httpx.Response(403, json={}), "lacks the"),
-        (
-            httpx.Response(403, json={"disposition": "installation_not_enabled"}),
-            "not enabled for benchmarks",
-        ),
     ],
 )
 async def test_updraft_rejecting_the_key_is_a_readable_error(server, updraft, answer, says):

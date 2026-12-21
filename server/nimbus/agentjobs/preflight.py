@@ -14,9 +14,10 @@ and reads or writes nothing itself. Its answer::
 
 It informs; it does not gate. Whether the arms of a task ran the same work is decided after
 the run from each job's ``ran`` (:mod:`nimbus.agentjobs.benchmark`), so nothing about the
-issue, the base commit or the config is checked here. Updraft's catalog does not list its
-pools, so neither are the teams: Updraft refuses an unknown one (``400 invalid_team``)
-before starting anything.
+base commit or the config is checked here. What Updraft's catalog shows it would refuse is
+a blocker: a repository or workflow it does not have, an actor it does not allow, a team
+that is no pool with an enabled agent, and an issue still to be sent that is not open with
+the ``updraft:team-run`` label.
 
 **Cost** is the whole job's ``telemetry.cost_usd``, of the same team's finished implement
 jobs -- its benchmark jobs (``tags.team``) only, when it has any, else the production jobs
@@ -35,6 +36,7 @@ from typing import Any
 from nimbus.agentjobs.benches import cell_key, dispatched
 from nimbus.agentjobs.benchmark import _duration_ms, _percentile, arm_of
 from nimbus.agentjobs.schemas import is_benchmark, is_synthetic
+from nimbus.agentjobs.updraft import TEAM_RUN_LABEL
 
 #: How far back the stored jobs are read for cost and duration.
 HISTORY_DAYS = 90
@@ -179,9 +181,11 @@ def _check_catalog(
     catalog: Mapping[str, Any] | None,
     blockers: list[dict[str, Any]],
     warnings: list[dict[str, Any]],
+    pending: Iterable[Mapping[str, Any]] = (),
 ) -> None:
     """What Updraft's catalog says it would refuse: another repository, a workflow it no
-    longer has, an actor not allowed to dispatch it."""
+    longer has, an actor not allowed to dispatch it, a team it does not have, and an issue
+    of ``pending`` (the tasks with cells still to send) it would not start on."""
     if catalog is None:
         warnings.append(
             _issue(
@@ -194,7 +198,7 @@ def _check_catalog(
         blockers.append(
             _issue(
                 "repository_changed",
-                f"Updraft now benchmarks {catalog.get('repository')}, not "
+                f"Updraft's catalog is for {catalog.get('repository')}, not "
                 f"{bench['repository']}: create a new benchmark",
             )
         )
@@ -206,7 +210,8 @@ def _check_catalog(
         blockers.append(
             _issue(
                 "workflow_missing",
-                f"{bench['workflow']} is not a benchmark workflow in Updraft's config",
+                f"{bench['workflow']} is not a workflow of {bench['repository']} in Updraft's "
+                "config",
                 [bench["workflow"]],
             )
         )
@@ -219,6 +224,32 @@ def _check_catalog(
                 [str(bench.get("actor"))],
             )
         )
+    listed = catalog.get("teams")
+    if isinstance(listed, list):
+        known = {team.get("name") for team in listed if isinstance(team, Mapping)}
+        unknown = [team for team in bench["teams"] if team not in known]
+        if unknown:
+            blockers.append(
+                _issue(
+                    "team_unknown",
+                    "Not a pool with an enabled agent in Updraft's config: " + ", ".join(unknown),
+                    unknown,
+                )
+            )
+    issues = catalog.get("issues")
+    if isinstance(issues, list) and not catalog.get("issuesTruncated"):
+        startable = {issue.get("number") for issue in issues if isinstance(issue, Mapping)}
+        unlabeled = [task for task in pending if task.get("issue") not in startable]
+        if unlabeled:
+            blockers.append(
+                _issue(
+                    "issue_not_labeled",
+                    f"Not an open issue labeled {TEAM_RUN_LABEL} in {bench['repository']}: "
+                    + ", ".join(f"#{task.get('issue')} ({task['id']})" for task in unlabeled)
+                    + f". Apply the label as {bench.get('actor')}",
+                    [str(task["id"]) for task in unlabeled],
+                )
+            )
 
 
 def preflight(
@@ -256,6 +287,7 @@ def preflight(
 
     per_team = {team: {"total": 0, "to_send": 0} for team in teams}
     counts = {"dispatched": 0, "refused": 0, "unsent": 0}
+    pending: dict[str, Mapping[str, Any]] = {}
     for task in tasks:
         for team in teams:
             for trial in trials:
@@ -266,8 +298,9 @@ def preflight(
                     continue
                 counts["refused" if result is not None else "unsent"] += 1
                 per_team[team]["to_send"] += 1
+                pending[task["id"]] = task
 
-    _check_catalog(bench, catalog, blockers, warnings)
+    _check_catalog(bench, catalog, blockers, warnings, pending.values())
 
     if tasks and len(tasks) < SMALL_SAMPLE_TASKS:
         detail = (

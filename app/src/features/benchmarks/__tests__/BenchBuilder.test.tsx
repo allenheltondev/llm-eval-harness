@@ -101,9 +101,7 @@ describe('helpers', () => {
   })
 
   it('says what a refusal means, and passes on one it does not know', () => {
-    expect(refusalText('issue_needs_benchmark_label', 409)).toContain(
-      'not labeled updraft:benchmark'
-    )
+    expect(refusalText('issue_needs_team_run_label', 409)).toContain('not labeled updraft:team-run')
     expect(refusalText('invalid_team', 400)).toBe('Updraft has no team by that name')
     expect(refusalText('something_new', 418)).toBe('something_new (418)')
     expect(refusalText(null, null)).toBe('refused')
@@ -126,6 +124,7 @@ describe('NewBenchForm', () => {
     await waitFor(() => expect(onCreated).toHaveBeenCalledWith('okra-pilot'))
     expect(benches.create).toHaveBeenCalledWith({
       benchmark_id: 'okra-pilot',
+      repository: 'acme/sandbox',
       workflow: 'build',
       actor: 'allen',
       trials: 3
@@ -134,7 +133,7 @@ describe('NewBenchForm', () => {
 
   it('creates on another workflow when one is picked', async () => {
     const two = catalog()
-    two.workflows.push({ ...two.workflows[0], id: 'fix' })
+    two.workflows!.push({ ...two.workflows![0], id: 'fix' })
     benches.catalog.mockResolvedValue(two)
     benches.create.mockResolvedValueOnce(stored())
     render(<NewBenchForm onCreated={vi.fn()} onCancel={vi.fn()} />)
@@ -151,13 +150,18 @@ describe('NewBenchForm', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Create' }))
 
     expect(await screen.findByTestId('bench-edit-error')).toHaveTextContent('taken')
-    expect(benches.create).toHaveBeenCalledWith({ workflow: 'build', actor: 'allen', trials: 1 })
+    expect(benches.create).toHaveBeenCalledWith({
+      repository: 'acme/sandbox',
+      workflow: 'build',
+      actor: 'allen',
+      trials: 1
+    })
     expect(onCreated).not.toHaveBeenCalled()
   })
 
   it('asks which login dispatches when the workflow allows several', async () => {
     const two = catalog()
-    two.workflows[0].actors = ['allen', 'mallory']
+    two.workflows![0].actors = ['allen', 'mallory']
     benches.catalog.mockResolvedValue(two)
     benches.create.mockResolvedValueOnce(stored())
     render(<NewBenchForm onCreated={vi.fn()} onCancel={vi.fn()} />)
@@ -177,6 +181,33 @@ describe('NewBenchForm', () => {
     render(<NewBenchForm onCreated={vi.fn()} onCancel={vi.fn()} />)
     expect(await screen.findByTestId('catalog-error')).toHaveTextContent('not connected')
     expect(screen.queryByRole('button', { name: 'Create' })).not.toBeInTheDocument()
+  })
+
+  it('asks which repository when Updraft has several, then creates the bench in it', async () => {
+    benches.catalog.mockImplementation(async (repository?: string) =>
+      repository
+        ? {
+            ...catalog({ repository }),
+            repositories: [{ repository: 'acme/a' }, { repository: 'acme/b' }]
+          }
+        : { repositories: [{ repository: 'acme/a' }, { repository: 'acme/b' }] }
+    )
+    benches.create.mockResolvedValue(stored({ repository: 'acme/b' }))
+    render(<NewBenchForm onCreated={vi.fn()} onCancel={vi.fn()} />)
+    const picker = await screen.findByTestId('new-bench-repository')
+    expect(screen.queryByTestId('new-bench-create')).not.toBeInTheDocument()
+    fireEvent.change(picker, { target: { value: 'acme/b' } })
+    await waitFor(() => expect(benches.catalog).toHaveBeenLastCalledWith('acme/b'))
+    fireEvent.click(await screen.findByTestId('new-bench-create'))
+    await waitFor(() =>
+      expect(benches.create).toHaveBeenCalledWith(expect.objectContaining({ repository: 'acme/b' }))
+    )
+  })
+
+  it('reads the catalog of the benchmark’s own repository to offer its issues', async () => {
+    useBenchmarkStore.setState({ catalog: catalog({ repository: 'acme/other' }) })
+    render(<BenchEditor bench={stored()} />)
+    await waitFor(() => expect(benches.catalog).toHaveBeenCalledWith('acme/sandbox'))
   })
 
   it('says when the catalog cannot be read for another reason', async () => {
@@ -307,7 +338,7 @@ describe('BenchEditor', () => {
           team: 'flash',
           trial: null,
           status: 409,
-          disposition: 'issue_needs_benchmark_label'
+          disposition: 'issue_needs_team_run_label'
         }
       ],
       remaining: 0,

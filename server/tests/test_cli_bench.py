@@ -171,6 +171,7 @@ class World:
         self.lose = 0
         #: Successive answers to the report route: a dict, or 404.
         self.reports: list[dict[str, Any] | int] = []
+        self.refuse_records = False
         self.runs_page: dict[str, Any] = {"items": []}
         #: Updraft's catalog (``None``: 404) and the stack's cost history (``None``: 404),
         #: read by the preflight (#97).
@@ -179,7 +180,7 @@ class World:
         self.preflight_reads: list[httpx.Request] = []
 
     def handle(self, request: httpx.Request) -> httpx.Response:
-        if request.url.path.endswith(("/api/benchmark/catalog", "/benchmark-cost-history")):
+        if request.url.path.endswith(("/api/team-runs/catalog", "/benchmark-cost-history")):
             self.preflight_reads.append(request)
             answer = self.catalog if request.url.path.endswith("catalog") else self.history
             if answer is None:
@@ -226,6 +227,11 @@ class World:
             )
         self.harness.append(request)
         path = request.url.path
+        if request.method == "PUT":
+            # What the CLI records on the stack: grades, and which tasks are graded.
+            if self.refuse_records:
+                return httpx.Response(400, json={"error": {"message": "no table configured"}})
+            return httpx.Response(200, json={"benchmark_id": path.split("/")[-2]})
         if path == "/api/v1/agent-jobs/benchmarks":
             return httpx.Response(200, json=self.runs_page)
         if path.startswith("/api/v1/agent-jobs/benchmarks/"):
@@ -320,7 +326,7 @@ class TestSuite:
             ({"tasks": []}, "tasks: expected a list"),
             ({"tasks": [{"id": "t", "issue": 0}]}, "tasks[0].issue"),
             ({"tasks": [{"id": "t", "issue": 1}, {"id": "t", "issue": 2}]}, "duplicate task"),
-            ({"tasks": [{"id": "t", "issue": 1, "hidden_tests": {}}]}, "unknown key"),
+            ({"tasks": [{"id": "t", "issue": 1, "judge": {}}]}, "unknown key"),
             ({"tasks": [{"id": "t", "issue": 1, "tags": ["a", "a"]}]}, "tasks[0].tags"),
             ({"cases": []}, "unknown key 'cases'"),
             ({"judge": {"agent": "j"}}, "unknown key 'judge'"),
@@ -386,6 +392,7 @@ class TestDispatch:
             "workflow": "implement",
             "actor": "octocat",
             "teams": ["flash", "baseline"],
+            "runKey": "b1:add-retry-backoff:1",
             "tags": {"benchmarkId": "b1", "taskId": "add-retry-backoff", "trial": 1},
         }
         assert len(bodies) == 2
@@ -502,7 +509,7 @@ class TestDispatch:
 
     def test_every_request_refused_does_not_wait(self, world, suite_file):
         for task in TASKS:
-            world.refuse[task] = [(409, {"message": "issue_needs_benchmark_label"})]
+            world.refuse[task] = [(409, {"message": "issue_needs_team_run_label"})]
         result = cli("bench", "run", "--suite", suite_file())
         assert result.code == 1
         assert world.harness == []
@@ -523,7 +530,7 @@ class TestDispatch:
 
     def test_an_unreachable_updraft_is_a_failed_cell(self, world, suite_file, monkeypatch):
         def down(request: httpx.Request) -> httpx.Response:
-            if request.url.path == "/api/benchmark/runs":
+            if request.url.path == "/api/team-runs":
                 raise httpx.ConnectError("down")
             return world.handle(request)
 
@@ -545,6 +552,89 @@ class TestDispatch:
 class TestResume:
     def run(self, suite_file, spec: dict[str, Any]) -> types.SimpleNamespace:
         return cli("bench", "run", "--suite", suite_file(spec), "--benchmark-id", "b1", "--no-wait")
+
+    def test_a_benchmark_dispatched_through_the_retired_routes_is_not_resumed(
+        self, world, suite_file
+    ):
+        """Its record names no transport: Updraft started those jobs under other identities
+        and would start every one again, at whatever the config is now."""
+        path = suite_file()
+        assert cli("bench", "run", "--suite", path, "--benchmark-id", "b1", "--no-wait").code == 0
+        sent = len(world.dispatched)
+        recorded = bench.load_manifest("b1")
+        assert recorded["transport"] == "team-runs"
+        legacy = {k: v for k, v in recorded.items() if k != "transport"}
+        bench.manifest_path("b1").write_text(json.dumps(legacy), encoding="utf-8")
+
+        result = cli("bench", "run", "--suite", path, "--benchmark-id", "b1", "--no-wait")
+        assert result.code == 2
+        assert "start them all a second time" in result.err
+        assert "under a new benchmark id" in result.err
+        # Nothing was sent, not even the preflight's catalog read, and the record is as it was.
+        assert len(world.dispatched) == sent
+        assert "transport" not in bench.load_manifest("b1")
+        # Its report is still read.
+        world.reports = [{"benchmark_id": "b1", "tasks": [], "arms": [], "warnings": []}]
+        assert "start them all" not in cli("bench", "report", "b1", "--json").err
+
+    @pytest.mark.parametrize(
+        "left",
+        [
+            {"dispatched": [], "task_unanswered": {"add-retry-backoff": 1}},
+            # A record from before it listed what was sent: nothing says it sent nothing.
+            {"task_unanswered": {}},
+        ],
+    )
+    def test_a_legacy_record_that_may_have_started_jobs_is_not_resumed(
+        self, world, suite_file, left
+    ):
+        path = suite_file()
+        assert cli("bench", "run", "--suite", path, "--benchmark-id", "b1", "--no-wait").code == 0
+        sent = len(world.dispatched)
+        recorded = bench.load_manifest("b1")
+        legacy = {
+            k: v
+            for k, v in recorded.items()
+            if k not in ("transport", "dispatched", "task_unanswered")
+        }
+        bench.manifest_path("b1").write_text(json.dumps({**legacy, **left}), encoding="utf-8")
+        result = cli("bench", "run", "--suite", path, "--benchmark-id", "b1", "--no-wait")
+        assert result.code == 2 and len(world.dispatched) == sent
+
+    def test_a_legacy_record_interrupted_before_it_noted_what_was_sent_is_not_resumed(
+        self, world, suite_file
+    ):
+        """An earlier Nimbus wrote the record, sent its requests, and noted what Updraft
+        took only when the whole dispatch returned. Stopped in between, the record lists
+        nothing sent though Updraft started jobs: it proves nothing, and is refused."""
+        path = suite_file()
+        assert cli("bench", "run", "--suite", path, "--benchmark-id", "b1", "--no-wait").code == 0
+        sent = len(world.dispatched)
+        recorded = bench.load_manifest("b1")
+        legacy = {k: v for k, v in recorded.items() if k != "transport"}
+        legacy.update(dispatched=[], task_unanswered={}, task_bases={})
+        bench.manifest_path("b1").write_text(json.dumps(legacy), encoding="utf-8")
+        result = cli("bench", "run", "--suite", path, "--benchmark-id", "b1", "--no-wait")
+        assert result.code == 2 and "under a new benchmark id" in result.err
+        assert len(world.dispatched) == sent
+        assert "transport" not in bench.load_manifest("b1")
+
+    def test_the_record_names_its_transport_before_anything_is_sent(
+        self, world, suite_file, monkeypatch
+    ):
+        """So a dispatch that is cut short still leaves a record that can be resumed."""
+        seen = []
+        real = world.handle
+
+        def watch(request):
+            if request.method == "POST" and request.url.path.endswith("/api/team-runs"):
+                seen.append((bench.load_manifest("b1") or {}).get("transport"))
+            return real(request)
+
+        monkeypatch.setattr(remote, "transport", httpx.MockTransport(watch))
+        path = suite_file()
+        assert cli("bench", "run", "--suite", path, "--benchmark-id", "b1", "--no-wait").code == 0
+        assert seen and set(seen) == {"team-runs"}
 
     def test_a_resume_records_and_widens_the_grid(self, world, suite_file):
         assert self.run(suite_file, SUITE).code == 0
@@ -611,7 +701,7 @@ class TestApiKey:
     def test_the_url_is_updrafts_base(self):
         suite = bench.parse_suite(KEYED)
         assert suite.api_key is None
-        assert bench.updraft_url(suite, "/api/benchmark/runs") == f"{UPDRAFT}/api/benchmark/runs"
+        assert bench.updraft_url(suite, "/api/team-runs") == f"{UPDRAFT}/api/team-runs"
 
     def test_a_key_in_the_file_is_never_shown(self):
         suite = bench.parse_suite(SUITE)
@@ -871,11 +961,11 @@ class TestRender:
         text = "\n".join(render.benchmark_report_lines(document))
         assert "primary metric: merge_ready_rate" in text
         assert "2 trials of each task and arm" in text
-        for header in ("MERGE READY", "SUCCESS", "ACCEPTANCE", "CI"):
+        for header in ("HIDDEN TESTS", "MERGE READY", "SUCCESS", "ACCEPTANCE", "CI"):
             assert header in text
         assert "ran: fix-pagination differs: base aaaaaaaaaaaa, cccccccccccc" in text
         assert "grading: only one reviewer" in text
-        assert "HIDDEN" not in text and "JUDGE" not in text
+        assert "JUDGE" not in text
 
     def test_every_task_comparable_is_one_line(self):
         text = "\n".join(render.benchmark_report_lines(report("b1", ALL_DONE)))

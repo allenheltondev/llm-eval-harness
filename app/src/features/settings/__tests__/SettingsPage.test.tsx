@@ -34,7 +34,7 @@ function settings(overrides: Partial<UpdraftSettings> = {}): UpdraftSettings {
     auth: 'none',
     api_key: { configured: false, valid: null, prefix: null, set_at: null, source: null },
     can_set_key: true,
-    scopes: ['benchmark:dispatch', 'benchmark:read'],
+    scopes: ['team-runs:read', 'team-runs:start'],
     ...overrides
   }
 }
@@ -88,7 +88,7 @@ describe('SettingsPage', () => {
     expect(screen.getByTestId('updraft-key')).toHaveTextContent('not set')
     expect(screen.getByTestId('updraft-key-needed')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Save key' })).toBeInTheDocument()
-    expect(screen.getByText(/benchmark:read/)).toBeInTheDocument()
+    expect(screen.getByText(/team-runs:read/)).toBeInTheDocument()
   })
 
   it('sets a key, write-only: only its prefix and time come back', async () => {

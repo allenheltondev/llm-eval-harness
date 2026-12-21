@@ -1268,14 +1268,18 @@ export interface BenchmarkRate {
   trials: number
 }
 
-/** The report's headline: merge readiness where the jobs report it, else success. */
-export type BenchmarkHeadline = 'merge_ready_rate' | 'success_rate'
+/**
+ * The report's headline: the hidden-test pass rate once Nimbus has graded a job, else merge
+ * readiness where the jobs report it, else success.
+ */
+export type BenchmarkHeadline = 'hidden_test_pass_rate' | 'merge_ready_rate' | 'success_rate'
 
 export interface BenchmarkInputBucket {
   bucket: string
   jobs: number
   success_rate: BenchmarkRate | null
   merge_ready_rate: BenchmarkRate | null
+  hidden_test_pass_rate?: BenchmarkRate | null
 }
 
 /** One arm over the benchmark (or a tier's tasks): rates, cost, speed and what ran it. */
@@ -1283,6 +1287,8 @@ export interface BenchmarkArmSummary {
   headline?: BenchmarkHeadline
   success_rate: BenchmarkRate | null
   merge_ready_rate: BenchmarkRate | null
+  /** Nimbus's own grade: the task's hidden tests run on the job's pull request head. */
+  hidden_test_pass_rate?: BenchmarkRate | null
   acceptance_met_rate?: BenchmarkRate | null
   ci_pass_rate?: BenchmarkRate | null
   cost_per_success: number | null
@@ -1312,7 +1318,7 @@ export interface BenchmarkArmSummary {
 export interface BenchmarkPair {
   a: string
   b: string
-  metric: 'success' | 'merge_ready'
+  metric: 'success' | 'merge_ready' | 'hidden_tests'
   a_only: number
   b_only: number
   both: number
@@ -1380,7 +1386,7 @@ export interface BenchmarkTask {
 }
 
 export interface BenchmarkTierRecommendation {
-  metric: 'success' | 'merge_ready'
+  metric: 'success' | 'merge_ready' | 'hidden_tests'
   margin?: number
   best: string | null
   arm: string | null
@@ -1405,6 +1411,11 @@ export interface BenchmarkReport {
   basis?: 'paired'
   primary_metric: BenchmarkHeadline
   grading_issues?: string[]
+  /**
+   * The tasks hidden tests grade (the metric is theirs from the first job on), and those
+   * whose jobs were graded under more than one grading definition (not comparable).
+   */
+  grading?: { required_tasks: string[]; mixed_tasks: string[] }
   ranking_eligible?: boolean
   arms: string[]
   trials: number
@@ -1427,7 +1438,11 @@ export interface BenchmarkReport {
       tasks: number
       arms: Record<
         string,
-        { success_rate: BenchmarkRate | null; merge_ready_rate: BenchmarkRate | null }
+        {
+          success_rate: BenchmarkRate | null
+          merge_ready_rate: BenchmarkRate | null
+          hidden_test_pass_rate?: BenchmarkRate | null
+        }
       >
     }
   >
@@ -1585,14 +1600,21 @@ export interface CatalogAgent {
   effort?: string
 }
 
-/** What Updraft can benchmark (its `GET /api/benchmark/catalog`). */
+/**
+ * What Updraft can run (its `GET /api/team-runs/catalog`). `repository`, `workflows` and
+ * `issues` describe one repository: the one asked for, or the only one Updraft has. With
+ * several and none asked for they are absent, and `repositories` is what to pick from.
+ */
 export interface BenchmarkCatalog {
-  repository: string
-  private: boolean
+  repository?: string
+  private?: boolean
   /** `actors`: the logins allowed to dispatch the workflow. */
-  workflows: { id: string; builders: CatalogAgent[]; actors: string[] }[]
-  issues: { number: number; title: string }[]
+  workflows?: { id: string; builders: CatalogAgent[]; actors: string[] }[]
+  issues?: { number: number; title: string }[]
   issuesTruncated?: boolean
+  repositories?: { repository: string }[]
+  /** The teams (pools) a team run can name. */
+  teams?: { name: string }[]
 }
 
 export interface BenchTask {
@@ -1623,6 +1645,8 @@ export interface StoredBench {
 
 export interface BenchCreate {
   benchmark_id?: string
+  /** Required when Updraft has several repositories. */
+  repository?: string
   workflow: string
   /** Required unless the workflow allows exactly one login. */
   actor?: string

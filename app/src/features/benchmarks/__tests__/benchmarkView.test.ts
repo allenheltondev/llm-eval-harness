@@ -34,6 +34,11 @@ describe('headline', () => {
     expect(headlineLabel('merge_ready_rate')).toBe('Merge-ready rate')
     expect(headlineLabel('success_rate')).toBe('Success rate')
     expect(pairMetric('merge_ready_rate')).toBe('merge_ready')
+    expect(headlineOf(report({ primary_metric: 'hidden_test_pass_rate' }))).toBe(
+      'hidden_test_pass_rate'
+    )
+    expect(headlineLabel('hidden_test_pass_rate')).toBe('Hidden-test pass rate')
+    expect(pairMetric('hidden_test_pass_rate')).toBe('hidden_tests')
     expect(pairMetric('success_rate')).toBe('success')
   })
 })

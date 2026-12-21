@@ -42,6 +42,7 @@ from pydantic import ValidationError
 from nimbus.cli import (
     auto_tags,
     bench,
+    bench_grading,
     bench_suite,
     commands,
     keys_commands,
@@ -503,6 +504,54 @@ def build_parser() -> argparse.ArgumentParser:
     bench_run.add_argument(
         "--yes", action="store_true", help="dispatch despite the preflight's warnings"
     )
+    bench_validate = bench_actions.add_parser(
+        "validate",
+        parents=[output],
+        help="qualify a benchmark file's hidden tests on this machine; dispatches nothing",
+    )
+    bench_grade = bench_actions.add_parser(
+        "grade",
+        parents=[output],
+        help="run the hidden tests on each finished job's head and record the grades",
+    )
+    bench_grade.add_argument("benchmark_id", metavar="BENCHMARK_ID", help="the benchmark id")
+    for graded in (bench_validate, bench_grade):
+        graded.add_argument(
+            "--suite", type=Path, required=True, metavar="FILE", help="the benchmark file"
+        )
+        graded.add_argument(
+            "--task",
+            action="append",
+            metavar="ID",
+            help="only this task (repeatable; default: every task with hidden_tests)",
+        )
+        graded.add_argument(
+            "--timeout-seconds",
+            type=float,
+            metavar="N",
+            help="the test command's time limit, per run (default: the file's "
+            "grading.timeout_seconds, else 600)",
+        )
+    bench_validate.add_argument(
+        "--repeats",
+        type=int,
+        default=bench_grading.DEFAULT_REPEATS,
+        metavar="N",
+        help="run the base and reference gates this many times; every run must agree "
+        f"(default: {bench_grading.DEFAULT_REPEATS})",
+    )
+    bench_grade.add_argument(
+        "--regrade", action="store_true", help="grade again the jobs that already have a grade"
+    )
+    bench_grade.add_argument(
+        "--host",
+        action="store_true",
+        help="with no grading.image: run entrant code on this machine, unsandboxed",
+    )
+    bench_grade.add_argument(
+        "--since", help="read jobs finished after this ISO time (default: the last 30 days)"
+    )
+    bench_grade.add_argument("--stack", help=stack_help)
     bench_report = bench_actions.add_parser(
         "report", parents=[output], help="print a benchmark's paired report"
     )
@@ -810,17 +859,27 @@ def _prepare_suite(args: argparse.Namespace) -> None:
 
 
 def _prepare_bench(args: argparse.Namespace) -> None:
-    """``bench run``: check the benchmark id and the whole suite file before dispatching
-    anything."""
-    if args.bench_command != "run":
+    """``bench run``, ``validate`` and ``grade``: check the benchmark id and the whole suite
+    file before anything is dispatched or run."""
+    if args.bench_command not in ("run", "validate", "grade"):
         return
-    if args.benchmark_id is not None and not bench.ID.match(args.benchmark_id):
-        raise UsageError(
-            f"--benchmark-id {args.benchmark_id!r}: 1-64 letters, digits, '_', '.', '-', "
-            "starting with a letter or digit"
-        )
-    if args.timeout_minutes is not None and args.timeout_minutes <= 0:
-        raise UsageError("--timeout-minutes must be positive")
+    if args.bench_command == "run":
+        if args.benchmark_id is not None and not bench.ID.match(args.benchmark_id):
+            raise UsageError(
+                f"--benchmark-id {args.benchmark_id!r}: 1-64 letters, digits, '_', '.', '-', "
+                "starting with a letter or digit"
+            )
+        if args.timeout_minutes is not None and args.timeout_minutes <= 0:
+            raise UsageError("--timeout-minutes must be positive")
+    else:
+        if args.timeout_seconds is not None and args.timeout_seconds <= 0:
+            raise UsageError("--timeout-seconds must be positive")
+        if args.bench_command == "validate" and not (
+            1 <= args.repeats <= bench_grading.MAX_REPEATS
+        ):
+            raise UsageError(f"--repeats must be from 1 to {bench_grading.MAX_REPEATS}")
+        if args.bench_command == "grade" and not bench.ID.match(args.benchmark_id):
+            raise UsageError(f"{args.benchmark_id!r} is not a benchmark id")
     try:
         args.bench_suite = bench.load_suite(args.suite)
     except bench.BenchSuiteError as exc:

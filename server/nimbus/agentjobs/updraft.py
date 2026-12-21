@@ -1,7 +1,11 @@
-"""Updraft's benchmark API contract, as Nimbus calls it: one place for the header, paths
+"""Updraft's team run API contract, as Nimbus calls it: one place for the header, paths
 and scopes (software-factory-cli #241).
 
-Updraft serves its benchmark routes at its well-known host, ``https://updraft.<domain>``
+Updraft has no notion of a benchmark. It starts *team runs*: one job per team on the same
+issue, from the same commit, each stamped with the tags Nimbus sends. The benchmark, its
+tasks and its trials are Nimbus's, carried in those tags.
+
+Updraft serves its team run routes at its well-known host, ``https://updraft.<domain>``
 (CloudFront forwards ``/api/*``), behind per-installation API keys sent as
 :data:`API_KEY_HEADER`. A missing, unknown or revoked key is ``401``; a key without the
 route's scope (:data:`SCOPES`) is ``403``. Both are turned into
@@ -26,14 +30,38 @@ from nimbus.errors import AppError
 #: The header Updraft reads the API key from.
 API_KEY_HEADER = "x-api-key"
 
-#: The benchmark routes, relative to Updraft's base URL.
-CATALOG_PATH = "/api/benchmark/catalog"
-RUNS_PATH = "/api/benchmark/runs"
+#: The team run routes, relative to Updraft's base URL.
+CATALOG_PATH = "/api/team-runs/catalog"
+RUNS_PATH = "/api/team-runs"
 
-#: The scope a key needs for each route.
-SCOPE_READ = "benchmark:read"
-SCOPE_DISPATCH = "benchmark:dispatch"
+#: The scope a key needs for each route. The catalog comes first: its path begins with
+#: the runs path (:func:`scope_for`, :func:`base_url`).
+SCOPE_READ = "team-runs:read"
+SCOPE_DISPATCH = "team-runs:start"
 SCOPES = {CATALOG_PATH: SCOPE_READ, RUNS_PATH: SCOPE_DISPATCH}
+
+#: The label an issue must carry, applied by the run's actor, for Updraft to start a team
+#: run on it.
+TEAM_RUN_LABEL = "updraft:team-run"
+
+
+#: How a benchmark's cells reach Updraft, recorded with each dispatch. A record made before
+#: team runs has none: Updraft named those jobs and pinned their commits under other keys, so
+#: sending their cells again would start every job a second time.
+TRANSPORT = "team-runs"
+LEGACY_RESUME = (
+    "this benchmark is from before team runs replaced Updraft's benchmark routes, and "
+    "nothing on record shows it was never sent. Updraft no longer recognises jobs started "
+    "that way, so sending it again could start them all a second time. Its finished jobs "
+    "stay in its report; run what is left under a new benchmark id."
+)
+
+
+def run_key(benchmark_id: str, task_id: str, trial: int) -> str:
+    """Updraft's name for one task and trial of a benchmark: it starts one job per run key
+    and team, and pins the commit and config of the run to the key's first request."""
+    return f"{benchmark_id}:{task_id}:{trial}"
+
 
 #: How many leading characters of a key are shown (the Settings screen, ``nimbus`` output).
 KEY_PREFIX_LENGTH = 8
@@ -70,7 +98,7 @@ def base_url(url: str) -> str:
     """Updraft's base URL from ``url``: either the base itself (``https://updraft.<domain>``)
     or the full route of one of the paths above."""
     url = url.strip().rstrip("/")
-    for path in (RUNS_PATH, CATALOG_PATH):
+    for path in (CATALOG_PATH, RUNS_PATH):
         if url.endswith(path):
             return url[: -len(path)]
     return url
@@ -178,15 +206,6 @@ def headers(api_key: str, *, json_body: bool = False) -> dict[str, str]:
     return out
 
 
-#: Updraft's ``403`` for a valid key of an installation not enabled for benchmarks.
-WRONG_INSTALLATION = "installation_not_enabled"
-
-
-def _disposition(body: Any) -> str | None:
-    disposition = body.get("disposition") if isinstance(body, dict) else None
-    return str(disposition) if disposition else None
-
-
 def _names_scope(body: Any) -> bool:
     """Whether a ``403``'s body is the scope check's: it names no disposition (an
     authorizer's deny), or one about the key's scope. Any other disposition -- an actor
@@ -206,12 +225,6 @@ def auth_error(status: int, path: str, body: Any = None) -> AppError | None:
             "Updraft rejected the API key (missing, unknown or revoked): set a current "
             "key for this installation",
             detail={"status": 401},
-        )
-    if status == 403 and _disposition(body) == WRONG_INSTALLATION:
-        return UpdraftKeyRejectedError(
-            "Updraft's API key belongs to an installation that is not enabled for "
-            "benchmarks: issue a key from the benchmark installation",
-            detail={"status": 403, "disposition": WRONG_INSTALLATION},
         )
     if status == 403 and _names_scope(body):
         scope = scope_for(path)

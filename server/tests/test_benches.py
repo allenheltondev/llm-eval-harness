@@ -85,6 +85,7 @@ def test_a_new_bench_takes_the_catalogs_repository_and_its_only_actor():
         "created_at": b["created_at"],
         "updated_at": b["created_at"],
         "version": 0,
+        "transport": "team-runs",
     }
 
 
@@ -96,7 +97,7 @@ def test_a_new_bench_without_an_id_gets_one():
 @pytest.mark.parametrize(
     ("spec", "message"),
     [
-        ({"workflow": "other"}, "not a benchmark workflow"),
+        ({"workflow": "other"}, "not one of the repository's"),
         ({"workflow": "build", "benchmark_id": "no spaces"}, "benchmark_id must be"),
         ({"workflow": "build", "actor": "mallory"}, "allowed to dispatch"),
         ({"workflow": "build", "trials": 0}, "trials must be"),
@@ -107,6 +108,15 @@ def test_a_new_bench_without_an_id_gets_one():
 def test_a_bench_the_catalog_does_not_allow_is_refused(spec, message):
     with pytest.raises(BadRequestError, match=message):
         new_bench(spec, catalog())
+
+
+def test_a_catalog_of_several_repositories_needs_one_named():
+    several = catalog()
+    del several["repository"]
+    several["repositories"] = [{"repository": "acme/sandbox"}, {"repository": "acme/app"}]
+    with pytest.raises(BadRequestError, match="several repositories") as raised:
+        new_bench({"workflow": "build"}, several)
+    assert raised.value.detail == {"repositories": ["acme/sandbox", "acme/app"]}
 
 
 def test_with_several_allowed_actors_one_must_be_picked():
@@ -180,6 +190,7 @@ def test_each_task_and_trial_is_one_team_run_of_every_team():
         "workflow": "build",
         "actor": "allen",
         "teams": ["flash-team", "sonnet-team"],
+        "runKey": "pilot:retry:1",
         "tags": {"benchmarkId": "pilot", "taskId": "retry", "trial": 1},
     }
     pinned = dispatch_body(b, b["tasks"][0], ["flash-team"], 2, SHA)
@@ -273,8 +284,12 @@ def test_the_catalog_and_each_team_run_carry_the_api_key():
         {"team": "t1", "status": 202, "disposition": "launched", "job_id": "j-t1"}
     ]
     get, post = updraft.requests
-    assert str(get.url) == f"{BASE}/api/benchmark/catalog"
-    assert str(post.url) == f"{BASE}/api/benchmark/runs"
+    assert str(get.url) == f"{BASE}/api/team-runs/catalog"
+    client.catalog("acme/sandbox")
+    assert (
+        str(updraft.requests[-1].url) == f"{BASE}/api/team-runs/catalog?repository=acme%2Fsandbox"
+    )
+    assert str(post.url) == f"{BASE}/api/team-runs"
     for request in (get, post):
         assert request.headers["x-api-key"] == KEY
         assert "authorization" not in request.headers
@@ -313,13 +328,13 @@ def test_a_catalog_updraft_will_not_give_is_an_upstream_error():
         api_key=KEY,
         http=httpx.Client(
             transport=httpx.MockTransport(
-                lambda r: httpx.Response(404, json={"disposition": "benchmark_unavailable"})
+                lambda r: httpx.Response(404, json={"disposition": "team_runs_unavailable"})
             )
         ),
     )
     with pytest.raises(bench_mod.UpdraftError) as raised:
         client.catalog()
-    assert raised.value.detail == {"status": 404, "disposition": "benchmark_unavailable"}
+    assert raised.value.detail == {"status": 404, "disposition": "team_runs_unavailable"}
 
 
 def test_an_unreachable_updraft_is_an_upstream_error():
@@ -384,16 +399,73 @@ def test_running_sends_one_request_per_task_and_trial_and_only_what_is_left():
     assert len(appended["sent"]) == 4
 
 
+def test_a_bench_dispatched_through_the_retired_routes_is_not_sent_again():
+    """Updraft named a benchmark job, and pinned its commit, under other keys before team
+    runs: it would not answer `duplicate`, and every job would start a second time."""
+    table = FakeTable()
+    store = BenchStore(table)
+    b = full(trials=2)
+    store.create(b)
+    updraft = FakeUpdraft()
+    run_bench(b, store, updraft.client(), batch=1)
+    sent = len(updraft.posts())
+    assert all(cell["transport"] == "team-runs" for cell in store.cells(b["benchmark_id"]).values())
+
+    # The same bench as an earlier Nimbus left it: its cells name no transport.
+    for key, cell in store.cells(b["benchmark_id"]).items():
+        legacy = {k: v for k, v in cell.items() if k != "transport"}
+        table.put_item(
+            Item={
+                "pk": bench_mod.bench_key(b["benchmark_id"]),
+                "sk": key,
+                "result": json.dumps(legacy),
+            }
+        )
+    with pytest.raises(ConflictError) as refused:
+        run_bench(b, store, updraft.client())
+    assert "under a new benchmark id" in str(refused.value)
+    assert refused.value.detail["reason"] == "legacy_transport"
+    # Refused before anything was sent.
+    assert len(updraft.posts()) == sent
+
+
+def test_a_bench_from_before_team_runs_with_nothing_on_record_is_not_sent():
+    """An earlier Nimbus recorded a cell only once Updraft had answered. A run of it cut
+    short left no cells though Updraft took requests, so a bench that does not carry the
+    mark it is now created with is refused, whatever its cells say."""
+    b = full(trials=2)
+    assert b["transport"] == "team-runs"
+    legacy = {k: v for k, v in b.items() if k != "transport"}
+    store = BenchStore(FakeTable())
+    store.create(legacy)
+    updraft = FakeUpdraft()
+    with pytest.raises(ConflictError) as refused:
+        run_bench(store.require(legacy["benchmark_id"]), store, updraft.client())
+    assert refused.value.detail["reason"] == "legacy_transport"
+    assert updraft.posts() == []
+    # One whose only cell is a plain refusal from back then is no different.
+    store._table.put_item(
+        Item={
+            "pk": bench_mod.bench_key(b["benchmark_id"]),
+            "sk": bench_mod.cell_key(b["tasks"][0]["id"], b["teams"][0], 1),
+            "result": json.dumps({"status": 400, "disposition": "invalid_team"}),
+        }
+    )
+    with pytest.raises(ConflictError):
+        run_bench(b, store, updraft.client())
+    assert updraft.posts() == []
+
+
 def test_a_refusal_of_the_whole_request_is_recorded_for_each_team_and_tried_again():
     store = BenchStore(FakeTable())
     b = full()
     store.create(b)
     updraft = FakeUpdraft()
-    updraft.answers = [httpx.Response(409, json={"disposition": "issue_needs_benchmark_label"})]
+    updraft.answers = [httpx.Response(409, json={"disposition": "issue_needs_team_run_label"})]
     refused = run_bench(b, store, updraft.client())
     assert [(r["team"], r["disposition"]) for r in refused["refused"]] == [
-        ("flash-team", "issue_needs_benchmark_label"),
-        ("sonnet-team", "issue_needs_benchmark_label"),
+        ("flash-team", "issue_needs_team_run_label"),
+        ("sonnet-team", "issue_needs_team_run_label"),
     ]
     assert progress(b, store) == {"dispatched": 0, "refused": 2, "unsent": 0}
     again = run_bench(b, store, updraft.client())
@@ -590,7 +662,33 @@ def test_tags_count_success_and_merge_readiness_the_report_counted():
     auth = tags["auth"]["arms"]["a"]
     assert auth["merge_ready_rate"]["trials"] == 1 and auth["success_rate"]["trials"] == 1
     empty = tag_summary({"arms": ["a"], "tasks": [{"task_id": "x", "results": {}}]}, {"x": ["t"]})
-    assert empty["t"]["arms"]["a"] == {"success_rate": None, "merge_ready_rate": None}
+    assert empty["t"]["arms"]["a"] == {
+        "success_rate": None,
+        "merge_ready_rate": None,
+        "hidden_test_pass_rate": None,
+    }
+    graded = {
+        "arms": ["a"],
+        "tasks": [
+            {
+                "task_id": "g1",
+                "results": {"a": {"outcome": "success", "hidden_tests_passed": True}},
+            },
+            {
+                "task_id": "g2",
+                "results": {"a": {"outcome": "success", "hidden_tests_passed": False}},
+            },
+            {
+                "task_id": "g3",
+                "results": {"a": {"outcome": "failure", "hidden_tests_passed": None}},
+            },
+        ],
+    }
+    hidden = tag_summary(graded, {"g1": ["t"], "g2": ["t"], "g3": ["t"]})["t"]["arms"]["a"]
+    assert (
+        hidden["hidden_test_pass_rate"]["successes"],
+        hidden["hidden_test_pass_rate"]["trials"],
+    ) == (1, 2)
 
 
 # --------------------------------------------------------------------------- #

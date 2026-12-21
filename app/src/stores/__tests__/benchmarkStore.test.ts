@@ -369,7 +369,7 @@ describe('a stored bench', () => {
       team: 'a',
       trial: null,
       status: 409,
-      disposition: 'issue_needs_benchmark_label'
+      disposition: 'issue_needs_team_run_label'
     })
     benches.dispatch
       .mockResolvedValueOnce({

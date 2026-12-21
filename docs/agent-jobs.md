@@ -19,10 +19,18 @@ Both sides meet on the account's **default** EventBridge bus, so neither stack n
 other's name and they can deploy in any order. Several Updraft stacks in one account share the
 bus; each event's `stack` field tells them apart, and it is part of every stored job's key.
 
+**Who does what.** Updraft executes: it runs the agents, the review loop and CI, and reports
+what happened (outcome, steps, models, tokens, cost, tool errors, the commit each job started
+from and the head it left). Nimbus evaluates: it owns the benchmark's tasks, its hidden tests
+and reference solutions, the grade of every job, the statistics and the report. Nothing about
+grading is sent to Updraft, and Updraft decides nothing about a benchmark's result.
+
 On Updraft's side (software-factory-cli):
 
 - #110 publishes the event, and #111 adds each step's model and usage. Both have shipped.
-- Benchmark jobs are ordinary jobs of team runs (`POST /api/benchmark/runs`), tagged for Nimbus.
+- Updraft has no benchmark concept. A benchmark's jobs are ordinary jobs of Updraft team
+  runs (`POST /api/team-runs`): several teams started on one issue from one commit, carrying
+  the tags Nimbus sends. Nimbus finds a benchmark's jobs by those tags.
 - #116 would replay events for jobs that finished before a tenant opted in.
 
 ## Turning it on
@@ -102,6 +110,8 @@ answers `400 agent_jobs_unavailable`.
 | `GET /agent-jobs/compare` | A comparison of jobs grouped by model (below). |
 | `GET /agent-jobs/benchmarks` | Benchmarks seen in a window (see [Benchmarks](#benchmarks)). |
 | `GET /agent-jobs/benchmarks/{benchmarkId}` | One benchmark, compared task by task. |
+| `PUT /agent-jobs/benchmarks/{benchmarkId}/grades` | Record the hidden-test grade of the benchmark's jobs (see [Hidden tests](#hidden-tests)). |
+| `PUT /agent-jobs/benchmarks/{benchmarkId}/grading` | Record which tasks hidden tests grade and the validation each is held to. With `/grades`, the only writes under `/agent-jobs`. |
 | `GET /agent-jobs/benchmark-comparison?benchmark=A&benchmark=B` | Whether benchmarks are comparable. |
 | `GET /agent-jobs/benchmarks/{benchmarkId}/production` | The benchmark's tier routes beside production outcomes (see [Benchmark vs production](#benchmark-vs-production)). |
 
@@ -197,25 +207,28 @@ fixed model) and compares the teams task by task (`basis: "paired"`). Each run i
 Updraft job.
 
 1. **Build.** In the Benchmarks tab, with `nimbus bench`, or from a saved suite version. A
-   benchmark is one repository and workflow from Updraft's catalog, the actor who dispatches
+   benchmark is one repository and workflow from Updraft's catalog (any repository of its
+   published config; name it when Updraft has several), the actor who dispatches
    it, its teams, its tasks (each an id, an issue and optional tags) and a number of trials.
    A suite version is an immutable, hashed list of tasks that any number of benchmarks launch
-   from. The catalog does not list pools, so a team name is checked only when Updraft refuses
-   it (`400 invalid_team`). A preflight shows the jobs left to send, what the catalog would
+   from. The catalog lists Updraft's teams and the repository's open issues labeled
+   `updraft:team-run`, so the preflight names a team Updraft has no pool for and an issue
+   without the label before anything is sent. A preflight shows the jobs left to send, what the catalog would
    refuse and an estimated cost from each team's earlier jobs. It is information only and does
    not gate a dispatch.
-2. **Dispatch.** Each task and trial is one `POST {UpdraftUrl}/api/benchmark/runs` with the
-   installation's API key: `{repository, issue, workflow, actor, teams, tags: {benchmarkId,
-   taskId, trial}, baseSha?}`. Updraft starts one job per team, once per benchmark, task, team
-   and trial, so a resend starts only what has not started; throttled teams are resent. Later
+2. **Dispatch.** Each task and trial is one `POST {UpdraftUrl}/api/team-runs` with the
+   installation's team run key: `{repository, issue, workflow, actor, teams, runKey, tags:
+   {benchmarkId, taskId, trial}, baseSha?}`. The `runKey` is `benchmarkId:taskId:trial`; the
+   tags are Nimbus's own and Updraft repeats them on each job without reading them. Updraft
+   starts one job per team, once per run key, so a resend starts only what has not started; throttled teams are resent. Later
    requests of a task (another trial, a team added afterwards) send the `baseSha` the first was
    answered with, so every job of a task starts from one commit. If a request gets no answer
    before the task's base is known, Updraft may have pinned that trial anyway, so the task's
-   other trials are held (`held`) until a later pass replays it, with the same tags and no
+   other trials are held (`held`) until a later pass replays it, with the same run key and no
    `baseSha`, and learns the pin. A refused replay (a 429 included) keeps the task held: only
    an answer naming the base releases it. Jobs get the normal review,
-   revisions and CI, and are never merged. Until Updraft retires benchmark mode the issue must
-   be in the benchmark repository and carry `updraft:benchmark`.
+   revisions and CI, and are never merged. The issue must carry `updraft:team-run`, applied by the actor. A task that names a `base`
+   in its suite file sends it as `baseSha` with its first request.
 3. **Ingest.** Each `Job Finished` event is stored with its `tags` (`{benchmarkId, taskId, team,
    trial}`; older per-agent jobs carry `arm`) and `ran: {baseSha, issueFingerprint}`.
    `GET /agent-jobs/benchmarks/{benchmarkId}` groups the jobs by tags: task, then team, then
@@ -227,16 +240,81 @@ Updraft job.
    (`GET /agent-jobs/benchmark-comparison?benchmark=A&benchmark=B`) when they cover the same
    tasks, each task ran on the same base and issue text in both, and one reviewer (the review
    steps' agent and model) reviewed every decided job.
-5. **Grading.** From the event only. `ci_passed` is the job's verification, test and static
-   check results, each where reported. A job is `merge_ready` when it succeeded, CI passed, the
-   reviewer said `ready-to-merge`, no blocker finding was left and no acceptance criterion was
-   unmet. The headline is `merge_ready_rate` once any job's readiness is known, else
-   `success_rate`. Pairs are compared with exact McNemar tests (Bonferroni-adjusted) and a
+5. **Grading.** Two grades, kept apart:
+   - **Hidden tests, Nimbus's own.** `nimbus bench grade` runs each task's hidden tests on
+     every finished job's pull request head and records the result
+     (see [Hidden tests](#hidden-tests)). A trial's `hidden_tests_passed` is `true` or `false`
+     for a grade of the job's own head made under the task's validation, `false` for a job
+     that opened no pull request, and unknown for a grader error, no grade, a pull request
+     with no recorded head, or a grade made under another validation.
+   - **The review, read from the event.** `ci_passed` is the job's verification, test and
+     static check results, each where reported. A job is `merge_ready` when it succeeded, CI
+     passed, the reviewer said `ready-to-merge`, no blocker finding was left and no acceptance
+     criterion was unmet. The reviewer sits inside Updraft's loop and its feedback drives the
+     entrant's revisions, so this is an opinion about the patch, not an independent test.
+
+   The headline is `hidden_test_pass_rate` for a benchmark recorded as having hidden tests
+   (`bench run` records it before the first job starts, so such a benchmark is never ranked
+   on its reviewer while it waits to be graded) and for any other once a job is graded; else
+   `merge_ready_rate` once any job's readiness is known, else `success_rate`. Arms are paired on `success`,
+   `merge_ready` and `hidden_tests`. Pairs are compared with exact McNemar tests (Bonferroni-adjusted) and a
    bootstrap interval of the per-task difference; trials of a task vote by majority. Each
    difficulty tier routes to the cheapest team whose shortfall against the best stays under 5
    points (an exact or Hoeffding bound). Quality rankings and routes are withheld
-   (`grading_issues`) when readiness is unknown, the reviewer is missing or varies, the builder
-   varies within a team, or trials were excluded.
+   (`grading_issues`) when a decided job of a graded task has no hidden-test grade for its
+   head, or was graded under another validation than its task's (or, with no hidden tests,
+   its readiness is unknown), the reviewer is missing or varies, the builder
+   varies within a team, or trials were excluded. A ranking also needs 20 decided, paired
+   tasks: trials of one task do not add to that.
+
+### Hidden tests
+
+A task's hidden tests are a test suite no entrant sees. They are Nimbus's, start to finish:
+
+| Step | Where | What |
+|---|---|---|
+| Keep | The suite's **grading remote** (`grading.remote`): a private git repository that is not the benchmark repository | The hidden tests at a frozen commit (`hidden_tests.ref` and `sha`), a known-good `reference` solution, and optional `faults` (deliberately broken solutions). |
+| Qualify | `nimbus bench validate`, on the machine that holds the suite | Isolation, the base gate, the reference gate, repeats and fault sensitivity. An `ok` task is recorded for exactly what was checked. |
+| Dispatch | `nimbus bench run` | Refuses a task whose hidden tests have no `ok` record. Records on the stack which tasks are graded and under which validation (`PUT /agent-jobs/benchmarks/{id}/grading`: task ids, validation keys and the hidden commit, nothing of the tests), and dispatches nothing if that fails. Sends Updraft the issue and the `base` commit, nothing else. |
+| Grade | `nimbus bench grade`, after the jobs finish | Each job's pull request head, the hidden paths over it, the command, in the suite's container image. The run is read from its JUnit report and held to the test cases the reference ran. |
+| Record | `PUT /agent-jobs/benchmarks/{id}/grades` | One grade per job: `{status, reason, passed, failed, total, sha, head_sha, validation, duration_ms, graded_at}`, stored beside the bench (`BENCHMARK#{id}` / `GRADE#{stack}#{jobId}`). The commands' output stays on the grading machine. |
+| Report | `GET /agent-jobs/benchmarks/{id}` | `hidden_tests`, `hidden_tests_passed` and `head_sha` on every trial; `hidden_test_pass_rate` per arm, tag, tier and input size; the `hidden_tests` pair. |
+
+A grade's `status` is `passed`, `failed`, `error` (the grader could not run or timed out, its
+report could not be read, or the job's pull request has no recorded head: it says nothing of
+the code) or `not-run` (the job opened no pull request). A `failed` grade with a `reason`
+failed without a failing test case: no report, a non-zero exit, or other test cases than the
+validated ones. A redelivered `Job Finished` event rewrites the job's item and leaves its
+grade alone.
+
+A grade counts only for the head it ran on, and only if it was made under its task's
+**validation**: the one grading definition (hidden commit, paths, command, report, count,
+image, base and reference) every arm and trial of the task is held to. The stack keeps each
+task's (`BENCHMARK#{id}` / `GRADING`); a benchmark that recorded none uses the validation its
+grades share. A task whose jobs were graded under different validations (a regrade that
+reached only some teams, a changed command) is listed in the report's `grading.mixed_tasks`
+or named in `grading_issues`, and no ranking rests on it until all are graded again.
+
+What this does not do:
+- **Isolation is checked with the grader's own git credentials.** `validate` proves the hidden
+  ref, the reference and the faults cannot be fetched from the benchmark repository by name or
+  by commit. It cannot see Updraft's agent sandbox, so keep the grading remote outside the
+  installation Updraft's GitHub App can reach.
+- **Grading is not adversarial.** The submitted code runs in the same checkout, and usually
+  the same process, as the tests. A pass needs the validated test cases in the report, and
+  the command may only start from files the hidden commit supplies, so a submission cannot
+  pass by skipping the suite, printing a summary, exiting zero or swapping the script the
+  command runs. One written to find the overlaid test files at run time and write a matching
+  report itself still could: nothing the grader reads is out of its reach. The grade is
+  objective for agents that do not know a grader exists, which is what a benchmark run is;
+  it is not proof against a submission built to defeat it, and the container protects the
+  host, not the result.
+- **The paths the hidden tests occupy are overwritten, nothing else.** Runner configuration
+  the hidden commit does not supply (a `vitest.config`, a `conftest.py`, the lockfile) is the
+  submission's, and the runner loads it. List it among `paths` to grade every head with the
+  hidden commit's configuration.
+- **Benches built in the app or by the MCP tools carry no hidden tests.** They are graded by
+  `nimbus bench grade --suite` with a suite file naming the same task ids.
 
 ### Calibrating the judge
 

@@ -145,13 +145,13 @@ start evaluations, and can never dispatch a benchmark.
 | `list_evaluations` | `evals:read` | Evaluations newest first, by kind, status or `tags` (every one named). |
 | `compare_evaluations` | `evals:read` | Suite evaluations of the same suite as different arms, case by case and per category of work. |
 | `list_benchmarks` | `bench:read` | Benchmarks with jobs in a window, plus every bench built in the app. |
-| `get_bench_report` | `bench:read` | One benchmark's paired report, as `nimbus bench report --json` gives it: merge-ready and success rates from each job's review and CI, and whether each task's arms (teams) ran the same base commit and issue text. |
+| `get_bench_report` | `bench:read` | One benchmark's paired report, as `nimbus bench report --json` gives it: the hidden-test pass rate from Nimbus's own grades (recorded by `nimbus bench grade`; no MCP tool runs or records one), merge-ready and success rates from each job's review and CI, and whether each task's arms (teams) ran the same base commit and issue text. |
 | `get_bench_production` | `bench:read` | A benchmark's difficulty-tier routes beside production outcomes. |
 | `list_benches` / `get_bench` | `bench:read` | Benches built in the app; one in full (teams, tasks, progress). |
 | `get_agent_job` | `bench:read` | One finished Updraft job as Nimbus stored it, by Updraft's `stack` and `jobId`: model, tier and how its route was chosen, cost, duration, outcome, review, CI, merge, tags. |
 | `list_agent_jobs` | `bench:read` | Finished Updraft jobs, newest first; pages with `next_cursor`. |
 | `compare_agent_jobs` | `bench:read` | Production jobs in a window compared by model (or effort, agent, adapter). Compare the windows before and after a routing change to measure it. |
-| `get_benchmark_catalog` | `bench:read` | What Updraft can benchmark here: the repository, workflows with the logins allowed to dispatch them, issues. It does not list teams. |
+| `get_benchmark_catalog` | `bench:read` | What Updraft can run: its teams and repositories and, for `repository` (or its only one), the workflows with the logins allowed to dispatch them and the open issues labeled `updraft:team-run`. |
 | `preflight_bench` | `bench:read` | What a dispatch now would send and may cost, its blockers and warnings. Informational; dispatches nothing. |
 | `create_bench` / `add_bench_team` / `add_bench_tasks` | `bench:write` | Build a bench: a workflow and the actor it is dispatched as, Updraft teams (pools; each is an arm) and tasks (issues). Dispatch nothing. |
 | `dispatch_bench` | `bench:write` | Send the cells not yet dispatched as ordinary Updraft jobs tagged with the benchmark, task, team and trial. Spends on Updraft. See [Dispatching](#dispatching). |

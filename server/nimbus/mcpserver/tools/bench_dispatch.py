@@ -122,7 +122,7 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
     backend = ctx.backend
 
     async def create_bench(
-        workflow: Annotated[str, Field(description="One of the catalog's benchmark workflows.")],
+        workflow: Annotated[str, Field(description="One of the repository's workflows.")],
         benchmark_id: Annotated[
             str | None, Field(default=None, description="Optional id; one is made if left out.")
         ] = None,
@@ -135,9 +135,18 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
                 "actors in the catalog. May be left out when the workflow has exactly one.",
             ),
         ] = None,
+        repository: Annotated[
+            str | None,
+            Field(
+                default=None,
+                description="owner/name of the repository the benchmark runs in. May be "
+                "left out when Updraft has only one.",
+            ),
+        ] = None,
     ) -> Any:
         spec = {
             "workflow": workflow,
+            "repository": repository,
             "benchmark_id": benchmark_id,
             "trials": trials,
             "actor": actor,
@@ -150,8 +159,8 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
         create_bench,
         title="Create a bench",
         description=(
-            "Create a new, empty benchmark (a bench) on one of Updraft's benchmark "
-            "workflows and the repository Updraft benchmarks. Then add teams "
+            "Create a new, empty benchmark (a bench) on one of the workflows of one of "
+            "Updraft's repositories. Then add teams "
             "(add_bench_team) and tasks (add_bench_tasks), preflight_bench, and "
             "dispatch_bench. Dispatches nothing."
         ),
@@ -176,7 +185,7 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
         description=(
             "Add an Updraft team (a pool; a one-agent team is a fixed model) to a bench as "
             "an arm; it runs every task on the next dispatch. Adding the same team again "
-            "changes nothing. Updraft's catalog does not list teams, so an unknown name is "
+            "changes nothing. The name is not checked here, so an unknown one is "
             "only refused when dispatched. Dispatches nothing."
         ),
         annotations=WRITE,
@@ -351,7 +360,7 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
 
     async def launch_bench_suite(
         suite_id: Annotated[str, Field(min_length=1, max_length=64, description="The suite.")],
-        workflow: Annotated[str, Field(description="One of the catalog's benchmark workflows.")],
+        workflow: Annotated[str, Field(description="One of the repository's workflows.")],
         teams: Annotated[
             list[str],
             Field(min_length=1, description="The Updraft teams (pools) to compare."),

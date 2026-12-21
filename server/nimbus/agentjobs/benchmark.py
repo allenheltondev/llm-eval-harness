@@ -4,7 +4,7 @@ Pure functions over stored jobs, like :mod:`nimbus.agentjobs.compare`: the route
 jobs and hands them here.
 
 **What a benchmark job is.** An ordinary Updraft job of a team run
-(``POST /api/benchmark/runs``), tagged ``benchmarkId``, ``taskId``, ``team`` and ``trial``.
+(``POST /api/team-runs``), tagged ``benchmarkId``, ``taskId``, ``team`` and ``trial``.
 An arm is a team: an Updraft pool. Jobs of Updraft's older per-agent dispatch carry ``arm``
 in place of ``team`` and are read the same way. Each job gets the normal review, revisions
 and CI. Its Job Finished event echoes the tags and adds ``ran``: the commit it started from
@@ -34,8 +34,22 @@ job yet -- or whose only job was retried and the retry has not finished -- is ``
   with no blocker and every acceptance criterion met. Any one of those known to have
   failed makes it ``False``; otherwise it is unknown (``None``).
 
-The headline is ``merge_ready_rate`` when any job's readiness is known, else
-``success_rate``. Arms are paired on ``success`` and ``merge_ready``.
+**Hidden tests** are Nimbus's own, objective grade. ``nimbus bench grade`` runs a task's
+hidden tests (:mod:`nimbus.agentjobs.hidden_tests`) against each job's pull request head
+and stores the result beside the bench; the router attaches it to the job as ``grade``.
+A trial ``hidden_tests_passed`` when its grade says so for the job's own head; a job that
+left no head did not pass; a grader error, or no grade, is unknown (``None``).
+
+A grade counts only if it was made under the task's grading definition (``validation``):
+the one recorded for the task when the benchmark was dispatched or graded, else the one
+all the task's grades share. A job graded under another -- other hidden tests, command or
+image, or a regrade that reached only some teams -- is unknown, and no ranking rests on a
+task so graded.
+
+The headline is ``hidden_test_pass_rate`` for a benchmark recorded as having hidden tests,
+from its first job on, and for any other once a job is graded; else
+``merge_ready_rate`` when any job's readiness is known, else ``success_rate``. Arms are
+paired on ``success``, ``merge_ready`` and ``hidden_tests``.
 
 **Trials.** Each trial is its own job. An arm's rates count *trials*; two arms are still
 compared *task by task*: McNemar on each task's majority outcome (a task where either arm's
@@ -61,6 +75,7 @@ from collections import Counter
 from collections.abc import Iterable, Mapping
 from typing import Any, Literal
 
+from nimbus.agentjobs import hidden_tests
 from nimbus.agentjobs.compare import (
     MIN_SAMPLE,
     UNKNOWN,
@@ -79,10 +94,17 @@ Outcome = Literal["success", "failure", "excluded", "pending"]
 
 #: A difference is ``distinguishable`` when McNemar's p is below this.
 ALPHA = 0.05
-#: The metrics arms are paired on: the job's outcome, and whether it was merge-ready.
-PAIR_METRICS = ("success", "merge_ready")
+#: The metrics arms are paired on: the job's outcome, whether it was merge-ready, and
+#: whether it passed the task's hidden tests.
+PAIR_METRICS = ("success", "merge_ready", "hidden_tests")
 #: The summary field each paired metric is the headline of.
-HEADLINES = {"success": "success_rate", "merge_ready": "merge_ready_rate"}
+HEADLINES = {
+    "success": "success_rate",
+    "merge_ready": "merge_ready_rate",
+    "hidden_tests": "hidden_test_pass_rate",
+}
+#: The headlines a quality ranking can rest on: a graded quality call, not a bare outcome.
+QUALITY_HEADLINES = ("hidden_test_pass_rate", "merge_ready_rate")
 #: A benchmark, task or arm id, as Nimbus sends them in a job's tags.
 BENCHMARK_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 #: The most arms and tasks one report covers -- asked for and seen together.
@@ -110,6 +132,7 @@ TIERS = ("routine", "standard", "complex", "high-risk")
 TIER_FIELDS = (
     "success_rate",
     "merge_ready_rate",
+    "hidden_test_pass_rate",
     "acceptance_met_rate",
     "ci_pass_rate",
     "cost_per_success",
@@ -314,6 +337,10 @@ def _pending() -> dict[str, Any]:
         "verdict": None,
         "ci_passed": None,
         "merge_ready": None,
+        "head_sha": None,
+        "hidden_tests": None,
+        "hidden_tests_passed": None,
+        "pull_request": None,
         "reviewer": None,
         "base_sha": None,
         "issue_fingerprint": None,
@@ -324,8 +351,32 @@ def _pending() -> dict[str, Any]:
     }
 
 
-def task_result(job: Mapping[str, Any] | None) -> dict[str, Any]:
-    """One task/arm trial's result from its job, or ``pending`` with none."""
+#: A task whose jobs were graded under more than one grading definition, with none recorded
+#: as the task's own: no grade of it is comparable with another.
+MIXED_VALIDATION = "mixed"
+
+
+def task_validation(
+    expected: Mapping[str, Any] | None, jobs: Iterable[Mapping[str, Any] | None]
+) -> str | None:
+    """The grading definition a task's jobs are all held to: the one recorded for the task
+    (``expected``), else the one its grades share, else :data:`MIXED_VALIDATION` when they
+    do not share one. ``None`` when nothing says (no grade yet, or grades that name none)."""
+    if expected and expected.get("validation"):
+        return str(expected["validation"])
+    seen = {
+        grade.get("validation")
+        for job in jobs
+        if isinstance(grade := ((job or {}).get("grade") or {}).get("hidden_tests"), dict)
+    }
+    if len(seen) > 1:
+        return MIXED_VALIDATION
+    return next(iter(seen), None)
+
+
+def task_result(job: Mapping[str, Any] | None, validation: str | None = None) -> dict[str, Any]:
+    """One task/arm trial's result from its job, or ``pending`` with none. Its hidden-test
+    grade counts only if made under ``validation``, when the task has one."""
     if job is None:
         return _pending()
     verdict_class = outcome_class(job)
@@ -339,6 +390,9 @@ def task_result(job: Mapping[str, Any] | None) -> dict[str, Any]:
     ci = ci_passed(job)
     accepted = _acceptance_met(job)
     ran = _ran(job)
+    head_sha = (job.get("pr") or {}).get("head_sha")
+    pull_request = (job.get("pr") or {}).get("number")
+    grade = (job.get("grade") or {}).get("hidden_tests")
     return {
         "job_id": job.get("job_id"),
         # The id ``GET /agent-jobs/{id}`` serves the whole job under.
@@ -357,6 +411,15 @@ def task_result(job: Mapping[str, Any] | None) -> dict[str, Any]:
         "ci_passed": ci,
         "merge_ready": _merge_ready(
             outcome, ci, loop.get("verdict"), (findings or {}).get("blocker"), accepted
+        )
+        if decided
+        else None,
+        # The head the job left, and Nimbus's own grade of it (module docstring).
+        "head_sha": head_sha,
+        "pull_request": pull_request,
+        "hidden_tests": grade,
+        "hidden_tests_passed": hidden_tests.passed(
+            grade, head_sha, pull_request=pull_request, validation=validation
         )
         if decided
         else None,
@@ -470,7 +533,8 @@ def _family(jobs: list[Mapping[str, Any]]) -> str | None:
 
 
 def _input_size(decided: list[Trial]) -> dict[str, Any]:
-    """Success and merge-ready rates by how much input the credited step read."""
+    """Success, merge-ready and hidden-test pass rates by how much input the credited
+    step read."""
     buckets: dict[str, list[Trial]] = {label: [] for label, _ in INPUT_BUCKETS}
     unreported = 0
     for result, job in decided:
@@ -496,6 +560,16 @@ def _input_size(decided: list[Trial]) -> dict[str, Any]:
                         ]
                     ),
                     len(ready),
+                ),
+                "hidden_test_pass_rate": _rate(
+                    sum(
+                        graded := [
+                            r["hidden_tests_passed"]
+                            for r, _ in members
+                            if r["hidden_tests_passed"] is not None
+                        ]
+                    ),
+                    len(graded),
                 ),
             }
             for label, members in buckets.items()
@@ -604,6 +678,7 @@ def _summarize(cells: list[Cell]) -> dict[str, Any]:
     accepted = [r["acceptance_met"] for r, _ in decided if r["acceptance_met"] is not None]
     ci = [r["ci_passed"] for r, _ in decided if r["ci_passed"] is not None]
     ready = [r["merge_ready"] for r, _ in decided if r["merge_ready"] is not None]
+    hidden = [r["hidden_tests_passed"] for r, _ in decided if r["hidden_tests_passed"] is not None]
     coverage = [
         r["requirements_coverage"] for r, _ in decided if r["requirements_coverage"] is not None
     ]
@@ -618,6 +693,7 @@ def _summarize(cells: list[Cell]) -> dict[str, Any]:
     return {
         "success_rate": _rate(succeeded, len(decided)),
         "merge_ready_rate": _rate(sum(ready), len(ready)),
+        "hidden_test_pass_rate": _rate(sum(hidden), len(hidden)),
         "acceptance_met_rate": _rate(sum(accepted), len(accepted)),
         "ci_pass_rate": _rate(sum(ci), len(ci)),
         "requirements_coverage": statistics.fmean(coverage) if coverage else None,
@@ -807,6 +883,8 @@ def _tiers(
     comparable: list[bool],
     primary: str,
     run_issues: list[str],
+    validations: list[str | None],
+    required: list[bool],
 ) -> dict[str, Any]:
     """Each difficulty tier's arm rates over its tasks, and the arm to route it to."""
     out: dict[str, Any] = {}
@@ -822,7 +900,15 @@ def _tiers(
             if assessed == tier and ok
         ]
         jobs = [job for row in rows for cell in row.values() for _, job in cell if job]
-        issues = list(run_issues) + _grading_issues(rows, jobs, primary)
+        in_tier = [assessed == tier for assessed in tiers]
+        issues = list(run_issues) + _grading_issues(
+            rows,
+            jobs,
+            primary,
+            [v for v, here in zip(validations, in_tier, strict=True) if here],
+            [needs for needs, here in zip(required, in_tier, strict=True) if here],
+            recorded=any(required),
+        )
         if len(paired) < len(rows):
             issues.append("Some tasks in this tier are not comparable across arms.")
         if any(arms[arm]["pending"] for arm in arm_names):
@@ -876,6 +962,8 @@ def _passed(result: Mapping[str, Any], job: Mapping[str, Any] | None, metric: st
         return None
     if metric == "merge_ready":
         return result["merge_ready"]
+    if metric == "hidden_tests":
+        return result["hidden_tests_passed"]
     return result["outcome"] == "success"
 
 
@@ -978,12 +1066,50 @@ def _tier_warnings(
 
 
 def _grading_issues(
-    table: list[dict[str, Cell]], jobs: list[Mapping[str, Any]], primary: str
+    table: list[dict[str, Cell]],
+    jobs: list[Mapping[str, Any]],
+    primary: str,
+    validations: list[str | None],
+    required: list[bool],
+    *,
+    recorded: bool,
 ) -> list[str]:
-    """What keeps a quality ranking from resting on one consistent grading."""
+    """What keeps a quality ranking from resting on one consistent grading. ``recorded``:
+    the benchmark recorded which of its tasks hidden tests grade (``required``)."""
     issues = []
-    if primary != "merge_ready_rate":
-        issues.append("No job reported a review verdict and CI result. No quality ranking.")
+    if primary == "hidden_test_pass_rate":
+        # With a record of which tasks are graded, only those need a grade; without one,
+        # every decided job does.
+        needed = [
+            (r, validation)
+            for row, validation, needs in zip(table, validations, required, strict=True)
+            if needs or not recorded
+            for cell in row.values()
+            for r, _ in cell
+            if r["outcome"] in DECIDED and r["hidden_tests_passed"] is None
+        ]
+        stale = [
+            r
+            for r, validation in needed
+            if isinstance(r["hidden_tests"], dict)
+            and validation is not None
+            and r["hidden_tests"].get("validation") != validation
+        ]
+        if stale:
+            issues.append(
+                f"{len(stale)} decided job(s) were graded under another grading definition "
+                "than their task's (the hidden tests, their command or their image changed, "
+                "or only some were graded again): grade them again with `nimbus bench grade`. "
+                "No quality ranking."
+            )
+        if len(needed) > len(stale):
+            issues.append(
+                "Some decided jobs have no hidden-test grade for their head. No quality ranking."
+            )
+    elif primary != "merge_ready_rate":
+        issues.append(
+            "No job has a hidden-test grade or a review verdict and CI result. No quality ranking."
+        )
     elif any(
         r["merge_ready"] is None
         for row in table
@@ -1017,6 +1143,7 @@ def benchmark_report(
     arms: Iterable[str] | None = None,
     tasks: Iterable[str] | None = None,
     trials: int | None = None,
+    grading: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Group a benchmark's jobs by their tags and compare its arms task by task.
 
@@ -1028,6 +1155,10 @@ def benchmark_report(
             ``pending``; without them, only what some job reported is known.
         trials: How many times each task/arm was dispatched (default 1), or as many as some
             job reported, if more.
+        grading: The tasks graded by hidden tests, each with the ``validation`` its jobs
+            are held to (:meth:`nimbus.agentjobs.grades.GradeStore.expected`). With any,
+            the hidden tests are the metric before a job is graded, and a grade made under
+            another validation is unknown, not a result.
 
     Raises:
         InvalidBenchmarkIdError: An ``arms``/``tasks`` entry is not a benchmark id.
@@ -1054,10 +1185,12 @@ def benchmark_report(
     _check_size(arm_names, task_ids, trial_count)
     duplicates = 0
     table: list[dict[str, Cell]] = []
+    expected = grading or {}
+    validations: list[str | None] = []
     for task_id in task_ids:
-        row: dict[str, Cell] = {}
+        chosen: dict[str, list[Mapping[str, Any] | None]] = {}
         for arm in arm_names:
-            cell: Cell = []
+            chosen[arm] = []
             for trial in range(1, trial_count + 1):
                 # A retried job is superseded by its retry; until the retry finishes, the
                 # trial is pending. Of several current jobs, the latest finished counts.
@@ -1065,10 +1198,16 @@ def benchmark_report(
                     j for j in grouped.get((task_id, arm, trial), []) if not j.get("retried_as")
                 ]
                 duplicates += max(0, len(current) - 1)
-                job = current[-1] if current else None
-                cell.append((task_result(job), job))
-            row[arm] = cell
-        table.append(row)
+                chosen[arm].append(current[-1] if current else None)
+        # Every arm and trial of a task is held to one grading definition.
+        validation = task_validation(
+            expected.get(task_id), (job for found in chosen.values() for job in found)
+        )
+        validations.append(validation)
+        table.append(
+            {arm: [(task_result(job, validation), job) for job in chosen[arm]] for arm in arm_names}
+        )
+    required = [task_id in expected for task_id in task_ids]
 
     ran = [task_ran(row) for row in table]
     comparable = [r["status"] == "comparable" for r in ran]
@@ -1085,12 +1224,25 @@ def benchmark_report(
     readiness_known = any(
         r["merge_ready"] is not None for row in table for cell in row.values() for r, _ in cell
     )
-    primary = "merge_ready_rate" if readiness_known else "success_rate"
+    # A benchmark with hidden tests is measured by them from the start: its ranking never
+    # falls back on the reviewer's verdict while its jobs wait to be graded.
+    graded = any(required) or any(
+        r["hidden_tests"] is not None for row in table for cell in row.values() for r, _ in cell
+    )
+    primary = (
+        "hidden_test_pass_rate"
+        if graded
+        else "merge_ready_rate"
+        if readiness_known
+        else "success_rate"
+    )
     for arm_summary in summary.values():
         arm_summary["headline"] = primary
     assessed = [task_tier(row) for row in table]
     task_tiers = [tier for tier, _ in assessed]
-    issues = _grading_issues(table, current_jobs, primary)
+    issues = _grading_issues(
+        table, current_jobs, primary, validations, required, recorded=any(required)
+    )
     eligible = (
         bool(table)
         and len(arm_names) > 1
@@ -1107,7 +1259,7 @@ def benchmark_report(
         pair["distinguishable"] = p is not None and p * comparisons < ALPHA
         pair["ranking_eligible"] = (
             eligible
-            and primary == "merge_ready_rate"
+            and primary in QUALITY_HEADLINES
             and not pair["small_sample"]
             and pair["metric"] == headline_metric
         )
@@ -1116,6 +1268,14 @@ def benchmark_report(
         "basis": "paired",
         "primary_metric": primary,
         "grading_issues": issues,
+        "grading": {
+            "required_tasks": [t for t, needs in zip(task_ids, required, strict=True) if needs],
+            "mixed_tasks": [
+                t
+                for t, validation in zip(task_ids, validations, strict=True)
+                if validation == MIXED_VALIDATION
+            ],
+        },
         "ranking_eligible": any(pair["ranking_eligible"] for pair in pairs),
         "arms": arm_names,
         "trials": trial_count,
@@ -1141,6 +1301,8 @@ def benchmark_report(
             primary,
             (["Duplicate jobs in the benchmark."] if duplicates else [])
             + (["Jobs without a task or arm tag in the benchmark."] if unlabelled else []),
+            validations,
+            required,
         ),
         "pairs": pairs,
         "pending": pending,

@@ -155,6 +155,33 @@ def test_an_actor_no_longer_allowed_blocks():
     assert result["blockers"][0]["subjects"] == ["allen"]
 
 
+def test_a_team_updraft_has_no_pool_for_blocks():
+    teams = [{"name": "flash", "agents": [{"name": "flash", "adapter": "vibe"}]}]
+    result = run(planned(1), catalog=catalog(teams=teams))
+    assert codes(result, "blockers") == ["team_unknown"]
+    assert result["blockers"][0]["subjects"] == ["sonnet"]
+    both = [*teams, {"name": "sonnet", "agents": []}]
+    assert run(planned(1), catalog=catalog(teams=both))["blockers"] == []
+
+
+def test_an_issue_without_the_team_run_label_blocks_only_while_it_has_cells_to_send():
+    b = add_task(planned(1), {"id": "other", "issue": 18})
+    result = run(b)
+    assert codes(result, "blockers") == ["issue_not_labeled"]
+    blocker = result["blockers"][0]
+    assert blocker["subjects"] == ["other"]
+    assert "#18 (other)" in blocker["message"] and "updraft:team-run" in blocker["message"]
+    assert "Apply the label as allen" in blocker["message"]
+    # Every cell of that task already sent: its issue no longer matters.
+    sent = {cell_key("other", team, 1): {"status": 202} for team in b["teams"]}
+    assert run(b, sent)["blockers"] == []
+    # A list Updraft cut short, or did not send, proves nothing.
+    assert run(b, catalog=catalog(issuesTruncated=True))["blockers"] == []
+    without = catalog()
+    del without["issues"]
+    assert run(b, catalog=without)["blockers"] == []
+
+
 def test_an_unreadable_catalog_warns_and_checks_nothing_it_holds():
     result = run(planned(1), catalog=None)
     assert "catalog_unavailable" in codes(result, "warnings")

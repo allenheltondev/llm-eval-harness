@@ -246,7 +246,9 @@ class FakeTable:
         ScanIndexForward: bool = True,
         Limit: int | None = None,
         ExclusiveStartKey: dict[str, Any] | None = None,
+        ConsistentRead: bool = False,
     ) -> dict[str, Any]:
+        self.consistent_reads += int(ConsistentRead)
         if IndexName is not None:
             rows = [item for item in self.items if GSI1_PK in item]
 

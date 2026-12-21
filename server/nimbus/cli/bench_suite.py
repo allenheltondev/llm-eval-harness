@@ -358,7 +358,7 @@ def add_parser(actions: Any, output: argparse.ArgumentParser) -> None:
         "launch", parents=[output], help="a new benchmark of a version, dispatched"
     )
     launch.add_argument("ref", metavar="REF", help=ref_help)
-    launch.add_argument("--workflow", required=True, help="the Updraft benchmark workflow")
+    launch.add_argument("--workflow", required=True, help="the Updraft workflow the jobs run")
     launch.add_argument(
         "--team", action="append", required=True, metavar="NAME", help="an Updraft team (repeat)"
     )
