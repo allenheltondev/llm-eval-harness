@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import types
@@ -10,7 +11,7 @@ from typing import Any
 import httpx
 import pytest
 
-from nimbus.cli import bench, bench_preflight
+from nimbus.cli import bench, bench_preflight, remote
 from tests import test_cli_bench
 from tests.test_cli_bench import KEY as SUITE_KEY
 from tests.test_cli_bench import SUITE, UPDRAFT, cli
@@ -232,3 +233,127 @@ def test_confirm_asks_only_a_terminal(monkeypatch):
     assert bench_preflight.confirm("go? ", err) is True and err.getvalue() == "go? "
     monkeypatch.setattr(bench_preflight.sys, "stdin", Terminal("\n"))
     assert bench_preflight.confirm("go? ", err) is False
+
+
+def test_a_team_with_no_enabled_agent_stops_the_run(world, suite_file):
+    world.catalog = catalog(
+        teams=[
+            {"name": "flash", "agents": [{"name": "f1", "enabled": False}]},
+            {"name": "baseline", "agents": [{"name": "b1", "enabled": True}]},
+        ]
+    )
+    result = cli("bench", "run", "--suite", suite_file(), "--no-wait", "--yes")
+    assert result.code == 2 and world.dispatched == []
+    assert "| blocker: flash: no enabled agent in Updraft (disabled: f1)" in result.err
+
+
+def test_a_resume_leaves_runs_that_may_have_started_to_updraft(world, suite_file):
+    on = [{"name": n, "agents": [{"name": n, "enabled": True}]} for n in ("flash", "baseline")]
+    world.catalog = catalog(pools=on)
+    # One run is accepted with flash throttled, the other's answers are all lost.
+    tasks = [task["id"] for task in SUITE["tasks"]]
+    world.refuse_team[(tasks[0], "flash")] = [(429, "throttled")] * 3
+    world.refuse[tasks[1]] = [(None, {})] * 3
+    path = suite_file()
+    first = cli("bench", "run", "--suite", path, "--benchmark-id", "r1", "--no-wait", "--yes")
+    assert first.code == 1
+    recorded = bench.load_manifest("r1")
+    assert {key: run["state"] for key, run in recorded["runs"].items()} == {
+        f"{tasks[0]}:1": "started",
+        f"{tasks[1]}:1": "attempted",
+    }
+    assert recorded["task_unanswered"] == {tasks[1]: 1}
+
+    world.catalog = catalog(pools=[{"name": "flash", "agents": []}, on[1]])
+    again = cli("bench", "run", "--suite", path, "--benchmark-id", "r1", "--no-wait", "--yes")
+    assert "| warning: Updraft's current config would not run these teams" in again.err
+    assert again.code == 0, again.err
+    # A benchmark that has not started is stopped.
+    fresh = cli("bench", "run", "--suite", path, "--benchmark-id", "r2", "--no-wait", "--yes")
+    assert fresh.code == 2 and "| blocker: flash: no enabled agent" in fresh.err
+
+
+def _pools(version: int, *on: str) -> dict[str, Any]:
+    return catalog(
+        configVersion=version,
+        pools=[
+            {"name": n, "agents": [{"name": n, "enabled": n in on}]} for n in ("flash", "baseline")
+        ],
+    )
+
+
+def test_a_later_trial_lost_after_the_base_is_known_is_replayed_on_its_own_config(
+    world, suite_file, monkeypatch
+):
+    world.catalog = _pools(1, "flash", "baseline")
+    task = SUITE["tasks"][0]
+    path = suite_file({**SUITE, "tasks": [task], "trials": 2})
+    handle, posts = world.handle, []
+
+    def lose_the_second(request: httpx.Request) -> httpx.Response:
+        answer = handle(request)
+        if request.url.path.endswith("/api/team-runs"):
+            posts.append(json.loads(request.content))
+            if posts[-1]["tags"]["trial"] == 2 and len(posts) <= 4:
+                raise httpx.ReadTimeout("lost", request=request)
+        return answer
+
+    monkeypatch.setattr(remote, "transport", httpx.MockTransport(lose_the_second))
+    run = ("bench", "run", "--suite", path, "--benchmark-id", "r1", "--no-wait", "--yes")
+    assert cli(*run).code == 1
+    recorded = bench.load_manifest("r1")
+    assert recorded["task_bases"] and recorded["task_unanswered"] == {}
+    assert recorded["runs"][f"{task['id']}:2"]["state"] == "attempted"
+
+    world.catalog = _pools(2, "baseline")
+    again = cli(*run)
+    assert again.code == 0, again.err
+    assert {post["configVersion"] for post in posts} == {1}
+    assert "| blocker: flash" in cli(*run[:5], "r2", *run[6:]).err
+
+
+def test_a_run_that_died_before_recording_its_answers_is_replayed(world, suite_file, monkeypatch):
+    world.catalog = _pools(1, "flash", "baseline")
+    path = suite_file({**SUITE, "tasks": SUITE["tasks"][:1], "trials": 2})
+    run = ("bench", "run", "--suite", path, "--benchmark-id", "r1", "--no-wait", "--yes")
+    send = bench._send
+
+    async def die(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        await send(*args, **kwargs)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patched:
+        patched.setattr(bench, "_send", die)
+        with contextlib.suppress(KeyboardInterrupt):
+            cli(*run)
+    assert len(world.dispatched) == 1
+    recorded = bench.load_manifest("r1")
+    assert recorded["dispatched"] == [] and len(recorded["runs"]) == 1
+
+    # Off now, and the branch moved: the accepted trial is replayed first, naming no base.
+    world.catalog = _pools(2, "baseline")
+    world.heads = ["d" * 40]
+    blocked = cli(*run)
+    # Its second trial never started, so flash still blocks that one.
+    assert blocked.code == 2 and "| blocker: flash" in blocked.err
+    assert "| warning: Updraft's current config would not run these teams" in blocked.err
+    world.catalog = _pools(3, "flash", "baseline")
+    assert cli(*run).code == 0
+    replay, second = (body for body, _ in world.dispatched[1:])
+    assert "baseSha" not in replay and replay["configVersion"] == 1
+    assert second["baseSha"] == "c" * 40 and second["configVersion"] == 3
+
+
+def test_jobs_sent_again_name_the_config_their_run_was_pinned_to(world, suite_file):
+    world.catalog = _pools(1, "flash", "baseline")
+    world.slots = 1
+    path = suite_file({**SUITE, "tasks": SUITE["tasks"][:1], "trials": 3})
+    run = ("bench", "run", "--suite", path, "--benchmark-id", "r1", "--no-wait", "--yes")
+    assert cli(*run).code == 1 and len(world.seen) == 1
+    # Resumed after another config was published, with room for one more job a round.
+    world.catalog = _pools(2, "flash", "baseline")
+    world.finish_each = 1
+    resumed = cli(*run, "--capacity-wait-minutes", "60")
+    assert resumed.code == 0, resumed.err
+    assert len(world.seen) == 6 and world.most_running == 1
+    assert {post["configVersion"] for post, _ in world.dispatched} == {1}

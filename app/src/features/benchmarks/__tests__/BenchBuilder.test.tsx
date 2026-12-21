@@ -102,7 +102,10 @@ describe('helpers', () => {
 
   it('says what a refusal means, and passes on one it does not know', () => {
     expect(refusalText('issue_needs_team_run_label', 409)).toContain('not labeled updraft:team-run')
-    expect(refusalText('invalid_team', 400)).toBe('Updraft has no team by that name')
+    expect(refusalText('invalid_team', 400)).toBe('Updraft cannot run this team in this workflow')
+    expect(refusalText('invalid_team', 400, 'its only agent is the only reviewer')).toBe(
+      'Updraft cannot run this team in this workflow: its only agent is the only reviewer'
+    )
     expect(refusalText('something_new', 418)).toBe('something_new (418)')
     expect(refusalText(null, null)).toBe('refused')
   })
@@ -256,7 +259,7 @@ describe('BenchEditor', () => {
     const add = await screen.findByTestId('add-team')
     expect(add).toBeDisabled()
     expect(screen.getByTestId('bench-editor')).toHaveTextContent(
-      'Updraft checks the name when it dispatches'
+      'It needs at least one enabled agent'
     )
     fireEvent.change(screen.getByLabelText('Team'), { target: { value: 'not a team' } })
     expect(add).toBeDisabled()
@@ -482,6 +485,30 @@ describe('BenchEditor', () => {
     useBenchmarkStore.setState({ unfinished: 0 })
     rerender(<BenchEditor bench={stored()} />)
     expect(screen.queryByTestId('bench-unfinished')).not.toBeInTheDocument()
+  })
+
+  it('says why jobs were not sent, once per reason', async () => {
+    const message = 'off: no enabled agent in Updraft (disabled: a)'
+    const cell = { team: 'off', trial: 1, reasons: [{ code: 'team_no_enabled_agent', message }] }
+    benches.dispatch.mockResolvedValue({
+      benchmark_id: 'pilot',
+      sent: [],
+      refused: [],
+      remaining: 0,
+      held: 0,
+      total: 2,
+      blocked: [
+        { ...cell, task_id: 't1' },
+        { ...cell, task_id: 't2' }
+      ]
+    })
+    benches.get.mockResolvedValue(stored())
+    render(<BenchEditor bench={stored()} />)
+    void useBenchmarkStore.getState().dispatch()
+    const blocked = await screen.findByTestId('bench-blocked')
+    expect(blocked).toHaveTextContent('2 jobs were not sent:')
+    expect(within(blocked).getAllByRole('listitem')).toHaveLength(1)
+    expect(blocked).toHaveTextContent(message)
   })
 
   it('shows at most ten refusals and counts the rest', async () => {

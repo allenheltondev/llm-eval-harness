@@ -252,8 +252,10 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
         get_benchmark_catalog,
         title="Get Updraft's catalog",
         description=(
-            "What Updraft can run for a benchmark: its teams (pools, with their agents and "
-            "models) and repositories and, for one repository, its workflows with the logins "
+            "What Updraft can run for a benchmark: its teams (the pools it can run, with "
+            "their enabled agents and models), its pools (every pool, each agent with "
+            "enabled, saying why one is not in teams; absent from an older "
+            "Updraft) and repositories and, for one repository, its workflows with the logins "
             "allowed to dispatch them (actors) and its open issues labeled updraft:team-run."
         ),
         annotations=READ,

@@ -213,9 +213,27 @@ Updraft job.
    A suite version is an immutable, hashed list of tasks that any number of benchmarks launch
    from. The catalog lists Updraft's teams and the repository's open issues labeled
    `updraft:team-run`, so the preflight names a team Updraft has no pool for and an issue
-   without the label before anything is sent. A preflight shows the jobs left to send, what the catalog would
+   without the label before anything is sent. A team is runnable only with at least one enabled
+   agent, read from the catalog's `pools` (every pool, each agent with `enabled`), or from
+   `teams` (only what can run) when an older Updraft sends no `pools`. Adding a
+   team or launching a suite version refuses one that is not, and the preflight has a blocker:
+   `team_unknown` (no such pool) or `team_no_enabled_agent` (naming its disabled agents). A preflight shows the jobs left to send, what the catalog would
    refuse and an estimated cost from each team's earlier jobs. It is information only and does
-   not gate a dispatch.
+   not gate a dispatch, except that the jobs of a team that is not runnable are not sent (they come back in
+   `blocked`): Updraft would answer `400 invalid_team` and refuse the request's other teams too.
+   The catalog is of the active config, and Updraft keeps each task and trial on the config its first
+   accepted request found. So a task and trial that may have started are never held back by it: their
+   jobs are sent, with a `team_config_pinned` warning, and Updraft decides. A team held back or refused
+   while the others start cannot join that task and trial later, whatever changes in Updraft: it needs a
+   new benchmark (`new_benchmark_needed`). When Updraft refuses one team (`invalid_team`, which also
+   covers a team its workflow cannot run, such as a builder who would be the only reviewer), that team's
+   jobs are refused with Updraft's `message` and the others are sent again under the same `runKey`.
+   Nimbus records each task and trial before its first request, with the config version its catalog
+   described, and names that `configVersion` in every request of it, so what was checked is what runs.
+   Only a plain refusal of the first request removes the record: after a lost answer or a crash the run
+   counts as possibly started. With `single_agent_teams`, the record also says which pools were one enabled
+   agent in that config; a team it does not show to be one is held back (`team_unverified`) and needs a
+   new benchmark, whatever the active config says.
 2. **Dispatch.** Each task and trial is one `POST {UpdraftUrl}/api/team-runs` with the
    installation's team run key: `{repository, issue, workflow, actor, teams, runKey, tags:
    {benchmarkId, taskId, trial}, baseSha?}`. The `runKey` is `benchmarkId:taskId:trial`; the
@@ -229,7 +247,8 @@ Updraft job.
    before the task's base is known, Updraft may have pinned that trial anyway, so the task's
    other trials are held (`held`) until a later pass replays it, with the same run key and no
    `baseSha`, and learns the pin. A refused replay (a 429 included) keeps the task held: only
-   an answer naming the base releases it. Jobs get the normal review,
+   an answer naming the base releases it. One dispatch at a time sends a task and trial: jobs another one
+   is sending are `held` too, for at most a minute if that one died. Jobs get the normal review,
    revisions and CI, and are never merged. The issue must carry `updraft:team-run`, applied by the actor. A task that names a `base`
    in its suite file sends it as `baseSha` with its first request.
 3. **Ingest.** Each `Job Finished` event is stored with its `tags` (`{benchmarkId, taskId, team,

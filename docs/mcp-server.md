@@ -152,10 +152,10 @@ benchmark or record what its ranking rests on.
 | `get_agent_job` | `bench:read` | One finished Updraft job as Nimbus stored it, by Updraft's `stack` and `jobId`: model, tier and how its route was chosen, cost, duration, outcome, review, CI, merge, tags. |
 | `list_agent_jobs` | `bench:read` | Finished Updraft jobs, newest first; pages with `next_cursor`. |
 | `compare_agent_jobs` | `bench:read` | Production jobs in a window compared by model (or effort, agent, adapter). Compare the windows before and after a routing change to measure it. |
-| `get_benchmark_catalog` | `bench:read` | What Updraft can run: its teams and repositories and, for `repository` (or its only one), the workflows with the logins allowed to dispatch them and the open issues labeled `updraft:team-run`. |
-| `preflight_bench` | `bench:read` | What a dispatch now would send and may cost, its blockers and warnings, and each graded task's validation. Dispatches nothing. On a [gated](#grading-evidence) bench its blockers are the cells `dispatch_bench` refuses. |
-| `create_bench` / `add_bench_team` / `add_bench_tasks` | `bench:write` | Build a bench: a workflow and the actor it is dispatched as (optionally a default `grading` and `single_agent_teams`), Updraft teams (pools; each is an arm) and tasks (issues, optionally a pinned `base` and a [grading fixture](#grading-evidence)). Dispatch nothing. |
-| `dispatch_bench` | `bench:write` | Send the cells not yet dispatched as ordinary Updraft jobs tagged with the benchmark, task, team and trial. Spends on Updraft. Refuses, per cell with reasons, the cells a gated bench's preflight blocks. See [Dispatching](#dispatching). |
+| `get_benchmark_catalog` | `bench:read` | What Updraft can run: its teams (what can run), its `pools` (every pool, each agent with `enabled`) and repositories and, for `repository` (or its only one), the workflows with the logins allowed to dispatch them and the open issues labeled `updraft:team-run`. |
+| `preflight_bench` | `bench:read` | What a dispatch now would send and may cost, its blockers and warnings, and each graded task's validation. Dispatches nothing. A team with no pool or no enabled agent is a blocker on any bench. On a [gated](#grading-evidence) bench its blockers are the cells `dispatch_bench` refuses. |
+| `create_bench` / `add_bench_team` / `add_bench_tasks` | `bench:write` | Build a bench: a workflow and the actor it is dispatched as (optionally a default `grading` and `single_agent_teams`), Updraft teams (pools; each is an arm) and tasks (issues, optionally a pinned `base` and a [grading fixture](#grading-evidence)). A team Updraft has no pool for, or with no enabled agent, is refused. Dispatch nothing. |
+| `dispatch_bench` | `bench:write` | Send the cells not yet dispatched as ordinary Updraft jobs tagged with the benchmark, task, team and trial. Spends on Updraft. Refuses, per cell with reasons, the cells of a team Updraft would not run and those a gated bench's preflight blocks. See [Dispatching](#dispatching). |
 | `launch_bench_suite` | `bench:write` | A new benchmark of a stored suite version's tasks (fixtures and the version's grading with them) on the given teams. Dispatches nothing. |
 | `record_bench_validation` | `bench:write` | Record the evidence `nimbus bench validate` produced for one graded task of a bench or suite version, held to the task's frozen fixture. Runs nothing. See [Grading evidence](#grading-evidence). |
 | `record_bench_grades` | `bench:write` | Record jobs' hidden-test grades `nimbus bench grade` produced, each held to its job and its task's current validated fixture; idempotent, regrades need a justification. Runs nothing. |
@@ -185,14 +185,16 @@ follow the same ones:
 1. `preflight_bench` returns what would be sent, the cost estimate from past jobs, any
    blockers and any warnings. The tool's description tells the assistant to show you the
    cost, blockers and warnings and wait for your confirmation. On a bench that is not
-   [gated](#grading-evidence) it informs and does not gate.
+   [gated](#grading-evidence) it informs and gates only the teams Updraft would not run.
 2. `dispatch_bench` sends one Updraft team run per task and trial, with the teams still
    to send. Each team gets an ordinary job (normal review, revisions and CI) tagged with
    the benchmark, task, team and trial. Updraft starts one job per cell however often it
    is sent. A task that pins its `base` names that commit in every request, its first
    included; for any other task every request after the first names the commit its
-   first one started from. Either way all its jobs start from one base. On a gated
-   bench, the cells its preflight blocks are not sent: they come back in `blocked`, each
+   first one started from. Either way all its jobs start from one base. On any
+   bench, the cells of a team with no pool or no enabled agent are not sent (Updraft would
+   refuse the whole request) unless their task and trial may have started, which keep their own
+   config and are Updraft's to decide, nor on a gated bench any cell its preflight blocks: they come back in `blocked`, each
    with its reasons, `done` stays false, and there is no override; the other cells go.
 3. Cells go out in budgeted batches inside one tool call, which stops well inside the
    deployed request limit. If cells remain, the answer says to call `dispatch_bench`
@@ -295,7 +297,8 @@ cells they name: a graded task with no `ok` validation of exactly its fixture; a
 that is not a full SHA, or that Updraft answered `base_unavailable` for (Updraft's answer is
 the only fetchability evidence the stack has); an issue without the `updraft:team-run`
 label; a team that is not one enabled agent when the bench requires that (or, then, an
-unreadable catalog). A bench with none of these dispatches exactly as before, and
+unreadable catalog, or a task and trial that may have started on a config not known to have had
+the team as one agent: `team_unverified`, which needs a new benchmark). A bench with none of these holds back only teams Updraft would not run, and
 `preflight_bench` says so in a warning, code `ungated`, so a forgotten fixture is never
 mistaken for a gated bench. On a gated bench, tasks with no fixture are named in a
 `tasks_without_hidden_tests` warning: the report ranks no team on them by hidden tests.

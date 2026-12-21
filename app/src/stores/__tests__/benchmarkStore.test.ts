@@ -442,6 +442,24 @@ describe('a stored bench', () => {
     expect(useBenchmarkStore.getState().unfinished).toBe(0)
   })
 
+  it('is not done while jobs were held back, and keeps the last answer’s', async () => {
+    await openStored()
+    const cell = {
+      task_id: 'c1',
+      team: 'off',
+      trial: 1,
+      reasons: [{ code: 'team_no_enabled_agent', message: 'off: no enabled agent' }]
+    }
+    const answer = { benchmark_id: 'pilot', refused: [], held: 0, total: 3, blocked: [cell] }
+    const sent = { task_id: 'c1', team: 'a', trial: 1, status: 202, disposition: 'launched' }
+    benches.dispatch.mockReset()
+    benches.dispatch
+      .mockResolvedValueOnce({ ...answer, sent: [sent], remaining: 1 })
+      .mockResolvedValueOnce({ ...answer, sent: [sent], remaining: 0 })
+    expect(await useBenchmarkStore.getState().dispatch()).toBe(false)
+    expect(useBenchmarkStore.getState()).toMatchObject({ blocked: [cell], unfinished: 0 })
+  })
+
   it('keeps what was refused when a batch fails', async () => {
     await openStored()
     benches.dispatch.mockReset()

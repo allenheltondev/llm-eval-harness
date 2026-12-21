@@ -524,13 +524,15 @@ class TestDispatch:
         ]
         result = cli("bench", "run", "--suite", suite_file(), "--no-wait", "--json")
         assert result.code == 1
-        assert len(world.dispatched) == 2
-        assert "fix-pagination x flash #1: FAILED 400 invalid_team (team flash)" in result.err
+        # Only the team Updraft named is refused: the other is sent again without it.
+        sent = [b["teams"] for b, _ in world.dispatched if b["tags"]["taskId"] == "fix-pagination"]
+        assert len(sent) == 2 and sent[1] == ["baseline"]
+        assert "fix-pagination x flash #1: FAILED 400 invalid_team (this task and" in result.err
+        assert "run the team in a new benchmark" in result.err
         printed = json.loads(result.out)
         failed = [c for c in printed["dispatch"] if c["status"] != 200]
         assert [(c["task_id"], c["team"]) for c in failed] == [
             ("fix-pagination", "flash"),
-            ("fix-pagination", "baseline"),
         ]
 
     def test_a_refused_team_is_reported(self, world, suite_file):

@@ -20,6 +20,7 @@
 import { create } from 'zustand'
 import { api } from '../api'
 import type {
+  BenchBlockedCell,
   BenchCellResult,
   BenchCreate,
   BenchmarkCatalog,
@@ -59,6 +60,8 @@ export interface BenchmarkStateData {
   editError: StoreError | null
   /** What the last dispatch could not send, and why. */
   refused: BenchCellResult[]
+  /** What the last dispatch did not send, and why (a team with no enabled agent, ...). */
+  blocked: BenchBlockedCell[]
   /**
    * Jobs the last dispatch stopped before trying (it hit the round limit, or the server
    * had no time left for any); 0 when it tried them all. Pressing Run again continues.
@@ -85,7 +88,7 @@ export interface BenchmarkActions {
   loadCatalog(repository?: string): Promise<void>
   /** Create a bench; resolves to its benchmark id, or `null` when it was refused (`editError`). */
   createBench(spec: BenchCreate): Promise<string | null>
-  /** Add an Updraft team (pool): each is an arm of the report. Updraft checks the name on dispatch. */
+  /** Add an Updraft team (pool): each is an arm of the report. Refused when Updraft would not run it. */
   addTeam(name: string): Promise<boolean>
   addTask(spec: BenchTaskCreate): Promise<boolean>
   /**
@@ -123,6 +126,7 @@ export const INITIAL_BENCHMARK_STATE: BenchmarkStateData = {
   saving: false,
   editError: null,
   refused: [],
+  blocked: [],
   unfinished: 0,
   preflight: null,
   preflightLoading: false,
@@ -232,6 +236,7 @@ export const useBenchmarkStore = create<BenchmarkStore>()((set, get) => {
         report: null,
         bench: null,
         refused: [],
+        blocked: [],
         unfinished: 0,
         editError: null,
         preflight: null
@@ -305,9 +310,10 @@ export const useBenchmarkStore = create<BenchmarkStore>()((set, get) => {
     async dispatch() {
       const benchmarkId = get().benchmarkId
       if (!benchmarkId) return false
-      set({ saving: true, editError: null, refused: [], unfinished: 0 })
+      set({ saving: true, editError: null, refused: [], blocked: [], unfinished: 0 })
       const pass = newPass()
       const refused: BenchCellResult[] = []
+      let blocked: BenchBlockedCell[] = []
       // Results for this benchmark only: the reader may move to another while it sends.
       const settle = (state: Partial<BenchmarkStateData>) =>
         set(get().benchmarkId === benchmarkId ? { saving: false, ...state } : { saving: false })
@@ -317,16 +323,18 @@ export const useBenchmarkStore = create<BenchmarkStore>()((set, get) => {
         for (let round = 0; round < MAX_DISPATCH_ROUNDS; round += 1) {
           const result = await api.benches.dispatch(benchmarkId, pass)
           refused.push(...result.refused)
+          // The same cells on every call: the last answer says which still are.
+          blocked = result.blocked ?? []
           left = result.remaining
           held = result.held ?? 0
           // Done, or a call that tried nothing (the server ran out of time before a cell).
           if (left === 0 || result.sent.length + result.refused.length === 0) break
         }
         // Held cells wait for the next Run, like the ones this pass had no time for.
-        settle({ refused, unfinished: left + held, preflight: null })
-        return left + held === 0
+        settle({ refused, blocked, unfinished: left + held, preflight: null })
+        return left + held + blocked.length === 0
       } catch (error) {
-        settle({ refused, editError: toStoreError(error), preflight: null })
+        settle({ refused, blocked, editError: toStoreError(error), preflight: null })
         return false
       } finally {
         if (get().benchmarkId === benchmarkId) {

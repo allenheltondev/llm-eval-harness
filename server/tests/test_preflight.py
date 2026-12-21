@@ -160,8 +160,83 @@ def test_a_team_updraft_has_no_pool_for_blocks():
     result = run(planned(1), catalog=catalog(teams=teams))
     assert codes(result, "blockers") == ["team_unknown"]
     assert result["blockers"][0]["subjects"] == ["sonnet"]
-    both = [*teams, {"name": "sonnet", "agents": []}]
+    both = [*teams, {"name": "sonnet"}]  # no agents listed: nothing is known against it
     assert run(planned(1), catalog=catalog(teams=both))["blockers"] == []
+
+
+def test_a_team_with_no_enabled_agent_blocks_naming_its_disabled_agents():
+    flash = {"name": "flash", "agents": [{"name": "f", "enabled": True}]}
+    off = [{"name": "s1", "enabled": False}, {"name": "s2", "enabled": False}]
+    disabled = catalog(teams=[flash, {"name": "sonnet", "agents": off}])
+    result = run(planned(1), catalog=disabled)
+    assert result["ready"] is False
+    (blocker,) = result["blockers"]
+    assert blocker["code"] == "team_no_enabled_agent" and blocker["subjects"] == ["sonnet"]
+    assert blocker["message"].startswith("sonnet: no enabled agent in Updraft (disabled: s1, s2)")
+    # Held back while flash starts, sonnet could never join that task and trial.
+    assert "a team fixed later needs a new benchmark" in blocker["message"]
+    # It is its own blocker, beside a team that is not there at all.
+    both = run(planned(1), catalog=catalog(teams=[{"name": "sonnet", "agents": off}]))
+    assert [(b["code"], b["subjects"]) for b in both["blockers"]] == [
+        ("team_unknown", ["flash"]),
+        ("team_no_enabled_agent", ["sonnet"]),
+    ]
+    # Every cell of the team already sent: it is in no request, so it blocks nothing.
+    sent = {cell_key("c0", "sonnet", 1): {"status": 202}}
+    assert run(planned(1), sent, catalog=disabled)["blockers"] == []
+
+
+def test_the_full_roster_is_read_from_pools_and_an_older_catalog_from_teams():
+    flash = {"name": "flash", "agents": [{"name": "f"}]}
+    roster = [
+        {"name": "flash", "agents": [{"name": "f", "enabled": True}]},
+        {"name": "sonnet", "agents": [{"name": "s1", "enabled": False}]},
+    ]
+    # Updraft lists only what can run in `teams`, and says why sonnet is not there in `pools`.
+    (blocker,) = run(planned(1), catalog=catalog(teams=[flash], pools=roster))["blockers"]
+    assert blocker["code"] == "team_no_enabled_agent" and "(disabled: s1)" in blocker["message"]
+    (older,) = run(planned(1), catalog=catalog(teams=[flash]))["blockers"]
+    assert (older["code"], older["subjects"]) == ("team_unknown", ["sonnet"])
+    # An empty roster is a roster: no fallback.
+    (none,) = run(planned(1), catalog=catalog(teams=[flash], pools=[]))["blockers"]
+    assert none["subjects"] == ["flash", "sonnet"]
+
+
+def test_a_run_that_may_have_started_is_left_to_the_config_updraft_pinned():
+    off = catalog(pools=[{"name": n, "agents": []} for n in ("flash", "sonnet")])
+    b = planned(1)
+    for earlier in (
+        {"status": 202, "base_sha": "a" * 40},
+        {"status": 429, "base_sha": "a" * 40},
+        {"status": None, "disposition": "unreachable"},
+        {"status": 409, "disposition": "issue_closed", "unheard": True},
+        {"status": 409, "disposition": "team_run_conflict"},
+    ):
+        result = run(b, {cell_key("c0", "flash", 1): earlier}, catalog=off)
+        assert result["blockers"] == []
+        assert "team_config_pinned" in codes(result, "warnings")
+    # Refused before anything was accepted: nothing is pinned.
+    refused = {cell_key("c0", "flash", 1): {"status": 409, "disposition": "issue_closed"}}
+    assert codes(run(b, refused, catalog=off), "blockers") == ["team_no_enabled_agent"]
+    # Another trial has not started: it blocks, for that one.
+    b["trials"] = 2
+    both = run(b, {cell_key("c0", "flash", 1): {"status": 202}}, catalog=off)
+    assert codes(both, "blockers") == ["team_no_enabled_agent"]
+    assert "team_config_pinned" in codes(both, "warnings")
+
+
+@pytest.mark.parametrize(
+    "agents",
+    [
+        [{"name": "a", "enabled": True}, {"name": "b", "enabled": True}],
+        [{"name": "a", "enabled": False}, {"name": "b", "enabled": True}],
+        [{"name": "a", "enabled": False}, {"name": "b"}],
+        [{"name": "a"}],
+    ],
+)
+def test_a_team_with_an_enabled_agent_is_ready(agents):
+    teams = [{"name": name, "agents": agents} for name in ("flash", "sonnet")]
+    assert run(planned(1), catalog=catalog(teams=teams))["ready"] is True
 
 
 def test_an_issue_without_the_team_run_label_blocks_only_while_it_has_cells_to_send():

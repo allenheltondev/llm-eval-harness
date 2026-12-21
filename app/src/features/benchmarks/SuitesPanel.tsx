@@ -473,7 +473,7 @@ function LaunchFields({
       <Input
         label="Teams"
         placeholder="claude-opus, codex"
-        hint="Updraft teams (pools), comma-separated: each is an arm. Updraft checks the names when it dispatches."
+        hint="Updraft teams (pools), comma-separated: each is an arm. Each needs at least one enabled agent."
         value={teamText}
         onChange={event => setTeamText(event.target.value)}
         error={teams ? undefined : "Team ids: letters, digits, '_', '.' or '-'"}

@@ -507,6 +507,30 @@ async def _post_runs(
 async def _send(
     http: httpx.AsyncClient, suite: Suite, body: dict[str, Any], *, resend: bool = True
 ) -> dict[str, Any]:
+    """One team run. A team Updraft cannot run refuses the whole request, so it is taken
+    out (``rejected``, with its own answer) and the others are sent again under the same
+    run key."""
+    teams = list(body["teams"])
+    rejected: dict[str, dict[str, Any]] = {}
+    unheard = False
+    while True:
+        result = await _send_teams(http, suite, {**body, "teams": teams}, resend)
+        unheard = unheard or bool(result.get("unheard"))
+        team = benches.rejected_team(result, teams)
+        if team is None:
+            break
+        rejected[team] = result
+        teams = [t for t in teams if t != team]
+        if not teams:
+            break
+    if unheard and result.get("status") != 200:
+        result = {**result, "unheard": True}
+    return {**result, "rejected": rejected} if rejected else result
+
+
+async def _send_teams(
+    http: httpx.AsyncClient, suite: Suite, body: dict[str, Any], resend: bool
+) -> dict[str, Any]:
     """One team run; the teams Updraft throttled (429) are sent again, alone, on the same
     base, while retries allow -- unless the caller does (``resend=False``)."""
     result = await _post_runs(http, suite, body)
@@ -536,8 +560,20 @@ def _cell_line(cell: Cell) -> str:
     return f"| {where}: FAILED {status}{cell.disposition or 'error'}{detail}"
 
 
-def _fill(cell: Cell, answer: Mapping[str, Any]) -> None:
-    """What Updraft said about ``cell`` in the answer to its request."""
+def _fill(cell: Cell, answer: Mapping[str, Any], *, kept: bool = False) -> None:
+    """What Updraft said about ``cell`` in the answer to its request; ``kept`` when its run
+    keeps the config it was first sent on."""
+    refused = (answer.get("rejected") or {}).get(cell.team)
+    if refused is not None:
+        cell.status, cell.disposition = refused.get("status"), refused.get("disposition")
+        # Accepted for the others: the run is pinned, for this team too.
+        cell.base_sha = answer.get("base_sha")
+        cell.unheard = not cell.base_sha and bool(answer.get("unheard"))
+        said = refused.get("message")
+        cell.message = benches.refusal_message(
+            said if said != cell.disposition else None, started=kept or bool(cell.base_sha)
+        )
+        return
     if answer.get("status") != 200:
         cell.status, cell.disposition = answer.get("status"), answer.get("disposition")
         cell.unheard = bool(answer.get("unheard"))
@@ -558,12 +594,47 @@ def _fill(cell: Cell, answer: Mapping[str, Any]) -> None:
 HELD = "held"
 
 
+async def _send_run(
+    http: httpx.AsyncClient,
+    suite: Suite,
+    bench: Mapping[str, Any],
+    task: Mapping[str, Any],
+    trial: int,
+    teams: list[str],
+    base: str | None,
+    config_version: int | None,
+    *,
+    resend: bool,
+) -> tuple[dict[str, Any], bool]:
+    """Send one task and trial's run for ``teams``, on record (see :func:`dispatch`) from
+    before its first request. The answer, and whether the run keeps the config it named."""
+    benchmark_id = bench["benchmark_id"]
+    recorded = load_manifest(benchmark_id) or {}
+    run = (recorded.get("runs") or {}).get(_run_id(task["id"], trial)) or {}
+    fresh = (task["id"], trial) not in recorded_runs(recorded)
+    if fresh:
+        run = {"state": benches.ATTEMPTED, "config_version": config_version}
+        save_run(benchmark_id, task["id"], trial, run)
+    version = run.get("config_version")
+    body = benches.dispatch_body(bench, task, teams, trial, base, version)
+    answer = await _send(http, suite, body, resend=resend)
+    free = fresh and benches.nothing_started(answer)
+    if run and answer.get("status") == 200:
+        # A later answer of the run (its waiting jobs sent again) names the same base.
+        accepted = {"state": benches.STARTED, "base_sha": answer.get("base_sha")}
+        save_run(benchmark_id, task["id"], trial, {**run, **accepted})
+    elif free:
+        save_run(benchmark_id, task["id"], trial, None)
+    return answer, version is not None and not free
+
+
 async def dispatch(
     suite: Suite,
     benchmark_id: str,
     err: TextIO,
     bases: Mapping[str, str] | None = None,
     unanswered: Mapping[str, int] | None = None,
+    config_version: int | None = None,
     *,
     resend_later: bool = False,
 ) -> list[Cell]:
@@ -576,17 +647,29 @@ async def dispatch(
     a commit the branch moved to. The next invocation replays that trial first
     (``unanswered``, from the record), with no base, so its answer names the pin.
 
+    Each run is on record (``runs`` in the manifest) before its first request, with the
+    config version it names -- ``config_version``, the one the preflight checked -- which
+    every later request of it names too. Only a plain refusal of that first request removes
+    it, so one lost with this process still counts as possibly started.
+
     ``resend_later``: the caller goes on with :func:`resend_waiting`, so a job Updraft has
     no room for is neither retried nor reported here. Every request is still sent once: the
     first one of a task and trial pins its commit and config, whether or not a job starts."""
+    runs: dict[str, dict[str, Any]] = (load_manifest(benchmark_id) or {}).get("runs") or {}
     bench = as_bench(suite, benchmark_id)
     gate = asyncio.Semaphore(DISPATCH_CONCURRENCY)
     cells: list[Cell] = []
 
     async def one_task(http: httpx.AsyncClient, task: dict[str, Any]) -> None:
-        base = (bases or {}).get(task["id"])
         trials = list(range(1, suite.trials + 1))
-        first = None if base else (unanswered or {}).get(task["id"])
+        mine = {trial: runs.get(_run_id(task["id"], trial)) or {} for trial in trials}
+        base = (bases or {}).get(task["id"]) or next(
+            (run["base_sha"] for run in mine.values() if run.get("base_sha")), None
+        )
+        first = (unanswered or {}).get(task["id"]) or next(
+            (trial for trial, run in mine.items() if run.get("state") == benches.ATTEMPTED), None
+        )
+        first = None if base else first
         if first in trials:
             trials = [first] + [t for t in trials if t != first]
         waiting_on: int | None = None
@@ -599,10 +682,15 @@ async def dispatch(
                         cells.append(cell)
                         _write(err, _cell_line(cell) + "\n")
                     continue
-                answer = await _send(
+                answer, kept = await _send_run(
                     http,
                     suite,
-                    benches.dispatch_body(bench, task, suite.teams, trial, base),
+                    bench,
+                    task,
+                    trial,
+                    suite.teams,
+                    base,
+                    config_version,
                     resend=not resend_later,
                 )
                 # The recorded unanswered trial stays unresolved until an answer names its
@@ -612,7 +700,7 @@ async def dispatch(
                 base = base or answer.get("base_sha")
                 for team in suite.teams:
                     cell = Cell(task["id"], team, trial)
-                    _fill(cell, answer)
+                    _fill(cell, answer, kept=kept)
                     cells.append(cell)
                     if not (resend_later and cell.waits):
                         _write(err, _cell_line(cell) + "\n")
@@ -649,6 +737,7 @@ async def resend_waiting(
     bases: Mapping[str, str],
     wait_seconds: float,
     record: Callable[[], None],
+    config_version: int | None = None,
 ) -> None:
     """Send the jobs Updraft had no room for again, a round at a time, until each has
     started or been refused, or none has started for ``wait_seconds``. ``cells`` are updated
@@ -684,7 +773,9 @@ async def resend_waiting(
                 )
                 return
             await asyncio.sleep(CAPACITY_POLL_SECONDS)
-            changed = await _resend_round(http, suite, bench, tasks, waiting, known, err)
+            changed = await _resend_round(
+                http, suite, bench, tasks, waiting, known, err, config_version
+            )
             reason = next((c.message for c in cells if c.waits and c.message), reason)
             if any(cell.dispatched for cell in waiting):
                 last_start = time.monotonic()
@@ -700,6 +791,7 @@ async def _resend_round(
     waiting: list[Cell],
     known: dict[str, str],
     err: TextIO,
+    config_version: int | None,
 ) -> bool:
     """One round of :func:`resend_waiting`; whether any cell stopped waiting."""
     requests: dict[tuple[str, int], list[Cell]] = {}
@@ -722,8 +814,9 @@ async def _resend_round(
         if not asked:
             continue
         teams = [cell.team for cell in asked]
-        body = benches.dispatch_body(bench, tasks[task_id], teams, trial, base)
-        answer = await _send(http, suite, body, resend=False)
+        answer, kept = await _send_run(
+            http, suite, bench, tasks[task_id], trial, teams, base, config_version, resend=False
+        )
         status = answer.get("status")
         if base is not None and (status is None or status >= 500):
             # An outage, not an answer about the jobs. They still wait: with the base known,
@@ -735,7 +828,7 @@ async def _resend_round(
             unheard[task_id] = trial
         full = status == 429
         for cell in asked:
-            _fill(cell, answer)
+            _fill(cell, answer, kept=kept)
             if not cell.waits:
                 changed = True
                 _write(err, _cell_line(cell) + "\n")
@@ -940,6 +1033,8 @@ def record_manifest(
         "task_unanswered": dict(earlier.get("task_unanswered") or {}),
         # The cells Updraft took (2xx), by cell key: what the preflight counts as sent.
         "dispatched": list(earlier.get("dispatched") or []),
+        # Each task and trial sent, from before its first request (:func:`dispatch`).
+        "runs": dict(earlier.get("runs") or {}),
         # How its cells reach Updraft (check_identity refuses to resume one sent another way).
         "transport": contract.TRANSPORT,
     }
@@ -974,6 +1069,34 @@ def record_dispatched(benchmark_id: str, cells: list[Cell]) -> None:
             unanswered.setdefault(cell.task_id, cell.trial)
     manifest["task_unanswered"] = unanswered
     _save_manifest(benchmark_id, manifest)
+
+
+def _run_id(task_id: str, trial: int) -> str:
+    return f"{task_id}:{trial}"
+
+
+def save_run(benchmark_id: str, task_id: str, trial: int, run: dict[str, Any] | None) -> None:
+    """Put one run's record in the benchmark's, or take it out."""
+    manifest = load_manifest(benchmark_id)
+    if manifest is None:
+        return
+    runs = {**(manifest.get("runs") or {}), _run_id(task_id, trial): run}
+    manifest["runs"] = {key: value for key, value in runs.items() if value is not None}
+    _save_manifest(benchmark_id, manifest)
+
+
+def recorded_runs(manifest: Mapping[str, Any]) -> set[tuple[str, int]]:
+    """The task and trials that may have started, by the benchmark's record: every one sent
+    and not plainly refused and, from before each was recorded, those with a cell Updraft
+    took or a request it did not answer."""
+    found = {
+        (task, int(trial))
+        for task, _, trial in (key.rpartition(":") for key in manifest.get("runs") or {})
+    }
+    for key in manifest.get("dispatched") or []:
+        task, _, trial = str(key).removeprefix(benches.CELL_PREFIX).split("#")
+        found.add((task, int(trial)))
+    return found | set((manifest.get("task_unanswered") or {}).items())
 
 
 def _save_manifest(benchmark_id: str, manifest: dict[str, Any]) -> None:
@@ -1172,6 +1295,7 @@ async def _run(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         err,
         manifest["task_bases"],
         manifest["task_unanswered"],
+        checked["config_version"],
         resend_later=wait_minutes > 0,
     )
     record_dispatched(benchmark_id, cells)
@@ -1184,6 +1308,7 @@ async def _run(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
             manifest["task_bases"],
             wait_minutes * 60,
             lambda: record_dispatched(benchmark_id, cells),
+            checked["config_version"],
         )
     failed = [cell for cell in cells if not cell.dispatched]
     duplicates = sum(1 for cell in cells if cell.dispatched and cell.disposition == "duplicate")

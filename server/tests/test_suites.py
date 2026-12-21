@@ -436,3 +436,23 @@ async def test_a_launched_benchmark_is_a_bench_dispatched_and_resumed_as_any(cli
     assert (
         await client.post("/api/v1/suites/core/revisions/1/launch", json=spec)
     ).status_code == 409
+
+
+async def test_a_launch_names_every_team_updraft_would_not_run(client, updraft):
+    await client.post("/api/v1/suites", json={"suite_id": "core", "bench": "pilot"})
+    updraft.catalog = titled(
+        teams=[
+            {"name": "some", "agents": [{"name": "a", "enabled": False}, {"name": "b"}]},
+            {"name": "off", "agents": [{"name": "c", "enabled": False}]},
+        ]
+    )
+    path = "/api/v1/suites/core/revisions/1/launch"
+    spec = {"benchmark_id": "launched", "workflow": "build"}
+    refused = await client.post(path, json={**spec, "teams": ["some", "off", "nope"]})
+    assert refused.status_code == 400
+    message = refused.json()["error"]["message"]
+    assert "off: no enabled agent in Updraft (disabled: c)" in message
+    assert "nope: not a pool in Updraft's catalog" in message and "some:" not in message
+    # Nothing was created, so the id is still free.
+    launched = await client.post(path, json={**spec, "teams": ["some"]})
+    assert launched.status_code == 201 and launched.json()["teams"] == ["some"]
