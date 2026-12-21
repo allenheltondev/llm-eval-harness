@@ -152,7 +152,7 @@ benchmark or record what its ranking rests on.
 | `get_agent_job` | `bench:read` | One finished Updraft job as Nimbus stored it, by Updraft's `stack` and `jobId`: model, tier and how its route was chosen, cost, duration, outcome, review, CI, merge, tags. |
 | `list_agent_jobs` | `bench:read` | Finished Updraft jobs, newest first; pages with `next_cursor`. |
 | `compare_agent_jobs` | `bench:read` | Production jobs in a window compared by model (or effort, agent, adapter). Compare the windows before and after a routing change to measure it. |
-| `get_benchmark_catalog` | `bench:read` | What Updraft can run: its teams (every pool, each agent with `enabled`; a team needs one enabled agent to run) and repositories and, for `repository` (or its only one), the workflows with the logins allowed to dispatch them and the open issues labeled `updraft:team-run`. |
+| `get_benchmark_catalog` | `bench:read` | What Updraft can run: its teams (what can run), its `pools` (every pool, each agent with `enabled`) and repositories and, for `repository` (or its only one), the workflows with the logins allowed to dispatch them and the open issues labeled `updraft:team-run`. |
 | `preflight_bench` | `bench:read` | What a dispatch now would send and may cost, its blockers and warnings, and each graded task's validation. Dispatches nothing. A team with no pool or no enabled agent is a blocker on any bench. On a [gated](#grading-evidence) bench its blockers are the cells `dispatch_bench` refuses. |
 | `create_bench` / `add_bench_team` / `add_bench_tasks` | `bench:write` | Build a bench: a workflow and the actor it is dispatched as (optionally a default `grading` and `single_agent_teams`), Updraft teams (pools; each is an arm) and tasks (issues, optionally a pinned `base` and a [grading fixture](#grading-evidence)). A team Updraft has no pool for, or with no enabled agent, is refused. Dispatch nothing. |
 | `dispatch_bench` | `bench:write` | Send the cells not yet dispatched as ordinary Updraft jobs tagged with the benchmark, task, team and trial. Spends on Updraft. Refuses, per cell with reasons, the cells of a team Updraft would not run and those a gated bench's preflight blocks. See [Dispatching](#dispatching). |
@@ -193,7 +193,8 @@ follow the same ones:
    included; for any other task every request after the first names the commit its
    first one started from. Either way all its jobs start from one base. On any
    bench, the cells of a team with no pool or no enabled agent are not sent (Updraft would
-   refuse the whole request), nor on a gated bench any cell its preflight blocks: they come back in `blocked`, each
+   refuse the whole request) unless their task and trial may have started, which keep their own
+   config and are Updraft's to decide, nor on a gated bench any cell its preflight blocks: they come back in `blocked`, each
    with its reasons, `done` stays false, and there is no override; the other cells go.
 3. Cells go out in budgeted batches inside one tool call, which stops well inside the
    deployed request limit. If cells remain, the answer says to call `dispatch_bench`

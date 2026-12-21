@@ -214,7 +214,9 @@ async def dispatch_all(
         _write(
             err,
             f"|   refused {cell['task_id']} x {cell['team']} #{cell['trial']}: "
-            f"{cell.get('disposition') or cell.get('status')}\n",
+            f"{cell.get('disposition') or cell.get('status')}"
+            + (f" ({cell['message']})" if cell.get("message") else "")
+            + "\n",
         )
     for cell in blocked:
         _write(

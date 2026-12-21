@@ -488,6 +488,30 @@ async def _post_runs(
 
 
 async def _send(http: httpx.AsyncClient, suite: Suite, body: dict[str, Any]) -> dict[str, Any]:
+    """One team run. A team Updraft cannot run refuses the whole request, so it is taken
+    out (``rejected``, with its own answer) and the others are sent again under the same
+    run key."""
+    teams = list(body["teams"])
+    rejected: dict[str, dict[str, Any]] = {}
+    unheard = False
+    while True:
+        result = await _send_teams(http, suite, {**body, "teams": teams})
+        unheard = unheard or bool(result.get("unheard"))
+        team = benches.rejected_team(result, teams)
+        if team is None:
+            break
+        rejected[team] = result
+        teams = [t for t in teams if t != team]
+        if not teams:
+            break
+    if unheard and result.get("status") != 200:
+        result = {**result, "unheard": True}
+    return {**result, "rejected": rejected} if rejected else result
+
+
+async def _send_teams(
+    http: httpx.AsyncClient, suite: Suite, body: dict[str, Any]
+) -> dict[str, Any]:
     """One team run; the teams Updraft throttled (429) are sent again, alone, on the same
     base, while retries allow."""
     result = await _post_runs(http, suite, body)
@@ -519,6 +543,17 @@ def _cell_line(cell: Cell) -> str:
 
 def _fill(cell: Cell, answer: Mapping[str, Any]) -> None:
     """What Updraft said about ``cell`` in the answer to its request."""
+    refused = (answer.get("rejected") or {}).get(cell.team)
+    if refused is not None:
+        cell.status, cell.disposition = refused.get("status"), refused.get("disposition")
+        # Accepted for the others: the run is pinned, for this team too.
+        cell.base_sha = answer.get("base_sha")
+        cell.unheard = not cell.base_sha and bool(answer.get("unheard"))
+        said = refused.get("message")
+        cell.message = benches.refusal_message(
+            said if said != cell.disposition else None, started=bool(cell.base_sha)
+        )
+        return
     if answer.get("status") != 200:
         cell.status, cell.disposition = answer.get("status"), answer.get("disposition")
         cell.unheard = bool(answer.get("unheard"))
@@ -787,6 +822,9 @@ def record_manifest(
         "task_unanswered": dict(earlier.get("task_unanswered") or {}),
         # The cells Updraft took (2xx), by cell key: what the preflight counts as sent.
         "dispatched": list(earlier.get("dispatched") or []),
+        # The trials of each task Updraft accepted a request for, whatever became of each
+        # team: they keep the commit and config they started with.
+        "task_started": dict(earlier.get("task_started") or {}),
         # How its cells reach Updraft (check_identity refuses to resume one sent another way).
         "transport": contract.TRANSPORT,
     }
@@ -802,11 +840,14 @@ def record_dispatched(benchmark_id: str, cells: list[Cell]) -> None:
         return
     taken = [benches.cell_key(c.task_id, c.team, c.trial) for c in cells if c.dispatched]
     manifest["dispatched"] = list(dict.fromkeys([*(manifest.get("dispatched") or []), *taken]))
+    begun = {task: set(trials) for task, trials in (manifest.get("task_started") or {}).items()}
     bases = dict(manifest.get("task_bases") or {})
     for cell in cells:
         if cell.base_sha:
+            begun.setdefault(cell.task_id, set()).add(cell.trial)
             bases.setdefault(cell.task_id, cell.base_sha)
     manifest["task_bases"] = bases
+    manifest["task_started"] = {task: sorted(trials) for task, trials in begun.items()}
     unanswered = {
         task: trial
         for task, trial in (manifest.get("task_unanswered") or {}).items()

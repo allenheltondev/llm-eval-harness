@@ -206,7 +206,9 @@ class FakeUpdraft:
     """Updraft's catalog and team runs, recording what each request carried. Each team
     starts once per (benchmark, task, team, trial), as Updraft's own idempotency does, and
     the first request of a (benchmark, task, trial) pins its base: a later one naming
-    another is refused with ``409 team_run_conflict``."""
+    another is refused with ``409 team_run_conflict``. That request pins the config too:
+    a team is checked against the pools of the catalog as it was then, and one that cannot
+    run refuses the whole request (``400 invalid_team``)."""
 
     def __init__(self) -> None:
         self.requests: list[httpx.Request] = []
@@ -217,6 +219,9 @@ class FakeUpdraft:
         self.started: set[tuple[str, str, str, int]] = set()
         self.pins: dict[tuple[str, str, int], str] = {}
         self.base = SHA
+        #: The catalog each pinned run keeps, and teams a workflow cannot run (and why).
+        self.configs: dict[tuple[str, str, int], dict[str, Any]] = {}
+        self.incompatible: dict[str, str] = {}
         #: How many answers to lose after the request was taken, and where the branch is
         #: once one is lost.
         self.lose = 0
@@ -231,9 +236,24 @@ class FakeUpdraft:
         body = json.loads(request.content)
         tags = body["tags"]
         pin = (tags["benchmarkId"], tags["taskId"], tags.get("trial", 1))
+        config = self.configs.get(pin, self.catalog) or {}
+        pools = config.get("pools", config.get("teams"))
+        for team in body["teams"]:
+            found = next((p for p in pools or [] if p["name"] == team), {"agents": []})
+            on = pools is None or any(a.get("enabled") is not False for a in found["agents"])
+            message = self.incompatible.get(team) or (
+                None
+                if on
+                else "A team must be a pool of the published config with an enabled agent"
+            )
+            if message:
+                return httpx.Response(
+                    400, json={"disposition": "invalid_team", "team": team, "message": message}
+                )
         if pin in self.pins and body.get("baseSha") not in (None, self.pins[pin]):
             return httpx.Response(409, json={"disposition": "team_run_conflict"})
         base = self.pins.setdefault(pin, body.get("baseSha", self.base))
+        self.configs.setdefault(pin, self.catalog)
         runs = []
         for team in body["teams"]:
             key = (tags["benchmarkId"], tags["taskId"], team, tags.get("trial", 1))
@@ -867,11 +887,122 @@ async def test_a_team_disabled_or_removed_since_is_never_sent_and_the_others_are
     ]
     assert ran["refused"] == [] and ran["remaining"] == 0
 
-    # Enabled again, it is sent on the next run, alone and from the same base.
-    updraft.catalog = catalog(teams=[*on, pool("off", True)])
+    assert all("needs a new benchmark" in c["reasons"][0]["message"] for c in ran["blocked"])
+
+    # Enabled again, it still cannot join: Updraft keeps the config the run started with.
+    updraft.catalog = catalog(teams=[*on, pool("off", True), pool("gone", True)])
     again = (await dispatch(client, "pilot", "p-2")).json()
-    assert [c["team"] for c in again["sent"]] == ["off"]
-    assert updraft.posts()[-1]["teams"] == ["off"] and updraft.posts()[-1]["baseSha"] == SHA
+    assert again["sent"] == [] and "blocked" not in again
+    assert [(c["team"], c["disposition"]) for c in again["refused"]] == [
+        ("off", "invalid_team"),
+        ("gone", "invalid_team"),
+    ]
+    assert all("run the team in a new benchmark" in c["message"] for c in again["refused"])
+    checked = (await client.post("/api/v1/benches/pilot/preflight")).json()
+    (needed,) = [w for w in checked["warnings"] if w["code"] == "new_benchmark_needed"]
+    assert needed["subjects"] == ["gone", "off"] and "retry x off #1" in needed["message"]
+    # A new benchmark is a new run, on the config as it is now.
+    await client.post("/api/v1/benches", json={"benchmark_id": "next", "workflow": "build"})
+    await client.post("/api/v1/benches/next/teams", json={"name": "off"})
+    await client.post("/api/v1/benches/next/tasks", json={"id": "retry", "issue": 17})
+    assert len((await dispatch(client, "next", "p-1")).json()["sent"]) == 1
+
+
+async def _two_teams(client: httpx.AsyncClient, updraft: FakeUpdraft, **spec: Any) -> None:
+    updraft.catalog = catalog(pools=[pool("a", True), pool("b", True)])
+    body = {"benchmark_id": "pilot", "workflow": "build", **spec}
+    await client.post("/api/v1/benches", json=body)
+    for name in ("a", "b"):
+        await client.post("/api/v1/benches/pilot/teams", json={"name": name})
+    await client.post("/api/v1/benches/pilot/tasks", json={"id": "retry", "issue": 17})
+
+
+@pytest.mark.parametrize("single", [False, True])
+@pytest.mark.parametrize("now", [[], [False]])
+async def test_a_team_disabled_or_removed_after_its_run_started_is_still_retried(
+    client, updraft, monkeypatch, now, single
+):
+    await _two_teams(client, updraft, single_agent_teams=single)
+    updraft.throttle = {"b"}
+    with monkeypatch.context() as patched:
+        patched.setattr(bench_mod, "DISPATCH_RETRY_SECONDS", ())  # b stays throttled
+        first = (await dispatch(client, "pilot", "p-1")).json()
+    assert [(c["team"], c["status"]) for c in first["refused"]] == [("b", 429)]
+
+    updraft.catalog = catalog(pools=[pool("a", True), *([pool("b", *now)] if now else [])])
+    checked = (await client.post("/api/v1/benches/pilot/preflight")).json()
+    assert checked["blockers"] == [] and checked["blocked_cells"] == 0
+    assert "team_config_pinned" in [w["code"] for w in checked["warnings"]]
+    again = (await dispatch(client, "pilot", "p-2")).json()
+    assert [c["team"] for c in again["sent"]] == ["b"] and "blocked" not in again
+
+
+async def test_an_unanswered_first_request_is_replayed_whatever_the_config_is_now(client, updraft):
+    await _two_teams(client, updraft, trials=2)
+    updraft.lose = 3  # every attempt of the first request is taken and its answer lost
+    lost = (await dispatch(client, "pilot", "p-1")).json()
+    assert lost["sent"] == [] and lost["held"] == 2
+
+    # b is off now. The first trial may be pinned to the config that had it, so it is sent.
+    updraft.catalog = catalog(pools=[pool("a", True), pool("b", False)])
+    before = len(updraft.posts())
+    again = (await dispatch(client, "pilot", "p-2")).json()
+    assert [(c["team"], c["trial"]) for c in again["sent"]] == [("a", 1), ("b", 1), ("a", 2)]
+    # The second trial never started, so the config it would start with is today's.
+    assert [(c["team"], c["trial"]) for c in again["blocked"]] == [("b", 2)]
+    assert [(p["teams"], p["tags"]["trial"]) for p in updraft.posts()[before:]] == [
+        (["a", "b"], 1),
+        (["a"], 2),
+    ]
+
+
+async def test_a_team_its_workflow_cannot_run_is_refused_alone_with_updrafts_reason(
+    client, updraft
+):
+    await _two_teams(client, updraft)
+    why = "review: the only reviewer would be the builder"
+    updraft.incompatible = {"b": why}
+    ran = (await dispatch(client, "pilot", "p-1")).json()
+    assert [c["team"] for c in ran["sent"]] == ["a"] and ran["remaining"] == 0
+    (refused,) = ran["refused"]
+    assert (refused["team"], refused["status"], refused["disposition"]) == (
+        "b",
+        400,
+        "invalid_team",
+    )
+    # a started, so the run keeps this config for b too.
+    assert refused["message"].startswith(why) and "new benchmark" in refused["message"]
+    assert [p["teams"] for p in updraft.posts()] == [["a", "b"], ["a"]]
+    assert len({p["runKey"] for p in updraft.posts()}) == 1
+
+
+async def test_with_every_team_refused_nothing_started_and_a_fix_is_enough(client, updraft):
+    await _two_teams(client, updraft)
+    updraft.incompatible = {"a": "no", "b": "nor this"}
+    ran = (await dispatch(client, "pilot", "p-1")).json()
+    assert [(c["team"], c["message"]) for c in ran["refused"]] == [("a", "no"), ("b", "nor this")]
+    updraft.incompatible = {}
+    assert len((await dispatch(client, "pilot", "p-2")).json()["sent"]) == 2
+
+
+def test_teams_there_was_no_time_to_send_again_remain():
+    now = {"t": 0.0}
+    updraft = FakeUpdraft()
+    updraft.incompatible = {"flash-team": "no"}
+    handler = updraft.handler
+
+    def slow(request: httpx.Request) -> httpx.Response:
+        now["t"] += 30.0
+        return handler(request)
+
+    updraft.handler = slow  # type: ignore[method-assign]
+    store, b = BenchStore(FakeTable()), full()
+    store.create(b)
+    client = updraft.client(clock=lambda: now["t"])
+    ran = run_bench(b, store, client, pass_id="p")
+    assert [c["team"] for c in ran["refused"]] == ["flash-team"] and ran["remaining"] == 1
+    then = run_bench(b, store, client, pass_id="p")
+    assert [c["team"] for c in then["sent"]] == ["sonnet-team"] and then["remaining"] == 0
 
 
 async def test_with_no_runnable_team_nothing_is_dispatched(client, updraft):

@@ -582,7 +582,9 @@ function RunSection({ bench }: { bench: StoredBench }) {
               <li key={message}>{message}</li>
             ))}
           </ul>
-          <p className="mt-1 text-sm">Fix the cause, then run again.</p>
+          <p className="mt-1 text-sm">
+            Fix the cause, then run again; use a new benchmark where the other teams have started.
+          </p>
         </Alert>
       )}
       {refused.length > 0 && (
@@ -591,13 +593,15 @@ function RunSection({ bench }: { bench: StoredBench }) {
           <ul className="mt-1 list-disc space-y-0.5 pl-5 text-sm">
             {refused.slice(0, 10).map(cell => (
               <li key={`${cell.task_id}/${cell.team}/${cell.trial ?? 1}`}>
-                {cell.task_id} × {cell.team}: {refusalText(cell.disposition, cell.status)}
+                {cell.task_id} × {cell.team}:{' '}
+                {refusalText(cell.disposition, cell.status, cell.message)}
               </li>
             ))}
           </ul>
           {refused.length > 10 && <p className="text-sm">…and {refused.length - 10} more.</p>}
           <p className="mt-1 text-sm">
-            Fix what it says, then run again: refused jobs are retried.
+            Fix what it says, then run again: refused jobs are retried. One that needs a new
+            benchmark is refused again here.
           </p>
         </Alert>
       )}
@@ -606,15 +610,22 @@ function RunSection({ bench }: { bench: StoredBench }) {
 }
 
 /** What a refusal means, for the ones a person can fix. */
-export function refusalText(disposition: string | null, status: number | null): string {
+export function refusalText(
+  disposition: string | null,
+  status: number | null,
+  message?: string | null
+): string {
   const known: Record<string, string> = {
     issue_needs_team_run_label: 'the issue is closed or not labeled updraft:team-run',
-    invalid_team: 'Updraft has no team by that name, or none of its agents is enabled',
+    // Many causes: no such pool, no enabled agent, or one this workflow cannot run.
+    invalid_team: 'Updraft cannot run this team in this workflow',
     invalid_team_run: 'Updraft refused the request as malformed',
     actor_not_allowed: 'the dispatching login is not allowed for this workflow',
     benchmark_workflow_not_found: 'the workflow is not a benchmark workflow in Updraft',
     base_unavailable: 'the commit the task started from is no longer available',
     unreachable: 'the software factory could not be reached'
   }
-  return known[disposition ?? ''] ?? `${disposition ?? 'refused'}${status ? ` (${status})` : ''}`
+  const text =
+    known[disposition ?? ''] ?? `${disposition ?? 'refused'}${status ? ` (${status})` : ''}`
+  return message ? `${text}: ${message}` : text
 }

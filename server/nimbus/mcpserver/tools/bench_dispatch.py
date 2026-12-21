@@ -332,7 +332,9 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             "blockers and its warnings, and for graded tasks whether each is validated. "
             "Writes and dispatches nothing. A team Updraft has no pool for, or with no enabled "
             "agent (named with its disabled agents), is a blocker, and dispatch_bench will "
-            "not send its cells. A blocker of a graded or pinned bench (an "
+            "not send its cells, except in a task and trial that may have started: Updraft "
+            "checks those against the config they started with. A blocker of a "
+            "graded or pinned bench (an "
             "unvalidated fixture, an unusable base, an unlabeled issue, a team that is not "
             "one agent when required) is a cell dispatch_bench will refuse. Before "
             "dispatching, show the user the cells to send, the cost estimate and every "
@@ -427,8 +429,11 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             )
         elif refused:
             result["next"] = (
-                "Updraft refused some cells (see each one's disposition). Once the cause is "
-                "fixed, retry only them in a new pass: call this tool again with benchmark_id "
+                "Updraft refused some cells (see each one's disposition and message). A "
+                "message that says to run the team in a new benchmark means a retry here "
+                "cannot help: Updraft keeps the config the task and trial started with. "
+                "For the others, once the cause is fixed, retry only them in a new "
+                "pass: call this tool again with benchmark_id "
                 f"{benchmark_id!r}, without pass_id, and without idempotency_key or with a new "
                 "one. Do not reuse this call's idempotency_key: it names this finished pass, "
                 "which sends nothing."

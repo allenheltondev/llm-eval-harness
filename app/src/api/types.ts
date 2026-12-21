@@ -1598,7 +1598,7 @@ export interface CatalogAgent {
   adapter: string
   model: string
   effort?: string
-  /** Absent from an older Updraft, which means enabled. */
+  /** Only in `pools`; absent means enabled. */
   enabled?: boolean
 }
 
@@ -1615,8 +1615,10 @@ export interface BenchmarkCatalog {
   issues?: { number: number; title: string }[]
   issuesTruncated?: boolean
   repositories?: { repository: string }[]
-  /** Every team (pool), runnable or not: one with no enabled agent cannot be dispatched. */
+  /** The teams (pools with an enabled agent) a team run can name, with those agents. */
   teams?: { name: string; agents?: CatalogAgent[] }[]
+  /** Every pool with every agent, `enabled` or not; absent from an older Updraft. */
+  pools?: { name: string; agents: CatalogAgent[] }[]
 }
 
 export interface BenchTask {
@@ -1667,6 +1669,8 @@ export interface BenchCellResult {
   trial: number | null
   status: number | null
   disposition: string | null
+  /** Updraft's own words for a refusal, and whether only a new benchmark helps. */
+  message?: string | null
   job_id?: string | null
   base_sha?: string | null
 }

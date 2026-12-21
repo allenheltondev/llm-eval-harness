@@ -56,6 +56,7 @@ from nimbus.agentjobs import fixtures
 from nimbus.agentjobs import updraft as contract
 from nimbus.agentjobs.benchmark import MAX_ARMS, MAX_CELLS, MAX_TASKS, MAX_TRIALS
 from nimbus.agentjobs.compare import wilson
+from nimbus.agentjobs.teams import INVALID_TEAM, NEEDS_NEW_BENCHMARK
 from nimbus.errors import AppError, BadRequestError, ConflictError, NotFoundError
 from nimbus.store import ddb_items
 from nimbus.store.ddb_items import GSI1_PK, GSI1_SK, META_SK
@@ -76,6 +77,8 @@ DISPATCH_RETRY_SECONDS = (1.0, 3.0)
 DISPATCH_BUDGET_SECONDS = 20.0
 #: How long one attempt at one cell may take.
 DISPATCH_ATTEMPT_SECONDS = 10.0
+#: The most of Updraft's own words kept with a refused cell.
+MAX_MESSAGE = 1000
 #: The most benches listed.
 MAX_LISTED = 200
 
@@ -353,6 +356,22 @@ def dispatched(result: Mapping[str, Any]) -> bool:
     return isinstance(status, int) and 200 <= status < 300
 
 
+def rejected_team(answer: Mapping[str, Any], teams: list[str]) -> str | None:
+    """The one of ``teams`` that made Updraft refuse the whole request (``400
+    invalid_team`` naming it), else ``None``. Nothing of that request started."""
+    team = answer.get("team")
+    if answer.get("status") == 400 and answer.get("disposition") == INVALID_TEAM and team in teams:
+        return team
+    return None
+
+
+def refusal_message(message: Any, *, started: bool) -> str | None:
+    """Updraft's words for an ``invalid_team`` and, when the run has ``started``, that only
+    a new benchmark helps."""
+    parts = [message[:MAX_MESSAGE]] if isinstance(message, str) and message else []
+    return "; ".join([*parts, *([NEEDS_NEW_BENCHMARK] if started else [])]) or None
+
+
 # --------------------------------------------------------------------------- #
 # Updraft
 # --------------------------------------------------------------------------- #
@@ -443,6 +462,7 @@ class UpdraftClient:
                 result = {
                     "status": response.status_code,
                     "disposition": answer.get("disposition") or answer.get("message"),
+                    "message": answer.get("message") if answer.get("disposition") else None,
                     "team": answer.get("team"),
                     "base_sha": answer.get("baseSha"),
                     "runs": [
@@ -478,7 +498,31 @@ class UpdraftClient:
         """One team run. The answer's ``runs`` say how each team went; teams Updraft
         throttled (429) are sent again, alone, with the same tags and base, while retries
         and ``deadline`` (on :attr:`clock`) allow. A ``401``/``403`` about the key stops
-        the pass."""
+        the pass.
+
+        A team Updraft cannot run refuses the whole request, so it is taken out and the
+        others are sent again under the same run key. ``rejected`` then has each such
+        team's own answer, the rest of the result is the last request's, and ``unsent``
+        names the teams there was no time to send again."""
+        teams = list(body.get("teams") or [])
+        rejected: dict[str, dict[str, Any]] = {}
+        unheard = False
+        while True:
+            result = self._dispatch_teams({**body, "teams": teams} if rejected else body, deadline)
+            unheard = unheard or bool(result.get("unheard"))
+            team = rejected_team(result, teams)
+            if team is None:
+                teams = []
+                break
+            rejected[team] = {k: result.get(k) for k in ("status", "disposition", "message")}
+            teams = [t for t in teams if t != team]
+            if not teams or (deadline is not None and self.clock() >= deadline):
+                break
+        if unheard and result.get("status") != 200:
+            result = {**result, "unheard": True}
+        return {**result, "rejected": rejected, "unsent": teams} if rejected else result
+
+    def _dispatch_teams(self, body: Mapping[str, Any], deadline: float | None) -> dict[str, Any]:
         result = self._post_runs(body, deadline)
         if result.get("status") != 200:
             return result
@@ -624,6 +668,31 @@ def maybe_pinned(result: Mapping[str, Any]) -> bool:
     return (unanswered or bool(result.get("unheard"))) and not result.get("base_sha")
 
 
+def started(done: Mapping[str, Mapping[str, Any]], bench: Mapping[str, Any]) -> set[tuple]:
+    """The ``(task id, trial)`` runs Updraft has pinned to a commit and config: one of
+    their requests was accepted, whatever became of each team."""
+    return {
+        (task["id"], trial)
+        for task, team, trial in cells(bench)
+        if (result := done.get(cell_key(task["id"], team, trial))) is not None
+        and (dispatched(result) or result.get("base_sha"))
+    }
+
+
+def maybe_started(
+    done: Mapping[str, Mapping[str, Any]], bench: Mapping[str, Any]
+) -> set[tuple[str, int]]:
+    """The runs Updraft has pinned or may have: :func:`started`, and those with a request
+    that went unanswered (:func:`maybe_pinned`) or conflicted with a pin. The active config
+    says nothing of these."""
+    return started(done, bench) | {
+        (task["id"], trial)
+        for task, team, trial in cells(bench)
+        if (result := done.get(cell_key(task["id"], team, trial))) is not None
+        and (maybe_pinned(result) or result.get("disposition") == "team_run_conflict")
+    }
+
+
 def _task_base(done: Mapping[str, Mapping[str, Any]], bench: Mapping[str, Any], task_id: str):
     """The commit a task's teams start from: the one it pins, else the first Updraft named
     for it, if any."""
@@ -678,6 +747,9 @@ def run_bench(
     and no base, until an answer names the commit. Held cells count in ``held``, not
     ``remaining``: they wait for a later pass. A task that pins its base is never held:
     every request names that commit.
+
+    A team Updraft cannot run (``invalid_team``) is refused alone, with Updraft's reason:
+    the request's other teams are sent again without it (:meth:`UpdraftClient.dispatch`).
 
     ``blocked`` maps a cell key to why it may not be dispatched now (its task's hidden
     tests not validated, its team has no enabled agent, ...): those cells are neither sent
@@ -739,6 +811,7 @@ def run_bench(
     # A batch takes a prefix, so a held task's unit is never sent without its replay first.
     todo = [request for unit in fresh + retry for request in unit]
     chosen = todo[:batch]
+    pinned = started(done, bench)
     by_task: dict[str, list[Request]] = {}
     for request in chosen:
         by_task.setdefault(request[0]["id"], []).append(request)
@@ -755,8 +828,30 @@ def run_bench(
             unknown = base is None
             base = base or answer.get("base_sha")
             runs = {run["team"]: run for run in answer.get("runs") or []}
+            rejected = answer.get("rejected") or {}
             for team in teams:
-                if answer.get("status") == 200:
+                if team in (answer.get("unsent") or ()):
+                    # No time to send it without the rejected one: it stays in `remaining`.
+                    continue
+                earlier = done.get(cell_key(task["id"], team, trial)) or {}
+                if team in rejected:
+                    accepted = answer.get("base_sha")
+                    message = refusal_message(
+                        rejected[team].get("message"),
+                        started=bool(accepted) or (task["id"], trial) in pinned,
+                    )
+                    result = {
+                        "status": rejected[team]["status"],
+                        "disposition": rejected[team]["disposition"],
+                        "job_id": None,
+                        "team": team,
+                        **({"message": message} if message else {}),
+                        # The others were accepted: the run is pinned for this team too.
+                        **({"base_sha": accepted} if accepted else {}),
+                    }
+                    if not accepted and (maybe_pinned(answer) or maybe_pinned(earlier)):
+                        result["unheard"] = True
+                elif answer.get("status") == 200:
                     run = runs.get(team) or {"status": None, "disposition": "not_answered"}
                     result = {
                         "status": run.get("status"),
@@ -770,8 +865,12 @@ def run_bench(
                         "disposition": answer.get("disposition"),
                         "job_id": None,
                         **({"team": answer["team"]} if answer.get("team") else {}),
+                        **(
+                            {"message": str(answer["message"])[:MAX_MESSAGE]}
+                            if answer.get("message")
+                            else {}
+                        ),
                     }
-                    earlier = done.get(cell_key(task["id"], team, trial)) or {}
                     if maybe_pinned(answer) or maybe_pinned(earlier):
                         result["unheard"] = True
                 if pass_id:

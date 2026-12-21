@@ -72,6 +72,17 @@ def recorded_cells(benchmark_id: str) -> dict[str, dict[str, Any]]:
     }
 
 
+def recorded_runs(benchmark_id: str) -> set[tuple[str, int]]:
+    """The task and trials that may have started in an earlier invocation: accepted, or
+    asked for with no answer heard."""
+    earlier = bench.load_manifest(benchmark_id) or {}
+    return {
+        (task, trial)
+        for task, trials in (earlier.get("task_started") or {}).items()
+        for trial in trials
+    } | set((earlier.get("task_unanswered") or {}).items())
+
+
 async def run_preflight(
     suite: bench.Suite, benchmark_id: str, args: argparse.Namespace
 ) -> dict[str, Any]:
@@ -81,6 +92,7 @@ async def run_preflight(
         catalog=await fetch_catalog(suite),
         history=await fetch_history(args, suite.teams),
         max_cells=bench.MAX_CELLS,
+        pinned=recorded_runs(benchmark_id),
     )
     return with_grading(checked, suite, args.suite)
 

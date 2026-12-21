@@ -102,8 +102,9 @@ describe('helpers', () => {
 
   it('says what a refusal means, and passes on one it does not know', () => {
     expect(refusalText('issue_needs_team_run_label', 409)).toContain('not labeled updraft:team-run')
-    expect(refusalText('invalid_team', 400)).toBe(
-      'Updraft has no team by that name, or none of its agents is enabled'
+    expect(refusalText('invalid_team', 400)).toBe('Updraft cannot run this team in this workflow')
+    expect(refusalText('invalid_team', 400, 'its only agent is the only reviewer')).toBe(
+      'Updraft cannot run this team in this workflow: its only agent is the only reviewer'
     )
     expect(refusalText('something_new', 418)).toBe('something_new (418)')
     expect(refusalText(null, null)).toBe('refused')

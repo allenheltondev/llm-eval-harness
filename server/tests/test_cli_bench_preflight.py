@@ -244,3 +244,26 @@ def test_a_team_with_no_enabled_agent_stops_the_run(world, suite_file):
     result = cli("bench", "run", "--suite", suite_file(), "--no-wait", "--yes")
     assert result.code == 2 and world.dispatched == []
     assert "| blocker: flash: no enabled agent in Updraft (disabled: f1)" in result.err
+
+
+def test_a_resume_leaves_runs_that_may_have_started_to_updraft(world, suite_file):
+    on = [{"name": n, "agents": [{"name": n, "enabled": True}]} for n in ("flash", "baseline")]
+    world.catalog = catalog(pools=on)
+    # One run is accepted with flash throttled, the other's answers are all lost.
+    tasks = [task["id"] for task in SUITE["tasks"]]
+    world.refuse_team[(tasks[0], "flash")] = [(429, "throttled")] * 3
+    world.refuse[tasks[1]] = [(None, {})] * 3
+    path = suite_file()
+    first = cli("bench", "run", "--suite", path, "--benchmark-id", "r1", "--no-wait", "--yes")
+    assert first.code == 1
+    recorded = bench.load_manifest("r1")
+    assert recorded["task_started"] == {tasks[0]: [1]}
+    assert recorded["task_unanswered"] == {tasks[1]: 1}
+
+    world.catalog = catalog(pools=[{"name": "flash", "agents": []}, on[1]])
+    again = cli("bench", "run", "--suite", path, "--benchmark-id", "r1", "--no-wait", "--yes")
+    assert "| warning: Updraft's current config would not run these teams" in again.err
+    assert again.code == 0, again.err
+    # A benchmark that has not started is stopped.
+    fresh = cli("bench", "run", "--suite", path, "--benchmark-id", "r2", "--no-wait", "--yes")
+    assert fresh.code == 2 and "| blocker: flash: no enabled agent" in fresh.err

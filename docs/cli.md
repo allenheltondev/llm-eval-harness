@@ -465,7 +465,8 @@ is never printed. With no key, `run` stops: `not connected to Updraft: no API ke
 refused for the key is reported as `401 updraft_key_rejected` or `403 updraft_scope_missing`;
 any other refusal (`invalid_team`, `actor_not_allowed`, `issue_needs_team_run_label`,
 `base_unavailable`, ...) is reported for the request's teams, the rest go on, and the
-command exits 1.
+command exits 1. For `invalid_team` only the team Updraft names is refused, with its reason; the
+request's other teams are sent again without it.
 
 ### The preflight
 
@@ -476,7 +477,7 @@ estimated cost with its interval from the stack's stored jobs of that team
 catalog (read with the same key) checks the repository, workflow, actor and teams, and that
 each issue with jobs still to send carries the `updraft:team-run` label. The preflight also counts
 the tasks whose hidden tests are ready. A blocker (a repository Updraft does not have, a workflow gone, an
-actor no longer allowed, a team with no pool, a team with no enabled agent, an issue without the label, too many cells, hidden tests with no `ok` validation for exactly what
+actor no longer allowed, a team with no pool, a team with no enabled agent (these two only for a task and trial that cannot have started: the others keep their own config), an issue without the label, too many cells, hidden tests with no `ok` validation for exactly what
 the file names) stops `run`, exit 2, and `--yes` does not override it; warnings (catalog unreadable, small sample, unknown cost) need a `y` at the terminal
 or `--yes`. If Updraft rejects the key for the catalog, `run` stops, exit 1. `--preflight`
 prints it and returns (exit 0, or 1 with a blocker). A resume counts as sent only the cells

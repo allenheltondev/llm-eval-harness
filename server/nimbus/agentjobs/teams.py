@@ -1,13 +1,19 @@
 """Whether Updraft would run a team, by its catalog (``GET /api/team-runs/catalog``).
 
 The one rule every caller shares -- adding a team, launching a suite version, the preflight
-and dispatch. The catalog's ``teams`` lists every pool, each agent with ``enabled``. A team
-is *runnable* only with at least one enabled agent: Updraft answers a request naming any
-other with ``400 invalid_team``, which refuses the request's other teams too. An agent
-without ``enabled`` (an older Updraft, which listed only what it could run) is enabled.
+and dispatch. The catalog's ``pools`` lists every pool, each agent with ``enabled``; its
+``teams`` lists only what can run, the enabled agents of the pools that have one. An older
+Updraft sends ``teams`` alone. A team is *runnable* only with at least one enabled agent:
+Updraft answers a request naming any other with ``400 invalid_team``, which refuses the
+request's other teams too. An agent without ``enabled`` is enabled.
 
-What the catalog does not say is not held against a team: with no catalog, no ``teams`` in
+What the catalog does not say is not held against a team: with no catalog, neither list in
 it, or no ``agents`` on the pool, the team has no known problem.
+
+The catalog describes the *active* config. Updraft pins a run key (one task and trial) to
+the config its first accepted request found, and checks every later request against that
+one. So the rule speaks only for runs not started yet; for one that may have started,
+Updraft's answer decides (:func:`nimbus.agentjobs.benches.maybe_started`).
 """
 
 from __future__ import annotations
@@ -21,11 +27,26 @@ from nimbus.errors import BadRequestError
 TEAM_UNKNOWN = "team_unknown"
 #: The pool is there, but none of its agents is enabled.
 TEAM_DISABLED = "team_no_enabled_agent"
+#: Updraft's disposition for a request naming a team it cannot run.
+INVALID_TEAM = "invalid_team"
+#: What holding one team back while the others start means for it.
+CONFIG_KEPT = (
+    "Fix it before the other teams start: a task and trial keep the config they start with, "
+    "so a team fixed later needs a new benchmark"
+)
+#: Why a team refused by a run that has started stays refused.
+NEEDS_NEW_BENCHMARK = (
+    "this task and trial keep the config they started with, so changing Updraft now does not "
+    "help: run the team in a new benchmark"
+)
 
 
 def listed_teams(catalog: Mapping[str, Any] | None) -> dict[str, Mapping[str, Any]] | None:
-    """The catalog's pools by name, or ``None`` when it does not list them."""
-    listed = (catalog or {}).get("teams")
+    """The catalog's pools by name (``pools``, else an older Updraft's ``teams``), or
+    ``None`` when it lists neither."""
+    listed = (catalog or {}).get("pools")
+    if not isinstance(listed, list):
+        listed = (catalog or {}).get("teams")
     if not isinstance(listed, list):
         return None
     return {str(entry.get("name")): entry for entry in listed if isinstance(entry, Mapping)}

@@ -265,8 +265,9 @@ def dispatch_bench(
     """Send the cells not yet dispatched, a batch at a time: call again with the same
     ``pass`` while ``remaining``; each cell is tried at most once in a pass. The cells the
     preflight blocks are not sent, with no override: in any bench those of a team Updraft
-    would not run (it would refuse the other teams of the request too), in a gated one also
-    those its gates refuse. The rest go, and ``blocked`` says why these did not."""
+    would not run (it would refuse the other teams of the request too; not in a task and
+    trial that may have started, which keep their own config), in a gated one also those its
+    gates refuse. The rest go, and ``blocked`` says why these did not."""
     pass_id = (spec or {}).get("pass")
     if pass_id is not None and (not isinstance(pass_id, str) or not ID.fullmatch(pass_id)):
         raise BadRequestError("pass must be an id (letters, digits, '_', '.', '-')")
