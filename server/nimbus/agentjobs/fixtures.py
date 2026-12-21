@@ -586,6 +586,7 @@ def grade_problems(
     sha: str,
     head_sha: str | None,
     pull_request: Any,
+    tests_digest: str | None = None,
 ) -> list[str]:
     """Everything inconsistent in one job's grade (a ``hidden_tests`` grade, ``nimbus bench
     grade``'s shape) against its task's current fixture and its job.
@@ -593,7 +594,9 @@ def grade_problems(
     ``passed`` is every one of ``expected_total`` test cases passed, none failed, errored or
     skipped (with no ``expected_total`` on record, every test case the grade counted);
     ``failed`` needs a failing test case or a ``reason``; ``not-run`` is a job that
-    left no pull request. The head graded is the job's own head."""
+    left no pull request. The head graded is the job's own head. With the validated
+    ``tests_digest`` on record, a pass must name exactly it: the same count of other test
+    cases is not a pass of these hidden tests."""
     problems: list[str] = []
     status = grade.get("status")
     if grade.get("validation") != validation:
@@ -632,6 +635,11 @@ def grade_problems(
             )
         if counts["failed"] or counts["errored"]:
             problems.append("failed/errored: a passed grade has none")
+        if tests_digest is not None and grade.get("tests_digest") != tests_digest:
+            problems.append(
+                f"tests_digest: {grade.get('tests_digest')!r} is not the validated test "
+                f"cases {tests_digest!r}; a pass must run exactly those"
+            )
     elif status == "failed":
         if not grade.get("reason") and not counts["failed"]:
             problems.append("failed: a failed grade names a failing test case or a reason")

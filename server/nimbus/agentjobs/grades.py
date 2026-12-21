@@ -74,6 +74,9 @@ class TaskGrading(BaseModel):
     sha: str = Field(pattern=r"^[0-9a-f]{40}$")
     #: How many test cases a pass holds: what a grade's counts are checked against.
     expected_total: int | None = Field(default=None, ge=1)
+    #: The test cases the validation saw pass on the reference: a pass must run exactly
+    #: these, not merely as many.
+    tests_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
 class GradingRequest(BaseModel):
@@ -229,10 +232,8 @@ class GradeStore:
                         {
                             "validation": task.validation,
                             "sha": task.sha,
-                            **(
-                                {"expected_total": task.expected_total}
-                                if task.expected_total is not None
-                                else {}
+                            **task.model_dump(
+                                include={"expected_total", "tests_digest"}, exclude_none=True
                             ),
                         }
                     ),

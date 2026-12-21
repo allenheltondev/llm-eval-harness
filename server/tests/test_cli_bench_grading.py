@@ -743,6 +743,9 @@ class TestRun:
                     "validation": bench_grading.validation_key(suite, suite.tasks[0]),
                     "sha": repos.hidden,
                     "expected_total": 2,
+                    "tests_digest": bench_grading.load_validated()[
+                        bench_grading.validation_key(suite, suite.tasks[0])
+                    ]["tests_digest"],
                 }
             ]
         }
@@ -900,6 +903,8 @@ class TestGrade:
                         "validation": first["validation"],
                         "sha": repos.hidden,
                         "expected_total": 2,
+                        # The test cases the validation saw pass: a pass must run exactly them.
+                        "tests_digest": first["tests_digest"],
                     }
                 ]
             }

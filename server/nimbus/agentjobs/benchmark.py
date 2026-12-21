@@ -1246,6 +1246,7 @@ def benchmark_report(
     table: list[dict[str, Cell]] = []
     expected = grading or {}
     validations: list[str | None] = []
+    invalidated: list[str] = []
     for task_id in task_ids:
         chosen: dict[str, list[Mapping[str, Any] | None]] = {}
         for arm in arm_names:
@@ -1263,9 +1264,17 @@ def benchmark_report(
             expected.get(task_id), (job for found in chosen.values() for job in found)
         )
         validations.append(validation)
-        table.append(
-            {arm: [(task_result(job, validation), job) for job in chosen[arm]] for arm in arm_names}
-        )
+        row = {
+            arm: [(task_result(job, validation), job) for job in chosen[arm]] for arm in arm_names
+        }
+        if (expected.get(task_id) or {}).get("validated") is False:
+            # The task's fixture has no current ok validation (a later one went flaky, or
+            # none was recorded): no grade under it counts until it is validated again.
+            invalidated.append(task_id)
+            for cell in row.values():
+                for result, _ in cell:
+                    result["hidden_tests_passed"] = None
+        table.append(row)
     required = [task_id in expected for task_id in task_ids]
 
     pins = pinned_bases or {}
@@ -1303,6 +1312,14 @@ def benchmark_report(
     issues = _grading_issues(
         table, current_jobs, primary, validations, required, recorded=any(required)
     )
+    if invalidated:
+        issues.insert(
+            0,
+            "These tasks have no current ok validation of their grading fixture (a later "
+            "validation was not ok, or none is on record), so no grade of theirs counts: "
+            + ", ".join(invalidated)
+            + ". Validate them again. No quality ranking.",
+        )
     ungraded, stale = _ungraded(table, task_ids, validations, required, primary)
     eligible = (
         bool(table)
@@ -1339,6 +1356,7 @@ def benchmark_report(
             # The decided jobs the ranking waits on (a benchmark graded by hidden tests):
             # no grade of their head under their task's validation, or one made under
             # another validation.
+            **({"invalidated_tasks": invalidated} if invalidated else {}),
             **(
                 {"ungraded_jobs": ungraded, "stale_jobs": stale}
                 if primary == "hidden_test_pass_rate"

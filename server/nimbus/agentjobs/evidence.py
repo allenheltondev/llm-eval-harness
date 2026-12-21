@@ -149,7 +149,7 @@ class GradesBody(BaseModel):
     justification: str | None = Field(default=None, max_length=MAX_JUSTIFICATION)
 
 
-def _definitions(
+def grading_definitions(
     benchmark_id: str,
     bench: Mapping[str, Any] | None,
     grades: GradeStore,
@@ -162,13 +162,19 @@ def _definitions(
     ``ok`` validation of it on record here (``source`` ``fixture``). Any other task -- of a
     benchmark run by ``nimbus bench run`` from a suite file -- is held to the definition the
     CLI recorded for it (``PUT .../grading``, ``source`` ``recorded``): the stack has no
-    fixture of it, and its validation evidence stays with the grader."""
+    fixture of it, and its validation evidence stays with the grader.
+
+    ``tests_digest`` is the test cases the validation saw pass on the reference (the
+    current ok record's, or the one the CLI recorded): a passing grade must have run
+    exactly those. The report reads the same definitions (``validated`` false holds a
+    task's grades out of the ranking)."""
     found: dict[str, dict[str, Any]] = {}
     for task_id, recorded in grades.expected(benchmark_id).items():
         found[task_id] = {
             "validation": recorded.get("validation"),
             "sha": recorded.get("sha"),
             "expected_total": recorded.get("expected_total"),
+            "tests_digest": recorded.get("tests_digest"),
             "source": "recorded",
             "validated": True,
         }
@@ -180,12 +186,14 @@ def _definitions(
                 keys[task["id"]] = (key, task)
         current = validations.current_many(key for key, _ in keys.values())
         for task_id, (key, task) in keys.items():
+            record = current.get(key)
             found[task_id] = {
                 "validation": key,
                 "sha": task["hidden_tests"]["sha"],
                 "expected_total": task["hidden_tests"]["expected_total"],
+                "tests_digest": record.get("tests_digest") if is_ok(record) else None,
                 "source": "fixture",
-                "validated": is_ok(current.get(key)),
+                "validated": is_ok(record),
             }
     return found
 
@@ -202,14 +210,14 @@ def record_grades(
 ) -> dict[str, Any]:
     """The one way a grade is written, whichever route it came by (``record_bench_grades``
     or ``nimbus bench grade``): check every grade of a batch against its job and the
-    definition its task is held to (:func:`_definitions`), then record them
+    definition its task is held to (:func:`grading_definitions`), then record them
     (:meth:`GradeStore.record`: idempotent, a different grade of the same head and
     validation only as a justified regrade, history kept, errors kept aside). A batch with
     any grade that does not hold together is refused whole, each problem named by job and
     field."""
     if body.regrade and not (body.justification or "").strip():
         raise BadRequestError("regrade needs a written justification, stored with the grade")
-    definitions = _definitions(benchmark_id, bench, grades, validations)
+    definitions = grading_definitions(benchmark_id, bench, grades, validations)
     problems: list[str] = []
     seen: set[str] = set()
     for entry in body.grades:
@@ -263,6 +271,7 @@ def record_grades(
             for problem in fixtures.grade_problems(
                 grade,
                 expected_total=definition["expected_total"],
+                tests_digest=definition.get("tests_digest"),
                 validation=definition["validation"],
                 sha=definition["sha"],
                 head_sha=pr.get("head_sha"),

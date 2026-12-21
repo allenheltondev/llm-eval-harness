@@ -111,54 +111,64 @@ class ValidationStore:
     ) -> dict[str, Any]:
         """Store one validation's evidence (already checked). Returns ``{outcome, record,
         current}``: ``outcome`` is ``unchanged`` (this evidence is on record already),
-        ``recorded`` (the identity's current validation now), ``attempt`` (an ``error``,
-        kept in the history only) or ``historical`` (older than the current one)."""
+        ``recorded`` (the identity's current validation now, including when an earlier
+        call stored this evidence but never finished making it current), ``attempt`` (an
+        ``error``, kept in the history only) or ``historical`` (older than the current
+        one)."""
         key = evidence.key
         digest = evidence_digest(evidence)
         existing = self._record(key, digest)
-        if existing is not None:
-            return {"outcome": "unchanged", "record": existing, "current": self.current(key)}
-        record = {
-            **evidence.model_dump(exclude_none=True),
-            "digest": digest,
-            "recorded_at": (now or datetime.now(UTC)).isoformat(),
-            "recorded_by": recorded_by,
-            "recorded_for": dict(recorded_for),
-        }
-        try:
-            self._table.put_item(
-                Item={
-                    "pk": validation_pk(key),
-                    "sk": RECORD_PREFIX + digest,
-                    "record": ddb_items.dump_json(record),
-                },
-                ConditionExpression=Attr("pk").not_exists(),
-            )
-        except ClientError as exc:
-            if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
-                raise
-            # The same evidence, recorded at the same moment by another call.
-            return {
-                "outcome": "unchanged",
-                "record": self._record(key, digest),
-                "current": self.current(key),
+        if existing is None:
+            record = {
+                **evidence.model_dump(exclude_none=True),
+                "digest": digest,
+                "recorded_at": (now or datetime.now(UTC)).isoformat(),
+                "recorded_by": recorded_by,
+                "recorded_for": dict(recorded_for),
             }
+            try:
+                self._table.put_item(
+                    Item={
+                        "pk": validation_pk(key),
+                        "sk": RECORD_PREFIX + digest,
+                        "record": ddb_items.dump_json(record),
+                    },
+                    ConditionExpression=Attr("pk").not_exists(),
+                )
+            except ClientError as exc:
+                if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                    raise
+                # The same evidence, recorded at the same moment by another call.
+                existing = self._record(key, digest) or record
         if evidence.status == "error":
-            return {"outcome": "attempt", "record": record, "current": self.current(key)}
+            outcome = "unchanged" if existing is not None else "attempt"
+            return {"outcome": outcome, "record": existing or record, "current": self.current(key)}
+        # The history item and CURRENT are two writes. A call that wrote the first and not
+        # the second (it failed, or lost every race) left CURRENT behind: the same evidence
+        # again finishes the job instead of answering unchanged forever. Promotion keeps
+        # the newest record current, so a retry never brings back an older one.
+        promoted = self._promote(key, digest, existing or record)
+        if existing is not None and promoted["outcome"] != "recorded":
+            return {**promoted, "outcome": "unchanged", "record": existing}
+        return promoted
+
+    def _promote(self, key: str, digest: str, record: Mapping[str, Any]) -> dict[str, Any]:
+        """Make ``record`` the identity's CURRENT unless it already is or a newer record
+        is. ``outcome``: ``recorded`` (now current), ``current`` (it already was) or
+        ``historical`` (older than the current one)."""
         for _ in range(ATTEMPTS):
             item = self._table.get_item(
                 Key={"pk": validation_pk(key), "sk": CURRENT_SK}, ConsistentRead=True
             ).get("Item")
             current = ddb_items.parse_json(item.get("record"), default=None) if item else None
+            if item is not None and item.get("digest") == digest:
+                return {"outcome": "current", "record": current, "current": current}
             if current is not None:
                 theirs = parse_time(current.get("validated_at"))
-                ours = parse_time(record["validated_at"])
+                ours = parse_time(record.get("validated_at"))
                 if theirs is not None and ours is not None and ours < theirs:
-                    return {"outcome": "historical", "record": record, "current": current}
-            superseding = {
-                **record,
-                "supersedes": (current or {}).get("digest"),
-            }
+                    return {"outcome": "historical", "record": dict(record), "current": current}
+            superseding = {**record, "supersedes": (current or {}).get("digest")}
             condition = Attr("digest").eq(item["digest"]) if item else Attr("pk").not_exists()
             try:
                 self._table.put_item(

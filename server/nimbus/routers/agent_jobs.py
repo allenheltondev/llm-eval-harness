@@ -15,12 +15,11 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
 
-from nimbus.agentjobs import fixtures
 from nimbus.agentjobs.benches import BenchStore, pinned_base, progress, tag_summary
 from nimbus.agentjobs.benchmark import BENCHMARK_ID as BENCHMARK_ID_PATTERN
 from nimbus.agentjobs.benchmark import MAX_TRIALS, benchmark_report, comparability, list_runs
 from nimbus.agentjobs.compare import DEFAULT_KIND, GroupBy, compare_jobs
-from nimbus.agentjobs.evidence import GradesBody, record_grades, recorder
+from nimbus.agentjobs.evidence import GradesBody, grading_definitions, record_grades, recorder
 from nimbus.agentjobs.grades import GradeStore, GradingRequest, attach
 from nimbus.agentjobs.production import benchmark_context, production_comparison
 from nimbus.agentjobs.store import AgentJobStore
@@ -70,17 +69,6 @@ def get_grade_store(
     """Benchmark grades (nimbus.agentjobs.grades), on the jobs' own table; ``None`` without
     one."""
     return GradeStore(store.table) if store is not None else None
-
-
-def fixture_grading(bench: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """Each graded task of a stored bench with the validation of its fixture, in
-    ``GradeStore.expected``'s shape."""
-    found: dict[str, dict[str, Any]] = {}
-    for task in bench["tasks"]:
-        key = fixtures.validation_key(bench["repository"], task, bench.get("grading"))
-        if key is not None:
-            found[task["id"]] = {"validation": key, "sha": task["hidden_tests"]["sha"]}
-    return found
 
 
 def _require(store: AgentJobStore | None) -> AgentJobStore:
@@ -279,12 +267,17 @@ def get_benchmark_report(
     if grades is not None:
         jobs = attach(jobs, grades.of(benchmark_id))
     described = bench is not None and not (arm or task or trials)
-    expected = grades.expected(benchmark_id) if grades is not None else None
+    # What each graded task is held to, read as grades are written (one definition for
+    # both): a stored bench's graded task to its fixture, counted only while the current
+    # validation of exactly that fixture is ok; any other to the definition the CLI
+    # recorded.
+    expected = (
+        grading_definitions(benchmark_id, bench, grades, ValidationStore(store.table))
+        if grades is not None
+        else None
+    )
     pinned: dict[str, str] = {}
     if bench is not None:
-        # A stored bench's tasks carry their fixtures: each graded task is held to the
-        # validation of exactly its fixture, and each pinned task to its base.
-        expected = {**(expected or {}), **fixture_grading(bench)}
         pinned = {t["id"]: t["base"] for t in bench["tasks"] if pinned_base(t)}
     report = benchmark_report(
         jobs,

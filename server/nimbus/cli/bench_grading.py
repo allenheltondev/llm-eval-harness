@@ -674,7 +674,8 @@ def graded_tasks(suite: bench.Suite) -> list[dict[str, Any]]:
 def grading_expectations(suite: bench.Suite, tasks: list[dict[str, Any]]) -> dict[str, Any]:
     """What the stack is told of each task's grading (``PUT .../grading``): that its jobs
     need a hidden-test grade, and the validation every one of them is held to. Nothing of
-    the hidden tests themselves."""
+    the hidden tests themselves beyond the digest of the test cases a pass runs."""
+    validated = load_validated()
     return {
         "tasks": [
             {
@@ -682,6 +683,13 @@ def grading_expectations(suite: bench.Suite, tasks: list[dict[str, Any]]) -> dic
                 "validation": validation_key(suite, task),
                 "sha": task["hidden_tests"]["sha"],
                 "expected_total": task["hidden_tests"]["expected_total"],
+                **(
+                    {"tests_digest": digest}
+                    if (digest := (validated.get(validation_key(suite, task)) or {}).get(
+                        "tests_digest"
+                    ))
+                    else {}
+                ),
             }
             for task in tasks
         ]

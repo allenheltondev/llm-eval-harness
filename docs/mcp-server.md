@@ -242,14 +242,19 @@ caught, no error). A mismatch is refused naming the field; nothing is coerced. R
 kept per identity (`VALIDATION#{key}`): the same evidence again changes nothing, a newer one
 supersedes (one that went `flaky` unvalidates the task), an `error` is kept in the history
 only, and nothing is deleted. A task is **validated** only when the current record of
-exactly its fixture is `ok`.
+exactly its fixture is `ok`. The history record and the current one are two writes; if a
+call stores the first and fails before the second, sending the same evidence again
+finishes making it current (unless a newer record already is), rather than answering
+`unchanged` with an outdated current record.
 
 **Recording grades** (`record_bench_grades`): `nimbus bench grade`'s record per job (`job`
 as `{stack}#{jobId}`, optionally its `cell`, and `hidden_tests` with `status`, counts,
 `sha`, `head_sha`, `validation`, `tests_digest`, `graded_at`, `graded_by`), up to 200 a
 call. Each must be of a job of this benchmark, of that job's own head, under its task's
 current validated fixture, with counts that fit (`passed` is every one of `expected_total`
-passed and none skipped); otherwise the batch is refused whole, naming job and field. Grades
+passed and none skipped, and its `tests_digest` is the one the validation recorded: the
+same number of other test cases is not a pass); otherwise the batch is refused whole,
+naming job and field. Grades
 land on the same item `nimbus bench grade` writes.
 
 **There is one write path for grades.** `record_bench_grades`, `POST /benches/{id}/grades`
@@ -258,7 +263,7 @@ and the CLI's `PUT /agent-jobs/benchmarks/{id}/grades` all call the same functio
 replaces a grade on record. A task of a stored bench is held to its frozen fixture and its
 `ok` validation on record here. A task of a benchmark `nimbus bench run` made from a suite
 file has no fixture on the stack: it is held to the definition the CLI recorded for it
-(`PUT .../grading`: validation, hidden sha, `expected_total`), and its validation evidence
+(`PUT .../grading`: validation, hidden sha, `expected_total`, `tests_digest`), and its validation evidence
 stays on the machine that ran `bench validate`. A task with neither takes no grade. The
 same grade of the same head and validation again returns the one on record; a different one is refused unless `regrade` is
 true with a `justification`, stored with the grade it supersedes in the job's history. An
@@ -267,7 +272,11 @@ true with a `justification`, stored with the grade it supersedes in the job's hi
 **The report** ranks a graded benchmark on `hidden_test_pass_rate`, and only once every
 decided job of a graded task has a grade under its one current validation, as for the CLI:
 `grading.ungraded_jobs` and `grading.stale_jobs` (graded under another validation, never
-merged) name what it waits on.
+merged) name what it waits on. The report reads the same definitions grades are written
+against: when the current validation of a stored task's fixture is no longer `ok` (say a
+newer run of the same fixture went `flaky`), none of its grades count. The task is listed
+in `grading.invalidated_tasks` and a grading issue withholds the ranking until it is
+validated again. The grades themselves are kept.
 
 **Dispatch is gated** on a bench that pins a base, carries a fixture or requires
 `single_agent_teams`. `preflight_bench` then has blockers, and `dispatch_bench` refuses the

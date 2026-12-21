@@ -21,7 +21,7 @@ from fastapi import FastAPI
 from nimbus.agentjobs import fixtures
 from nimbus.agentjobs.benches import BenchStore, add_task, add_team, new_bench, run_bench
 from nimbus.agentjobs.evidence import GradesBody, record_grades
-from nimbus.agentjobs.grades import GradeStore, JobGrade
+from nimbus.agentjobs.grades import GradeStore, GradingRequest, JobGrade
 from nimbus.agentjobs.schemas import JobFinished
 from nimbus.agentjobs.store import AgentJobStore
 from nimbus.agentjobs.suites import SuiteStore, from_bench, suite_content, version_hash
@@ -464,6 +464,50 @@ def test_a_newer_validation_supersedes_and_history_is_kept():
     assert len(store.history(key())) == 4
 
 
+class FailsCurrentWrites(FakeTable):
+    """A table whose writes of CURRENT fail while ``failing`` is set: the history item
+    lands and the call dies between the two writes."""
+
+    failing = True
+
+    def put_item(self, **kwargs: Any) -> Any:
+        if self.failing and kwargs["Item"]["sk"] == "CURRENT":
+            raise RuntimeError("throttled")
+        return super().put_item(**kwargs)
+
+
+def test_a_retry_finishes_making_its_evidence_current():
+    table = FailsCurrentWrites()
+    store = ValidationStore(table)
+    with pytest.raises(RuntimeError):
+        record(store, evidence())
+    assert store.current(key()) is None and len(store.history(key())) == 1
+    table.failing = False
+    again = record(store, evidence())
+    assert again["outcome"] == "recorded"
+    assert store.current(key())["digest"] == again["record"]["digest"]
+    assert record(store, evidence())["outcome"] == "unchanged"
+    assert len(store.history(key())) == 1
+
+
+def test_a_retried_flaky_result_unvalidates_the_ok_one_it_follows():
+    table = FailsCurrentWrites()
+    table.failing = False
+    store = ValidationStore(table)
+    record(store, evidence())
+    flaky = evidence(status="flaky", ok=False, validated_at="2026-12-21T10:00:00+00:00")
+    table.failing = True
+    with pytest.raises(RuntimeError):
+        record(store, flaky)
+    assert store.current(key())["status"] == "ok"  # left behind by the failed write
+    table.failing = False
+    assert record(store, flaky)["outcome"] == "recorded"
+    assert store.current(key())["status"] == "flaky"
+    # Resending the older ok evidence never brings it back over the newer record.
+    assert record(store, evidence())["outcome"] == "unchanged"
+    assert store.current(key())["status"] == "flaky"
+
+
 # --------------------------------------------------------------------------- #
 # Grades
 # --------------------------------------------------------------------------- #
@@ -639,6 +683,58 @@ def test_grades_are_idempotent_and_a_regrade_needs_a_justification(stores):
     assert [h["hidden_tests"]["status"] for h in history] == ["passed", "failed"]
     assert history[1]["regrade"]["justification"] == "flaky runner; reran clean"
     assert history[1]["regrade"]["supersedes"]["status"] == "passed"
+
+
+def test_a_pass_must_run_exactly_the_validated_test_cases(stores):
+    record(stores["validations"], evidence())
+    job = put_job(stores["table"], "flash")
+    # The same count of other test cases is not a pass of these hidden tests.
+    other = grade_of(job, "flash", tests_digest="8" * 64)
+    with pytest.raises(BadRequestError) as refused:
+        submit(stores, [other])
+    assert any("tests_digest" in p for p in refused.value.detail["problems"])
+    missing = grade_of(job, "flash")
+    del missing["hidden_tests"]["tests_digest"]
+    with pytest.raises(BadRequestError, match="Nothing was recorded"):
+        submit(stores, [missing])
+    assert submit(stores, [grade_of(job, "flash")])["counts"] == {"recorded": 1}
+
+
+def test_a_pass_under_a_cli_definition_is_held_to_its_recorded_digest():
+    table = FakeTable()
+    grades, jobs = GradeStore(table), AgentJobStore(table)
+    job = put_job(table, "flash", benchmark="cb")
+    grades.expect(
+        "cb",
+        GradingRequest.model_validate(
+            {
+                "tasks": [
+                    {
+                        "task_id": "retry",
+                        "validation": key(),
+                        "sha": HIDDEN_SHA,
+                        "expected_total": 4,
+                        "tests_digest": DIGEST,
+                    }
+                ]
+            }
+        ).tasks,
+    )
+
+    def send(grade: dict[str, Any]) -> dict[str, Any]:
+        return record_grades(
+            benchmark_id="cb",
+            bench=None,
+            body=GradesBody.model_validate({"grades": [grade]}),
+            jobs=jobs,
+            grades=grades,
+            validations=ValidationStore(table),
+            recorded_by="tester",
+        )
+
+    with pytest.raises(BadRequestError):
+        send(grade_of(job, "flash", tests_digest="8" * 64))
+    assert send(grade_of(job, "flash"))["counts"] == {"recorded": 1}
 
 
 def test_a_grader_error_is_an_attempt_and_the_job_stays_ungraded(stores):
@@ -886,6 +982,48 @@ async def test_the_ranking_waits_until_every_decided_job_is_graded(client, app_a
     retry = next(t for t in report["tasks"] if t["task_id"] == "retry")
     assert retry["results"]["flash"]["hidden_tests_passed"] is True
     assert retry["results"]["sonnet"]["hidden_tests_passed"] is False
+
+
+async def test_grades_stop_counting_once_their_fixture_loses_its_ok_validation(
+    client, app_and_table
+):
+    _, table, _ = app_and_table
+    await build(client)
+    await client.post(
+        "/api/v1/benches/gb/validations", json={"task_id": "retry", "evidence": evidence()}
+    )
+    flash, sonnet = put_job(table, "flash"), put_job(table, "sonnet")
+    graded = await client.post(
+        "/api/v1/benches/gb/grades",
+        json={"grades": [grade_of(flash, "flash"), grade_of(sonnet, "sonnet", "failed")]},
+    )
+    assert graded.status_code == 200, graded.text
+    report = (await client.get("/api/v1/agent-jobs/benchmarks/gb")).json()
+    assert "invalidated_tasks" not in report["grading"]
+    retry = next(t for t in report["tasks"] if t["task_id"] == "retry")
+    assert retry["results"]["flash"]["hidden_tests_passed"] is True
+
+    # A newer validation of the same fixture (the same key) went flaky.
+    record(
+        ValidationStore(table),
+        evidence(status="flaky", ok=False, validated_at="2026-12-21T10:00:00+00:00"),
+    )
+    report = (await client.get("/api/v1/agent-jobs/benchmarks/gb")).json()
+    assert report["grading"]["invalidated_tasks"] == ["retry"]
+    assert any("no current ok validation" in i for i in report["grading_issues"])
+    assert report["ranking_eligible"] is False
+    assert not any(p["ranking_eligible"] for p in report.get("pairs", []))
+    retry = next(t for t in report["tasks"] if t["task_id"] == "retry")
+    assert retry["results"]["flash"]["hidden_tests_passed"] is None
+    assert retry["results"]["sonnet"]["hidden_tests_passed"] is None
+    # The grades themselves are kept, for when the fixture is validated again.
+    assert retry["results"]["flash"]["hidden_tests"]["status"] == "passed"
+
+    record(ValidationStore(table), evidence(validated_at="2026-12-22T10:00:00+00:00"))
+    report = (await client.get("/api/v1/agent-jobs/benchmarks/gb")).json()
+    assert "invalidated_tasks" not in report["grading"]
+    retry = next(t for t in report["tasks"] if t["task_id"] == "retry")
+    assert retry["results"]["flash"]["hidden_tests_passed"] is True
 
 
 async def test_a_grade_under_another_validation_is_stale_never_merged(client, app_and_table):
