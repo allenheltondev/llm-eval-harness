@@ -921,7 +921,38 @@ async def test_single_agent_teams_are_enforced_when_the_bench_requires_them(clie
     assert [c["team"] for c in sent["sent"]] == ["flash"]
 
 
-async def test_an_ungraded_bench_dispatches_exactly_as_before(client, app_and_table):
+async def test_a_single_agent_team_is_counted_by_its_enabled_agents(client, app_and_table):
+    _, _, updraft = app_and_table
+    on, off = {"name": "a", "enabled": True}, {"name": "b", "enabled": False}
+    updraft.catalog = catalog(
+        teams=[
+            {"name": "one", "agents": [on, off]},
+            {"name": "two", "agents": [on, {"name": "c"}, off]},
+            {"name": "none", "agents": [on]},
+        ]
+    )
+    await client.post(
+        "/api/v1/benches",
+        json={"benchmark_id": "sa", "workflow": "build", "single_agent_teams": True},
+    )
+    for team in ("one", "two", "none"):
+        await client.post("/api/v1/benches/sa/teams", json={"name": team})
+    updraft.catalog["teams"][2]["agents"] = [off]
+    await client.post("/api/v1/benches/sa/tasks", json={"id": "t", "issue": 17})
+    checked = (await client.post("/api/v1/benches/sa/preflight")).json()
+    blockers = {b["code"]: b for b in checked["blockers"]}
+    assert set(blockers) == {"team_no_enabled_agent", "team_not_single_agent"}
+    assert blockers["team_no_enabled_agent"]["subjects"] == ["none"]
+    assert blockers["team_not_single_agent"]["subjects"] == ["two"]
+    assert (
+        "2 enabled agent(s) (not counting disabled: b)"
+        in (blockers["team_not_single_agent"]["message"])
+    )
+    sent = (await client.post("/api/v1/benches/sa/dispatch", json={})).json()
+    assert [c["team"] for c in sent["sent"]] == ["one"]
+
+
+async def test_an_ungraded_bench_is_held_only_to_runnable_teams(client, app_and_table):
     _, _, updraft = app_and_table
     await client.post("/api/v1/benches", json={"benchmark_id": "pl", "workflow": "build"})
     await client.post("/api/v1/benches/pl/teams", json={"name": "flash"})
@@ -932,8 +963,8 @@ async def test_an_ungraded_bench_dispatches_exactly_as_before(client, app_and_ta
     sent = (await client.post("/api/v1/benches/pl/dispatch", json={})).json()
     assert set(sent) == {"benchmark_id", "sent", "refused", "remaining", "held", "total"}
     assert len(sent["sent"]) == 1
-    # Dispatch read no catalog for it; the first request named no base.
-    assert [r.method for r in updraft.requests] == ["GET", "POST"]  # GET: create's catalog
+    # Create, add team and dispatch each read the catalog; the first request named no base.
+    assert [r.method for r in updraft.requests] == ["GET", "GET", "GET", "POST"]
     assert "baseSha" not in updraft.posts()[0]
 
 

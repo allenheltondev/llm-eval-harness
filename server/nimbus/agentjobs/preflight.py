@@ -15,8 +15,14 @@ and reads or writes nothing itself. Its answer::
 Whether the arms of a task ran the same work is decided after the run from each job's
 ``ran`` (:mod:`nimbus.agentjobs.benchmark`). What Updraft's catalog shows it would refuse is
 a blocker: a repository or workflow it does not have, an actor it does not allow, a team
-that is no pool with an enabled agent, and an issue still to be sent that is not open with
-the ``updraft:team-run`` label.
+that is no pool, a pool with no enabled agent (both :mod:`nimbus.agentjobs.teams`), and an
+issue still to be sent that is not open with the ``updraft:team-run`` label.
+
+A team Updraft would not run is refused by :func:`cell_blocks` for every bench, gated or
+not: Updraft would refuse the whole request, the other teams' jobs included. That holds only
+for a task and trial that cannot have started: Updraft checks one that has against the config
+it started with, which the catalog does not show, so those are sent and Updraft decides
+(warnings ``team_config_pinned`` and ``new_benchmark_needed``).
 
 A bench that pins a base, carries a grading fixture or requires single-agent teams is
 **gated** (:func:`nimbus.agentjobs.benches.enforced`): :func:`cell_blocks` says which of its
@@ -26,7 +32,7 @@ its fixture, a pinned base that is not a full SHA or that Updraft answered
 the evidence), an issue without the team run label, a team that is not one enabled agent
 when the bench requires that. Those are blockers here, and the dispatch route refuses the
 cells they name, with no override, while the rest go. A bench with none of these is
-informed, not gated, exactly as before.
+informed, not gated: only a team Updraft would not run is held back.
 
 **Cost** is the whole job's ``telemetry.cost_usd``, of the same team's finished implement
 jobs -- its benchmark jobs (``tags.team``) only, when it has any, else the production jobs
@@ -43,9 +49,31 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 from nimbus.agentjobs import fixtures
-from nimbus.agentjobs.benches import cell_key, cells, dispatched, enforced, pinned_base
+from nimbus.agentjobs.benches import (
+    cell_key,
+    cells,
+    dispatched,
+    enforced,
+    keeps_config,
+    maybe_pinned,
+    maybe_started,
+    pinned_base,
+    run_state_key,
+)
 from nimbus.agentjobs.benchmark import _duration_ms, _percentile, arm_of
 from nimbus.agentjobs.schemas import is_benchmark, is_synthetic
+from nimbus.agentjobs.teams import (
+    CONFIG_KEPT,
+    INVALID_TEAM,
+    NEEDS_NEW_BENCHMARK,
+    TEAM_DISABLED,
+    TEAM_UNKNOWN,
+    agent_names,
+    agents_by_state,
+    config_version,
+    listed_teams,
+    team_problems,
+)
 from nimbus.agentjobs.updraft import TEAM_RUN_LABEL
 
 #: How far back the stored jobs are read for cost and duration.
@@ -191,6 +219,73 @@ def _issue(code: str, message: str, subjects: Iterable[str] = ()) -> dict[str, A
     return {"code": code, "message": message, "subjects": sorted(set(subjects))}
 
 
+#: Warning codes about a run that keeps the config it started with.
+TEAM_CONFIG_PINNED = "team_config_pinned"
+NEW_BENCHMARK_NEEDED = "new_benchmark_needed"
+
+
+def _check_teams(
+    bench: Mapping[str, Any],
+    done: Mapping[str, Mapping[str, Any]],
+    pinned: set[tuple[str, int]],
+    catalog: Mapping[str, Any] | None,
+    blockers: list[dict[str, Any]],
+    warnings: list[dict[str, Any]],
+) -> None:
+    """The teams Updraft would not run: a blocker for the runs still to start, and only a
+    warning for those that may have, which Updraft checks against their own config. A team
+    with every cell sent is in no request, so nothing is said of it."""
+    grid = cells(bench)
+    waiting = [c for c in grid if not dispatched(done.get(cell_key(c[0]["id"], c[1], c[2])) or {})]
+    fresh = {team for task, team, trial in waiting if (task["id"], trial) not in pinned}
+    kept = {team for task, team, trial in waiting if (task["id"], trial) in pinned}
+    problems = team_problems(bench["teams"], catalog)
+    blocking = {t: p for t, p in problems.items() if t in fresh or not grid}
+    note = f". {CONFIG_KEPT}" if len(bench["teams"]) > 1 else ""
+    unknown = [team for team, problem in blocking.items() if problem["code"] == TEAM_UNKNOWN]
+    disabled = [team for team, problem in blocking.items() if problem["code"] == TEAM_DISABLED]
+    if unknown:
+        blockers.append(
+            _issue(
+                TEAM_UNKNOWN,
+                f"Not a pool in Updraft's catalog: {', '.join(unknown)}{note}",
+                unknown,
+            )
+        )
+    if disabled:
+        messages = "; ".join(problems[team]["message"] for team in disabled)
+        blockers.append(_issue(TEAM_DISABLED, messages + note, disabled))
+    deferred = [team for team in problems if team in kept]
+    if deferred:
+        warnings.append(
+            _issue(
+                TEAM_CONFIG_PINNED,
+                "Updraft's current config would not run these teams, but jobs of tasks and "
+                "trials that may have started are sent anyway: Updraft checks those against "
+                "the config they started with: " + ", ".join(deferred),
+                deferred,
+            )
+        )
+    known = keeps_config(done, bench)
+    refused = [
+        (task["id"], team, trial)
+        for task, team, trial in waiting
+        if (task["id"], trial) in known
+        and (done.get(cell_key(task["id"], team, trial)) or {}).get("disposition") == INVALID_TEAM
+    ]
+    if refused:
+        warnings.append(
+            _issue(
+                NEW_BENCHMARK_NEEDED,
+                "Updraft cannot run these under the config their task and trial started with, "
+                "and it keeps that config: changing Updraft now does not help, run the team in "
+                "a new benchmark: "
+                + ", ".join(f"{task} x {team} #{trial}" for task, team, trial in refused),
+                [team for _, team, _ in refused],
+            )
+        )
+
+
 def _check_catalog(
     bench: Mapping[str, Any],
     catalog: Mapping[str, Any] | None,
@@ -199,13 +294,13 @@ def _check_catalog(
     pending: Iterable[Mapping[str, Any]] = (),
 ) -> None:
     """What Updraft's catalog says it would refuse: another repository, a workflow it no
-    longer has, an actor not allowed to dispatch it, a team it does not have, and an issue
-    of ``pending`` (the tasks with cells still to send) it would not start on."""
+    longer has, an actor not allowed to dispatch it, and an issue of ``pending`` (the tasks
+    with cells still to send) it would not start on."""
     if catalog is None:
         warnings.append(
             _issue(
                 "catalog_unavailable",
-                "Updraft's catalog could not be read: the workflow and actor are unchecked",
+                "Updraft's catalog could not be read: the workflow, actor and teams are unchecked",
             )
         )
         return
@@ -239,18 +334,6 @@ def _check_catalog(
                 [str(bench.get("actor"))],
             )
         )
-    listed = catalog.get("teams")
-    if isinstance(listed, list):
-        known = {team.get("name") for team in listed if isinstance(team, Mapping)}
-        unknown = [team for team in bench["teams"] if team not in known]
-        if unknown:
-            blockers.append(
-                _issue(
-                    "team_unknown",
-                    "Not a pool with an enabled agent in Updraft's config: " + ", ".join(unknown),
-                    unknown,
-                )
-            )
     issues = catalog.get("issues")
     if isinstance(issues, list) and not catalog.get("issuesTruncated"):
         startable = {issue.get("number") for issue in issues if isinstance(issue, Mapping)}
@@ -267,13 +350,17 @@ def _check_catalog(
             )
 
 
-#: Why a gated bench's cell may not be dispatched now.
+#: Why a gated bench's cell may not be dispatched now (any bench's: ``TEAM_UNKNOWN`` and
+#: ``TEAM_DISABLED``).
 NOT_VALIDATED = "hidden_tests_not_validated"
 BASE_INVALID = "base_invalid"
 BASE_UNAVAILABLE = "base_unavailable"
 NOT_LABELED = "issue_not_labeled"
 NOT_SINGLE_AGENT = "team_not_single_agent"
 TEAMS_UNCHECKED = "teams_unchecked"
+#: In a run that may have started, nothing shows the team was one agent in its config.
+TEAM_UNVERIFIED = "team_unverified"
+_TEAM_CODES = (NOT_SINGLE_AGENT, TEAMS_UNCHECKED, TEAM_UNVERIFIED)
 
 
 def task_validations(
@@ -302,10 +389,67 @@ def cell_blocks(
     catalog: Mapping[str, Any] | None,
     validations: Mapping[str, Mapping[str, Any]],
 ) -> dict[str, list[dict[str, Any]]]:
-    """The not-yet-dispatched cells of a gated bench that may not be dispatched now, each
-    with its reasons (``{code, message}``); empty for a bench that is not gated."""
-    if not enforced(bench):
-        return {}
+    """The not-yet-dispatched cells that may not be dispatched now, each with its reasons
+    (``{code, message}``): in any bench those of a team Updraft would not run, in a gated
+    one also those its gates refuse.
+
+    The catalog is of the active config, so it decides only for runs that cannot have
+    started. In one that may have, whether Updraft can run a team is its own to say, and a
+    team is a single agent only by what was recorded of the run's own config
+    (:func:`_verified_single`): with no such evidence it is held back."""
+    task_reasons = _task_blocks(bench, done, catalog, validations) if enforced(bench) else {}
+    note = f". {CONFIG_KEPT}" if len(bench["teams"]) > 1 else ""
+    unrunnable = {
+        team: [{**problem, "message": problem["message"] + note}]
+        for team, problem in team_problems(bench["teams"], catalog).items()
+    }
+    not_single = _single_agent_blocks(bench, catalog)
+    pinned = maybe_started(done, bench)
+    blocked: dict[str, list[dict[str, Any]]] = {}
+    for task, team, trial in cells(bench):
+        key = cell_key(task["id"], team, trial)
+        if dispatched(done.get(key) or {}):
+            continue
+        if (task["id"], trial) not in pinned:
+            team_reasons = unrunnable.get(team) or not_single.get(team, [])
+        else:
+            verified = not bench.get("single_agent_teams") or _verified_single(
+                done.get(run_state_key(task["id"], trial)), done.get(key), team
+            )
+            team_reasons = [] if verified else [_unverified(team)]
+        reasons = task_reasons.get(task["id"], []) + team_reasons
+        if reasons:
+            blocked[key] = reasons
+    return blocked
+
+
+def _verified_single(
+    run: Mapping[str, Any] | None, cell: Mapping[str, Any] | None, team: str
+) -> bool:
+    """Whether ``team`` was one enabled agent in the config its run was sent on: as recorded
+    with the run or, for a run from before that was, because the team was in a request that
+    was or may have been accepted, which it had to be checked for."""
+    pools = (run or {}).get("single_agent_teams")
+    if pools is not None:
+        return team in pools
+    return cell is not None and (bool(cell.get("base_sha")) or maybe_pinned(cell))
+
+
+def _unverified(team: str) -> dict[str, Any]:
+    return {
+        "code": TEAM_UNVERIFIED,
+        "message": f"{team}: the bench compares single agents, and nothing shows this team was "
+        f"one enabled agent in the config the run was sent on; {NEEDS_NEW_BENCHMARK}",
+    }
+
+
+def _task_blocks(
+    bench: Mapping[str, Any],
+    done: Mapping[str, Mapping[str, Any]],
+    catalog: Mapping[str, Any] | None,
+    validations: Mapping[str, Mapping[str, Any]],
+) -> dict[str, list[dict[str, Any]]]:
+    """Why each task of a gated bench may not be dispatched now."""
     task_reasons: dict[str, list[dict[str, Any]]] = {}
     for task in bench["tasks"]:
         reasons = task_reasons.setdefault(task["id"], [])
@@ -360,57 +504,53 @@ def cell_blocks(
                         f"labeled {TEAM_RUN_LABEL}",
                     }
                 )
-    team_reasons: dict[str, list[dict[str, Any]]] = {team: [] for team in bench["teams"]}
-    if bench.get("single_agent_teams"):
-        listed = (catalog or {}).get("teams")
-        if not isinstance(listed, list):
-            for team in bench["teams"]:
-                team_reasons[team].append(
-                    {
-                        "code": TEAMS_UNCHECKED,
-                        "message": f"{team}: Updraft's catalog could not be read, so it is "
-                        "unknown whether the team is one enabled agent",
-                    }
-                )
-        else:
-            agents = {
-                entry.get("name"): entry.get("agents")
-                for entry in listed
-                if isinstance(entry, Mapping)
-            }
-            for team in bench["teams"]:
-                found = agents.get(team)
-                if not isinstance(found, list) or len(found) != 1:
-                    count = len(found) if isinstance(found, list) else 0
-                    team_reasons[team].append(
-                        {
-                            "code": NOT_SINGLE_AGENT,
-                            "message": f"{team}: the bench compares single agents, and this "
-                            f"team has {count} enabled agent(s)",
-                        }
-                    )
-    blocked: dict[str, list[dict[str, Any]]] = {}
-    for task, team, trial in cells(bench):
-        key = cell_key(task["id"], team, trial)
-        if dispatched(done.get(key) or {}):
+    return task_reasons
+
+
+def _single_agent_blocks(
+    bench: Mapping[str, Any], catalog: Mapping[str, Any] | None
+) -> dict[str, list[dict[str, Any]]]:
+    """In a bench that requires single-agent teams, why each team that is not one enabled
+    agent may not be dispatched now."""
+    if not bench.get("single_agent_teams"):
+        return {}
+    reasons: dict[str, list[dict[str, Any]]] = {}
+    listed = listed_teams(catalog)
+    for team in bench["teams"]:
+        if listed is None:
+            reasons[team] = [
+                {
+                    "code": TEAMS_UNCHECKED,
+                    "message": f"{team}: Updraft's catalog could not be read, so it is "
+                    "unknown whether the team is one enabled agent",
+                }
+            ]
             continue
-        reasons = task_reasons.get(task["id"], []) + team_reasons.get(team, [])
-        if reasons:
-            blocked[key] = reasons
-    return blocked
+        enabled, disabled = agents_by_state(listed.get(team) or {}) or ([], [])
+        if len(enabled) != 1:
+            reasons[team] = [
+                {
+                    "code": NOT_SINGLE_AGENT,
+                    "message": f"{team}: the bench compares single agents, and this "
+                    f"team has {len(enabled)} enabled agent(s)"
+                    + (f" (not counting disabled: {agent_names(disabled)})" if disabled else ""),
+                }
+            ]
+    return reasons
 
 
 def _block_issues(
     bench: Mapping[str, Any], blocked: Mapping[str, list[dict[str, Any]]]
 ) -> list[dict[str, Any]]:
     """The blockers :func:`cell_blocks` found, one per reason, naming its tasks or teams.
-    The label is left to the catalog check, which reports it for every bench."""
+    The label and the teams Updraft would not run are left to the catalog checks, which
+    report them for every bench."""
     by_code: dict[str, dict[str, Any]] = {}
     for task, team, trial in cells(bench):
         for reason in blocked.get(cell_key(task["id"], team, trial), []):
-            if reason["code"] == NOT_LABELED:
+            if reason["code"] in (NOT_LABELED, TEAM_UNKNOWN, TEAM_DISABLED):
                 continue
-            subject = team if reason["code"] in (NOT_SINGLE_AGENT, TEAMS_UNCHECKED) else task["id"]
+            subject = team if reason["code"] in _TEAM_CODES else task["id"]
             entry = by_code.setdefault(reason["code"], {"messages": {}, "subjects": set()})
             entry["messages"][subject] = reason["message"]
             entry["subjects"].add(subject)
@@ -432,18 +572,21 @@ def preflight(
     history: Mapping[str, Any],
     max_cells: int | None = None,
     validations: Mapping[str, Mapping[str, Any]] | None = None,
+    pinned: Iterable[tuple[str, int]] = (),
 ) -> dict[str, Any]:
     """What dispatching ``bench`` now would do (module docstring).
 
     Args:
         bench: A stored bench, or a suite file in its shape.
-        done: Each dispatched cell's last result, by cell key (``BenchStore.cells``).
+        done: Each dispatched cell's last result and each run's record (``BenchStore.records``).
         catalog: Updraft's catalog, or ``None`` when it could not be read.
         history: :func:`team_history` of the bench's teams.
         max_cells: The most cells one benchmark holds, when checked here.
         validations: For a stored bench, each graded task's :func:`task_validations`:
-            the bench is then gated (:func:`cell_blocks`). ``None`` (the CLI's suite
-            file, which checks its own) gates nothing here.
+            the bench's blocked cells are then worked out (:func:`cell_blocks`). ``None``
+            (the CLI's suite file, which checks its own) gates nothing here.
+        pinned: The ``(task id, trial)`` runs that may have started, beyond those ``done``
+            shows (the CLI's record keeps only the cells Updraft took).
     """
     blockers: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
@@ -476,6 +619,7 @@ def preflight(
                 per_team[team]["to_send"] += 1
                 pending[task["id"]] = task
 
+    _check_teams(bench, done, maybe_started(done, bench) | set(pinned), catalog, blockers, warnings)
     _check_catalog(bench, catalog, blockers, warnings, pending.values())
     blocked: dict[str, list[dict[str, Any]]] = {}
     if validations is not None:
@@ -544,6 +688,8 @@ def preflight(
     return {
         "benchmark_id": bench.get("benchmark_id"),
         "ready": not blockers,
+        # The config checked: what a run not started yet is sent on.
+        "config_version": config_version(catalog),
         "cells": {
             "total": total,
             **counts,

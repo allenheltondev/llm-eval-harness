@@ -81,6 +81,7 @@ async def run_preflight(
         catalog=await fetch_catalog(suite),
         history=await fetch_history(args, suite.teams),
         max_cells=bench.MAX_CELLS,
+        pinned=bench.recorded_runs(bench.load_manifest(benchmark_id) or {}),
     )
     return with_grading(checked, suite, args.suite)
 

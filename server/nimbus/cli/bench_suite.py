@@ -195,6 +195,7 @@ async def dispatch_all(
         return None
     pass_id = f"cli-{secrets.token_hex(4)}"
     sent, refused, total, remaining, held = 0, [], 0, 0, 0
+    blocked: list[dict[str, Any]] = []
     for _ in range(MAX_DISPATCH_ROUNDS):
         batch = await api.post(f"/benches/{quote(benchmark_id)}/dispatch", {"pass": pass_id})
         sent += len(batch.get("sent") or [])
@@ -202,21 +203,34 @@ async def dispatch_all(
         total = batch.get("total", total)
         remaining = batch.get("remaining", 0)
         held = batch.get("held", 0)
+        # The same cells on every call: the last answer says which still are.
+        blocked = batch.get("blocked") or []
         if not remaining:
             break
     _write(err, f"| {benchmark_id}: {sent} cell(s) sent this pass of {total}")
     _write(err, (f"; {len(refused)} refused" if refused else ""))
-    _write(err, (f"; {held} held for a trial's base, sent next run" if held else "") + "\n")
+    waiting = "a trial's base is unknown, or another dispatch is sending them"
+    _write(err, (f"; {held} held ({waiting}): run again in a minute" if held else "") + "\n")
     for cell in refused:
         _write(
             err,
             f"|   refused {cell['task_id']} x {cell['team']} #{cell['trial']}: "
-            f"{cell.get('disposition') or cell.get('status')}\n",
+            f"{cell.get('disposition') or cell.get('status')}"
+            + (f" ({cell['message']})" if cell.get("message") else "")
+            + "\n",
+        )
+    for cell in blocked:
+        _write(
+            err,
+            f"|   not sent {cell['task_id']} x {cell['team']} #{cell['trial']}: "
+            + "; ".join(reason["message"] for reason in cell["reasons"])
+            + "\n",
         )
     return {
         "benchmark_id": benchmark_id,
         "sent": sent,
         "refused": refused,
+        "blocked": blocked,
         "remaining": remaining + held,
     }
 
@@ -261,7 +275,11 @@ async def _launch(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     else:
         _write(out, benchmark_id + "\n")
         _write(err, f"| report: nimbus bench report {benchmark_id}\n")
-    return EXIT_FAILED if result and (result["refused"] or result["remaining"]) else EXIT_OK
+    return (
+        EXIT_FAILED
+        if result and (result["refused"] or result["blocked"] or result["remaining"])
+        else EXIT_OK
+    )
 
 
 async def _dispatch(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
@@ -270,7 +288,7 @@ async def _dispatch(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     if result is None:
         return EXIT_USAGE
     _write(out, (render.dumps(result) if args.json else args.benchmark_id) + "\n")
-    return EXIT_FAILED if result["refused"] or result["remaining"] else EXIT_OK
+    return EXIT_FAILED if result["refused"] or result["blocked"] or result["remaining"] else EXIT_OK
 
 
 async def _compare(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:

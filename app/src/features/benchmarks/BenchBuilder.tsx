@@ -3,9 +3,8 @@
  * dispatched, from Updraft's catalog (what it can run).
  *
  * A team is an Updraft pool (a "team" in its console), and each team is an arm of the
- * report. The catalog lists workflows, the logins allowed to dispatch them and the issues,
- * but not teams: a team is named in free text, and Updraft checks it on dispatch
- * (`invalid_team`). A task's issue never changes once added, so this only ever adds. Each job
+ * report. A team is named in free text, and the server refuses one that Updraft's catalog
+ * has no pool for or whose agents are all disabled, when it is added and again on dispatch. A task's issue never changes once added, so this only ever adds. Each job
  * is tagged with its benchmark, task, team and trial; whether arms compare is decided after
  * the run, from what each job reports it ran.
  */
@@ -296,7 +295,7 @@ function TeamsSection({ bench, ready }: { bench: StoredBench; ready: boolean }) 
           <Input
             label="Team"
             placeholder="claude-opus"
-            hint="An Updraft team (pool) id. A one-agent team is a fixed model. Updraft checks the name when it dispatches."
+            hint="An Updraft team (pool) id. A one-agent team is a fixed model. It needs at least one enabled agent."
             value={name}
             onChange={event => setName(event.target.value)}
             error={team && !valid ? "Letters, digits, '_', '.' or '-'" : undefined}
@@ -530,9 +529,12 @@ function RunSection({ bench }: { bench: StoredBench }) {
   const preflightLoading = useBenchmarkStore(state => state.preflightLoading)
   const saving = useBenchmarkStore(state => state.saving)
   const refused = useBenchmarkStore(state => state.refused)
+  const blocked = useBenchmarkStore(state => state.blocked)
   const unfinished = useBenchmarkStore(state => state.unfinished)
   const { dispatched, refused: refusedCount, unsent } = bench.progress
   const toSend = unsent + refusedCount
+  // One line per reason: a disabled team holds back every one of its cells for the same one.
+  const blockedReasons = [...new Set(blocked.flatMap(cell => cell.reasons.map(r => r.message)))]
   const ready = bench.teams.length > 0 && bench.tasks.length > 0
   return (
     <section aria-label="Run" className="space-y-2 border-t border-border pt-3">
@@ -570,19 +572,36 @@ function RunSection({ bench }: { bench: StoredBench }) {
           continue: jobs already sent are not sent twice.
         </Alert>
       )}
+      {blocked.length > 0 && (
+        <Alert variant="error" data-testid="bench-blocked">
+          <p className="font-medium">
+            {blocked.length} {blocked.length === 1 ? 'job was' : 'jobs were'} not sent:
+          </p>
+          <ul className="mt-1 list-disc space-y-0.5 pl-5 text-sm">
+            {blockedReasons.map(message => (
+              <li key={message}>{message}</li>
+            ))}
+          </ul>
+          <p className="mt-1 text-sm">
+            Fix the cause, then run again; use a new benchmark where the other teams have started.
+          </p>
+        </Alert>
+      )}
       {refused.length > 0 && (
         <Alert variant="error" data-testid="bench-refused">
           <p className="font-medium">The software factory refused {refused.length}:</p>
           <ul className="mt-1 list-disc space-y-0.5 pl-5 text-sm">
             {refused.slice(0, 10).map(cell => (
               <li key={`${cell.task_id}/${cell.team}/${cell.trial ?? 1}`}>
-                {cell.task_id} × {cell.team}: {refusalText(cell.disposition, cell.status)}
+                {cell.task_id} × {cell.team}:{' '}
+                {refusalText(cell.disposition, cell.status, cell.message)}
               </li>
             ))}
           </ul>
           {refused.length > 10 && <p className="text-sm">…and {refused.length - 10} more.</p>}
           <p className="mt-1 text-sm">
-            Fix what it says, then run again: refused jobs are retried.
+            Fix what it says, then run again: refused jobs are retried. One that needs a new
+            benchmark is refused again here.
           </p>
         </Alert>
       )}
@@ -591,15 +610,22 @@ function RunSection({ bench }: { bench: StoredBench }) {
 }
 
 /** What a refusal means, for the ones a person can fix. */
-export function refusalText(disposition: string | null, status: number | null): string {
+export function refusalText(
+  disposition: string | null,
+  status: number | null,
+  message?: string | null
+): string {
   const known: Record<string, string> = {
     issue_needs_team_run_label: 'the issue is closed or not labeled updraft:team-run',
-    invalid_team: 'Updraft has no team by that name',
+    // Many causes: no such pool, no enabled agent, or one this workflow cannot run.
+    invalid_team: 'Updraft cannot run this team in this workflow',
     invalid_team_run: 'Updraft refused the request as malformed',
     actor_not_allowed: 'the dispatching login is not allowed for this workflow',
     benchmark_workflow_not_found: 'the workflow is not a benchmark workflow in Updraft',
     base_unavailable: 'the commit the task started from is no longer available',
     unreachable: 'the software factory could not be reached'
   }
-  return known[disposition ?? ''] ?? `${disposition ?? 'refused'}${status ? ` (${status})` : ''}`
+  const text =
+    known[disposition ?? ''] ?? `${disposition ?? 'refused'}${status ? ` (${status})` : ''}`
+  return message ? `${text}: ${message}` : text
 }

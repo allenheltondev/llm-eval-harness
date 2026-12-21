@@ -234,3 +234,26 @@ def test_references():
     for bad in ("core@x", "@1", "no spaces"):
         with pytest.raises(Exception, match="expected SUITE_ID"):
             bench_suite.parse_ref(bad)
+
+
+def test_a_dispatch_names_the_cells_that_were_not_sent(stack):
+    message = "off: no enabled agent in Updraft (disabled: a)"
+    cell = {
+        "task_id": "retry",
+        "team": "off",
+        "trial": 1,
+        "reasons": [{"code": "team_no_enabled_agent", "message": message}],
+    }
+    refused = {
+        "task_id": "docs",
+        "team": "b",
+        "trial": 1,
+        "disposition": "invalid_team",
+        "message": "it would review itself",
+    }
+    stack.batches = [{"sent": [], "refused": [refused], "remaining": 0, "blocked": [cell]}]
+    result = cli("bench", "suite", "dispatch", "b1", "--yes", "--json")
+    assert result.code == 1
+    assert f"|   not sent retry x off #1: {message}" in result.err
+    assert "|   refused docs x b #1: invalid_team (it would review itself)" in result.err
+    assert json.loads(result.out)["blocked"] == [cell]
