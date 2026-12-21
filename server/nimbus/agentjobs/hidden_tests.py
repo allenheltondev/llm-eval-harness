@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import shlex
 from collections import Counter
 from collections.abc import Mapping
 from typing import Any, Literal, NamedTuple
@@ -40,6 +41,15 @@ _SCRIPT_RUNNERS = (
     ),
     (re.compile(r"(?:^|[\s;&|(])make\b"), ("Makefile", "makefile", "GNUmakefile")),
 )
+#: Programs that run the file named after them: that file is the command's entrypoint.
+_INTERPRETERS = re.compile(
+    r"^(?:\.|source|sh|bash|dash|zsh|ksh|python[0-9.]*|node|nodejs|deno|bun|ruby|perl|php|pwsh|tsx|ts-node)$"
+)
+#: Interpreter options that take the code itself or a module, not a file.
+_INLINE = frozenset({"-c", "-m", "-e", "-p", "--eval", "--print"})
+#: Interpreter options whose value is the next word.
+_TAKES_VALUE = frozenset({"-X", "-W", "-r", "--require", "--import", "--loader"})
+_SHELL_BREAKS = frozenset({"&&", "||", ";", "|", "&", "(", ")"})
 MAX_PATHS = 50
 MAX_COMMAND_CHARS = 1000
 MAX_EXPECTED_TOTAL = 10_000_000
@@ -110,12 +120,20 @@ def spec_problems(raw: Any, where: str) -> list[str]:
         problems.append(f"{where}.command: expected one shell command line")
     elif isinstance(paths, list):
         for pattern, manifests in _SCRIPT_RUNNERS:
-            if pattern.search(command) and not any(covers(paths, name) for name in manifests):
+            if pattern.search(command) and not any(
+                covers(paths, name, command) for name in manifests
+            ):
                 problems.append(
                     f"{where}.command: it runs a script the checkout defines; add "
-                    f"{manifests[0]} to paths so the hidden commit's own is the one run, or "
-                    "call the test runner directly"
+                    f"{manifests[0]} (the one the command runs, by its exact path) to paths "
+                    "so the hidden commit's own is the one run, or call the test runner directly"
                 )
+        problems += [
+            f"{where}.command: it runs {script}, a file of the checkout under test; add it "
+            "to paths so the hidden commit's own is the one run"
+            for script in entrypoints(command)
+            if not supplies(paths, script)
+        ]
     report = raw.get("report")
     if not path_ok(report) or str(report).endswith("/"):
         problems.append(
@@ -131,9 +149,76 @@ def spec_problems(raw: Any, where: str) -> list[str]:
     return problems
 
 
-def covers(paths: list[Any], name: str) -> bool:
-    """Whether the overlaid ``paths`` bring a file called ``name`` from the hidden commit."""
-    return any(isinstance(path, str) and path.rstrip("/").split("/")[-1] == name for path in paths)
+def _words(command: str) -> list[str]:
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        return list(lexer)
+    except ValueError:
+        return command.split()
+
+
+def _clean(path: str) -> str:
+    path = path.rstrip("/")
+    while path.startswith("./"):
+        path = path[2:]
+    return path
+
+
+def supplies(paths: list[Any], file: str) -> bool:
+    """Whether the overlaid ``paths`` bring ``file`` (a path from the checkout's root)
+    from the hidden commit: it is one of them, or lies under one."""
+    file = _clean(file)
+    return any(
+        isinstance(path, str) and (file == _clean(path) or file.startswith(_clean(path) + "/"))
+        for path in paths
+    )
+
+
+def covers(paths: list[Any], name: str, command: str = "") -> bool:
+    """Whether the overlaid ``paths`` bring the manifest ``name`` the command runs from
+    the hidden commit: the one at the checkout's root, where the command starts, or one in
+    a directory the command itself names (``cd web && npm test``, ``make -C build``). A
+    manifest somewhere else in the tree is not the one run, and does not count."""
+    if supplies(paths, name):
+        return True
+    named = {_clean(word) for word in _words(command)}
+    return any(
+        isinstance(path, str)
+        and "/" in _clean(path)
+        and _clean(path).rsplit("/", 1)[1] == name
+        and _clean(path).rsplit("/", 1)[0] in named
+        for path in paths
+    )
+
+
+def entrypoints(command: str) -> list[str]:
+    """The files of the checkout the command runs as programs: one given to an interpreter
+    (``sh run-tests.sh``, ``python tools/check.py``) or run by its path (``./run-tests``).
+
+    The code under test owns every file the hidden commit does not overlay, so a command
+    that starts from one of them runs whatever the submission put there. Absolute paths
+    are the image's, not the checkout's, and are left alone.
+    """
+    found: list[str] = []
+    words = _words(command)
+    for index, word in enumerate(words):
+        if word.startswith("./") and (index == 0 or words[index - 1] in _SHELL_BREAKS):
+            found.append(_clean(word))
+            continue
+        if not _INTERPRETERS.match(word.rsplit("/", 1)[-1]):
+            continue
+        skip = False
+        for argument in words[index + 1 :]:
+            if argument in _SHELL_BREAKS or argument in _INLINE:
+                break
+            if skip or argument.startswith("-"):
+                skip = argument in _TAKES_VALUE
+                continue
+            if not argument.startswith("/"):
+                found.append(_clean(argument))
+            break
+    return list(dict.fromkeys(found))
 
 
 def normalized(raw: dict[str, Any]) -> dict[str, Any]:
@@ -158,11 +243,17 @@ class Report(NamedTuple):
     """What the command's JUnit report says: its test cases, counted, and which they were."""
 
     passed: int
+    #: Test cases that ran and failed an assertion (``<failure>``).
     failed: int
+    #: Test cases that never got to assert: collection, setup or runner errors (``<error>``).
+    errored: int
     skipped: int
     total: int
     #: A digest of the test cases' names: the same tests, whatever order they ran in.
     digest: str
+    #: The test cases' names, and those of them that failed an assertion.
+    names: frozenset[str] = frozenset()
+    failures: frozenset[str] = frozenset()
 
 
 #: A report that is there but cannot be read as one (not XML, too large, a link).
@@ -175,8 +266,9 @@ def read_report(text: str) -> Report | Literal["unreadable"]:
     """The test cases of a JUnit XML report (pytest, vitest, jest-junit, go-junit-report,
     cargo-nextest, ...), or :data:`UNREADABLE`.
 
-    A test case with a ``failure`` or ``error`` failed, one ``skipped`` was not run, any
-    other passed. The file is written inside a checkout an entrant controls, so a document
+    A test case with a ``failure`` failed, one with an ``error`` errored (it never got to
+    assert: a collection, setup or runner error), one ``skipped`` was not run, any other
+    passed. The file is written inside a checkout an entrant controls, so a document
     type (which is where entity expansion lives) is refused rather than parsed.
     """
     if len(text) > MAX_REPORT_BYTES or "<!DOCTYPE" in text or "<!ENTITY" in text:
@@ -189,18 +281,26 @@ def read_report(text: str) -> Report | Literal["unreadable"]:
         return UNREADABLE
     counts: Counter[str] = Counter()
     names: list[str] = []
+    failures: set[str] = set()
     for case in root.iter("testcase"):
-        names.append(f"{case.get('classname', '').strip()}::{case.get('name', '').strip()}")
+        name = f"{case.get('classname', '').strip()}::{case.get('name', '').strip()}"
+        names.append(name)
         kinds = {child.tag for child in case}
-        counts[
-            "failed"
-            if kinds & {"failure", "error"}
-            else "skipped"
-            if "skipped" in kinds
-            else "passed"
-        ] += 1
+        kind = next((k for k in ("error", "failure", "skipped") if k in kinds), "passed")
+        counts[kind] += 1
+        if kind == "failure":
+            failures.add(name)
     digest = hashlib.sha256("\n".join(sorted(names)).encode()).hexdigest()
-    return Report(counts["passed"], counts["failed"], counts["skipped"], len(names), digest)
+    return Report(
+        counts["passed"],
+        counts["failure"],
+        counts["error"],
+        counts["skipped"],
+        len(names),
+        digest,
+        frozenset(names),
+        frozenset(failures),
+    )
 
 
 #: Why a run that failed did so, when it was not by a failing test.
@@ -208,7 +308,8 @@ NO_REPORT = "no_report"
 EXIT_NONZERO = "exit_nonzero"
 TESTS_MISSING = "tests_missing"
 TESTS_DIFFER = "tests_differ"
-Reason = Literal["no_report", "exit_nonzero", "tests_missing", "tests_differ", "unreadable_report"]
+TESTS_ERRORED = "tests_errored"
+UNSAFE_REPORT = "unsafe_report_path"
 
 
 def outcome(
@@ -218,9 +319,10 @@ def outcome(
     timed_out: bool = False,
     expected_total: int,
     tests_digest: str | None = None,
+    known: frozenset[str] | None = None,
 ) -> dict[str, Any]:
-    """How one run of the command reads: ``{status, reason?, passed?, failed?, total?,
-    tests_digest?}``.
+    """How one run of the command reads: ``{status, reason?, passed?, failed?, errored?,
+    total?, tests_digest?, failed_known?}``.
 
     The command's own output and exit code are never taken as a result: the code under
     test runs in the same checkout and could print or exit as it likes. What counts is the
@@ -229,9 +331,12 @@ def outcome(
     * ``passed``: it exited zero, and its report holds exactly ``expected_total`` test
       cases, every one passed, none skipped, and (once validated) the very test cases the
       reference solution ran (``tests_digest``).
-    * ``failed``: the report holds a failing test case (no ``reason``); or the run fell
-      short of a pass some other way (``reason``): it left no report, exited non-zero, or
-      reported other test cases than the validated ones.
+    * ``failed``: the report holds a test case that failed an assertion (no ``reason``);
+      or the run fell short of a pass some other way (``reason``): test cases errored
+      before asserting anything, it left no report, exited non-zero, or reported other
+      test cases than the validated ones. With ``known`` (the test cases the reference
+      ran), ``failed_known`` counts the failed ones among them: a failure of some other
+      case is not one of the hidden tests'.
     * ``error``: it says nothing of the code: the command timed out, could not start or
       was killed, or its report cannot be read.
     """
@@ -245,11 +350,16 @@ def outcome(
     found = {
         "passed": report.passed,
         "failed": report.failed,
+        "errored": report.errored,
         "total": report.total,
         "tests_digest": report.digest,
     }
+    if known is not None:
+        found["failed_known"] = len(report.failures & known)
     if report.failed > 0:
         return {"status": "failed", **found}
+    if report.errored > 0:
+        return {"status": "failed", "reason": TESTS_ERRORED, **found}
     if code != 0:
         return {"status": "failed", "reason": EXIT_NONZERO, **found}
     if report.total != expected_total or report.skipped > 0:
@@ -261,8 +371,13 @@ def outcome(
 
 def failed_a_test(run: Mapping[str, Any]) -> bool:
     """Whether a run failed because a hidden test did: the evidence a gate needs that the
-    tests ran and caught something, which a broken build or a missing report is not."""
-    return run.get("status") == "failed" and not run.get("reason") and (run.get("failed") or 0) > 0
+    tests ran and caught something. A broken build, a missing report, or a test case that
+    errored before asserting (a collection or setup error) is not that; nor, once the
+    reference's test cases are known, is a failure of any other case."""
+    if run.get("status") != "failed" or run.get("reason"):
+        return False
+    failed = run.get("failed_known") if "failed_known" in run else run.get("failed")
+    return (failed or 0) > 0
 
 
 # --------------------------------------------------------------------------- #
@@ -280,6 +395,7 @@ class HiddenTestsGrade(BaseModel):
     reason: str | None = Field(default=None, max_length=64)
     passed: int | None = Field(default=None, ge=0)
     failed: int | None = Field(default=None, ge=0)
+    errored: int | None = Field(default=None, ge=0)
     total: int | None = Field(default=None, ge=0)
     #: The hidden tests' frozen commit, and the pull request head they ran against
     #: (``None`` when the job left no head, or none was recorded).

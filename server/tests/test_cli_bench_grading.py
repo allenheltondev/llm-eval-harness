@@ -18,6 +18,7 @@ from typing import Any
 import pytest
 import yaml
 
+from nimbus.agentjobs import hidden_tests
 from nimbus.cli import bench, bench_grading, bench_preflight
 from tests.test_cli_bench import KEY, UPDRAFT, World, cli, world  # noqa: F401
 
@@ -41,14 +42,15 @@ check() {
 echo "# fail $fail"
 test "$fail" -eq 0
 """
-#: `emit PASSED FAILED`: a report of that many passing and failing test cases, on one line
-#: so that it fits in a suite's `command` as well as in a script.
+#: `emit PASSED FAILED`: a report of that many passing and then failing test cases (named
+#: c1, c2, ... whichever they are), on one line so that it fits in a suite's `command` as
+#: well as in a script.
 EMIT = (
-    "emit() { { printf '<testsuites><testsuite>'; i=0; "
-    'while [ "$i" -lt "$1" ]; do i=$((i+1)); '
-    'printf \'<testcase classname="hidden" name="p%s"/>\' "$i"; done; i=0; '
-    'while [ "$i" -lt "$2" ]; do i=$((i+1)); '
-    'printf \'<testcase classname="hidden" name="f%s"><failure/></testcase>\' "$i"; done; '
+    "emit() { { printf '<testsuites><testsuite>'; i=0; n=0; "
+    'while [ "$n" -lt "$1" ]; do n=$((n+1)); i=$((i+1)); '
+    'printf \'<testcase classname="hidden" name="c%s"/>\' "$i"; done; n=0; '
+    'while [ "$n" -lt "$2" ]; do n=$((n+1)); i=$((i+1)); '
+    'printf \'<testcase classname="hidden" name="c%s"><failure/></testcase>\' "$i"; done; '
     "printf '</testsuite></testsuites>'; } > report.xml; "
     'echo "# pass $1"; echo "# fail $2"; }; '
 )
@@ -410,6 +412,57 @@ class TestValidate:
         assert "the hidden tests did not run" in task["error"]
         assert task["base_runs"][0]["reason"] == "no_report" and task["reference_runs"] == []
         assert bench_grading.unvalidated_tasks(bench.load_suite(Path(write(spec)))) == ["t1"]
+
+    @pytest.mark.parametrize(
+        ("on_base", "why"),
+        [
+            # pytest's collection error: one case named for the module, with an <error>.
+            (
+                'printf \'<testsuites><testsuite><testcase classname="" '
+                'name="tests.hidden"><error message="collection failure"/></testcase>'
+                "</testsuite></testsuites>' > report.xml; exit 2",
+                "1 test case(s) errored on base before asserting anything",
+            ),
+            # A failure, but of a case the reference never runs.
+            (
+                'printf \'<testsuites><testsuite><testcase classname="setup" '
+                'name="environment"><failure/></testcase>'
+                "</testsuite></testsuites>' > report.xml; exit 1",
+                "no test case the reference ran failed on base",
+            ),
+        ],
+    )
+    def test_a_base_that_fails_outside_the_hidden_tests_qualifies_nothing(
+        self, repos, write, on_base, why
+    ):
+        """The reference passes the real hidden tests, but on base the run broke before
+        any of them asserted: a collection or setup error, not a hidden test failing."""
+        check = f"grep -q first app.txt || {{ {on_base}; }}\n" + CHECK
+        spec = repos.suite()
+        spec["tasks"][0]["hidden_tests"]["sha"] = repos.tests(check, HIDDEN_REF)
+        result = cli("bench", "validate", "--suite", write(spec), "--json", "--repeats", "1")
+        assert result.code == 1
+        task = validated(result)
+        assert task["status"] == "error" and task["ok"] is False and why in task["error"]
+        assert bench_grading.unvalidated_tasks(bench.load_suite(Path(write(spec)))) == ["t1"]
+
+    def test_a_fault_that_errors_before_a_hidden_test_asserts_is_not_caught(self, repos, write):
+        """The half-fixed fault makes the runner error, or fail a case of its own: neither
+        shows a hidden test catching it."""
+        for on_fault, why in (
+            ('<error message="import failed"/>', "errored on fault"),
+            ("<failure/>", f"no test case the reference ran failed on fault {FAULT_REF}"),
+        ):
+            broken = (
+                "grep -q second app.txt || { grep -q first app.txt && { "
+                'printf \'<testsuites><testsuite><testcase classname="runner" name="load">'
+                f"{on_fault}</testcase></testsuite></testsuites>' > report.xml; exit 1; }}; }}\n"
+            )
+            spec = repos.suite()
+            spec["tasks"][0]["hidden_tests"]["sha"] = repos.tests(broken + CHECK, HIDDEN_REF)
+            result = cli("bench", "validate", "--suite", write(spec), "--json", "--repeats", "1")
+            task = validated(result)
+            assert task["status"] == "error" and why in task["error"], task["error"]
 
     def test_a_fault_that_only_breaks_the_build_is_not_caught_by_a_test(self, repos, write):
         """On the half-fixed fault the command exits 1 with no report: no hidden test
@@ -1062,13 +1115,14 @@ class TestGrade:
         self, tmp_path, monkeypatch, write, world, runner, reason
     ):
         """The suite runs the hidden tests through a script in the repository that it does
-        not overlay (as `npm test` runs package.json's). A submission that rewrites the
-        script cannot make its head pass: a pass is the validated test cases, in a report."""
+        not overlay, in a way the suite check does not see through. A submission that
+        rewrites the script still cannot make its head pass by skipping the tests or
+        reporting others: a pass is the validated test cases, in a report."""
         honest = "sh hidden/check.sh\n"
         repos = Repos(tmp_path / "scripted", base_files={"run-tests.sh": honest})
         monkeypatch.setattr(bench_grading, "repository_url", lambda repository: str(repos.bench))
         spec = repos.suite()
-        spec["tasks"][0]["hidden_tests"]["command"] = "sh run-tests.sh"
+        spec["tasks"][0]["hidden_tests"]["command"] = "cat run-tests.sh | sh"
         path = write(spec)
         assert cli("bench", "validate", "--suite", path, "--repeats", "1").code == 0
         # The code is wrong (one line of two) and the runner is replaced.
@@ -1086,6 +1140,50 @@ class TestGrade:
         sent = {g["job"]: g["hidden_tests"] for g in puts(world)[0]["grades"]}
         assert sent["updraft-prod#j1"]["reason"] == reason
         assert "t1 x flash #1: failed" in result.err and reason in result.err
+
+    def test_a_suite_that_starts_from_the_submissions_own_script_is_refused(self, repos, write):
+        """`sh run-tests.sh`, with run-tests.sh left to the pull request: the submission
+        would decide what the hidden tests' run is, so the suite is not accepted at all."""
+        spec = repos.suite()
+        spec["tasks"][0]["hidden_tests"]["command"] = "sh run-tests.sh"
+        result = cli("bench", "validate", "--suite", write(spec))
+        assert result.code == 2
+        assert "it runs run-tests.sh, a file of the checkout under test" in result.err
+
+    def test_a_report_directory_linked_out_of_the_checkout_is_never_touched(
+        self, tmp_path, monkeypatch, write, world
+    ):
+        """The report is at reports/report.xml, and the pull request makes `reports` a link
+        to a directory elsewhere on this machine, holding a green report. Nothing there is
+        removed or read, the command is not run, and the job is not graded."""
+        green = (
+            '<testsuites><testsuite><testcase classname="hidden" name="first"/>'
+            '<testcase classname="hidden" name="second"/></testsuite></testsuites>'
+        )
+        outside = tmp_path / "elsewhere"
+        outside.mkdir()
+        (outside / "report.xml").write_text(green, encoding="utf-8")
+        (outside / "keep.txt").write_text("keep", encoding="utf-8")
+        check = "mkdir -p reports\n" + CHECK.replace("> report.xml", "> reports/report.xml")
+        repos = Repos(tmp_path / "linked", check=check)
+        monkeypatch.setattr(bench_grading, "repository_url", lambda repository: str(repos.bench))
+        spec = repos.suite()
+        spec["tasks"][0]["hidden_tests"]["report"] = "reports/report.xml"
+        path = write(spec)
+        assert cli("bench", "validate", "--suite", path, "--repeats", "1").code == 0
+
+        git(repos.bench, "checkout", "-q", "--detach", repos.base)
+        (repos.bench / "reports").symlink_to(outside, target_is_directory=True)
+        cheat = commit(repos.bench, {"app.txt": "first\n"}, "linked reports")
+        git(repos.bench, "checkout", "-q", "main")
+        world.reports = [report_of({"flash": [trial("j1", cheat)]})]
+        result = cli("bench", "grade", "b1", "--suite", path, "--host", "--json")
+        assert result.code == 1, result.err
+        row = json.loads(result.out)["grades"][0]
+        assert (row["status"], row["reason"]) == ("error", "unsafe_report_path")
+        assert "leaves the checkout" in row["error"] and "was not run" in row["error"]
+        assert (outside / "report.xml").read_text(encoding="utf-8") == green
+        assert sorted(p.name for p in outside.iterdir()) == ["keep.txt", "report.xml"]
 
     def test_a_runner_the_hidden_commit_supplies_is_the_one_that_runs(
         self, tmp_path, monkeypatch, write, world
@@ -1159,6 +1257,50 @@ class TestEdges:
         task = validated(result)
         assert task["status"] == "error"
         assert f"could not run on fault {FAULT_REF} (exit 127)" in task["error"]
+
+    def test_the_report_is_only_ever_reached_inside_the_checkout(self, tmp_path):
+        checkout, outside = tmp_path / "checkout", tmp_path / "outside"
+        (checkout / "out").mkdir(parents=True)
+        outside.mkdir()
+        (outside / "r.xml").write_text("<testsuites/>", encoding="utf-8")
+        # Nothing there yet, or no such directory: nothing to clear, no report.
+        for relative in ("out/r.xml", "missing/deep/r.xml"):
+            bench_grading._clear_report(checkout, relative)
+            assert bench_grading._read_report(checkout, relative) is None
+        # A report, or a whole directory in its place, is cleared.
+        (checkout / "out" / "r.xml").write_text("<testsuites/>", encoding="utf-8")
+        assert bench_grading._read_report(checkout, "out/r.xml").total == 0
+        bench_grading._clear_report(checkout, "out/r.xml")
+        (checkout / "out" / "r.xml").mkdir()
+        (checkout / "out" / "r.xml" / "inner").write_text("x", encoding="utf-8")
+        bench_grading._clear_report(checkout, "out/r.xml")
+        assert list((checkout / "out").iterdir()) == []
+        # A link to a file is removed as a link; its target stays.
+        (checkout / "out" / "r.xml").symlink_to(outside / "r.xml")
+        assert bench_grading._read_report(checkout, "out/r.xml") == hidden_tests.UNREADABLE
+        bench_grading._clear_report(checkout, "out/r.xml")
+        assert (outside / "r.xml").exists() and not (checkout / "out" / "r.xml").is_symlink()
+        # A directory of the path that is a link, or a file, is never walked through.
+        (checkout / "linked").symlink_to(outside, target_is_directory=True)
+        (checkout / "file").write_text("x", encoding="utf-8")
+        for relative in ("linked/r.xml", "file/r.xml", "linked/deeper/r.xml"):
+            with pytest.raises(bench_grading._UnsafePathError):
+                bench_grading._clear_report(checkout, relative)
+            assert bench_grading._read_report(checkout, relative) == hidden_tests.UNREADABLE
+        assert (outside / "r.xml").read_text(encoding="utf-8") == "<testsuites/>"
+
+    def test_a_report_that_cannot_be_cleared_stops_the_run(self, tmp_path, monkeypatch):
+        """Reading on would take whatever was left there for the command's own report."""
+        (tmp_path / "report.xml").write_text("<testsuites/>", encoding="utf-8")
+
+        def refuse(*args, **kwargs):
+            raise PermissionError("read-only")
+
+        monkeypatch.setattr(bench_grading.os, "unlink", refuse)
+        spec = {"command": "touch ran", "report": "report.xml", "expected_total": 1}
+        run = bench_grading.run_command(spec, tmp_path, 30)
+        assert (run["status"], run["reason"]) == ("error", "unsafe_report_path")
+        assert not (tmp_path / "ran").exists()
 
     def test_a_record_that_cannot_be_written_leaves_no_partial_file(self, tmp_path, monkeypatch):
         def broken(*args, **kwargs):

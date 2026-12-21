@@ -52,6 +52,7 @@ import re
 import secrets
 import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 import time
@@ -233,19 +234,85 @@ def _argv(command: str, directory: Path, sandbox: dict[str, str] | None, name: s
     ]
 
 
-def _read_report(directory: Path, relative: str) -> Any:
-    """The report the command left at ``relative``, ``None`` when it left none. A link, or
-    anything but a file of a sane size, is not read: the checkout is the entrant's."""
-    path = directory / relative
-    if path.is_symlink():
-        return hidden_tests.UNREADABLE
-    if not path.exists():
-        return None
+class _UnsafePathError(Exception):
+    """The report's path leaves the checkout: one of its directories is a link."""
+
+
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+@contextlib.contextmanager
+def _report_parent(directory: Path, relative: str) -> Any:
+    """The directory the report is in, as ``(descriptor, file name)``; ``None`` when it
+    does not exist.
+
+    The checkout is the entrant's, and may hold a link where a directory of the report's
+    path should be (``reports -> /somewhere/else``). So the path is walked one directory
+    at a time from the checkout's root, never following a link, and the report is then
+    reached through the open directory, not by its path: whatever is removed or read is
+    inside the checkout. A link on the way is :class:`_UnsafePathError`.
+    """
+    *parents, name = relative.split("/")
+    at = os.open(directory, _DIR_FLAGS)
     try:
-        if not path.is_file() or path.stat().st_size > hidden_tests.MAX_REPORT_BYTES:
-            return hidden_tests.UNREADABLE
-        return hidden_tests.read_report(path.read_text(encoding="utf-8", errors="replace"))
-    except OSError:
+        for part in parents:
+            try:
+                inner = os.open(part, _DIR_FLAGS, dir_fd=at)
+            except FileNotFoundError:
+                yield None
+                return
+            except OSError:
+                # ELOOP for a link, ENOTDIR for a file.
+                raise _UnsafePathError(part) from None
+            os.close(at)
+            at = inner
+        yield at, name
+    finally:
+        os.close(at)
+
+
+def _clear_report(directory: Path, relative: str) -> None:
+    """Remove whatever the checkout holds where the report will be written, so that it is
+    never taken for the command's own. Raises when it cannot be removed."""
+    with _report_parent(directory, relative) as found:
+        if found is None:
+            return
+        at, name = found
+        try:
+            is_directory = stat.S_ISDIR(os.lstat(name, dir_fd=at).st_mode)
+        except FileNotFoundError:
+            return
+        if is_directory:
+            shutil.rmtree(name, dir_fd=at)
+        else:
+            os.unlink(name, dir_fd=at)
+
+
+def _read_report(directory: Path, relative: str) -> Any:
+    """The report the command left at ``relative``, ``None`` when it left none. A link (the
+    file, or a directory on the way to it), or anything but a file of a sane size, is not
+    read: the checkout is the entrant's."""
+    try:
+        with _report_parent(directory, relative) as found:
+            if found is None:
+                return None
+            at, name = found
+            try:
+                descriptor = os.open(
+                    name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=at
+                )
+            except FileNotFoundError:
+                return None
+            with os.fdopen(descriptor, "rb") as handle:
+                found_stat = os.fstat(handle.fileno())
+                if (
+                    not stat.S_ISREG(found_stat.st_mode)
+                    or found_stat.st_size > hidden_tests.MAX_REPORT_BYTES
+                ):
+                    return hidden_tests.UNREADABLE
+                text = handle.read(hidden_tests.MAX_REPORT_BYTES + 1)
+            return hidden_tests.read_report(text.decode("utf-8", errors="replace"))
+    except (OSError, _UnsafePathError):
         return hidden_tests.UNREADABLE
 
 
@@ -255,20 +322,29 @@ def run_command(
     timeout_seconds: float,
     *,
     tests_digest: str | None = None,
+    known: frozenset[str] | None = None,
+    seen: dict[str, frozenset[str]] | None = None,
     sandbox: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Run the hidden tests' command in the scratch checkout: in the suite's container
     (only the checkout mounted, the suite's network, this user), else ``sh -c`` here.
 
     The run is read from the report the command writes, which is removed first so that
-    one the checkout already held is never taken for it."""
+    one the checkout already held is never taken for it; when it cannot be removed, or its
+    path leaves the checkout, the command is not run at all. ``seen``, when given, is
+    filled with the report's test cases (``names``) and the failed ones (``failures``)."""
     command = hidden["command"]
-    report_path = directory / hidden["report"]
-    with contextlib.suppress(OSError):
-        if report_path.is_dir() and not report_path.is_symlink():
-            shutil.rmtree(report_path)
-        else:
-            report_path.unlink(missing_ok=True)
+    try:
+        _clear_report(directory, hidden["report"])
+    except (OSError, _UnsafePathError):
+        return {
+            "status": "error",
+            "reason": hidden_tests.UNSAFE_REPORT,
+            "exit_code": None,
+            "timed_out": False,
+            "duration_ms": 0,
+            "output_tail": "",
+        }
     name = f"nimbus-hidden-tests-{secrets.token_hex(6)}"
     started = time.monotonic()
     try:
@@ -301,6 +377,8 @@ def run_command(
         output, _ = process.communicate()
     code = None if timed_out else process.returncode
     report = None if timed_out else _read_report(directory, hidden["report"])
+    if seen is not None and isinstance(report, hidden_tests.Report):
+        seen.update(names=report.names, failures=report.failures)
     return {
         **hidden_tests.outcome(
             code,
@@ -308,6 +386,7 @@ def run_command(
             timed_out=timed_out,
             expected_total=hidden["expected_total"],
             tests_digest=tests_digest,
+            known=known,
         ),
         "exit_code": code,
         "timed_out": timed_out,
@@ -323,12 +402,23 @@ def _overlay_and_run(
     timeout_seconds: float,
     sandbox: dict[str, str] | None,
     tests_digest: str | None = None,
+    *,
+    known: frozenset[str] | None = None,
+    seen: dict[str, frozenset[str]] | None = None,
 ) -> dict[str, Any]:
     """A clean checkout of ``ref``, exactly the hidden paths over it, then the command."""
     _git(scratch, "checkout", "-q", "-f", "--detach", ref)
     _git(scratch, "clean", "-q", "-f", "-d", "-x")
     _git(scratch, "checkout", "-q", hidden["sha"], "--", *hidden["paths"])
-    return run_command(hidden, scratch, timeout_seconds, tests_digest=tests_digest, sandbox=sandbox)
+    return run_command(
+        hidden,
+        scratch,
+        timeout_seconds,
+        tests_digest=tests_digest,
+        known=known,
+        seen=seen,
+        sandbox=sandbox,
+    )
 
 
 def _why_error(run: dict[str, Any], where: str, timeout_seconds: float) -> str:
@@ -336,6 +426,11 @@ def _why_error(run: dict[str, Any], where: str, timeout_seconds: float) -> str:
         return f"the command timed out after {timeout_seconds:g} s on {where}"
     if run.get("reason") == "unreadable_report":
         return f"the command's report could not be read as JUnit XML on {where}"
+    if run.get("reason") == hidden_tests.UNSAFE_REPORT:
+        return (
+            f"the report's path on {where} leaves the checkout (a directory of it is a "
+            "link) or could not be cleared; the command was not run"
+        )
     return f"the command could not run on {where} (exit {run['exit_code']})"
 
 
@@ -351,7 +446,17 @@ def _why_no_evidence(run: dict[str, Any], where: str, hidden: dict[str, Any]) ->
         f"case(s), {run.get('passed')} passed; expected_total is {hidden['expected_total']}",
         hidden_tests.TESTS_DIFFER: f"the report on {where} holds other test cases than the "
         "first reference run",
-    }.get(run.get("reason") or "", f"no hidden test failed on {where}")
+        hidden_tests.TESTS_ERRORED: f"{run.get('errored')} test case(s) errored on {where} "
+        "before asserting anything (a collection, setup or runner error) and none failed: "
+        "the hidden tests must fail by assertion there",
+    }.get(run.get("reason") or "", _NOT_THE_HIDDEN_TESTS.format(where=where))
+
+
+#: A failure on base or a fault that is not of a test case the reference ran.
+_NOT_THE_HIDDEN_TESTS = (
+    "no test case the reference ran failed on {where}: what failed there is not one of the "
+    "hidden tests"
+)
 
 
 def _fetch_tests(scratch: Path, suite: bench.Suite, hidden: dict[str, Any]) -> None:
@@ -369,7 +474,8 @@ def _fetch_tests(scratch: Path, suite: bench.Suite, hidden: dict[str, Any]) -> N
 
 def _signature(run: dict[str, Any]) -> tuple[Any, ...]:
     return tuple(
-        run.get(key) for key in ("status", "reason", "passed", "failed", "total", "tests_digest")
+        run.get(key)
+        for key in ("status", "reason", "passed", "failed", "errored", "total", "tests_digest")
     )
 
 
@@ -431,8 +537,12 @@ def validate_task(
             result["status"] = EXPOSED
             return result
 
+        known: frozenset[str] = frozenset()
         for _ in range(repeats):
-            on_base = _overlay_and_run(scratch, _BASE, hidden, timeout_seconds, sandbox)
+            base_cases: dict[str, frozenset[str]] = {}
+            on_base = _overlay_and_run(
+                scratch, _BASE, hidden, timeout_seconds, sandbox, seen=base_cases
+            )
             result["base_runs"].append(on_base)
             if on_base["status"] == "error":
                 raise _StepError(_why_error(on_base, "base", timeout_seconds))
@@ -444,8 +554,15 @@ def validate_task(
             if not reference:
                 result["status"] = NO_REFERENCE
                 return result
+            reference_cases: dict[str, frozenset[str]] = {}
             on_reference = _overlay_and_run(
-                scratch, _REFERENCE, hidden, timeout_seconds, sandbox, result["tests_digest"]
+                scratch,
+                _REFERENCE,
+                hidden,
+                timeout_seconds,
+                sandbox,
+                result["tests_digest"],
+                seen=reference_cases,
             )
             result["reference_runs"].append(on_reference)
             if on_reference["status"] == "error":
@@ -459,13 +576,21 @@ def validate_task(
                     return result
                 raise _StepError(_why_no_evidence(on_reference, "reference", hidden))
             result["tests_digest"] = on_reference["tests_digest"]
+            known = reference_cases["names"]
+            # What failed on base must be a test the reference then passed, not a case
+            # only the broken run reported.
+            on_base["failed_known"] = len(base_cases["failures"] & known)
+            if not hidden_tests.failed_a_test(on_base):
+                raise _StepError(_NOT_THE_HIDDEN_TESTS.format(where="base"))
         for runs in (result["base_runs"], result["reference_runs"]):
             if len({_signature(run) for run in runs}) > 1:
                 result["status"] = FLAKY
                 return result
 
         for index, (fault, sha) in enumerate(zip(fault_names, fault_shas, strict=True)):
-            run = _overlay_and_run(scratch, _FAULT.format(index), hidden, timeout_seconds, sandbox)
+            run = _overlay_and_run(
+                scratch, _FAULT.format(index), hidden, timeout_seconds, sandbox, known=known
+            )
             result["faults"].append({"fault": fault, "sha": sha, **run})
             if run["status"] == "error":
                 raise _StepError(_why_error(run, f"fault {fault}", timeout_seconds))
@@ -760,6 +885,8 @@ def _current(trial: dict[str, Any], validation: str) -> bool:
     )
 
 
+_COUNTS = ("passed", "failed", "errored", "total")
+
 #: A pull request with no recorded head: its final commit is not known, so it is not graded
 #: (the branch may have moved since) and not counted as a failure either.
 NO_HEAD = "the job's pull request has no recorded head commit"
@@ -843,7 +970,7 @@ async def grade(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
                 entry = {
                     "status": run["status"],
                     **({"reason": run["reason"]} if run.get("reason") else {}),
-                    **{k: run[k] for k in ("passed", "failed", "total") if run.get(k) is not None},
+                    **{k: run[k] for k in _COUNTS if run.get(k) is not None},
                     "sha": hidden["sha"],
                     **({"head_sha": head} if head else {}),
                     "validation": key,

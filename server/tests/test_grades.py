@@ -329,8 +329,51 @@ def test_the_grading_of_each_task_is_kept_and_replaced_per_task():
     assert store.expected("run-1")["c2"]["validation"] == V2
     assert store.expected("run-2") == {} and store.of("run-1") == {}
     fake = FakeTable()
-    fake.put_item(Item={"pk": "BENCHMARK#run-1", "sk": "GRADING", "grading": "[1]"})
+    fake.put_item(Item={"pk": "BENCHMARK#run-1", "sk": "GRADING#c1", "grading": "[1]"})
     assert GradeStore(fake).expected("run-1") == {}
+
+
+def test_gradings_of_different_tasks_recorded_at_once_do_not_lose_each_other():
+    """`bench grade --task c1` beside `--task c2`: each writes its own task's item and
+    nothing else, so neither needs to have seen the other's write to keep it."""
+    shared = FakeTable()
+    one, two = GradeStore(shared), GradeStore(shared)
+
+    def task(task_id, validation):
+        return GradingRequest.model_validate(
+            {"tasks": [{"task_id": task_id, "validation": validation, "sha": HIDDEN_SHA}]}
+        ).tasks
+
+    # Both writers see the table as it was before either wrote (a stale read).
+    stale = FakeTable()
+    one._table, two._table = WritesTo(shared, reads=stale), WritesTo(shared, reads=stale)
+    one.expect("run-1", task("c1", V1))
+    two.expect("run-1", task("c2", V2))
+    assert GradeStore(shared).expected("run-1") == {
+        "c1": {"validation": V1, "sha": HIDDEN_SHA},
+        "c2": {"validation": V2, "sha": HIDDEN_SHA},
+    }
+    assert sorted(item["sk"] for item in shared.items) == ["GRADING#c1", "GRADING#c2"]
+    # And the expectation is read strongly consistent, never from a lagging replica.
+    before = shared.consistent_reads
+    GradeStore(shared).expected("run-1")
+    assert shared.consistent_reads == before + 1
+
+
+class WritesTo:
+    """A table whose writes land but whose reads are answered from an older copy."""
+
+    def __init__(self, writes, *, reads):
+        self._table, self._reads = writes, reads
+
+    def put_item(self, **kwargs):
+        return self._table.put_item(**kwargs)
+
+    def query(self, **kwargs):
+        return self._reads.query(**kwargs)
+
+    def get_item(self, **kwargs):
+        return self._reads.get_item(**kwargs)
 
 
 # --------------------------------------------------------------------------- #

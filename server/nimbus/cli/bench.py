@@ -705,12 +705,11 @@ def check_identity(suite: Suite, benchmark_id: str) -> None:
     problems: list[str] = []
     if not earlier:
         return
-    if earlier.get("transport") != contract.TRANSPORT and (
-        earlier.get("dispatched") is None
-        or earlier.get("dispatched")
-        or earlier.get("task_unanswered")
-    ):
-        # Refused before anything is dispatched: Updraft would not answer `duplicate`.
+    if earlier.get("transport") != contract.TRANSPORT:
+        # Refused before anything is dispatched: Updraft would not answer `duplicate`. An
+        # earlier Nimbus wrote this record before it sent anything and noted what Updraft
+        # took only once the whole dispatch returned, so a record that lists nothing sent
+        # is no proof that nothing was.
         raise BenchSuiteError(f"benchmark {benchmark_id}: {contract.LEGACY_RESUME}")
     for key in ("repository", "workflow", "trials"):
         if earlier.get(key) != getattr(suite, key):

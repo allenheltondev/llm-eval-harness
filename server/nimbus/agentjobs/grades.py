@@ -11,10 +11,10 @@ the report to read. Only ``nimbus bench grade`` writes them
 
 A grade is only comparable with another made under the same grading definition. So the
 benchmark also records, per task, that its jobs need a hidden-test grade and the
-validation they are all held to (``sk GRADING``; ``PUT .../grading``, written when the
-benchmark is dispatched and whenever it is graded). The report reads it to make the
-hidden tests the metric from the first job on, and to leave out a grade made under any
-other definition. It holds no part of the hidden tests.
+validation they are all held to (``sk GRADING#{task_id}``, one item a task; ``PUT
+.../grading``, written when the benchmark is dispatched and whenever it is graded). The
+report reads it to make the hidden tests the metric from the first job on, and to leave
+out a grade made under any other definition. It holds no part of the hidden tests.
 """
 
 from __future__ import annotations
@@ -30,7 +30,8 @@ from nimbus.agentjobs.hidden_tests import HiddenTestsGrade
 from nimbus.store import ddb_items
 
 GRADE_PREFIX = "GRADE#"
-GRADING_SK = "GRADING"
+#: One item per graded task: ``GRADING#{task_id}``.
+GRADING_PREFIX = "GRADING#"
 TASK_ID = r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
 #: The most tasks one benchmark holds.
 MAX_GRADED_TASKS = 500
@@ -94,42 +95,45 @@ class GradeStore:
 
     def expect(self, benchmark_id: str, tasks: Iterable[TaskGrading]) -> dict[str, dict[str, Any]]:
         """Record each named task's grading, replacing an earlier one of that task: its
-        grades made under another validation then count as stale. Returns every task's."""
-        expected = self.expected(benchmark_id)
+        grades made under another validation then count as stale. Returns every task's.
+
+        One item per task, so two gradings of different tasks at once (``bench grade
+        --task a`` beside ``--task b``) cannot overwrite each other."""
         for task in tasks:
-            expected[task.task_id] = {"validation": task.validation, "sha": task.sha}
-        self._table.put_item(
-            Item={
-                "pk": bench_key(benchmark_id),
-                "sk": GRADING_SK,
-                "grading": ddb_items.dump_json(expected),
-            }
-        )
-        return expected
+            self._table.put_item(
+                Item={
+                    "pk": bench_key(benchmark_id),
+                    "sk": GRADING_PREFIX + task.task_id,
+                    "grading": ddb_items.dump_json(
+                        {"validation": task.validation, "sha": task.sha}
+                    ),
+                }
+            )
+        return self.expected(benchmark_id)
 
     def expected(self, benchmark_id: str) -> dict[str, dict[str, Any]]:
         """Each graded task's ``{validation, sha}``, by task id; empty for a benchmark
         that recorded none (one with no hidden tests, or from before they were recorded)."""
-        item = self._table.get_item(Key={"pk": bench_key(benchmark_id), "sk": GRADING_SK}).get(
-            "Item"
-        )
-        found = ddb_items.parse_json((item or {}).get("grading"), default=None)
-        return found if isinstance(found, dict) else {}
+        return self._read(benchmark_id, GRADING_PREFIX, ConsistentRead=True)
 
     def of(self, benchmark_id: str) -> dict[str, dict[str, Any]]:
         """The benchmark's grades, by job id."""
+        return self._read(benchmark_id, GRADE_PREFIX)
+
+    def _read(self, benchmark_id: str, prefix: str, **options: Any) -> dict[str, dict[str, Any]]:
+        """Every item of the benchmark under ``prefix``, by the rest of its sort key."""
         found: dict[str, dict[str, Any]] = {}
-        condition = Key("pk").eq(bench_key(benchmark_id)) & Key("sk").begins_with(GRADE_PREFIX)
+        condition = Key("pk").eq(bench_key(benchmark_id)) & Key("sk").begins_with(prefix)
         start: dict[str, Any] | None = None
         while True:
-            query: dict[str, Any] = {"KeyConditionExpression": condition}
+            query: dict[str, Any] = {"KeyConditionExpression": condition, **options}
             if start is not None:
                 query["ExclusiveStartKey"] = start
             response = self._table.query(**query)
             for item in response.get("Items") or []:
-                grade = ddb_items.parse_json(item.get("grade"), default=None)
-                if isinstance(grade, dict):
-                    found[str(item["sk"])[len(GRADE_PREFIX) :]] = grade
+                value = ddb_items.parse_json(item.get("grade") or item.get("grading"), default=None)
+                if isinstance(value, dict):
+                    found[str(item["sk"])[len(prefix) :]] = value
             start = response.get("LastEvaluatedKey")
             if not start:
                 return found

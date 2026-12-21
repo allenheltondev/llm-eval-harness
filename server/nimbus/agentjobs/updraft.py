@@ -50,10 +50,10 @@ TEAM_RUN_LABEL = "updraft:team-run"
 #: sending their cells again would start every job a second time.
 TRANSPORT = "team-runs"
 LEGACY_RESUME = (
-    "this benchmark was dispatched through Updraft's benchmark routes, which team runs "
-    "replaced. Updraft no longer recognises the jobs it started, so sending it again would "
-    "start them all a second time. Its finished jobs stay in its report; run what is left "
-    "under a new benchmark id."
+    "this benchmark is from before team runs replaced Updraft's benchmark routes, and "
+    "nothing on record shows it was never sent. Updraft no longer recognises jobs started "
+    "that way, so sending it again could start them all a second time. Its finished jobs "
+    "stay in its report; run what is left under a new benchmark id."
 )
 
 

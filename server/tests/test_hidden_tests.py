@@ -122,7 +122,8 @@ def test_a_report_counts_its_test_cases_and_names_them():
     report = hidden.read_report(
         junit(("a", "passed"), ("b", "failed"), ("c", "error"), ("d", "skipped"))
     )
-    assert (report.passed, report.failed, report.skipped, report.total) == (1, 2, 1, 4)
+    assert (report.passed, report.failed, report.errored, report.skipped) == (1, 1, 1, 1)
+    assert report.total == 4
     # The same tests in another order, or under one bare suite, are the same tests.
     assert hidden.read_report(junit(*FOUR)).digest == hidden.read_report(junit(*FOUR[::-1])).digest
     assert (
@@ -164,7 +165,10 @@ DIGEST = hidden.read_report(junit(*FOUR)).digest
         (0, FOUR, {"tests_digest": DIGEST}, "passed", None),
         # A failing test case is a failure, whatever the exit code says.
         (1, [*FOUR[:3], ("d", "failed")], {}, "failed", None),
-        (0, [*FOUR[:3], ("d", "error")], {}, "failed", None),
+        (1, [("a", "failed"), ("b", "error"), *FOUR[2:]], {}, "failed", None),
+        # A case that errored never asserted: not a pass, and not a failing test either.
+        (0, [*FOUR[:3], ("d", "error")], {}, "failed", "tests_errored"),
+        (1, [("a", "error")], {}, "failed", "tests_errored"),
         # Exit zero proves nothing: no report, fewer tests, a skipped one, other tests.
         (0, None, {}, "failed", "no_report"),
         (1, None, {}, "failed", "no_report"),
@@ -195,6 +199,7 @@ def test_a_run_reports_what_its_report_held():
         "status": "failed",
         "passed": 1,
         "failed": 2,
+        "errored": 0,
         "total": 4,
         "tests_digest": DIGEST,
     }
@@ -208,6 +213,67 @@ def test_only_a_failing_test_case_is_evidence_that_the_tests_caught_something():
     assert not hidden.failed_a_test(run(0, FOUR[:3]))
     assert not hidden.failed_a_test(run(0, FOUR))
     assert not hidden.failed_a_test(run(None, None, timed_out=True))
+
+
+def test_an_errored_case_or_one_the_reference_never_ran_is_no_such_evidence():
+    """A collection or setup error (`<error>`) says the tests did not get to assert. And
+    once the reference's test cases are known, only a failure of one of them counts."""
+    assert not hidden.failed_a_test(run(1, [("tests/hidden.py", "error")]))
+    known = hidden.read_report(junit(*FOUR)).names
+    assert known == {f"hidden.test_app::{name}" for name in "abcd"}
+    stray = run(1, [("collect", "failed")], known=known)
+    assert stray["status"] == "failed" and stray["failed_known"] == 0
+    assert not hidden.failed_a_test(stray)
+    real = run(1, [("a", "failed"), ("collect", "failed")], known=known)
+    assert real["failed_known"] == 1 and hidden.failed_a_test(real)
+
+
+@pytest.mark.parametrize(
+    ("command", "paths", "found"),
+    [
+        ("sh run-tests.sh", ["tests/hidden/"], ["run-tests.sh"]),
+        ("bash -eu ./scripts/check.sh --fast", ["tests/"], ["scripts/check.sh"]),
+        ("python3 tools/run.py && node --test tests/hidden", ["tests/hidden/"], ["tools/run.py"]),
+        ("cd web && ./run-tests", ["web/tests/"], ["run-tests"]),
+        (". ./env.sh; pytest tests/hidden", ["tests/hidden/"], ["env.sh"]),
+        ("python -X dev -W error tools/run.py", ["tests/"], ["tools/run.py"]),
+        # The hidden commit's own, the image's, or no file at all.
+        ("sh tests/hidden/run.sh", ["tests/hidden/"], []),
+        ("./tests/hidden/run", ["tests/hidden"], []),
+        ("sh /opt/runner/run.sh", ["tests/hidden/"], []),
+        ("python -m pytest tests/hidden --junitxml=report.xml", ["tests/hidden/"], []),
+        ("sh -c 'pytest tests/hidden'", ["tests/hidden/"], []),
+        ("go test ./... 2>&1 | go-junit-report > report.xml", ["hidden_test.go"], []),
+        ("pytest 'unbalanced", ["tests/"], []),
+    ],
+)
+def test_a_command_may_only_start_from_a_file_the_hidden_commit_supplies(command, paths, found):
+    missing = [f for f in hidden.entrypoints(command) if not hidden.supplies(paths, f)]
+    assert missing == found
+    problems = hidden.spec_problems({**SPEC, "command": command, "paths": paths}, "t")
+    assert [p for p in problems if "a file of the checkout under test" in p] == [
+        f"t.command: it runs {name}, a file of the checkout under test; add it to paths so "
+        "the hidden commit's own is the one run"
+        for name in found
+    ]
+
+
+@pytest.mark.parametrize(
+    ("command", "paths", "ok"),
+    [
+        ("npm test", ["package.json", "tests/hidden/"], True),
+        ("cd web && npm test", ["web/package.json"], True),
+        ("make -C build check", ["build/Makefile"], True),
+        ("npm --prefix ./web test", ["web/package.json"], True),
+        # A manifest somewhere the command does not run is not the one it runs.
+        ("npm test", ["tests/hidden/package.json"], False),
+        ("npm test", ["tests/hidden/"], False),
+        ("cd web && npm test", ["docs/package.json"], False),
+    ],
+)
+def test_the_manifest_a_script_command_runs_must_be_the_overlaid_one(command, paths, ok):
+    problems = hidden.spec_problems({**SPEC, "command": command, "paths": paths}, "t")
+    assert (not any("a script the checkout defines" in p for p in problems)) is ok
 
 
 HEAD = "b" * 40

@@ -300,15 +300,19 @@ What this does not do:
   ref, the reference and the faults cannot be fetched from the benchmark repository by name or
   by commit. It cannot see Updraft's agent sandbox, so keep the grading remote outside the
   installation Updraft's GitHub App can reach.
-- **The submitted code runs in the same process as the tests.** A pass needs the validated
-  test cases in the report, so a submission cannot pass by skipping the suite, printing a
-  summary or exiting zero. One written to find the overlaid test files at run time and forge a
-  matching report could. The agents never see that a grader exists, and the container
-  protects the host, but this is not a proof against a hostile submission.
+- **Grading is not adversarial.** The submitted code runs in the same checkout, and usually
+  the same process, as the tests. A pass needs the validated test cases in the report, and
+  the command may only start from files the hidden commit supplies, so a submission cannot
+  pass by skipping the suite, printing a summary, exiting zero or swapping the script the
+  command runs. One written to find the overlaid test files at run time and write a matching
+  report itself still could: nothing the grader reads is out of its reach. The grade is
+  objective for agents that do not know a grader exists, which is what a benchmark run is;
+  it is not proof against a submission built to defeat it, and the container protects the
+  host, not the result.
 - **The paths the hidden tests occupy are overwritten, nothing else.** Runner configuration
   the hidden commit does not supply (a `vitest.config`, a `conftest.py`, the lockfile) is the
-  submission's. Altering it can make a head fail, not pass; list it among `paths` to grade
-  every head with the same configuration.
+  submission's, and the runner loads it. List it among `paths` to grade every head with the
+  hidden commit's configuration.
 - **Benches built in the app or by the MCP tools carry no hidden tests.** They are graded by
   `nimbus bench grade --suite` with a suite file naming the same task ids.
 

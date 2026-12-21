@@ -601,16 +601,40 @@ class TestResume:
         result = cli("bench", "run", "--suite", path, "--benchmark-id", "b1", "--no-wait")
         assert result.code == 2 and len(world.dispatched) == sent
 
-    def test_a_legacy_record_that_sent_nothing_is_taken_up(self, world, suite_file):
+    def test_a_legacy_record_interrupted_before_it_noted_what_was_sent_is_not_resumed(
+        self, world, suite_file
+    ):
+        """An earlier Nimbus wrote the record, sent its requests, and noted what Updraft
+        took only when the whole dispatch returned. Stopped in between, the record lists
+        nothing sent though Updraft started jobs: it proves nothing, and is refused."""
         path = suite_file()
         assert cli("bench", "run", "--suite", path, "--benchmark-id", "b1", "--no-wait").code == 0
+        sent = len(world.dispatched)
         recorded = bench.load_manifest("b1")
         legacy = {k: v for k, v in recorded.items() if k != "transport"}
         legacy.update(dispatched=[], task_unanswered={}, task_bases={})
         bench.manifest_path("b1").write_text(json.dumps(legacy), encoding="utf-8")
         result = cli("bench", "run", "--suite", path, "--benchmark-id", "b1", "--no-wait")
-        assert result.code == 0, result.err
-        assert bench.load_manifest("b1")["transport"] == "team-runs"
+        assert result.code == 2 and "under a new benchmark id" in result.err
+        assert len(world.dispatched) == sent
+        assert "transport" not in bench.load_manifest("b1")
+
+    def test_the_record_names_its_transport_before_anything_is_sent(
+        self, world, suite_file, monkeypatch
+    ):
+        """So a dispatch that is cut short still leaves a record that can be resumed."""
+        seen = []
+        real = world.handle
+
+        def watch(request):
+            if request.method == "POST" and request.url.path.endswith("/api/team-runs"):
+                seen.append((bench.load_manifest("b1") or {}).get("transport"))
+            return real(request)
+
+        monkeypatch.setattr(remote, "transport", httpx.MockTransport(watch))
+        path = suite_file()
+        assert cli("bench", "run", "--suite", path, "--benchmark-id", "b1", "--no-wait").code == 0
+        assert seen and set(seen) == {"team-runs"}
 
     def test_a_resume_records_and_widens_the_grid(self, world, suite_file):
         assert self.run(suite_file, SUITE).code == 0

@@ -181,6 +181,8 @@ def new_bench(spec: Mapping[str, Any], catalog: Mapping[str, Any]) -> dict[str, 
         "created_at": now,
         "updated_at": now,
         "version": 0,
+        # How its cells reach Updraft, on record before any is sent (run_bench).
+        "transport": contract.TRANSPORT,
     }
 
 
@@ -605,11 +607,11 @@ def run_bench(
         raise BadRequestError("Add at least one team and one task before running")
     deadline = updraft.clock() + budget
     done = store.cells(bench["benchmark_id"])
-    # Refused before anything is sent: a cell Updraft took (or may have) before team runs.
-    if any(
-        result.get("transport") != contract.TRANSPORT
-        and (dispatched(result) or maybe_pinned(result))
-        for result in done.values()
+    # Refused before anything is sent: a bench from before team runs, or a cell of one.
+    # A cell is recorded only after Updraft answers, so a bench with no cells may still
+    # have had requests taken; only the mark it was created with says it never did.
+    if bench.get("transport") != contract.TRANSPORT or any(
+        result.get("transport") != contract.TRANSPORT for result in done.values()
     ):
         raise ConflictError(
             contract.LEGACY_RESUME[0].upper() + contract.LEGACY_RESUME[1:],

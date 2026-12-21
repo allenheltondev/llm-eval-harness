@@ -419,7 +419,12 @@ tasks:
 `report` and `expected_total` are required: a run is read from the report, never from what
 the command printed or how it exited. A `command` that runs a script the checkout defines
 (`npm test`, `npm run`, `pnpm`/`yarn run`, `make`) is refused unless the file defining it
-(`package.json`, `Makefile`) is among `paths`, so that the hidden commit's own is the one run.
+(`package.json`, `Makefile`) is among `paths`, so that the hidden commit's own is the one run:
+the one at the checkout's root, or the one in a directory the command names (`cd web && npm
+test` needs `web/package.json`). A `command` that starts from a file of the checkout
+(`sh run-tests.sh`, `python tools/check.py`, `./run-tests`) is refused the same way unless
+`paths` supplies that file. `report` may sit in a subdirectory; if any directory of its path
+is a link in the checkout under test, the command is not run and the job is an `error`.
 
 `base` is sent to Updraft as `baseSha` with the task's first request; a task with
 `hidden_tests` must name it, because its tests were validated on that commit. `reference`,
@@ -443,7 +448,9 @@ local record, so a resume uses it too), so all its jobs start from one commit. A
 add teams and tasks and change tags; it may not change the repository, workflow, trials or a
 task's issue (exit 2). A benchmark dispatched before team runs (through Updraft's retired
 `/api/benchmark` routes) is not resumed either, exit 2: Updraft named those jobs and pinned
-their commits under other keys, so it would start every one again. Its finished jobs stay in
+their commits under other keys, so it would start every one again. That holds even when its
+record lists nothing as sent: an interrupted run sent requests before it noted them. Its
+finished jobs stay in
 `bench report`; run what is left under a new benchmark id. Whether the teams of a task ran the same base commit and issue text is
 read afterwards from each job's `ran`.
 
@@ -506,13 +513,17 @@ dispatched. In a scratch repository that is removed afterwards, for each task:
    `faults` from `grading.remote`; the hidden ref must be at its pinned `sha`;
 2. check that none of them can be fetched from the benchmark repository, by name or by commit;
 3. check out `base`, check out exactly the hidden `paths` over it, run `command`: its report
-   must show a hidden test failing. A command that only exits non-zero and leaves no report
-   (a broken install or build) proves no test ran, and is an `error`;
+   must show a hidden test failing an assertion (`<failure>`), and that test must be one the
+   reference then runs. A command that only exits non-zero and leaves no report (a broken
+   install or build), or whose test cases errored before asserting (`<error>`: a collection
+   or setup error, such as a module-level import of code `base` does not have yet), proves no
+   hidden test ran, and is an `error`. Write the hidden tests so that they fail by assertion
+   on `base`;
 4. the same on `reference`: it must pass, its report holding exactly `expected_total` test
    cases, all passed;
 5. repeat 3 and 4 `--repeats` times in all (default 3): the outcome, the counts and the test
    cases must not change;
-6. the same on each fault: a hidden test must fail, by the same evidence.
+6. the same on each fault: a test case the reference ran must fail an assertion.
 
 The command runs in `grading.image` (`<runtime> run --rm --network <network>`, only the
 checkout mounted, as your user); with no image it runs here, and `validate` says so.
@@ -527,7 +538,7 @@ checkout mounted, as your user); with no image it runs here, and `validate` says
 | `misses_fault` | the hidden tests pass a deliberately broken solution |
 | `not_isolated` | no `grading.remote`, or it is the benchmark repository itself |
 | `exposed` | the hidden ref, the reference or a fault can be fetched from the benchmark repository |
-| `error` | a git step failed, the hidden ref is not at its pinned `sha`, the command could not run or timed out, its report could not be read, or a run on `base`, `reference` or a fault fell short without a hidden test failing (no report, another number of test cases, a non-zero exit with every case passed) |
+| `error` | a git step failed, the hidden ref is not at its pinned `sha`, the command could not run or timed out, its report could not be read, or a run on `base`, `reference` or a fault fell short without a hidden test failing (no report, another number of test cases, a non-zero exit with every case passed, test cases that errored instead of failing, a failure of a case the reference never ran) |
 
 A run is read from the JUnit XML report the command writes at `report` (pytest
 `--junitxml`, vitest `--reporter=junit`, jest-junit, go-junit-report, cargo-nextest). The
@@ -536,8 +547,8 @@ report is removed before the command starts, so one the checkout already held is
 | Run | When |
 |---|---|
 | `passed` | exit zero, and the report holds exactly `expected_total` test cases, all passed, none skipped, and (when grading) the same test cases the reference ran |
-| `failed` | the report holds a failing test case; or, with a `reason`, the run fell short another way: `no_report`, `exit_nonzero`, `tests_missing` (another count, or a skipped case), `tests_differ` (other test cases than the validated ones) |
-| `error` | the command timed out, could not start or was killed, or its report is not readable JUnit XML |
+| `failed` | the report holds a test case that failed an assertion; or, with a `reason`, the run fell short another way: `tests_errored` (cases errored before asserting, none failed), `no_report`, `exit_nonzero`, `tests_missing` (another count, or a skipped case), `tests_differ` (other test cases than the validated ones) |
+| `error` | the command timed out, could not start or was killed, its report is not readable JUnit XML, or the report's path leaves the checkout through a link (`unsafe_report_path`: the command is not run) |
 
 The command's output and exit code alone never make a pass: the submitted code runs in the
 same checkout and could print or exit as it likes.

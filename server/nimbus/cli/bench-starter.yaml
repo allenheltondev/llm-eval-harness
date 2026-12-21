@@ -73,8 +73,10 @@ tasks:
 # A job passes only by its JUnit report: exactly expected_total test cases, all passed,
 # and the same ones the reference ran. What the command prints or how it exits is never
 # trusted, because the submitted code runs in the same checkout. For the same reason,
-# call the test runner directly, or list the file that defines the script among `paths`
-# (package.json for `npm test`): otherwise the submission chooses what "the tests" are.
+# call the test runner directly, or list the file the command starts from among `paths`
+# (package.json for `npm test`, run-tests.sh for `sh run-tests.sh`): otherwise the
+# submission chooses what "the tests" are. On base the hidden tests must fail by
+# assertion, not error while being collected (import what base lacks inside the test).
 
 # Optional. How long `bench run` waits for every job to finish. Default 180.
 timeout_minutes: 180
