@@ -11,14 +11,15 @@ SPEC = {
     "ref": "refs/nimbus/hidden/ogf-507-v1",
     "sha": SHA,
     "paths": ["tests/hidden/"],
-    "command": "npm test -- tests/hidden",
+    "command": "npx vitest run tests/hidden --reporter=junit --outputFile=hidden-report.xml",
+    "report": "hidden-report.xml",
+    "expected_total": 4,
 }
 
 
 def test_a_complete_spec_has_no_problems_and_keeps_only_its_own_keys():
-    assert hidden.spec_problems({**SPEC, "expected_total": 4}, "t") == []
-    assert hidden.normalized({**SPEC, "expected_total": 4}) == {**SPEC, "expected_total": 4}
-    assert hidden.normalized({**SPEC, "expected_total": None}) == SPEC
+    assert hidden.spec_problems(SPEC, "t") == []
+    assert hidden.normalized({**SPEC, "extra": 1}) == SPEC
 
 
 @pytest.mark.parametrize(
@@ -45,8 +46,14 @@ def test_a_complete_spec_has_no_problems_and_keeps_only_its_own_keys():
         ({"command": ""}, "t.command"),
         ({"command": "a\nb"}, "t.command"),
         ({"command": "x" * 1001}, "t.command"),
+        # A pinned count and a report are what a pass is read from: neither is optional.
+        ({"expected_total": None}, "t.expected_total"),
         ({"expected_total": 0}, "t.expected_total"),
         ({"expected_total": True}, "t.expected_total"),
+        ({"report": None}, "t.report"),
+        ({"report": "../report.xml"}, "t.report"),
+        ({"report": "reports/"}, "t.report"),
+        ({"report": "/tmp/report.xml"}, "t.report"),
         ({"expectedTotal": 3}, "unknown key 'expectedTotal'"),
     ],
 )
@@ -56,76 +63,151 @@ def test_spec_problems_are_named(change, problem):
 
 
 def test_a_spec_that_is_not_a_mapping_is_one_problem():
-    assert hidden.spec_problems(["x"], "t") == ["t: expected a mapping of ref, sha, paths, command"]
+    assert hidden.spec_problems(["x"], "t") == [
+        "t: expected a mapping of ref, sha, paths, command, report, expected_total"
+    ]
 
 
 @pytest.mark.parametrize(
-    ("output", "counts"),
+    ("command", "paths", "manifest"),
     [
-        (" Tests  1 failed | 2 passed (3)\n", (2, 1, 3)),
-        ("Tests:       1 failed, 1 skipped, 2 passed, 4 total\n", (2, 1, 4)),
-        ("Tests:       2 passed\n", (2, 0, 2)),
-        ("===== 3 passed, 1 skipped in 0.12s =====\n", (3, 0, 4)),
-        ("===== 1 failed, 1 error in 1.00s (0:00:01) =====\n", (0, 2, 2)),
-        ("===== 2 passed, 1 xfailed, 1 xpassed in 0.5s =====\n", (3, 0, 4)),
-        ("test result: ok. 3 passed; 1 failed; 2 ignored; 0 measured\n", (3, 1, 6)),
-        ("--- PASS: TestA (0.00s)\n--- FAIL: TestB (0.00s)\n--- SKIP: TestC (0.00s)\n", (1, 1, 3)),
-        ("ok  \tpkg/a\t0.012s\nFAIL\tpkg/b\t0.004s\nok  \tpkg/c\t(cached)\n", (2, 1, 3)),
-        ("  4 passing (12ms)\n  1 failing\n  2 pending\n", (4, 1, 7)),
-        ("  4 passing (12ms)\n", (4, 0, 4)),
-        ("5 examples, 1 failure, 1 pending\n", (3, 1, 5)),
-        ("2 examples, 0 failures\n", (2, 0, 2)),
-        ("# pass 3\n# fail 1\n# skipped 2\n", (3, 1, 6)),
-        ("# fail 2\n", (0, 2, 2)),
-        ("\x1b[32m# pass 1\x1b[0m\r\n", (1, 0, 1)),
+        ("npm test -- tests/hidden", ["tests/hidden/"], "package.json"),
+        ("npm run test:hidden", ["tests/hidden/"], "package.json"),
+        ("cd web && pnpm test", ["tests/hidden/"], "package.json"),
+        ("yarn run hidden", ["tests/hidden/", "web/"], "package.json"),
+        ("make hidden-test", ["tests/hidden/"], "Makefile"),
     ],
 )
-def test_runner_summaries_are_counted(output, counts):
-    assert tuple(hidden.parse_counts(output)) == counts
-
-
-def test_output_with_no_summary_has_no_counts():
-    assert hidden.parse_counts("building...\ndone\n") is None
+def test_a_command_that_runs_the_checkouts_own_script_needs_that_script_overlaid(
+    command, paths, manifest
+):
+    """`npm test` runs whatever the pull request's package.json says it is."""
+    problems = hidden.spec_problems({**SPEC, "command": command, "paths": paths}, "t")
+    assert any("t.command" in line and manifest in line for line in problems), problems
 
 
 @pytest.mark.parametrize(
-    ("code", "output", "options", "status"),
+    ("command", "paths"),
     [
-        (0, "# pass 2\n# fail 0\n", {}, "passed"),
-        (0, "# pass 2\n# fail 0\n", {"expected_total": 2}, "passed"),
-        # A missing or skipped test is not a pass of the pinned suite.
-        (0, "# pass 2\n# fail 0\n", {"expected_total": 3}, "error"),
-        (0, "# pass 2\n# fail 0\n# skip 1\n", {}, "error"),
-        (0, "# pass 2\n# fail 1\n", {}, "failed"),
-        (0, "all good\n", {}, "passed"),
-        (0, "all good\n", {"expected_total": 2}, "error"),
-        (1, "# pass 1\n# fail 1\n", {}, "failed"),
-        (1, "SyntaxError: cannot build\n", {}, "failed"),
-        # Every counted test passed, yet the command failed: the grader's problem.
-        (1, "# pass 2\n# fail 0\n", {}, "error"),
-        # No test discovered says nothing of the code.
-        (0, "===== no tests ran in 0.01s =====\n", {}, "error"),
-        (5, "===== no tests ran in 0.01s =====\n", {}, "error"),
-        (127, "sh: npm: not found\n", {}, "error"),
-        (126, "", {}, "error"),
-        (125, "", {}, "error"),
-        (-9, "", {}, "error"),
-        (None, "# pass 2\n", {"timed_out": True}, "error"),
-        (None, "", {}, "error"),
+        ("npm test -- tests/hidden", ["tests/hidden/", "package.json"]),
+        ("make hidden-test", ["tests/hidden/", "GNUmakefile"]),
+        ("cd web && pnpm test", ["web/tests/hidden/", "web/package.json"]),
+        ("npx vitest run tests/hidden", ["tests/hidden/"]),
+        ("python -m pytest tests/hidden --junitxml=hidden-report.xml", ["tests/hidden/"]),
+        ("npm ci && npx vitest run", ["tests/hidden/"]),
     ],
 )
-def test_a_run_reads_as_passed_failed_or_error(code, output, options, status):
-    assert hidden.outcome(code, output, **options)["status"] == status
+def test_a_command_run_from_the_hidden_commits_own_files_is_fine(command, paths):
+    assert hidden.spec_problems({**SPEC, "command": command, "paths": paths}, "t") == []
 
 
-def test_a_run_reports_the_counts_it_found():
-    assert hidden.outcome(1, "# pass 1\n# fail 2\n") == {
+def junit(*cases: tuple[str, str], root: str = "testsuites") -> str:
+    """A JUnit report of ``(name, result)`` cases: passed, failed, error or skipped."""
+    body = "".join(
+        f'<testcase classname="hidden.test_app" name="{name}">'
+        + {"passed": "", "failed": "<failure/>", "error": "<error/>", "skipped": "<skipped/>"}[
+            result
+        ]
+        + "</testcase>"
+        for name, result in cases
+    )
+    suite = f'<testsuite name="hidden">{body}</testsuite>'
+    return suite if root == "testsuite" else f"<testsuites>{suite}</testsuites>"
+
+
+FOUR = [("a", "passed"), ("b", "passed"), ("c", "passed"), ("d", "passed")]
+
+
+def test_a_report_counts_its_test_cases_and_names_them():
+    report = hidden.read_report(
+        junit(("a", "passed"), ("b", "failed"), ("c", "error"), ("d", "skipped"))
+    )
+    assert (report.passed, report.failed, report.skipped, report.total) == (1, 2, 1, 4)
+    # The same tests in another order, or under one bare suite, are the same tests.
+    assert hidden.read_report(junit(*FOUR)).digest == hidden.read_report(junit(*FOUR[::-1])).digest
+    assert (
+        hidden.read_report(junit(*FOUR, root="testsuite")).digest
+        == hidden.read_report(junit(*FOUR)).digest
+    )
+    renamed = [*FOUR[:3], ("z", "passed")]
+    assert hidden.read_report(junit(*renamed)).digest != hidden.read_report(junit(*FOUR)).digest
+    assert hidden.read_report("<testsuites/>").total == 0
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "ok 4 passed",
+        "<testsuites><testsuite>",
+        "<html><body>4 passed</body></html>",
+        '<!DOCTYPE x [<!ENTITY a "aaaa">]><testsuites>&a;</testsuites>',
+        "<testsuites>" + " " * hidden.MAX_REPORT_BYTES + "</testsuites>",
+    ],
+)
+def test_what_is_not_a_junit_report_is_unreadable(text):
+    assert hidden.read_report(text) == hidden.UNREADABLE
+
+
+def run(code, cases, **options):
+    report = cases if cases is None or isinstance(cases, str) else hidden.read_report(junit(*cases))
+    return hidden.outcome(code, report, expected_total=4, **options)
+
+
+DIGEST = hidden.read_report(junit(*FOUR)).digest
+
+
+@pytest.mark.parametrize(
+    ("code", "cases", "options", "status", "reason"),
+    [
+        (0, FOUR, {}, "passed", None),
+        (0, FOUR, {"tests_digest": DIGEST}, "passed", None),
+        # A failing test case is a failure, whatever the exit code says.
+        (1, [*FOUR[:3], ("d", "failed")], {}, "failed", None),
+        (0, [*FOUR[:3], ("d", "error")], {}, "failed", None),
+        # Exit zero proves nothing: no report, fewer tests, a skipped one, other tests.
+        (0, None, {}, "failed", "no_report"),
+        (1, None, {}, "failed", "no_report"),
+        (0, FOUR[:3], {}, "failed", "tests_missing"),
+        (0, [*FOUR, ("e", "passed")], {}, "failed", "tests_missing"),
+        (0, [*FOUR[:3], ("d", "skipped")], {}, "failed", "tests_missing"),
+        (0, [], {}, "failed", "tests_missing"),
+        (0, [*FOUR[:3], ("z", "passed")], {"tests_digest": DIGEST}, "failed", "tests_differ"),
+        # Every case passed, and the command still failed.
+        (2, FOUR, {}, "failed", "exit_nonzero"),
+        # Nothing can be said of the code.
+        (None, FOUR, {"timed_out": True}, "error", None),
+        (None, None, {}, "error", None),
+        (127, None, {}, "error", None),
+        (126, FOUR, {}, "error", None),
+        (-9, FOUR, {}, "error", None),
+        (0, hidden.UNREADABLE, {}, "error", "unreadable_report"),
+    ],
+)
+def test_a_run_is_read_from_its_report(code, cases, options, status, reason):
+    result = run(code, cases, **options)
+    assert (result["status"], result.get("reason")) == (status, reason)
+
+
+def test_a_run_reports_what_its_report_held():
+    result = run(1, [("a", "passed"), ("b", "failed"), ("c", "failed"), ("d", "skipped")])
+    assert result == {
         "status": "failed",
         "passed": 1,
         "failed": 2,
-        "total": 3,
+        "total": 4,
+        "tests_digest": DIGEST,
     }
-    assert hidden.outcome(0, "ok\n") == {"status": "passed"}
+
+
+def test_only_a_failing_test_case_is_evidence_that_the_tests_caught_something():
+    assert hidden.failed_a_test(run(1, [*FOUR[:3], ("d", "failed")]))
+    # A build that broke, or a run that fell short some other way, is not.
+    assert not hidden.failed_a_test(run(1, None))
+    assert not hidden.failed_a_test(run(2, FOUR))
+    assert not hidden.failed_a_test(run(0, FOUR[:3]))
+    assert not hidden.failed_a_test(run(0, FOUR))
+    assert not hidden.failed_a_test(run(None, None, timed_out=True))
 
 
 HEAD = "b" * 40
@@ -142,6 +224,7 @@ HEAD = "b" * 40
         # No head to test did not pass; a head that appeared since is ungraded.
         ({"status": "not-run"}, None, False),
         ({"status": "not-run"}, HEAD, None),
+        ({"status": "failed", "reason": "no_report", "head_sha": HEAD}, HEAD, False),
         (None, HEAD, None),
         ("passed", HEAD, None),
     ],
@@ -155,6 +238,10 @@ def test_a_grade_has_a_fixed_shape():
         {"status": "passed", "sha": SHA, "head_sha": HEAD, "graded_at": "2026-12-21T00:00:00Z"}
     )
     assert grade.model_dump(exclude_none=True)["status"] == "passed"
+    failed = hidden.HiddenTestsGrade.model_validate(
+        {"status": "failed", "reason": "tests_differ", "sha": SHA, "graded_at": "now"}
+    )
+    assert failed.reason == "tests_differ"
     for bad in ({"status": "ok"}, {"sha": "x"}, {"extra": 1}, {"passed": -1}):
         with pytest.raises(ValueError):
             hidden.HiddenTestsGrade.model_validate(

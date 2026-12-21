@@ -45,6 +45,18 @@ SCOPES = {CATALOG_PATH: SCOPE_READ, RUNS_PATH: SCOPE_DISPATCH}
 TEAM_RUN_LABEL = "updraft:team-run"
 
 
+#: How a benchmark's cells reach Updraft, recorded with each dispatch. A record made before
+#: team runs has none: Updraft named those jobs and pinned their commits under other keys, so
+#: sending their cells again would start every job a second time.
+TRANSPORT = "team-runs"
+LEGACY_RESUME = (
+    "this benchmark was dispatched through Updraft's benchmark routes, which team runs "
+    "replaced. Updraft no longer recognises the jobs it started, so sending it again would "
+    "start them all a second time. Its finished jobs stay in its report; run what is left "
+    "under a new benchmark id."
+)
+
+
 def run_key(benchmark_id: str, task_id: str, trial: int) -> str:
     """Updraft's name for one task and trial of a benchmark: it starts one job per run key
     and team, and pins the commit and config of the run to the key's first request."""

@@ -171,6 +171,7 @@ class World:
         self.lose = 0
         #: Successive answers to the report route: a dict, or 404.
         self.reports: list[dict[str, Any] | int] = []
+        self.refuse_records = False
         self.runs_page: dict[str, Any] = {"items": []}
         #: Updraft's catalog (``None``: 404) and the stack's cost history (``None``: 404),
         #: read by the preflight (#97).
@@ -226,6 +227,11 @@ class World:
             )
         self.harness.append(request)
         path = request.url.path
+        if request.method == "PUT":
+            # What the CLI records on the stack: grades, and which tasks are graded.
+            if self.refuse_records:
+                return httpx.Response(400, json={"error": {"message": "no table configured"}})
+            return httpx.Response(200, json={"benchmark_id": path.split("/")[-2]})
         if path == "/api/v1/agent-jobs/benchmarks":
             return httpx.Response(200, json=self.runs_page)
         if path.startswith("/api/v1/agent-jobs/benchmarks/"):
@@ -546,6 +552,65 @@ class TestDispatch:
 class TestResume:
     def run(self, suite_file, spec: dict[str, Any]) -> types.SimpleNamespace:
         return cli("bench", "run", "--suite", suite_file(spec), "--benchmark-id", "b1", "--no-wait")
+
+    def test_a_benchmark_dispatched_through_the_retired_routes_is_not_resumed(
+        self, world, suite_file
+    ):
+        """Its record names no transport: Updraft started those jobs under other identities
+        and would start every one again, at whatever the config is now."""
+        path = suite_file()
+        assert cli("bench", "run", "--suite", path, "--benchmark-id", "b1", "--no-wait").code == 0
+        sent = len(world.dispatched)
+        recorded = bench.load_manifest("b1")
+        assert recorded["transport"] == "team-runs"
+        legacy = {k: v for k, v in recorded.items() if k != "transport"}
+        bench.manifest_path("b1").write_text(json.dumps(legacy), encoding="utf-8")
+
+        result = cli("bench", "run", "--suite", path, "--benchmark-id", "b1", "--no-wait")
+        assert result.code == 2
+        assert "start them all a second time" in result.err
+        assert "under a new benchmark id" in result.err
+        # Nothing was sent, not even the preflight's catalog read, and the record is as it was.
+        assert len(world.dispatched) == sent
+        assert "transport" not in bench.load_manifest("b1")
+        # Its report is still read.
+        world.reports = [{"benchmark_id": "b1", "tasks": [], "arms": [], "warnings": []}]
+        assert "start them all" not in cli("bench", "report", "b1", "--json").err
+
+    @pytest.mark.parametrize(
+        "left",
+        [
+            {"dispatched": [], "task_unanswered": {"add-retry-backoff": 1}},
+            # A record from before it listed what was sent: nothing says it sent nothing.
+            {"task_unanswered": {}},
+        ],
+    )
+    def test_a_legacy_record_that_may_have_started_jobs_is_not_resumed(
+        self, world, suite_file, left
+    ):
+        path = suite_file()
+        assert cli("bench", "run", "--suite", path, "--benchmark-id", "b1", "--no-wait").code == 0
+        sent = len(world.dispatched)
+        recorded = bench.load_manifest("b1")
+        legacy = {
+            k: v
+            for k, v in recorded.items()
+            if k not in ("transport", "dispatched", "task_unanswered")
+        }
+        bench.manifest_path("b1").write_text(json.dumps({**legacy, **left}), encoding="utf-8")
+        result = cli("bench", "run", "--suite", path, "--benchmark-id", "b1", "--no-wait")
+        assert result.code == 2 and len(world.dispatched) == sent
+
+    def test_a_legacy_record_that_sent_nothing_is_taken_up(self, world, suite_file):
+        path = suite_file()
+        assert cli("bench", "run", "--suite", path, "--benchmark-id", "b1", "--no-wait").code == 0
+        recorded = bench.load_manifest("b1")
+        legacy = {k: v for k, v in recorded.items() if k != "transport"}
+        legacy.update(dispatched=[], task_unanswered={}, task_bases={})
+        bench.manifest_path("b1").write_text(json.dumps(legacy), encoding="utf-8")
+        result = cli("bench", "run", "--suite", path, "--benchmark-id", "b1", "--no-wait")
+        assert result.code == 0, result.err
+        assert bench.load_manifest("b1")["transport"] == "team-runs"
 
     def test_a_resume_records_and_widens_the_grid(self, world, suite_file):
         assert self.run(suite_file, SUITE).code == 0

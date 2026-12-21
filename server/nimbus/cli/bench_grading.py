@@ -13,20 +13,31 @@ repository, removed afterwards:
    be at its pinned ``sha``;
 2. **isolation**: neither the hidden ref nor the reference, by name or by commit, may be
    retrievable from the benchmark repository;
-3. **base gate**: the hidden paths over ``base``, then ``command``: it must *fail*, by a
-   failing test and not by an error;
-4. **reference gate**: the same over ``reference``: it must *pass*, with
-   ``expected_total`` tests when the task pins a count;
-5. both again, ``--repeats`` times in all, with the same outcome and counts every time;
-6. **sensitivity**: over each fault (a deliberately broken solution) it must *fail*.
+3. **base gate**: the hidden paths over ``base``, then ``command``: its report must show
+   a hidden test *failing*. A command that only exits non-zero (a broken install or build,
+   no report) proves nothing ran, and is an error;
+4. **reference gate**: the same over ``reference``: it must *pass*, its report holding
+   exactly ``expected_total`` test cases, all passed;
+5. both again, ``--repeats`` times in all, with the same outcome, counts and test cases
+   every time;
+6. **sensitivity**: over each fault (a deliberately broken solution) a hidden test must
+   *fail*, by the same evidence.
+
+A run is read from the JUnit report the command writes (``hidden_tests.report``), never
+from what it printed or how it exited: the code under test runs in the same checkout. The
+report is removed before the command starts, and a pass must hold the very test cases the
+reference ran (their digest is kept with the validation).
 
 An ``ok`` task is recorded beside the benchmark records, for exactly what was checked.
 ``bench run`` dispatches no task whose hidden tests have no such record.
 
 ``grade`` runs each finished job's hidden tests the same way over its pull request head,
 and records the result on the stack (``PUT /agent-jobs/benchmarks/{id}/grades``), where
-the report reads it as its primary metric. Entrant code runs only inside the suite's
-container image (``grading.image``) unless ``--host`` says otherwise.
+the report reads it as its primary metric. Each grade names the validation it was made
+under, and the stack is told which one each task's jobs are held to
+(``PUT .../grading``), so every arm and trial of a task is ranked on one grading
+definition. Entrant code runs only inside the suite's container image
+(``grading.image``) unless ``--host`` says otherwise.
 """
 
 from __future__ import annotations
@@ -222,16 +233,42 @@ def _argv(command: str, directory: Path, sandbox: dict[str, str] | None, name: s
     ]
 
 
+def _read_report(directory: Path, relative: str) -> Any:
+    """The report the command left at ``relative``, ``None`` when it left none. A link, or
+    anything but a file of a sane size, is not read: the checkout is the entrant's."""
+    path = directory / relative
+    if path.is_symlink():
+        return hidden_tests.UNREADABLE
+    if not path.exists():
+        return None
+    try:
+        if not path.is_file() or path.stat().st_size > hidden_tests.MAX_REPORT_BYTES:
+            return hidden_tests.UNREADABLE
+        return hidden_tests.read_report(path.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return hidden_tests.UNREADABLE
+
+
 def run_command(
-    command: str,
+    hidden: dict[str, Any],
     directory: Path,
     timeout_seconds: float,
     *,
-    expected_total: int | None = None,
+    tests_digest: str | None = None,
     sandbox: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Run the hidden tests' command in the scratch checkout: in the suite's container
-    (only the checkout mounted, the suite's network, this user), else ``sh -c`` here."""
+    (only the checkout mounted, the suite's network, this user), else ``sh -c`` here.
+
+    The run is read from the report the command writes, which is removed first so that
+    one the checkout already held is never taken for it."""
+    command = hidden["command"]
+    report_path = directory / hidden["report"]
+    with contextlib.suppress(OSError):
+        if report_path.is_dir() and not report_path.is_symlink():
+            shutil.rmtree(report_path)
+        else:
+            report_path.unlink(missing_ok=True)
     name = f"nimbus-hidden-tests-{secrets.token_hex(6)}"
     started = time.monotonic()
     try:
@@ -263,8 +300,15 @@ def run_command(
             os.killpg(process.pid, signal.SIGKILL)
         output, _ = process.communicate()
     code = None if timed_out else process.returncode
+    report = None if timed_out else _read_report(directory, hidden["report"])
     return {
-        **hidden_tests.outcome(code, output, timed_out=timed_out, expected_total=expected_total),
+        **hidden_tests.outcome(
+            code,
+            report,
+            timed_out=timed_out,
+            expected_total=hidden["expected_total"],
+            tests_digest=tests_digest,
+        ),
         "exit_code": code,
         "timed_out": timed_out,
         "duration_ms": int((time.monotonic() - started) * 1000),
@@ -278,31 +322,36 @@ def _overlay_and_run(
     hidden: dict[str, Any],
     timeout_seconds: float,
     sandbox: dict[str, str] | None,
+    tests_digest: str | None = None,
 ) -> dict[str, Any]:
     """A clean checkout of ``ref``, exactly the hidden paths over it, then the command."""
     _git(scratch, "checkout", "-q", "-f", "--detach", ref)
     _git(scratch, "clean", "-q", "-f", "-d", "-x")
     _git(scratch, "checkout", "-q", hidden["sha"], "--", *hidden["paths"])
-    return run_command(
-        hidden["command"],
-        scratch,
-        timeout_seconds,
-        expected_total=hidden.get("expected_total"),
-        sandbox=sandbox,
-    )
+    return run_command(hidden, scratch, timeout_seconds, tests_digest=tests_digest, sandbox=sandbox)
 
 
 def _why_error(run: dict[str, Any], where: str, timeout_seconds: float) -> str:
     if run["timed_out"]:
         return f"the command timed out after {timeout_seconds:g} s on {where}"
-    if run.get("total") == 0:
-        return f"the command found no tests on {where}"
+    if run.get("reason") == "unreadable_report":
+        return f"the command's report could not be read as JUnit XML on {where}"
+    return f"the command could not run on {where} (exit {run['exit_code']})"
+
+
+def _why_no_evidence(run: dict[str, Any], where: str, hidden: dict[str, Any]) -> str:
+    """Why a run that did not pass is no evidence that a hidden test failed."""
     code = run["exit_code"]
-    if code is not None and code >= 0 and code not in hidden_tests.NOT_RUN_CODES:
-        return (
-            f"the command's report does not add up on {where} (exit {code}): check expected_total"
-        )
-    return f"the command could not run on {where} (exit {code})"
+    return {
+        hidden_tests.NO_REPORT: f"the command left no report at {hidden['report']} on {where} "
+        f"(exit {code}): the hidden tests did not run",
+        hidden_tests.EXIT_NONZERO: f"the command exited {code} on {where} with no failing "
+        "test in its report",
+        hidden_tests.TESTS_MISSING: f"the report on {where} holds {run.get('total')} test "
+        f"case(s), {run.get('passed')} passed; expected_total is {hidden['expected_total']}",
+        hidden_tests.TESTS_DIFFER: f"the report on {where} holds other test cases than the "
+        "first reference run",
+    }.get(run.get("reason") or "", f"no hidden test failed on {where}")
 
 
 def _fetch_tests(scratch: Path, suite: bench.Suite, hidden: dict[str, Any]) -> None:
@@ -319,7 +368,9 @@ def _fetch_tests(scratch: Path, suite: bench.Suite, hidden: dict[str, Any]) -> N
 
 
 def _signature(run: dict[str, Any]) -> tuple[Any, ...]:
-    return tuple(run.get(key) for key in ("status", "passed", "failed", "total"))
+    return tuple(
+        run.get(key) for key in ("status", "reason", "passed", "failed", "total", "tests_digest")
+    )
 
 
 def validate_task(
@@ -341,7 +392,9 @@ def validate_task(
         "base_sha": task["base"],
         "reference": task.get("reference"),
         "reference_sha": None,
-        "expected_total": hidden.get("expected_total"),
+        "expected_total": hidden["expected_total"],
+        # The test cases the reference ran: what a graded head must run too.
+        "tests_digest": None,
         "image": (sandbox or {}).get("image"),
         "isolation": None,
         "base_runs": [],
@@ -386,16 +439,26 @@ def validate_task(
             if on_base["status"] == "passed":
                 result["status"] = PASSES_ON_BASE
                 return result
+            if not hidden_tests.failed_a_test(on_base):
+                raise _StepError(_why_no_evidence(on_base, "base", hidden))
             if not reference:
                 result["status"] = NO_REFERENCE
                 return result
-            on_reference = _overlay_and_run(scratch, _REFERENCE, hidden, timeout_seconds, sandbox)
+            on_reference = _overlay_and_run(
+                scratch, _REFERENCE, hidden, timeout_seconds, sandbox, result["tests_digest"]
+            )
             result["reference_runs"].append(on_reference)
             if on_reference["status"] == "error":
                 raise _StepError(_why_error(on_reference, "reference", timeout_seconds))
             if on_reference["status"] != "passed":
-                result["status"] = FAILS_ON_REFERENCE
-                return result
+                if hidden_tests.failed_a_test(on_reference):
+                    result["status"] = FAILS_ON_REFERENCE
+                    return result
+                if on_reference.get("reason") == hidden_tests.TESTS_DIFFER:
+                    result["status"] = FLAKY
+                    return result
+                raise _StepError(_why_no_evidence(on_reference, "reference", hidden))
+            result["tests_digest"] = on_reference["tests_digest"]
         for runs in (result["base_runs"], result["reference_runs"]):
             if len({_signature(run) for run in runs}) > 1:
                 result["status"] = FLAKY
@@ -406,6 +469,8 @@ def validate_task(
             result["faults"].append({"fault": fault, "sha": sha, **run})
             if run["status"] == "error":
                 raise _StepError(_why_error(run, f"fault {fault}", timeout_seconds))
+            if run["status"] == "failed" and not hidden_tests.failed_a_test(run):
+                raise _StepError(_why_no_evidence(run, f"fault {fault}", hidden))
         if any(fault["status"] != "failed" for fault in result["faults"]):
             result["status"] = MISSES_FAULT
             return result
@@ -478,6 +543,22 @@ def graded_tasks(suite: bench.Suite) -> list[dict[str, Any]]:
     return [task for task in suite.tasks if task.get("hidden_tests") is not None]
 
 
+def grading_expectations(suite: bench.Suite, tasks: list[dict[str, Any]]) -> dict[str, Any]:
+    """What the stack is told of each task's grading (``PUT .../grading``): that its jobs
+    need a hidden-test grade, and the validation every one of them is held to. Nothing of
+    the hidden tests themselves."""
+    return {
+        "tasks": [
+            {
+                "task_id": task["id"],
+                "validation": validation_key(suite, task),
+                "sha": task["hidden_tests"]["sha"],
+            }
+            for task in tasks
+        ]
+    }
+
+
 def unvalidated_tasks(suite: bench.Suite) -> list[str]:
     """The tasks whose hidden tests have no ``ok`` validation for exactly what the suite
     names now."""
@@ -493,11 +574,12 @@ def _detail(result: dict[str, Any]) -> str:
     missed = [f["fault"] for f in result["faults"] if f["status"] != "failed"]
     exposed = (result["isolation"] or {}).get("exposed") or []
     return {
-        OK: "isolated; fails on base, passes on reference, every time; catches every fault",
+        OK: "isolated; a hidden test fails on base, all pass on reference, every time; "
+        "catches every fault",
         PASSES_ON_BASE: "the hidden tests pass before the fix",
         FAILS_ON_REFERENCE: "the hidden tests fail on the known-good solution",
         NO_REFERENCE: "fails on base; no `reference` to check a correct solution against",
-        FLAKY: "the outcome or the counts changed between repeats",
+        FLAKY: "the outcome, the counts or the test cases changed between repeats",
         MISSES_FAULT: "the hidden tests pass a broken solution: " + ", ".join(missed),
         NOT_ISOLATED: "the hidden tests are in the benchmark repository: set grading.remote",
         EXPOSED: "retrievable from the benchmark repository: " + ", ".join(exposed),
@@ -612,8 +694,10 @@ def grade_head(
     pull_request: int | None,
     timeout_seconds: float,
     sandbox: dict[str, str] | None,
+    tests_digest: str | None = None,
 ) -> dict[str, Any]:
-    """One job's hidden tests over its pull request head, in a scratch repository."""
+    """One job's hidden tests over its pull request head, in a scratch repository. A pass
+    must hold the test cases the validation's reference ran (``tests_digest``)."""
     hidden = task["hidden_tests"]
     scratch = Path(tempfile.mkdtemp(prefix="nimbus-bench-grade-"))
     try:
@@ -628,7 +712,7 @@ def grade_head(
         if _commit(scratch, _HEAD) != head_sha:
             raise _StepError("the pull request moved after the job finished")
         _fetch_tests(scratch, suite, hidden)
-        run = _overlay_and_run(scratch, _HEAD, hidden, timeout_seconds, sandbox)
+        run = _overlay_and_run(scratch, _HEAD, hidden, timeout_seconds, sandbox, tests_digest)
         if run["status"] == "error":
             run["error"] = _why_error(run, "the job's head", timeout_seconds)
         return run
@@ -664,14 +748,21 @@ def _trials(report: dict[str, Any], task_id: str) -> list[tuple[str, dict[str, A
     return found
 
 
-def _current(trial: dict[str, Any], hidden: dict[str, Any]) -> bool:
-    """Whether the trial already has a grade of this head by these hidden tests."""
+def _current(trial: dict[str, Any], validation: str) -> bool:
+    """Whether the trial already has a grade of this head under this validation: the same
+    hidden commit, paths, command, report, count and image. A grade made under any other
+    is stale, and the job is graded again."""
     grade = trial.get("hidden_tests") or {}
     return (
-        grade.get("sha") == hidden["sha"]
+        grade.get("validation") == validation
         and grade.get("head_sha") == trial.get("head_sha")
         and grade.get("status") in ("passed", "failed", "not-run")
     )
+
+
+#: A pull request with no recorded head: its final commit is not known, so it is not graded
+#: (the branch may have moved since) and not counted as a failure either.
+NO_HEAD = "the job's pull request has no recorded head commit"
 
 
 async def grade(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
@@ -717,14 +808,20 @@ async def grade(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
             raise AppError(f"no benchmark {args.benchmark_id!r} has reported yet") from None
 
         validated = load_validated()
+        # Every arm and trial of a task is held to the validation graded under now.
+        await api.put(
+            f"/agent-jobs/benchmarks/{args.benchmark_id}/grading",
+            grading_expectations(suite, tasks),
+        )
         rows: list[dict[str, Any]] = []
         grades: list[dict[str, Any]] = []
         evidence = _load_grades(args.benchmark_id)
         skipped = 0
         for task in tasks:
             hidden = task["hidden_tests"]
+            key = validation_key(suite, task)
             for arm, trial in _trials(report, task["id"]):
-                if _current(trial, hidden) and not args.regrade:
+                if _current(trial, key) and not args.regrade:
                     skipped += 1
                     continue
                 head = trial.get("head_sha")
@@ -737,15 +834,19 @@ async def grade(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
                         trial.get("pull_request"),
                         _timeout(args, suite),
                         sandbox,
+                        (validated.get(key) or {}).get("tests_digest"),
                     )
+                elif trial.get("pull_request"):
+                    run = {"status": "error", "error": NO_HEAD, "output_tail": ""}
                 else:
                     run = {"status": "not-run", "output_tail": ""}
                 entry = {
                     "status": run["status"],
+                    **({"reason": run["reason"]} if run.get("reason") else {}),
                     **{k: run[k] for k in ("passed", "failed", "total") if run.get(k) is not None},
                     "sha": hidden["sha"],
                     **({"head_sha": head} if head else {}),
-                    "validation": validation_key(suite, task),
+                    "validation": key,
                     **(
                         {"duration_ms": run["duration_ms"]}
                         if run.get("duration_ms") is not None
@@ -772,7 +873,11 @@ async def grade(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
                 counts = (
                     f" {entry['passed']}/{entry['total']}" if entry.get("total") is not None else ""
                 )
-                why = f" ({run['error']})" if run.get("error") else ""
+                why = (
+                    f" ({run.get('error') or run.get('reason')})"
+                    if (run.get("error") or run.get("reason"))
+                    else ""
+                )
                 where = f"{task['id']} x {arm} #{trial.get('trial')}"
                 bench._write(err, f"| {where}: {entry['status']}{counts}{why}\n")
         if grades:

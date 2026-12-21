@@ -6,7 +6,8 @@ from __future__ import annotations
 from typing import Any
 
 from nimbus.agentjobs import benchmark as bench
-from nimbus.agentjobs.grades import GradesRequest, GradeStore, attach
+from nimbus.agentjobs import hidden_tests
+from nimbus.agentjobs.grades import GradesRequest, GradeStore, GradingRequest, attach
 from tests.fake_table import FakeTable
 from tests.test_agentjobs_benchmark import (  # noqa: F401 - fixtures
     WINDOW,
@@ -38,10 +39,21 @@ def grade(status: str, arm: str | None, **more: Any) -> dict[str, Any]:
     }
 
 
-def graded(case: str, arm: str, status: str | None, **kwargs: Any) -> dict[str, Any]:
+V1, V2 = "a" * 64, "b" * 64
+
+
+def graded(
+    case: str, arm: str, status: str | None, validation: str | None = None, **kwargs: Any
+) -> dict[str, Any]:
     """A stored job with its head, and its grade attached as the router does."""
     found = job(case, arm, pr=pr(arm), **kwargs)
-    return {**found, "grade": {"hidden_tests": grade(status, arm)}} if status else found
+    more = {"validation": validation} if validation else {}
+    return {**found, "grade": {"hidden_tests": grade(status, arm, **more)}} if status else found
+
+
+def expecting(*cases: str, validation: str = V1) -> dict[str, dict[str, Any]]:
+    """What the stack recorded of the tasks hidden tests grade."""
+    return {case: {"validation": validation, "sha": HIDDEN_SHA} for case in cases}
 
 
 # --------------------------------------------------------------------------- #
@@ -182,9 +194,177 @@ def test_a_graded_benchmark_can_rank_with_enough_tasks():
     assert not next(p for p in report["pairs"] if p["metric"] == "success")["ranking_eligible"]
 
 
+def test_a_benchmark_with_hidden_tests_never_ranks_on_the_review_before_it_is_graded():
+    """Every job finished, review and CI green, nothing graded yet: the metric is already
+    the hidden tests, and there is no ranking."""
+    ready = {"loop": {"verdict": "ready-to-merge"}}
+    jobs = []
+    for n in range(bench.MIN_SAMPLE):
+        jobs.append(job(f"c{n}", "flash", pr=pr("flash"), jobId=f"f{n}", **ready))
+        jobs.append(job(f"c{n}", "baseline", pr=pr("baseline"), jobId=f"b{n}", ok=False, **ready))
+    cases = [f"c{n}" for n in range(bench.MIN_SAMPLE)]
+
+    unrecorded = bench.benchmark_report(jobs, "run-1")
+    assert unrecorded["primary_metric"] == "merge_ready_rate"
+
+    report = bench.benchmark_report(jobs, "run-1", grading=expecting(*cases))
+    assert report["complete"] is True
+    assert report["primary_metric"] == "hidden_test_pass_rate"
+    assert sorted(report["grading"]["required_tasks"]) == sorted(cases)
+    assert report["grading"]["mixed_tasks"] == []
+    assert any("no hidden-test grade" in issue for issue in report["grading_issues"])
+    assert report["ranking_eligible"] is False
+    assert not any(pair["ranking_eligible"] for pair in report["pairs"])
+    assert report["summary"]["flash"]["headline"] == "hidden_test_pass_rate"
+
+
+def test_only_the_tasks_recorded_as_graded_need_a_grade():
+    jobs = [
+        graded("c1", "flash", "passed", V1),
+        graded("c1", "baseline", "failed", V1),
+        job("c2", "flash", pr=pr("flash")),
+        job("c2", "baseline", pr=pr("baseline")),
+    ]
+    report = bench.benchmark_report(jobs, "run-1", grading=expecting("c1"))
+    assert report["grading"]["required_tasks"] == ["c1"]
+    assert not any("hidden-test grade" in issue for issue in report["grading_issues"])
+    # With no record of which tasks are graded, every decided job needs one.
+    assert any(
+        "no hidden-test grade" in issue
+        for issue in bench.benchmark_report(jobs, "run-1")["grading_issues"]
+    )
+
+
+def test_a_task_regraded_for_only_some_teams_is_not_ranked():
+    """The same hidden commit, a changed command: the suite was validated again (V2) and
+    only flash was graded again. Baseline's grade is of another definition."""
+    jobs = [graded("c1", "flash", "passed", V2), graded("c1", "baseline", "passed", V1)]
+    report = bench.benchmark_report(jobs, "run-1", grading=expecting("c1", validation=V2))
+    results = report["tasks"][0]["results"]
+    assert results["flash"]["hidden_tests_passed"] is True
+    assert results["baseline"]["hidden_tests_passed"] is None
+    assert results["baseline"]["hidden_tests"]["sha"] == HIDDEN_SHA
+    assert any("another grading definition" in issue for issue in report["grading_issues"])
+    assert not any("no hidden-test grade" in issue for issue in report["grading_issues"])
+    assert report["ranking_eligible"] is False
+    assert report["summary"]["baseline"]["hidden_test_pass_rate"] is None
+
+    # Graded again under the task's definition, both count.
+    jobs = [graded("c1", "flash", "passed", V2), graded("c1", "baseline", "failed", V2)]
+    again = bench.benchmark_report(jobs, "run-1", grading=expecting("c1", validation=V2))
+    assert again["grading_issues"] == []
+    assert again["tasks"][0]["results"]["baseline"]["hidden_tests_passed"] is False
+
+
+def test_grades_of_mixed_definitions_are_not_comparable_even_with_no_record():
+    jobs = [graded("c1", "flash", "passed", V2), graded("c1", "baseline", "passed", V1)]
+    report = bench.benchmark_report(jobs, "run-1")
+    assert report["grading"] == {"required_tasks": [], "mixed_tasks": ["c1"]}
+    results = report["tasks"][0]["results"]
+    assert results["flash"]["hidden_tests_passed"] is None
+    assert results["baseline"]["hidden_tests_passed"] is None
+    assert any("another grading definition" in issue for issue in report["grading_issues"])
+    assert report["ranking_eligible"] is False
+    # Grades that all name one definition, or none (made before they named one), compare.
+    for validation in (V1, None):
+        same = bench.benchmark_report(
+            [
+                graded("c1", "flash", "passed", validation),
+                graded("c1", "baseline", "failed", validation),
+            ],
+            "run-1",
+        )
+        assert same["grading"]["mixed_tasks"] == []
+        assert same["tasks"][0]["results"]["baseline"]["hidden_tests_passed"] is False
+    # A grade naming none is not one of the recorded definition.
+    stale = bench.benchmark_report(
+        [graded("c1", "flash", "passed")], "run-1", grading=expecting("c1")
+    )
+    assert stale["tasks"][0]["results"]["flash"]["hidden_tests_passed"] is None
+
+
+def test_a_pull_request_with_no_recorded_head_is_unknown_not_a_failure():
+    head = HEADS["flash"]
+    # No pull request at all: the job produced nothing to test.
+    assert hidden_tests.passed(grade("not-run", None), None) is False
+    # A pull request whose head was never recorded: not-run says nothing of its code.
+    assert hidden_tests.passed(grade("not-run", None), None, pull_request=34) is None
+    assert hidden_tests.passed(grade("error", None), None, pull_request=34) is None
+    assert hidden_tests.passed(grade("not-run", None), head, pull_request=34) is None
+    assert hidden_tests.passed(grade("passed", "flash"), head, pull_request=34) is True
+    assert hidden_tests.passed(grade("passed", "flash"), head, validation=V1) is None
+    assert hidden_tests.passed(grade("passed", "flash", validation=V1), head, validation=V1)
+
+    headless = {
+        **job("c1", "flash", pr={"url": "https://github.com/acme/app/pull/34", "number": 34}),
+        "grade": {"hidden_tests": grade("not-run", None)},
+    }
+    report = bench.benchmark_report([headless, graded("c1", "baseline", "passed")], "run-1")
+    result = report["tasks"][0]["results"]["flash"]
+    assert result["pull_request"] == 34 and result["head_sha"] is None
+    assert result["hidden_tests_passed"] is None
+    assert report["ranking_eligible"] is False
+    assert any("no hidden-test grade" in issue for issue in report["grading_issues"])
+
+
+def test_the_grading_of_each_task_is_kept_and_replaced_per_task():
+    store = GradeStore(FakeTable())
+    assert store.expected("run-1") == {}
+    first = GradingRequest.model_validate(
+        {
+            "tasks": [
+                {"task_id": "c1", "validation": V1, "sha": HIDDEN_SHA},
+                {"task_id": "c2", "validation": V1, "sha": HIDDEN_SHA},
+            ]
+        }
+    )
+    store.expect("run-1", first.tasks)
+    again = GradingRequest.model_validate(
+        {"tasks": [{"task_id": "c2", "validation": V2, "sha": HIDDEN_SHA}]}
+    )
+    assert store.expect("run-1", again.tasks) == {
+        "c1": {"validation": V1, "sha": HIDDEN_SHA},
+        "c2": {"validation": V2, "sha": HIDDEN_SHA},
+    }
+    assert store.expected("run-1")["c2"]["validation"] == V2
+    assert store.expected("run-2") == {} and store.of("run-1") == {}
+    fake = FakeTable()
+    fake.put_item(Item={"pk": "BENCHMARK#run-1", "sk": "GRADING", "grading": "[1]"})
+    assert GradeStore(fake).expected("run-1") == {}
+
+
 # --------------------------------------------------------------------------- #
 # The API
 # --------------------------------------------------------------------------- #
+
+GRADING = "/api/v1/agent-jobs/benchmarks/run-1/grading"
+
+
+async def test_the_api_records_which_tasks_are_graded_before_any_grade(client, table):  # noqa: F811
+    seed(table, "c1", "flash", pr=pr("flash"))
+    seed(table, "c1", "baseline", pr=pr("baseline"))
+    task = {"task_id": "c1", "validation": V1, "sha": HIDDEN_SHA}
+    recorded = await client.put(GRADING, json={"tasks": [task]})
+    assert recorded.status_code == 200
+    assert recorded.json() == {
+        "benchmark_id": "run-1",
+        "tasks": {"c1": {"validation": V1, "sha": HIDDEN_SHA}},
+    }
+    report = (await client.get(REPORT, params=WINDOW)).json()
+    assert report["primary_metric"] == "hidden_test_pass_rate"
+    assert report["grading"]["required_tasks"] == ["c1"]
+    assert report["ranking_eligible"] is False
+
+    for body in (
+        {"tasks": []},
+        {"tasks": [{**task, "validation": "short"}]},
+        {"tasks": [{**task, "task_id": "no spaces"}]},
+        {"tasks": [{**task, "command": "sh hidden/check.sh"}]},
+    ):
+        assert (await client.put(GRADING, json=body)).status_code == 422
+    bad_id = await client.put("/api/v1/agent-jobs/benchmarks/-nope/grading", json={"tasks": [task]})
+    assert bad_id.status_code == 400
+
 
 GRADES = "/api/v1/agent-jobs/benchmarks/run-1/grades"
 REPORT = "/api/v1/agent-jobs/benchmarks/run-1"
@@ -257,5 +437,9 @@ async def test_a_server_without_the_table_records_no_grades():
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
         good = {"job": "updraft-prod#j1", "hidden_tests": grade("passed", "flash")}
         refused = await ac.put(GRADES, json={"grades": [good]})
+        task = {"task_id": "c1", "validation": V1, "sha": HIDDEN_SHA}
+        unrecorded = await ac.put(GRADING, json={"tasks": [task]})
     assert refused.status_code == 400
     assert refused.json()["error"]["code"] == "agent_jobs_unavailable"
+    assert unrecorded.status_code == 400
+    assert unrecorded.json()["error"]["code"] == "agent_jobs_unavailable"

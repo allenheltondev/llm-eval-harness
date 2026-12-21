@@ -398,6 +398,49 @@ def test_running_sends_one_request_per_task_and_trial_and_only_what_is_left():
     assert len(appended["sent"]) == 4
 
 
+def test_a_bench_dispatched_through_the_retired_routes_is_not_sent_again():
+    """Updraft named a benchmark job, and pinned its commit, under other keys before team
+    runs: it would not answer `duplicate`, and every job would start a second time."""
+    table = FakeTable()
+    store = BenchStore(table)
+    b = full(trials=2)
+    store.create(b)
+    updraft = FakeUpdraft()
+    run_bench(b, store, updraft.client(), batch=1)
+    sent = len(updraft.posts())
+    assert all(cell["transport"] == "team-runs" for cell in store.cells(b["benchmark_id"]).values())
+
+    # The same bench as an earlier Nimbus left it: its cells name no transport.
+    for key, cell in store.cells(b["benchmark_id"]).items():
+        legacy = {k: v for k, v in cell.items() if k != "transport"}
+        table.put_item(
+            Item={
+                "pk": bench_mod.bench_key(b["benchmark_id"]),
+                "sk": key,
+                "result": json.dumps(legacy),
+            }
+        )
+    with pytest.raises(ConflictError) as refused:
+        run_bench(b, store, updraft.client())
+    assert "under a new benchmark id" in str(refused.value)
+    assert refused.value.detail["reason"] == "legacy_transport"
+    # Refused before anything was sent.
+    assert len(updraft.posts()) == sent
+
+    # A cell that Updraft plainly refused back then started nothing: it can still be sent.
+    fresh = BenchStore(FakeTable())
+    fresh.create(b)
+    key = bench_mod.cell_key(b["tasks"][0]["id"], b["teams"][0], 1)
+    fresh._table.put_item(
+        Item={
+            "pk": bench_mod.bench_key(b["benchmark_id"]),
+            "sk": key,
+            "result": json.dumps({"status": 400, "disposition": "invalid_team"}),
+        }
+    )
+    assert run_bench(b, fresh, FakeUpdraft().client())["sent"]
+
+
 def test_a_refusal_of_the_whole_request_is_recorded_for_each_team_and_tried_again():
     store = BenchStore(FakeTable())
     b = full()

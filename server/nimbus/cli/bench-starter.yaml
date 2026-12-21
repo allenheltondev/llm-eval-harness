@@ -66,8 +66,15 @@ tasks:
 #       ref: refs/nimbus/hidden/add-retry-backoff-v1
 #       sha: <full commit SHA the ref is frozen at>
 #       paths: [tests/hidden/]
-#       command: npm test -- tests/hidden
+#       command: npx vitest run tests/hidden --reporter=junit --outputFile=hidden-report.xml
+#       report: hidden-report.xml
 #       expected_total: 4
+#
+# A job passes only by its JUnit report: exactly expected_total test cases, all passed,
+# and the same ones the reference ran. What the command prints or how it exits is never
+# trusted, because the submitted code runs in the same checkout. For the same reason,
+# call the test runner directly, or list the file that defines the script among `paths`
+# (package.json for `npm test`): otherwise the submission chooses what "the tests" are.
 
 # Optional. How long `bench run` waits for every job to finish. Default 180.
 timeout_minutes: 180

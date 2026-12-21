@@ -25,15 +25,33 @@ HIDDEN_REF = "refs/nimbus/hidden/t1-v1"
 REFERENCE_REF = "refs/nimbus/reference/t1-v1"
 FAULT_REF = "refs/nimbus/fault/t1-half"
 
-#: The hidden tests: two checks of app.txt, reported as TAP counts.
+#: The report the hidden tests' command writes, and where.
+REPORT = "report.xml"
+#: The hidden tests: two test cases, one per line app.txt must hold, written as a JUnit
+#: report. What it prints is for a person; nothing reads a result from it.
 CHECK = """\
-pass=0; fail=0
-grep -q first app.txt && pass=$((pass+1)) || fail=$((fail+1))
-grep -q second app.txt && pass=$((pass+1)) || fail=$((fail+1))
-echo "# pass $pass"
+fail=0
+check() {
+  if grep -q "$1" app.txt; then printf '<testcase classname="hidden" name="%s"/>' "$1"
+  else fail=$((fail+1)); printf '<testcase classname="hidden" name="%s"><failure/></testcase>' "$1"
+  fi
+}
+{ printf '<testsuites><testsuite name="hidden">'; check first; check second
+  printf '</testsuite></testsuites>'; } > report.xml
 echo "# fail $fail"
 test "$fail" -eq 0
 """
+#: `emit PASSED FAILED`: a report of that many passing and failing test cases, on one line
+#: so that it fits in a suite's `command` as well as in a script.
+EMIT = (
+    "emit() { { printf '<testsuites><testsuite>'; i=0; "
+    'while [ "$i" -lt "$1" ]; do i=$((i+1)); '
+    'printf \'<testcase classname="hidden" name="p%s"/>\' "$i"; done; i=0; '
+    'while [ "$i" -lt "$2" ]; do i=$((i+1)); '
+    'printf \'<testcase classname="hidden" name="f%s"><failure/></testcase>\' "$i"; done; '
+    "printf '</testsuite></testsuites>'; } > report.xml; "
+    'echo "# pass $1"; echo "# fail $2"; }; '
+)
 
 
 def git(repo: Path, *args: str) -> str:
@@ -68,9 +86,11 @@ class Repos:
     """The benchmark repository (``base`` and the entrants' heads) and the grading remote
     (the hidden tests, a reference solution and a half-fixed fault)."""
 
-    def __init__(self, root: Path, check: str = CHECK) -> None:
+    def __init__(
+        self, root: Path, check: str = CHECK, base_files: dict[str, str] | None = None
+    ) -> None:
         self.bench = new_repo(root / "bench")
-        self.base = commit(self.bench, {"app.txt": "nothing\n"}, "base")
+        self.base = commit(self.bench, {"app.txt": "nothing\n", **(base_files or {})}, "base")
         self.grading = root / "grading"
         subprocess.run(["git", "clone", "-q", str(self.bench), str(self.grading)], check=True)
         git(self.grading, "config", "uploadpack.allowAnySHA1InWant", "true")
@@ -84,16 +104,18 @@ class Repos:
         git(self.grading, "update-ref", ref, sha)
         return sha
 
-    def tests(self, check: str, ref: str) -> str:
+    def tests(self, check: str, ref: str, files: dict[str, str] | None = None) -> str:
         git(self.grading, "checkout", "-q", "--detach", self.base)
-        sha = commit(self.grading, {"hidden/check.sh": check}, ref)
+        sha = commit(self.grading, {"hidden/check.sh": check, **(files or {})}, ref)
         git(self.grading, "update-ref", ref, sha)
         return sha
 
-    def head(self, app: str, pull_request: int | None = None) -> str:
+    def head(
+        self, app: str, pull_request: int | None = None, files: dict[str, str] | None = None
+    ) -> str:
         """An entrant's pull request head in the benchmark repository."""
         git(self.bench, "checkout", "-q", "--detach", self.base)
-        sha = commit(self.bench, {"app.txt": app}, f"entrant {app!r}")
+        sha = commit(self.bench, {"app.txt": app, **(files or {})}, f"entrant {app!r}")
         if pull_request:
             git(self.bench, "update-ref", f"refs/pull/{pull_request}/head", sha)
         git(self.bench, "checkout", "-q", "main")
@@ -119,6 +141,7 @@ class Repos:
                         "sha": self.hidden,
                         "paths": ["hidden/"],
                         "command": "sh hidden/check.sh",
+                        "report": REPORT,
                         "expected_total": 2,
                     },
                     **task,
@@ -272,6 +295,9 @@ class TestValidate:
         assert [run["status"] for run in task["base_runs"]] == ["failed"] * 3
         assert [run["status"] for run in task["reference_runs"]] == ["passed"] * 3
         assert task["reference_runs"][0]["total"] == 2
+        assert [run["failed"] for run in task["base_runs"]] == [2] * 3
+        # The test cases the reference ran are kept: a graded head must run the same.
+        assert task["tests_digest"] == task["reference_runs"][0]["tests_digest"]
         assert task["faults"][0]["status"] == "failed" and task["faults"][0]["sha"] == repos.fault
         assert task["isolation"]["separate_remote"] is True
         assert task["isolation"]["exposed"] == []
@@ -284,6 +310,7 @@ class TestValidate:
         assert bench_grading.unvalidated_tasks(suite) == []
         record = bench_grading.load_validated()[bench_grading.validation_key(suite, suite.tasks[0])]
         assert record["status"] == "ok" and record["validated_at"]
+        assert record["tests_digest"] == task["tests_digest"]
         # Anything the validation covered that changes is unvalidated again.
         suite.tasks[0]["hidden_tests"]["command"] = "sh hidden/check.sh --fast"
         assert bench_grading.unvalidated_tasks(suite) == ["t1"]
@@ -294,7 +321,7 @@ class TestValidate:
         assert "TASK" in result.out and "t1" in result.out and "ok" in result.out
 
     def test_tests_that_pass_before_the_fix_grade_nothing(self, repos, write):
-        sha = repos.tests('echo "# pass 2"\necho "# fail 0"\n', HIDDEN_REF)
+        sha = repos.tests(EMIT + "emit 2 0\n", HIDDEN_REF)
         spec = repos.suite()
         spec["tasks"][0]["hidden_tests"]["sha"] = sha
         result = cli("bench", "validate", "--suite", write(spec), "--json")
@@ -331,19 +358,114 @@ class TestValidate:
         assert [fault["status"] for fault in task["faults"]] == ["failed", "passed"]
         assert repos.reference in result.err
 
-    def test_counts_that_change_between_repeats_are_flaky(self, repos, write, tmp_path):
+    def test_a_reference_that_fails_a_test_on_a_later_repeat_is_not_ok(
+        self, repos, write, tmp_path
+    ):
         counter = tmp_path / "runs"
         flaky = (
-            f"echo x >> {counter}\n"
-            'grep -q first app.txt || { echo "# pass 0"; echo "# fail 1"; exit 1; }\n'
-            f'echo "# pass $(wc -l < {counter} | tr -d " ")"\necho "# fail 0"\n'
+            EMIT + f"echo x >> {counter}\n"
+            "grep -q first app.txt || { emit 0 1; exit 1; }\n"
+            # On the reference: one failing case on its second run.
+            f'[ "$(wc -l < {counter} | tr -d " ")" -lt 4 ] && emit 2 0 || {{ emit 1 1; exit 1; }}\n'
         )
         sha = repos.tests(flaky, HIDDEN_REF)
         spec = repos.suite()
-        spec["tasks"][0]["hidden_tests"].update(sha=sha, expected_total=None)
-        spec["tasks"][0]["hidden_tests"].pop("expected_total")
-        result = cli("bench", "validate", "--suite", write(spec), "--json", "--repeats", "2")
+        spec["tasks"][0]["hidden_tests"]["sha"] = sha
+        result = cli("bench", "validate", "--suite", write(spec), "--json", "--repeats", "3")
+        assert result.code == 1 and validated(result)["status"] == "fails_on_reference"
+
+    def test_test_cases_that_change_between_repeats_are_flaky(self, repos, write, tmp_path):
+        """The same counts, other tests: the reference's second run reports two cases under
+        other names."""
+        counter = tmp_path / "runs"
+        renamed = "<testsuites><testsuite>" + "".join(
+            f'<testcase classname="hidden" name="other{n}"/>' for n in (1, 2)
+        )
+        flaky = (
+            EMIT + f"echo x >> {counter}\n"
+            "grep -q first app.txt || { emit 0 1; exit 1; }\n"
+            f'[ "$(wc -l < {counter} | tr -d " ")" -lt 4 ] && emit 2 0 '
+            f"|| printf '%s' '{renamed}</testsuite></testsuites>' > report.xml\n"
+        )
+        spec = repos.suite()
+        spec["tasks"][0]["hidden_tests"]["sha"] = repos.tests(flaky, HIDDEN_REF)
+        result = cli("bench", "validate", "--suite", write(spec), "--json", "--repeats", "3")
         assert result.code == 1 and validated(result)["status"] == "flaky"
+        assert "test cases changed between repeats" in result.err
+
+    def test_a_base_that_fails_without_running_a_hidden_test_qualifies_nothing(self, repos, write):
+        """A broken install: the command exits 1 on base before any test runs, and passes
+        on the reference. Nothing shows the hidden tests can fail."""
+        setup = (
+            EMIT
+            + "grep -q first app.txt || { echo 'npm ERR! install failed'; exit 1; }\nemit 2 0\n"
+        )
+        spec = repos.suite()
+        spec["tasks"][0]["hidden_tests"]["sha"] = repos.tests(setup, HIDDEN_REF)
+        result = cli("bench", "validate", "--suite", write(spec), "--json")
+        assert result.code == 1
+        task = validated(result)
+        assert task["status"] == "error" and task["ok"] is False
+        assert "left no report at report.xml on base (exit 1)" in task["error"]
+        assert "the hidden tests did not run" in task["error"]
+        assert task["base_runs"][0]["reason"] == "no_report" and task["reference_runs"] == []
+        assert bench_grading.unvalidated_tasks(bench.load_suite(Path(write(spec)))) == ["t1"]
+
+    def test_a_fault_that_only_breaks_the_build_is_not_caught_by_a_test(self, repos, write):
+        """On the half-fixed fault the command exits 1 with no report: no hidden test
+        failed, so the suite is not shown to be sensitive to it."""
+        check = (
+            EMIT + "grep -q second app.txt && { emit 2 0; exit 0; }\n"
+            "grep -q first app.txt && exit 1\n"
+            "emit 0 2; exit 1\n"
+        )
+        spec = repos.suite()
+        spec["tasks"][0]["hidden_tests"]["sha"] = repos.tests(check, HIDDEN_REF)
+        result = cli("bench", "validate", "--suite", write(spec), "--json", "--repeats", "1")
+        task = validated(result)
+        assert task["status"] == "error"
+        assert f"left no report at report.xml on fault {FAULT_REF} (exit 1)" in task["error"]
+
+    @pytest.mark.parametrize(
+        ("on_base", "why"),
+        [
+            ("emit 2 0; exit 3", "exited 3 on base with no failing test in its report"),
+            ("emit 1 0; exit 0", "holds 1 test case(s), 1 passed; expected_total is 2"),
+            ("printf 'not xml' > report.xml; exit 1", "could not be read as JUnit XML on base"),
+            ("ln -s /etc/passwd report.xml; exit 1", "could not be read as JUnit XML on base"),
+            ("mkdir report.xml; exit 1", "could not be read as JUnit XML on base"),
+        ],
+    )
+    def test_a_base_run_that_shows_no_failing_test_is_an_error(self, repos, write, on_base, why):
+        check = EMIT + f"grep -q first app.txt || {{ {on_base}; }}\nemit 2 0\n"
+        spec = repos.suite()
+        spec["tasks"][0]["hidden_tests"]["sha"] = repos.tests(check, HIDDEN_REF)
+        result = cli("bench", "validate", "--suite", write(spec), "--json")
+        task = validated(result)
+        assert task["status"] == "error" and why in task["error"], task["error"]
+
+    def test_a_report_the_checkout_already_held_is_never_read(self, repos, write):
+        """A stale all-green report committed on the reference: the command writes none, so
+        there is none."""
+        sha = repos.solution("first\nsecond\n", REFERENCE_REF)
+        git(repos.grading, "checkout", "-q", "--detach", sha)
+        planted = (
+            '<testsuites><testsuite><testcase classname="hidden" name="first"/>'
+            '<testcase classname="hidden" name="second"/></testsuite></testsuites>'
+        )
+        git(
+            repos.grading,
+            "update-ref",
+            REFERENCE_REF,
+            commit(repos.grading, {REPORT: planted}, "p"),
+        )
+        check = EMIT + "grep -q first app.txt || { emit 0 2; exit 1; }\nexit 0\n"
+        spec = repos.suite()
+        spec["tasks"][0]["hidden_tests"]["sha"] = repos.tests(check, HIDDEN_REF)
+        result = cli("bench", "validate", "--suite", write(spec), "--json")
+        task = validated(result)
+        assert task["status"] == "error"
+        assert "left no report at report.xml on reference (exit 0)" in task["error"]
 
     def test_hidden_tests_in_the_benchmark_repository_are_not_isolated(self, repos, write):
         spec = repos.suite()
@@ -378,7 +500,7 @@ class TestValidate:
         [
             ({"sha": "f" * 40}, "not the pinned ffffffffffff"),
             ({"command": "no-such-runner"}, "could not run on base (exit 127)"),
-            ({"command": 'echo "# pass 0"; echo "# fail 0"'}, "found no tests on base"),
+            ({"command": EMIT + "emit 0 0"}, "holds 0 test case(s)"),
             ({"ref": "refs/nimbus/hidden/missing"}, "git fetch failed"),
         ],
     )
@@ -393,12 +515,15 @@ class TestValidate:
         assert task["status"] == "error" and why in task["error"], task["error"]
         assert len(bench_grading.load_validated()) == 1
 
-    def test_a_report_that_does_not_add_up_on_the_reference_is_an_error(self, repos, write):
+    def test_a_reference_that_runs_another_number_of_tests_is_an_error(self, repos, write):
         spec = repos.suite()
         spec["tasks"][0]["hidden_tests"]["expected_total"] = 3
         result = cli("bench", "validate", "--suite", write(spec), "--json")
         assert result.code == 1
-        assert "does not add up on reference" in validated(result)["error"]
+        error = validated(result)["error"]
+        assert (
+            "the report on reference holds 2 test case(s), 2 passed; expected_total is 3" in error
+        )
 
     def test_a_command_that_runs_too_long_is_stopped(self, repos, write):
         spec = repos.suite()
@@ -490,7 +615,7 @@ class TestContainer:
 
     def test_a_container_past_its_time_limit_is_killed_by_name(self, tmp_path, runtime):
         run = bench_grading.run_command(
-            "sleep 30",
+            {"command": "sleep 30", "report": REPORT, "expected_total": 1},
             tmp_path,
             0.3,
             sandbox={"runtime": "docker", "image": "node:22", "network": "none"},
@@ -503,7 +628,7 @@ class TestContainer:
     def test_a_missing_runtime_is_said_plainly(self, tmp_path):
         with pytest.raises(Exception) as caught:
             bench_grading.run_command(
-                "true",
+                {"command": "true", "report": REPORT, "expected_total": 1},
                 tmp_path,
                 5,
                 sandbox={"runtime": "no-such-runtime", "image": "x", "network": "none"},
@@ -554,6 +679,37 @@ class TestRun:
             "baseSha",
         }
         assert bench.load_manifest("b1")["task_bases"]["t1"] == repos.base
+        # Before any job started, the stack was told which task hidden tests grade and
+        # under which validation: no command, path or ref of the tests themselves.
+        suite = bench.load_suite(Path(path))
+        (recorded,) = gradings(world)
+        assert recorded == {
+            "tasks": [
+                {
+                    "task_id": "t1",
+                    "validation": bench_grading.validation_key(suite, suite.tasks[0]),
+                    "sha": repos.hidden,
+                }
+            ]
+        }
+        first_put = next(n for n, r in enumerate(world.harness) if r.method == "PUT")
+        assert world.harness[first_put].url.path.endswith("/benchmarks/b1/grading")
+
+    def test_nothing_is_dispatched_when_the_grading_cannot_be_recorded(self, repos, write, world):
+        """Without that record the report would rank the benchmark on its reviewer."""
+        path = write(repos.suite())
+        assert cli("bench", "validate", "--suite", path).code == 0
+        world.refuse_records = True
+        result = cli("bench", "run", "--suite", path, "--no-wait", "--benchmark-id", "b1")
+        assert result.code == 1 and world.dispatched == []
+        assert "no table configured" in result.err
+        assert bench.load_manifest("b1") is None
+
+    def test_a_suite_with_no_hidden_tests_records_no_grading(self, repos, write, world):
+        plain = without(repos.suite(), "base", "reference", "faults", "hidden_tests")
+        result = cli("bench", "run", "--suite", write(plain), "--no-wait", "--benchmark-id", "b1")
+        assert result.code == 0, result.err
+        assert gradings(world) == []
 
     def test_a_resume_cannot_move_a_tasks_base(self, repos, write, world):
         path = write(repos.suite())
@@ -608,7 +764,26 @@ def report_of(results: dict[str, list[dict[str, Any]]], task: str = "t1") -> dic
 
 
 def puts(world: World) -> list[dict[str, Any]]:
-    return [json.loads(r.content) for r in world.harness if r.method == "PUT"]
+    """The grades recorded on the stack."""
+    return [
+        json.loads(r.content)
+        for r in world.harness
+        if r.method == "PUT" and r.url.path.endswith("/grades")
+    ]
+
+
+def gradings(world: World) -> list[dict[str, Any]]:
+    """What the stack was told of the tasks hidden tests grade."""
+    return [
+        json.loads(r.content)
+        for r in world.harness
+        if r.method == "PUT" and r.url.path.endswith("/grading")
+    ]
+
+
+def key_of(path: str) -> str:
+    suite = bench.load_suite(Path(path))
+    return bench_grading.validation_key(suite, suite.tasks[0])
 
 
 @pytest.fixture
@@ -662,6 +837,31 @@ class TestGrade:
         evidence = json.loads(bench_grading.grades_path("b1").read_text(encoding="utf-8"))
         assert "# fail 1" in evidence["updraft-prod#j2"]["output_tail"]
         assert evidence["updraft-prod#j1"]["validated_at"]
+        # The stack is told the validation the task is graded under, before the grades.
+        assert gradings(world) == [
+            {"tasks": [{"task_id": "t1", "validation": first["validation"], "sha": repos.hidden}]}
+        ]
+
+    def test_a_pull_request_with_no_recorded_head_is_an_error_not_a_failure(
+        self, repos, world, ready
+    ):
+        """An older event, or a publish that lost its head: the final commit is unknown.
+        The pull request's current head is not graded in its place: it may have moved."""
+        repos.head("first\nsecond\n", 9)
+        world.reports = [
+            report_of({"flash": [trial("j1", None, 9)], "baseline": [trial("j2", None)]})
+        ]
+        result = cli("bench", "grade", "b1", "--suite", ready, "--host", "--json")
+        assert result.code == 1
+        by_job = {row["job"]: row for row in json.loads(result.out)["grades"]}
+        assert by_job["updraft-prod#j1"]["status"] == "error"
+        assert "has no recorded head commit" in by_job["updraft-prod#j1"]["error"]
+        # No pull request at all is a job that produced nothing to test.
+        assert by_job["updraft-prod#j2"]["status"] == "not-run"
+        assert "1 could not be graded" in result.err
+        sent = {g["job"]: g["hidden_tests"] for g in puts(world)[0]["grades"]}
+        assert sent["updraft-prod#j1"]["status"] == "error"
+        assert "head_sha" not in sent["updraft-prod#j1"]
 
     def test_the_table_lists_what_was_graded(self, repos, world, ready):
         world.reports = [report_of({"flash": [trial("j1", repos.head("first\nsecond\n"))]})]
@@ -672,9 +872,12 @@ class TestGrade:
 
     def test_a_job_already_graded_on_this_head_is_left_alone(self, repos, world, ready):
         head = repos.head("first\nsecond\n")
-        done = {"status": "passed", "sha": repos.hidden, "head_sha": head}
-        stale = {"status": "passed", "sha": "0" * 40, "head_sha": head}
-        erred = {"status": "error", "sha": repos.hidden, "head_sha": head}
+        key = key_of(ready)
+        done = {"status": "passed", "sha": repos.hidden, "head_sha": head, "validation": key}
+        # The same hidden commit, graded under another validation (or before grades named
+        # one): not a grade by these tests as they are run now.
+        stale = {"status": "passed", "sha": repos.hidden, "head_sha": head, "validation": "0" * 64}
+        erred = {"status": "error", "sha": repos.hidden, "head_sha": head, "validation": key}
         world.reports = [
             report_of(
                 {
@@ -696,10 +899,45 @@ class TestGrade:
 
     def test_nothing_new_to_grade_records_nothing(self, repos, world, ready):
         head = repos.head("first\nsecond\n")
-        done = {"status": "passed", "sha": repos.hidden, "head_sha": head}
+        done = {
+            "status": "passed",
+            "sha": repos.hidden,
+            "head_sha": head,
+            "validation": key_of(ready),
+        }
         world.reports = [report_of({"flash": [trial("j1", head, hidden_tests=done)]})]
         result = cli("bench", "grade", "b1", "--suite", ready, "--host")
         assert result.code == 0 and puts(world) == [] and result.out == ""
+
+    def test_a_changed_command_grades_every_team_again(self, repos, write, world, ready):
+        """The hidden commit is the same; the command changed and was validated again. A
+        grade made under the old validation is stale for every team, however it reads."""
+        head = repos.head("first\nsecond\n")
+        old = key_of(ready)
+        spec = repos.suite()
+        spec["tasks"][0]["hidden_tests"]["command"] = "sh hidden/check.sh # v2"
+        path = write(spec)
+        assert cli("bench", "validate", "--suite", path, "--repeats", "1").code == 0
+        new = key_of(path)
+        assert new != old
+        before = {"status": "passed", "sha": repos.hidden, "head_sha": head, "validation": old}
+        after = {**before, "validation": new}
+        # A regrade that was interrupted: flash is on the new validation, baseline is not.
+        world.reports = [
+            report_of(
+                {
+                    "flash": [trial("j1", head, hidden_tests=after)],
+                    "baseline": [trial("j2", head, hidden_tests=before)],
+                }
+            )
+        ]
+        result = cli("bench", "grade", "b1", "--suite", path, "--host", "--json")
+        assert result.code == 0, result.err
+        document = json.loads(result.out)
+        assert document["already_graded"] == 1
+        assert [row["job"] for row in document["grades"]] == ["updraft-prod#j2"]
+        assert document["grades"][0]["validation"] == new
+        assert gradings(world)[0]["tasks"][0]["validation"] == new
 
     def test_a_head_that_cannot_be_fetched_is_an_error_not_a_failure(self, repos, world, ready):
         world.reports = [report_of({"flash": [trial("j1", "7" * 40)]})]
@@ -748,8 +986,7 @@ class TestGrade:
     def test_a_grader_that_cannot_run_is_an_error_with_its_reason(self, repos, write, world):
         spec = repos.suite()
         spec["tasks"][0]["hidden_tests"]["command"] = (
-            "test -e hidden/check.sh && grep -q first app.txt && exit 127; "
-            'echo "# pass 0"; echo "# fail 1"; exit 1'
+            EMIT + "test -e hidden/check.sh && grep -q first app.txt && exit 127; emit 0 1; exit 1"
         )
         path = write(without(spec, "faults"))
         assert cli("bench", "validate", "--suite", path, "--repeats", "1").code == 1
@@ -803,6 +1040,76 @@ class TestGrade:
         assert result.code == 1 and "has reported yet" in result.err
 
     def test_unreadable_evidence_starts_again(self, repos):
+        self._unreadable_evidence(repos)
+
+    @pytest.mark.parametrize(
+        ("runner", "reason"),
+        [
+            # The script the command runs is the pull request's own. It skips the suite...
+            ("exit 0\n", "no_report"),
+            ("echo '2 passed, 0 failed'; echo '# pass 2'; exit 0\n", "no_report"),
+            # ...or writes a green report of the pinned size, without the hidden tests...
+            (EMIT + "emit 2 0\n", "tests_differ"),
+            # ...or runs fewer of them.
+            (
+                'printf \'<testsuites><testsuite><testcase classname="hidden" name="first"/>'
+                "</testsuite></testsuites>' > report.xml\n",
+                "tests_missing",
+            ),
+        ],
+    )
+    def test_a_submission_that_fakes_the_test_run_does_not_pass(
+        self, tmp_path, monkeypatch, write, world, runner, reason
+    ):
+        """The suite runs the hidden tests through a script in the repository that it does
+        not overlay (as `npm test` runs package.json's). A submission that rewrites the
+        script cannot make its head pass: a pass is the validated test cases, in a report."""
+        honest = "sh hidden/check.sh\n"
+        repos = Repos(tmp_path / "scripted", base_files={"run-tests.sh": honest})
+        monkeypatch.setattr(bench_grading, "repository_url", lambda repository: str(repos.bench))
+        spec = repos.suite()
+        spec["tasks"][0]["hidden_tests"]["command"] = "sh run-tests.sh"
+        path = write(spec)
+        assert cli("bench", "validate", "--suite", path, "--repeats", "1").code == 0
+        # The code is wrong (one line of two) and the runner is replaced.
+        cheat = repos.head("first\n", files={"run-tests.sh": runner})
+        fair = repos.head("first\nsecond\n")
+        world.reports = [
+            report_of({"flash": [trial("j1", cheat)], "baseline": [trial("j2", fair)]})
+        ]
+        result = cli("bench", "grade", "b1", "--suite", path, "--host", "--json")
+        assert result.code == 0, result.err
+        by_job = {row["job"]: row for row in json.loads(result.out)["grades"]}
+        assert by_job["updraft-prod#j1"]["status"] == "failed"
+        assert by_job["updraft-prod#j1"]["reason"] == reason
+        assert by_job["updraft-prod#j2"]["status"] == "passed"
+        sent = {g["job"]: g["hidden_tests"] for g in puts(world)[0]["grades"]}
+        assert sent["updraft-prod#j1"]["reason"] == reason
+        assert "t1 x flash #1: failed" in result.err and reason in result.err
+
+    def test_a_runner_the_hidden_commit_supplies_is_the_one_that_runs(
+        self, tmp_path, monkeypatch, write, world
+    ):
+        """With the runner script among the overlaid paths, the submission's own never
+        runs: its head is graded by the real tests."""
+        honest = "sh hidden/check.sh\n"
+        repos = Repos(tmp_path / "scripted", base_files={"run-tests.sh": honest})
+        monkeypatch.setattr(bench_grading, "repository_url", lambda repository: str(repos.bench))
+        spec = repos.suite()
+        hidden = spec["tasks"][0]["hidden_tests"]
+        hidden["sha"] = repos.tests(CHECK, HIDDEN_REF, files={"run-tests.sh": honest})
+        hidden["command"] = "sh run-tests.sh"
+        hidden["paths"] = ["hidden/", "run-tests.sh"]
+        path = write(spec)
+        assert cli("bench", "validate", "--suite", path, "--repeats", "1").code == 0
+        cheat = repos.head("first\n", files={"run-tests.sh": EMIT + "emit 2 0\n"})
+        world.reports = [report_of({"flash": [trial("j1", cheat)]})]
+        result = cli("bench", "grade", "b1", "--suite", path, "--host", "--json")
+        row = json.loads(result.out)["grades"][0]
+        assert row["status"] == "failed" and "reason" not in row
+        assert (row["passed"], row["failed"], row["total"]) == (1, 1, 2)
+
+    def _unreadable_evidence(self, repos):
         path = bench_grading.grades_path("b1")
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("[1]", encoding="utf-8")
@@ -841,9 +1148,9 @@ class TestEdges:
 
     def test_a_fault_the_command_cannot_run_on_is_an_error(self, repos, write):
         check = (
-            'grep -q second app.txt && { echo "# pass 2"; echo "# fail 0"; exit 0; }\n'
+            EMIT + "grep -q second app.txt && { emit 2 0; exit 0; }\n"
             "grep -q first app.txt && exit 127\n"
-            'echo "# pass 0"; echo "# fail 2"; exit 1\n'
+            "emit 0 2; exit 1\n"
         )
         spec = repos.suite()
         spec["tasks"][0]["hidden_tests"]["sha"] = repos.tests(check, HIDDEN_REF)

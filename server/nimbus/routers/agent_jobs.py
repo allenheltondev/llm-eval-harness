@@ -19,7 +19,7 @@ from nimbus.agentjobs.benches import BenchStore, progress, tag_summary
 from nimbus.agentjobs.benchmark import BENCHMARK_ID as BENCHMARK_ID_PATTERN
 from nimbus.agentjobs.benchmark import MAX_TRIALS, benchmark_report, comparability, list_runs
 from nimbus.agentjobs.compare import DEFAULT_KIND, GroupBy, compare_jobs
-from nimbus.agentjobs.grades import GradesRequest, GradeStore, attach
+from nimbus.agentjobs.grades import GradesRequest, GradeStore, GradingRequest, attach
 from nimbus.agentjobs.production import benchmark_context, production_comparison
 from nimbus.agentjobs.store import AgentJobStore
 from nimbus.config import Settings, get_settings
@@ -269,6 +269,7 @@ def get_benchmark_report(
         jobs,
         benchmark_id,
         stack=stack,
+        grading=grades.expected(benchmark_id) if grades is not None else None,
         arms=list(bench["teams"]) if described else arm,
         tasks=[t["id"] for t in bench["tasks"]] if described else task,
         trials=bench["trials"] if described else trials,
@@ -307,6 +308,25 @@ def put_benchmark_grades(
     if not BENCHMARK_ID_PATTERN.match(benchmark_id):
         raise BadRequestError("Not a benchmark id", detail={"benchmark_id": benchmark_id})
     return {"benchmark_id": benchmark_id, "recorded": grades.put(benchmark_id, body.grades)}
+
+
+@router.put("/agent-jobs/benchmarks/{benchmark_id}/grading")
+def put_benchmark_grading(
+    benchmark_id: str,
+    body: GradingRequest,
+    grades: GradeStore | None = Depends(get_grade_store),
+) -> dict[str, Any]:
+    """Record which tasks of the benchmark are graded by hidden tests, and the validation
+    each task's jobs are all held to (``nimbus bench run`` and ``bench grade``). From then
+    on the report's metric is the hidden tests, and a grade made under another validation
+    does not count."""
+    if grades is None:
+        raise AgentJobsUnavailableError(
+            "Grades are stored in the deployed table; this server has none configured"
+        )
+    if not BENCHMARK_ID_PATTERN.match(benchmark_id):
+        raise BadRequestError("Not a benchmark id", detail={"benchmark_id": benchmark_id})
+    return {"benchmark_id": benchmark_id, "tasks": grades.expect(benchmark_id, body.tasks)}
 
 
 @router.get("/agent-jobs/benchmarks/{benchmark_id}/production")

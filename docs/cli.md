@@ -411,9 +411,15 @@ tasks:
       ref: refs/nimbus/hidden/ogf-507-v1           # in the grading remote
       sha: 8a41d0...                               # the commit the ref is frozen at
       paths: [tests/hidden/]                       # overlaid from that commit
-      command: npm test -- tests/hidden
-      expected_total: 4                            # optional: a pass needs exactly this many tests
+      command: npx vitest run tests/hidden --reporter=junit --outputFile=hidden-report.xml
+      report: hidden-report.xml                    # the JUnit XML report the command writes
+      expected_total: 4                            # a pass needs exactly this many test cases
 ```
+
+`report` and `expected_total` are required: a run is read from the report, never from what
+the command printed or how it exited. A `command` that runs a script the checkout defines
+(`npm test`, `npm run`, `pnpm`/`yarn run`, `make`) is refused unless the file defining it
+(`package.json`, `Makefile`) is among `paths`, so that the hidden commit's own is the one run.
 
 `base` is sent to Updraft as `baseSha` with the task's first request; a task with
 `hidden_tests` must name it, because its tests were validated on that commit. `reference`,
@@ -435,7 +441,10 @@ starts each team once per run key and answers
 request of a task after the first sends the `baseSha` Updraft answered for it (kept in the
 local record, so a resume uses it too), so all its jobs start from one commit. A resume may
 add teams and tasks and change tags; it may not change the repository, workflow, trials or a
-task's issue (exit 2). Whether the teams of a task ran the same base commit and issue text is
+task's issue (exit 2). A benchmark dispatched before team runs (through Updraft's retired
+`/api/benchmark` routes) is not resumed either, exit 2: Updraft named those jobs and pinned
+their commits under other keys, so it would start every one again. Its finished jobs stay in
+`bench report`; run what is left under a new benchmark id. Whether the teams of a task ran the same base commit and issue text is
 read afterwards from each job's `ran`.
 
 The key is a team run key, created on the Team runs page of Updraft's console (scopes `team-runs:read` and
@@ -496,37 +505,50 @@ dispatched. In a scratch repository that is removed afterwards, for each task:
 1. fetch `base` from `https://github.com/<repository>`, and the hidden ref, `reference` and
    `faults` from `grading.remote`; the hidden ref must be at its pinned `sha`;
 2. check that none of them can be fetched from the benchmark repository, by name or by commit;
-3. check out `base`, check out exactly the hidden `paths` over it, run `command`: it must fail;
-4. the same on `reference`: it must pass, with `expected_total` tests when the task pins one;
-5. repeat 3 and 4 `--repeats` times in all (default 3): the outcome and the counts must not change;
-6. the same on each fault: it must fail.
+3. check out `base`, check out exactly the hidden `paths` over it, run `command`: its report
+   must show a hidden test failing. A command that only exits non-zero and leaves no report
+   (a broken install or build) proves no test ran, and is an `error`;
+4. the same on `reference`: it must pass, its report holding exactly `expected_total` test
+   cases, all passed;
+5. repeat 3 and 4 `--repeats` times in all (default 3): the outcome, the counts and the test
+   cases must not change;
+6. the same on each fault: a hidden test must fail, by the same evidence.
 
 The command runs in `grading.image` (`<runtime> run --rm --network <network>`, only the
 checkout mounted, as your user); with no image it runs here, and `validate` says so.
 
 | Status | Meaning |
 |---|---|
-| `ok` | isolated; fails on `base`, passes on `reference`, every time; fails every fault |
+| `ok` | isolated; a hidden test fails on `base`, all pass on `reference`, every time; a hidden test fails on every fault |
 | `passes_on_base` | the hidden tests pass before the fix: they would pass anything |
 | `fails_on_reference` | the hidden tests fail on the known-good solution |
 | `no_reference` | fails on `base`, but the task names no `reference`: only half checked |
-| `flaky` | the outcome or the counts changed between repeats |
+| `flaky` | the outcome, the counts or the test cases changed between repeats |
 | `misses_fault` | the hidden tests pass a deliberately broken solution |
 | `not_isolated` | no `grading.remote`, or it is the benchmark repository itself |
 | `exposed` | the hidden ref, the reference or a fault can be fetched from the benchmark repository |
-| `error` | a git step failed, the hidden ref is not at its pinned `sha`, or the command could not run, timed out, found no tests or reported counts that do not add up |
+| `error` | a git step failed, the hidden ref is not at its pinned `sha`, the command could not run or timed out, its report could not be read, or a run on `base`, `reference` or a fault fell short without a hidden test failing (no report, another number of test cases, a non-zero exit with every case passed) |
 
-A run of the command reads as `passed` when it exits zero and every test it counted passed
-(none skipped; exactly `expected_total` when pinned), `failed` when it exits non-zero or
-counts a failing test, and `error` otherwise. Counts are read from the summaries of vitest,
-jest, pytest, cargo, go, mocha, rspec and TAP.
+A run is read from the JUnit XML report the command writes at `report` (pytest
+`--junitxml`, vitest `--reporter=junit`, jest-junit, go-junit-report, cargo-nextest). The
+report is removed before the command starts, so one the checkout already held is never read.
+
+| Run | When |
+|---|---|
+| `passed` | exit zero, and the report holds exactly `expected_total` test cases, all passed, none skipped, and (when grading) the same test cases the reference ran |
+| `failed` | the report holds a failing test case; or, with a `reason`, the run fell short another way: `no_report`, `exit_nonzero`, `tests_missing` (another count, or a skipped case), `tests_differ` (other test cases than the validated ones) |
+| `error` | the command timed out, could not start or was killed, or its report is not readable JUnit XML |
+
+The command's output and exit code alone never make a pass: the submitted code runs in the
+same checkout and could print or exit as it likes.
 
 It exits 0 only when every task checked is `ok`, and ends with `ready: N of M task(s)`.
 `--json` prints one `"type": "benchmark_validation"` document with each task's commits, runs,
 counts, isolation check and faults: the evidence record. An `ok` task is also recorded in
-`$XDG_DATA_HOME/nimbus/benchmarks/.validated.json`, keyed by everything it covered (the
-repository, the grading remote, the hidden ref, commit, paths, command and expected count,
-the base, reference and faults, and the image). Change any of them and the task is
+`$XDG_DATA_HOME/nimbus/benchmarks/.validated.json`, with the digest of the test cases the
+reference ran, keyed by everything it covered (the repository, the grading remote, the hidden
+ref, commit, paths, command, report and expected count, the base, reference and faults, and
+the image). That key is the task's **validation**: its grading definition. Change any of them and the task is
 unvalidated again; `bench run` then refuses it.
 
 `nimbus bench grade BENCHMARK_ID --suite bench.yaml [--task ID] [--regrade] [--host]
@@ -534,11 +556,17 @@ unvalidated again; `bench run` then refuses it.
 jobs. For each trial of each task with `hidden_tests`, it fetches the job's pull request head
 from the benchmark repository and the hidden ref from the grading remote, overlays the hidden
 `paths`, and runs `command`. Then it records the grades on the stack
-(`PUT /agent-jobs/benchmarks/{id}/grades`), where `bench report` reads them.
+(`PUT /agent-jobs/benchmarks/{id}/grades`), where `bench report` reads them. It first tells
+the stack the validation each task is graded under (`PUT .../grading`, as `bench run` does
+before dispatching): the report counts a grade only if it was made under that validation.
 
-- A job already graded on the same head by the same hidden commit is skipped; `--regrade`
-  grades it again. A job with a grader `error` is always tried again.
-- A job that left no pull request head is recorded `not-run`, which counts as not passing.
+- A job already graded on the same head under the same validation is skipped; `--regrade`
+  grades it again. A job with a grader `error` is always tried again. Change the hidden
+  tests, their command, report, count or image, validate again, and every job of the task is
+  graded again: until all are, the report withholds the ranking.
+- A job that opened no pull request is recorded `not-run`, which counts as not passing. A
+  job whose pull request has no recorded head commit is an `error`: its final commit is
+  unknown, and the pull request's current head is not graded in its place.
 - Entrant code runs only in `grading.image`. With no image, `grade` refuses unless you pass
   `--host`, which runs it on this machine unsandboxed.
 - It refuses a task whose hidden tests are not validated, exit 2.

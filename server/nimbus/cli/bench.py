@@ -705,6 +705,13 @@ def check_identity(suite: Suite, benchmark_id: str) -> None:
     problems: list[str] = []
     if not earlier:
         return
+    if earlier.get("transport") != contract.TRANSPORT and (
+        earlier.get("dispatched") is None
+        or earlier.get("dispatched")
+        or earlier.get("task_unanswered")
+    ):
+        # Refused before anything is dispatched: Updraft would not answer `duplicate`.
+        raise BenchSuiteError(f"benchmark {benchmark_id}: {contract.LEGACY_RESUME}")
     for key in ("repository", "workflow", "trials"):
         if earlier.get(key) != getattr(suite, key):
             problems.append(
@@ -781,6 +788,8 @@ def record_manifest(
         "task_unanswered": dict(earlier.get("task_unanswered") or {}),
         # The cells Updraft took (2xx), by cell key: what the preflight counts as sent.
         "dispatched": list(earlier.get("dispatched") or []),
+        # How its cells reach Updraft (check_identity refuses to resume one sent another way).
+        "transport": contract.TRANSPORT,
     }
     _save_manifest(benchmark_id, manifest)
     return manifest
@@ -965,7 +974,7 @@ async def _init(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
 
 
 async def _run(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
-    from nimbus.cli import bench_preflight
+    from nimbus.cli import bench_grading, bench_preflight
 
     suite: Suite = args.bench_suite
     benchmark_id = args.benchmark_id or new_benchmark_id()
@@ -991,6 +1000,15 @@ async def _run(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         return EXIT_OK if checked["ready"] else EXIT_FAILED
     if not bench_preflight.cleared(checked, err, yes=args.yes):
         return EXIT_USAGE
+    graded = bench_grading.graded_tasks(suite)
+    if graded:
+        # Before any job starts, the stack is told which tasks hidden tests grade and under
+        # which validation, so the report never ranks them on the reviewer's verdict.
+        async with report_api(args, err) as api:
+            await api.put(
+                f"/agent-jobs/benchmarks/{benchmark_id}/grading",
+                bench_grading.grading_expectations(suite, graded),
+            )
     manifest = record_manifest(suite, benchmark_id, args.stack, datetime.now(UTC))
     cells = await dispatch(
         suite, benchmark_id, err, manifest["task_bases"], manifest["task_unanswered"]

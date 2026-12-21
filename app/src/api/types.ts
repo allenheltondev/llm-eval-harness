@@ -1411,6 +1411,11 @@ export interface BenchmarkReport {
   basis?: 'paired'
   primary_metric: BenchmarkHeadline
   grading_issues?: string[]
+  /**
+   * The tasks hidden tests grade (the metric is theirs from the first job on), and those
+   * whose jobs were graded under more than one grading definition (not comparable).
+   */
+  grading?: { required_tasks: string[]; mixed_tasks: string[] }
   ranking_eligible?: boolean
   arms: string[]
   trials: number

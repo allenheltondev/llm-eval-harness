@@ -110,7 +110,8 @@ answers `400 agent_jobs_unavailable`.
 | `GET /agent-jobs/compare` | A comparison of jobs grouped by model (below). |
 | `GET /agent-jobs/benchmarks` | Benchmarks seen in a window (see [Benchmarks](#benchmarks)). |
 | `GET /agent-jobs/benchmarks/{benchmarkId}` | One benchmark, compared task by task. |
-| `PUT /agent-jobs/benchmarks/{benchmarkId}/grades` | Record the hidden-test grade of the benchmark's jobs (see [Hidden tests](#hidden-tests)). The only write under `/agent-jobs`. |
+| `PUT /agent-jobs/benchmarks/{benchmarkId}/grades` | Record the hidden-test grade of the benchmark's jobs (see [Hidden tests](#hidden-tests)). |
+| `PUT /agent-jobs/benchmarks/{benchmarkId}/grading` | Record which tasks hidden tests grade and the validation each is held to. With `/grades`, the only writes under `/agent-jobs`. |
 | `GET /agent-jobs/benchmark-comparison?benchmark=A&benchmark=B` | Whether benchmarks are comparable. |
 | `GET /agent-jobs/benchmarks/{benchmarkId}/production` | The benchmark's tier routes beside production outcomes (see [Benchmark vs production](#benchmark-vs-production)). |
 
@@ -243,22 +244,26 @@ Updraft job.
    - **Hidden tests, Nimbus's own.** `nimbus bench grade` runs each task's hidden tests on
      every finished job's pull request head and records the result
      (see [Hidden tests](#hidden-tests)). A trial's `hidden_tests_passed` is `true` or `false`
-     for a grade of the job's own head, `false` for a job that left no head, and unknown for
-     a grader error or no grade.
+     for a grade of the job's own head made under the task's validation, `false` for a job
+     that opened no pull request, and unknown for a grader error, no grade, a pull request
+     with no recorded head, or a grade made under another validation.
    - **The review, read from the event.** `ci_passed` is the job's verification, test and
      static check results, each where reported. A job is `merge_ready` when it succeeded, CI
      passed, the reviewer said `ready-to-merge`, no blocker finding was left and no acceptance
      criterion was unmet. The reviewer sits inside Updraft's loop and its feedback drives the
      entrant's revisions, so this is an opinion about the patch, not an independent test.
 
-   The headline is `hidden_test_pass_rate` once any job is graded, else `merge_ready_rate`
-   once any job's readiness is known, else `success_rate`. Arms are paired on `success`,
+   The headline is `hidden_test_pass_rate` for a benchmark recorded as having hidden tests
+   (`bench run` records it before the first job starts, so such a benchmark is never ranked
+   on its reviewer while it waits to be graded) and for any other once a job is graded; else
+   `merge_ready_rate` once any job's readiness is known, else `success_rate`. Arms are paired on `success`,
    `merge_ready` and `hidden_tests`. Pairs are compared with exact McNemar tests (Bonferroni-adjusted) and a
    bootstrap interval of the per-task difference; trials of a task vote by majority. Each
    difficulty tier routes to the cheapest team whose shortfall against the best stays under 5
    points (an exact or Hoeffding bound). Quality rankings and routes are withheld
-   (`grading_issues`) when a decided job has no hidden-test grade for its head (or, with no
-   hidden tests, its readiness is unknown), the reviewer is missing or varies, the builder
+   (`grading_issues`) when a decided job of a graded task has no hidden-test grade for its
+   head, or was graded under another validation than its task's (or, with no hidden tests,
+   its readiness is unknown), the reviewer is missing or varies, the builder
    varies within a team, or trials were excluded. A ranking also needs 20 decided, paired
    tasks: trials of one task do not add to that.
 
@@ -270,24 +275,40 @@ A task's hidden tests are a test suite no entrant sees. They are Nimbus's, start
 |---|---|---|
 | Keep | The suite's **grading remote** (`grading.remote`): a private git repository that is not the benchmark repository | The hidden tests at a frozen commit (`hidden_tests.ref` and `sha`), a known-good `reference` solution, and optional `faults` (deliberately broken solutions). |
 | Qualify | `nimbus bench validate`, on the machine that holds the suite | Isolation, the base gate, the reference gate, repeats and fault sensitivity. An `ok` task is recorded for exactly what was checked. |
-| Dispatch | `nimbus bench run` | Refuses a task whose hidden tests have no `ok` record. Sends Updraft the issue and the `base` commit, nothing else. |
-| Grade | `nimbus bench grade`, after the jobs finish | Each job's pull request head, the hidden paths over it, the command, in the suite's container image. |
-| Record | `PUT /agent-jobs/benchmarks/{id}/grades` | One grade per job: `{status, passed, failed, total, sha, head_sha, validation, duration_ms, graded_at}`, stored beside the bench (`BENCHMARK#{id}` / `GRADE#{stack}#{jobId}`). The commands' output stays on the grading machine. |
+| Dispatch | `nimbus bench run` | Refuses a task whose hidden tests have no `ok` record. Records on the stack which tasks are graded and under which validation (`PUT /agent-jobs/benchmarks/{id}/grading`: task ids, validation keys and the hidden commit, nothing of the tests), and dispatches nothing if that fails. Sends Updraft the issue and the `base` commit, nothing else. |
+| Grade | `nimbus bench grade`, after the jobs finish | Each job's pull request head, the hidden paths over it, the command, in the suite's container image. The run is read from its JUnit report and held to the test cases the reference ran. |
+| Record | `PUT /agent-jobs/benchmarks/{id}/grades` | One grade per job: `{status, reason, passed, failed, total, sha, head_sha, validation, duration_ms, graded_at}`, stored beside the bench (`BENCHMARK#{id}` / `GRADE#{stack}#{jobId}`). The commands' output stays on the grading machine. |
 | Report | `GET /agent-jobs/benchmarks/{id}` | `hidden_tests`, `hidden_tests_passed` and `head_sha` on every trial; `hidden_test_pass_rate` per arm, tag, tier and input size; the `hidden_tests` pair. |
 
-A grade's `status` is `passed`, `failed`, `error` (the grader could not run, timed out, found
-no tests, or its counts did not add up: it says nothing of the code) or `not-run` (the job
-left no head). A grade counts only for the head it ran on. A redelivered `Job Finished` event
-rewrites the job's item and leaves its grade alone.
+A grade's `status` is `passed`, `failed`, `error` (the grader could not run or timed out, its
+report could not be read, or the job's pull request has no recorded head: it says nothing of
+the code) or `not-run` (the job opened no pull request). A `failed` grade with a `reason`
+failed without a failing test case: no report, a non-zero exit, or other test cases than the
+validated ones. A redelivered `Job Finished` event rewrites the job's item and leaves its
+grade alone.
+
+A grade counts only for the head it ran on, and only if it was made under its task's
+**validation**: the one grading definition (hidden commit, paths, command, report, count,
+image, base and reference) every arm and trial of the task is held to. The stack keeps each
+task's (`BENCHMARK#{id}` / `GRADING`); a benchmark that recorded none uses the validation its
+grades share. A task whose jobs were graded under different validations (a regrade that
+reached only some teams, a changed command) is listed in the report's `grading.mixed_tasks`
+or named in `grading_issues`, and no ranking rests on it until all are graded again.
 
 What this does not do:
 - **Isolation is checked with the grader's own git credentials.** `validate` proves the hidden
   ref, the reference and the faults cannot be fetched from the benchmark repository by name or
   by commit. It cannot see Updraft's agent sandbox, so keep the grading remote outside the
   installation Updraft's GitHub App can reach.
-- **The paths the hidden tests occupy are overwritten, nothing else.** An entrant that edits
-  the test runner's configuration can change how the command behaves, so pin the command to a
-  launcher that ships in the hidden paths.
+- **The submitted code runs in the same process as the tests.** A pass needs the validated
+  test cases in the report, so a submission cannot pass by skipping the suite, printing a
+  summary or exiting zero. One written to find the overlaid test files at run time and forge a
+  matching report could. The agents never see that a grader exists, and the container
+  protects the host, but this is not a proof against a hostile submission.
+- **The paths the hidden tests occupy are overwritten, nothing else.** Runner configuration
+  the hidden commit does not supply (a `vitest.config`, a `conftest.py`, the lockfile) is the
+  submission's. Altering it can make a head fail, not pass; list it among `paths` to grade
+  every head with the same configuration.
 - **Benches built in the app or by the MCP tools carry no hidden tests.** They are graded by
   `nimbus bench grade --suite` with a suite file naming the same task ids.
 

@@ -530,7 +530,9 @@ class BenchStore:
             Item={
                 "pk": bench_key(benchmark_id),
                 "sk": key,
-                "result": ddb_items.dump_json({**result, "at": _now()}),
+                "result": ddb_items.dump_json(
+                    {**result, "transport": contract.TRANSPORT, "at": _now()}
+                ),
             }
         )
 
@@ -603,6 +605,16 @@ def run_bench(
         raise BadRequestError("Add at least one team and one task before running")
     deadline = updraft.clock() + budget
     done = store.cells(bench["benchmark_id"])
+    # Refused before anything is sent: a cell Updraft took (or may have) before team runs.
+    if any(
+        result.get("transport") != contract.TRANSPORT
+        and (dispatched(result) or maybe_pinned(result))
+        for result in done.values()
+    ):
+        raise ConflictError(
+            contract.LEGACY_RESUME[0].upper() + contract.LEGACY_RESUME[1:],
+            detail={"benchmark_id": bench["benchmark_id"], "reason": "legacy_transport"},
+        )
     Request = tuple[dict[str, Any], int, list[str]]
     fresh: list[list[Request]] = []
     retry: list[list[Request]] = []

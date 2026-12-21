@@ -14,9 +14,12 @@ command reads, and the grade's shape. Nothing here runs a process.
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections import Counter
+from collections.abc import Mapping
 from typing import Any, Literal, NamedTuple
+from xml.etree import ElementTree
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -27,7 +30,16 @@ _VISIBLE_REF = re.compile(r"^refs/(heads|tags|pull)/")
 _SEGMENT = re.compile(r"^[A-Za-z0-9_@+=,.-]+$")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
-HIDDEN_KEYS = {"ref", "sha", "paths", "command", "expected_total"}
+HIDDEN_KEYS = {"ref", "sha", "paths", "command", "report", "expected_total"}
+#: A command that runs a script the checkout defines, and the file that defines it. The
+#: hidden commit must supply that file, or the code under test chooses what "the tests" are.
+_SCRIPT_RUNNERS = (
+    (
+        re.compile(r"(?:^|[\s;&|(])(?:npm|pnpm|yarn)\s+(?:run(?:-script)?|test|t)\b"),
+        ("package.json",),
+    ),
+    (re.compile(r"(?:^|[\s;&|(])make\b"), ("Makefile", "makefile", "GNUmakefile")),
+)
 MAX_PATHS = 50
 MAX_COMMAND_CHARS = 1000
 MAX_EXPECTED_TOTAL = 10_000_000
@@ -66,7 +78,7 @@ def path_ok(raw: Any) -> bool:
 def spec_problems(raw: Any, where: str) -> list[str]:
     """Everything wrong with a task's ``hidden_tests`` mapping."""
     if not isinstance(raw, dict):
-        return [f"{where}: expected a mapping of ref, sha, paths, command"]
+        return [f"{where}: expected a mapping of ref, sha, paths, command, report, expected_total"]
     problems = [
         f"{where}: unknown key {key!r} (expected: {', '.join(sorted(HIDDEN_KEYS))})"
         for key in sorted(set(raw) - HIDDEN_KEYS, key=str)
@@ -96,14 +108,32 @@ def spec_problems(raw: Any, where: str) -> list[str]:
         or _CONTROL.search(command)
     ):
         problems.append(f"{where}.command: expected one shell command line")
+    elif isinstance(paths, list):
+        for pattern, manifests in _SCRIPT_RUNNERS:
+            if pattern.search(command) and not any(covers(paths, name) for name in manifests):
+                problems.append(
+                    f"{where}.command: it runs a script the checkout defines; add "
+                    f"{manifests[0]} to paths so the hidden commit's own is the one run, or "
+                    "call the test runner directly"
+                )
+    report = raw.get("report")
+    if not path_ok(report) or str(report).endswith("/"):
+        problems.append(
+            f"{where}.report: expected the relative path of the JUnit XML report the command writes"
+        )
     expected = raw.get("expected_total")
-    if expected is not None and not (
+    if not (
         isinstance(expected, int)
         and not isinstance(expected, bool)
         and 1 <= expected <= MAX_EXPECTED_TOTAL
     ):
-        problems.append(f"{where}.expected_total: expected the number of tests, 1 or more")
+        problems.append(f"{where}.expected_total: expected the number of hidden tests, 1 or more")
     return problems
+
+
+def covers(paths: list[Any], name: str) -> bool:
+    """Whether the overlaid ``paths`` bring a file called ``name`` from the hidden commit."""
+    return any(isinstance(path, str) and path.rstrip("/").split("/")[-1] == name for path in paths)
 
 
 def normalized(raw: dict[str, Any]) -> dict[str, Any]:
@@ -113,9 +143,9 @@ def normalized(raw: dict[str, Any]) -> dict[str, Any]:
         "sha": raw["sha"],
         "paths": list(raw["paths"]),
         "command": raw["command"],
+        "report": raw["report"],
+        "expected_total": raw["expected_total"],
     }
-    if raw.get("expected_total") is not None:
-        spec["expected_total"] = raw["expected_total"]
     return spec
 
 
@@ -124,100 +154,115 @@ def normalized(raw: dict[str, Any]) -> dict[str, Any]:
 # --------------------------------------------------------------------------- #
 
 
-class Counts(NamedTuple):
+class Report(NamedTuple):
+    """What the command's JUnit report says: its test cases, counted, and which they were."""
+
     passed: int
     failed: int
+    skipped: int
     total: int
+    #: A digest of the test cases' names: the same tests, whatever order they ran in.
+    digest: str
 
 
-def _counts(text: str, *, total: int | None = None, cargo: bool = False) -> Counts:
+#: A report that is there but cannot be read as one (not XML, too large, a link).
+UNREADABLE = "unreadable"
+#: The most of a report that is read.
+MAX_REPORT_BYTES = 20_000_000
+
+
+def read_report(text: str) -> Report | Literal["unreadable"]:
+    """The test cases of a JUnit XML report (pytest, vitest, jest-junit, go-junit-report,
+    cargo-nextest, ...), or :data:`UNREADABLE`.
+
+    A test case with a ``failure`` or ``error`` failed, one ``skipped`` was not run, any
+    other passed. The file is written inside a checkout an entrant controls, so a document
+    type (which is where entity expansion lives) is refused rather than parsed.
+    """
+    if len(text) > MAX_REPORT_BYTES or "<!DOCTYPE" in text or "<!ENTITY" in text:
+        return UNREADABLE
+    try:
+        root = ElementTree.fromstring(text)
+    except ElementTree.ParseError:
+        return UNREADABLE
+    if root.tag not in ("testsuites", "testsuite"):
+        return UNREADABLE
     counts: Counter[str] = Counter()
-    for number, name in re.findall(r"([0-9]+) (\w+)\b", text):
-        counts[name] += int(number)
-    passed, failed = counts["passed"], counts["failed"]
-    skipped = counts["ignored"] if cargo else counts["skipped"] + counts["todo"]
-    return Counts(passed, failed, total if total is not None else passed + failed + skipped)
+    names: list[str] = []
+    for case in root.iter("testcase"):
+        names.append(f"{case.get('classname', '').strip()}::{case.get('name', '').strip()}")
+        kinds = {child.tag for child in case}
+        counts[
+            "failed"
+            if kinds & {"failure", "error"}
+            else "skipped"
+            if "skipped" in kinds
+            else "passed"
+        ] += 1
+    digest = hashlib.sha256("\n".join(sorted(names)).encode()).hexdigest()
+    return Report(counts["passed"], counts["failed"], counts["skipped"], len(names), digest)
 
 
-def parse_counts(output: str) -> Counts | None:
-    """The test counts a runner's summary reports (vitest, jest, pytest, cargo, go, mocha,
-    rspec, TAP), or ``None`` when the output holds no summary this reads."""
-    text = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", output).replace("\r", "")
-    vitest = re.findall(r"^\s*Tests\s+((?:\d+ \w+\s*+(?:\|\s*)?)+)\((\d+)\)\s*$", text, re.M)
-    if vitest:
-        return _counts(" ".join(s for s, _ in vitest), total=sum(int(n) for _, n in vitest))
-    jest = re.findall(r"^Tests:\s+(.+)$", text, re.M)
-    if jest:
-        summary = ", ".join(jest)
-        totals = re.findall(r"(\d+) total\b", summary)
-        return _counts(summary, total=sum(map(int, totals)) if totals else None)
-    pytest = re.findall(
-        r"^=+ (.*?\b(?:passed|failed|errors?|skipped|deselected|xfailed|xpassed|no tests ran)\b.*?)"
-        r" in [\d.]+s(?: \([^)]*\))? =+$",
-        text,
-        re.M,
-    )
-    if pytest:
-        summary = re.sub(r"\berrors?\b", "failed", pytest[-1])
-        return _counts(summary.replace("xpassed", "passed").replace("xfailed", "skipped"))
-    cargo = re.findall(r"^test result: \w+\. (.+)$", text, re.M)
-    if cargo:
-        return _counts("; ".join(cargo), cargo=True)
-    go = re.findall(r"^\s*--- (PASS|FAIL|SKIP): ", text, re.M)
-    if go:
-        return Counts(go.count("PASS"), go.count("FAIL"), len(go))
-    ok = len(re.findall(r"^ok\s+\S+\s+(?:[\d.]+s|\(cached\))", text, re.M))
-    failed = len(re.findall(r"^FAIL\s+\S+\s+[\d.]+s", text, re.M))
-    if ok or failed:
-        return Counts(ok, failed, ok + failed)
-
-    def first(pattern: str) -> int | None:
-        match = re.search(pattern, text, re.M)
-        return int(match[1]) if match else None
-
-    passing = first(r"^\s+(\d+) passing\b")
-    if passing is not None:
-        failed = first(r"^\s+(\d+) failing\b") or 0
-        return Counts(passing, failed, passing + failed + (first(r"^\s+(\d+) pending\b") or 0))
-    rspec = re.search(r"^(\d+) examples?, (\d+) failures?(?:, (\d+) pending)?", text, re.M)
-    if rspec:
-        total, failed, skipped = map(int, rspec.groups("0"))
-        return Counts(total - failed - skipped, failed, total)
-    tap_pass, tap_fail = first(r"^# pass (\d+)$"), first(r"^# fail (\d+)$")
-    if tap_pass is not None or tap_fail is not None:
-        passing, failed = tap_pass or 0, tap_fail or 0
-        return Counts(passing, failed, passing + failed + (first(r"^# skip(?:ped)? (\d+)$") or 0))
-    return None
+#: Why a run that failed did so, when it was not by a failing test.
+NO_REPORT = "no_report"
+EXIT_NONZERO = "exit_nonzero"
+TESTS_MISSING = "tests_missing"
+TESTS_DIFFER = "tests_differ"
+Reason = Literal["no_report", "exit_nonzero", "tests_missing", "tests_differ", "unreadable_report"]
 
 
 def outcome(
-    code: int | None, output: str, *, timed_out: bool = False, expected_total: int | None = None
+    code: int | None,
+    report: Report | Literal["unreadable"] | None,
+    *,
+    timed_out: bool = False,
+    expected_total: int,
+    tests_digest: str | None = None,
 ) -> dict[str, Any]:
-    """How one run of the command reads: ``{status, passed?, failed?, total?}``.
+    """How one run of the command reads: ``{status, reason?, passed?, failed?, total?,
+    tests_digest?}``.
 
-    * ``error``: it never ran as a test (timed out, could not start, killed), it found no
-      test at all, it exited zero without the pinned ``expected_total`` tests all passing
-      (a skipped or missing test), or it exited non-zero with every counted test passing.
-    * ``failed``: it exited non-zero otherwise (a failing test, or code that does not
-      build), or printed a failing count.
-    * ``passed``: it exited zero and every test it counted passed. Without
-      ``expected_total`` an exit of zero with no summary this reads also passes.
+    The command's own output and exit code are never taken as a result: the code under
+    test runs in the same checkout and could print or exit as it likes. What counts is the
+    report, held against what ``bench validate`` saw of the same hidden tests.
+
+    * ``passed``: it exited zero, and its report holds exactly ``expected_total`` test
+      cases, every one passed, none skipped, and (once validated) the very test cases the
+      reference solution ran (``tests_digest``).
+    * ``failed``: the report holds a failing test case (no ``reason``); or the run fell
+      short of a pass some other way (``reason``): it left no report, exited non-zero, or
+      reported other test cases than the validated ones.
+    * ``error``: it says nothing of the code: the command timed out, could not start or
+      was killed, or its report cannot be read.
     """
-    counts = parse_counts(output)
-    found = counts._asdict() if counts else {}
     if timed_out or code is None or code in NOT_RUN_CODES or code < 0:
-        return {"status": "error", **found}
-    if counts is not None and counts.total == 0:
-        # Zero discovered tests say nothing about the code, whatever the exit code.
-        return {"status": "error", **found}
-    if code != 0:
-        return {"status": "error" if counts and counts.failed == 0 else "failed", **found}
-    if counts is not None and counts.failed > 0:
+        return {"status": "error"}
+    if report == UNREADABLE:
+        return {"status": "error", "reason": "unreadable_report"}
+    if report is None:
+        return {"status": "failed", "reason": NO_REPORT}
+    assert isinstance(report, Report)
+    found = {
+        "passed": report.passed,
+        "failed": report.failed,
+        "total": report.total,
+        "tests_digest": report.digest,
+    }
+    if report.failed > 0:
         return {"status": "failed", **found}
-    if counts is None:
-        return {"status": "error" if expected_total is not None else "passed"}
-    complete = counts.passed == counts.total and expected_total in (None, counts.total)
-    return {"status": "passed" if complete else "error", **found}
+    if code != 0:
+        return {"status": "failed", "reason": EXIT_NONZERO, **found}
+    if report.total != expected_total or report.skipped > 0:
+        return {"status": "failed", "reason": TESTS_MISSING, **found}
+    if tests_digest is not None and report.digest != tests_digest:
+        return {"status": "failed", "reason": TESTS_DIFFER, **found}
+    return {"status": "passed", **found}
+
+
+def failed_a_test(run: Mapping[str, Any]) -> bool:
+    """Whether a run failed because a hidden test did: the evidence a gate needs that the
+    tests ran and caught something, which a broken build or a missing report is not."""
+    return run.get("status") == "failed" and not run.get("reason") and (run.get("failed") or 0) > 0
 
 
 # --------------------------------------------------------------------------- #
@@ -231,30 +276,43 @@ class HiddenTestsGrade(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     status: Status
+    #: Why a ``failed`` run failed when no test case did, or why an ``error`` is one.
+    reason: str | None = Field(default=None, max_length=64)
     passed: int | None = Field(default=None, ge=0)
     failed: int | None = Field(default=None, ge=0)
     total: int | None = Field(default=None, ge=0)
     #: The hidden tests' frozen commit, and the pull request head they ran against
-    #: (``None`` for ``not-run``: the job left no head).
+    #: (``None`` when the job left no head, or none was recorded).
     sha: str = Field(pattern=SHA.pattern)
     head_sha: str | None = Field(default=None, pattern=SHA.pattern)
-    #: The validation record the hidden tests were frozen under (``bench validate``).
+    #: The validation the hidden tests were graded under (``bench validate``): the hidden
+    #: commit, paths, command, report, count, image, base and reference, as one identity.
     validation: str | None = Field(default=None, max_length=64)
     duration_ms: int | None = Field(default=None, ge=0)
     graded_at: str = Field(max_length=64)
 
 
-def passed(grade: Any, head_sha: str | None) -> bool | None:
+def passed(
+    grade: Any,
+    head_sha: str | None,
+    *,
+    pull_request: Any = None,
+    validation: str | None = None,
+) -> bool | None:
     """Whether the job passed its hidden tests, from its stored grade.
 
-    ``None`` when there is no grade, the grader erred, or the grade is of another head
-    than the job's own. A job that left no head to test did not pass.
+    ``None`` (unknown) when there is no grade, the grader erred, the grade is of another
+    head than the job's own, or it was graded under another definition than ``validation``,
+    the one the task's jobs are all held to. A job that opened no pull request did not
+    pass; one whose pull request has no recorded head is unknown, not a failure.
     """
     if not isinstance(grade, dict):
         return None
+    if validation is not None and grade.get("validation") != validation:
+        return None
     status = grade.get("status")
     if status == "not-run":
-        return False if head_sha is None else None
+        return False if head_sha is None and pull_request is None else None
     if grade.get("head_sha") != head_sha or status not in ("passed", "failed"):
         return None
     return status == "passed"
