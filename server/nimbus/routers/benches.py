@@ -81,7 +81,7 @@ def get_updraft(settings: Settings = Depends(get_settings)) -> UpdraftClient:
             detail={"missing": "api_key"},
         )
     raise UpdraftUnavailableError(
-        "This stack is not connected to Updraft (deploy it with UpdraftUrl and an API key)",
+        "This server is not connected to Updraft (set NIMBUS_UPDRAFT_URL and an API key)",
         detail={"missing": "url"},
     )
 
