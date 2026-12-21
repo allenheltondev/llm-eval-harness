@@ -319,6 +319,7 @@ def post_grades(
             "Grades are stored in the deployed table; this server has none configured"
         )
     return record_grades(
+        benchmark_id=benchmark_id,
         bench=store.require(benchmark_id),
         body=body,
         jobs=jobs,

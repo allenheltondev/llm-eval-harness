@@ -22,7 +22,7 @@ from nimbus.agentjobs.validations import ValidationStore, is_ok, parse_time, sta
 from nimbus.errors import BadRequestError, NotFoundError
 
 #: The most grades one ``record_bench_grades`` request carries: each is a job read.
-MAX_GRADES_PER_REQUEST = 200
+MAX_GRADES_PER_REQUEST = fixtures.MAX_GRADES_PER_REQUEST
 MAX_JUSTIFICATION = 2000
 
 
@@ -149,28 +149,67 @@ class GradesBody(BaseModel):
     justification: str | None = Field(default=None, max_length=MAX_JUSTIFICATION)
 
 
+def _definitions(
+    benchmark_id: str,
+    bench: Mapping[str, Any] | None,
+    grades: GradeStore,
+    validations: ValidationStore,
+) -> dict[str, dict[str, Any]]:
+    """What each graded task's grades are held to, by task id: ``{validation, sha,
+    expected_total, source, validated}``.
+
+    A stored bench's graded task is held to its frozen fixture, and is gradable only with an
+    ``ok`` validation of it on record here (``source`` ``fixture``). Any other task -- of a
+    benchmark run by ``nimbus bench run`` from a suite file -- is held to the definition the
+    CLI recorded for it (``PUT .../grading``, ``source`` ``recorded``): the stack has no
+    fixture of it, and its validation evidence stays with the grader."""
+    found: dict[str, dict[str, Any]] = {}
+    for task_id, recorded in grades.expected(benchmark_id).items():
+        found[task_id] = {
+            "validation": recorded.get("validation"),
+            "sha": recorded.get("sha"),
+            "expected_total": recorded.get("expected_total"),
+            "source": "recorded",
+            "validated": True,
+        }
+    if bench is not None:
+        keys: dict[str, tuple[str, Mapping[str, Any]]] = {}
+        for task in bench["tasks"]:
+            key = fixtures.validation_key(bench["repository"], task, bench.get("grading"))
+            if key is not None:
+                keys[task["id"]] = (key, task)
+        current = validations.current_many(key for key, _ in keys.values())
+        for task_id, (key, task) in keys.items():
+            found[task_id] = {
+                "validation": key,
+                "sha": task["hidden_tests"]["sha"],
+                "expected_total": task["hidden_tests"]["expected_total"],
+                "source": "fixture",
+                "validated": is_ok(current.get(key)),
+            }
+    return found
+
+
 def record_grades(
     *,
-    bench: Mapping[str, Any],
+    benchmark_id: str,
+    bench: Mapping[str, Any] | None,
     body: GradesBody,
     jobs: AgentJobStore,
     grades: GradeStore,
     validations: ValidationStore,
     recorded_by: str,
 ) -> dict[str, Any]:
-    """Check every grade of a batch against its job and its task's current fixture and
-    validation, then record them (:meth:`GradeStore.record`). A batch with any grade that
-    does not hold together is refused whole, each problem named by job and field."""
+    """The one way a grade is written, whichever route it came by (``record_bench_grades``
+    or ``nimbus bench grade``): check every grade of a batch against its job and the
+    definition its task is held to (:func:`_definitions`), then record them
+    (:meth:`GradeStore.record`: idempotent, a different grade of the same head and
+    validation only as a justified regrade, history kept, errors kept aside). A batch with
+    any grade that does not hold together is refused whole, each problem named by job and
+    field."""
     if body.regrade and not (body.justification or "").strip():
         raise BadRequestError("regrade needs a written justification, stored with the grade")
-    benchmark_id = bench["benchmark_id"]
-    tasks = {task["id"]: task for task in bench["tasks"]}
-    keys: dict[str, str] = {}
-    for task_id, task in tasks.items():
-        key = fixtures.validation_key(bench["repository"], task, bench.get("grading"))
-        if key is not None:
-            keys[task_id] = key
-    current = validations.current_many(keys.values())
+    definitions = _definitions(benchmark_id, bench, grades, validations)
     problems: list[str] = []
     seen: set[str] = set()
     for entry in body.grades:
@@ -199,12 +238,14 @@ def record_grades(
             ):
                 if given != actual:
                     problems.append(f"{where}.cell.{field}: {given!r}; the job's is {actual!r}")
-        task = tasks.get(str(task_id))
-        if task is None or task_id not in keys:
-            problems.append(f"{where}: task {task_id!r} has no grading fixture on this bench")
+        definition = definitions.get(str(task_id))
+        if definition is None:
+            problems.append(
+                f"{where}: task {task_id!r} has no grading fixture on this bench and no "
+                "grading definition on record (nimbus bench grade records one first)"
+            )
             continue
-        key = keys[str(task_id)]
-        if not is_ok(current.get(key)):
+        if not definition["validated"]:
             problems.append(
                 f"{where}.hidden_tests.validation: task {task_id} has no ok validation of its "
                 "current fixture on record; record_bench_validation first"
@@ -221,9 +262,9 @@ def record_grades(
             f"{where}.hidden_tests.{problem}"
             for problem in fixtures.grade_problems(
                 grade,
-                expected_total=task["hidden_tests"]["expected_total"],
-                validation=key,
-                sha=task["hidden_tests"]["sha"],
+                expected_total=definition["expected_total"],
+                validation=definition["validation"],
+                sha=definition["sha"],
                 head_sha=pr.get("head_sha"),
                 pull_request=pr.get("number"),
             )
@@ -243,4 +284,9 @@ def record_grades(
     counts: dict[str, int] = {}
     for result in results:
         counts[result["outcome"]] = counts.get(result["outcome"], 0) + 1
-    return {"benchmark_id": benchmark_id, "counts": counts, "results": results}
+    return {
+        "benchmark_id": benchmark_id,
+        "recorded": counts.get("recorded", 0) + counts.get("regraded", 0),
+        "counts": counts,
+        "results": results,
+    }

@@ -21,7 +21,7 @@ from fastapi import FastAPI
 from nimbus.agentjobs import fixtures
 from nimbus.agentjobs.benches import BenchStore, add_task, add_team, new_bench, run_bench
 from nimbus.agentjobs.evidence import GradesBody, record_grades
-from nimbus.agentjobs.grades import GradeStore
+from nimbus.agentjobs.grades import GradeStore, JobGrade
 from nimbus.agentjobs.schemas import JobFinished
 from nimbus.agentjobs.store import AgentJobStore
 from nimbus.agentjobs.suites import SuiteStore, from_bench, suite_content, version_hash
@@ -125,7 +125,7 @@ def evidence(task: dict[str, Any] | None = None, **overrides: Any) -> dict[str, 
         "faults": [{"fault": f, "sha": FAULT_SHA, **run("failed")} for f in task.get("faults", [])],
         "error": None,
         "validated_at": "2026-12-20T10:00:00+00:00",
-        "validated_by": "allen@laptop",
+        "validated_by": "grader@laptop",
     }
     body.update(overrides)
     return body
@@ -517,7 +517,7 @@ def grade_of(job: str, team: str, status: str = "passed", **overrides: Any) -> d
         "validation": key(),
         "tests_digest": DIGEST if counts else None,
         "graded_at": "2026-12-21T12:00:00+00:00",
-        "graded_by": "allen@laptop",
+        "graded_by": "grader@laptop",
         **overrides,
     }
     return {"job": job, "hidden_tests": {k: v for k, v in hidden.items() if v is not None}}
@@ -539,6 +539,7 @@ def stores() -> dict[str, Any]:
 
 def submit(stores: dict[str, Any], grades: list[dict[str, Any]], **body: Any) -> dict[str, Any]:
     return record_grades(
+        benchmark_id=stores["bench"]["benchmark_id"],
         bench=stores["bench"],
         body=GradesBody.model_validate({"grades": grades, **body}),
         jobs=stores["jobs"],
@@ -821,6 +822,34 @@ async def test_an_ungraded_bench_dispatches_exactly_as_before(client, app_and_ta
     assert "baseSha" not in updraft.posts()[0]
 
 
+async def test_preflight_says_loudly_when_a_bench_is_ungated(client):
+    """Gating is opt-in (backward compatible): a bench made without a pinned base, a
+    grading fixture or single_agent_teams dispatches as before. Preflight says so in so
+    many words, so a forgotten fixture never passes for a gated bench."""
+    await client.post("/api/v1/benches", json={"benchmark_id": "pl", "workflow": "build"})
+    await client.post("/api/v1/benches/pl/teams", json={"name": "flash"})
+    await client.post("/api/v1/benches/pl/tasks", json={"id": "t", "issue": 17})
+    checked = (await client.post("/api/v1/benches/pl/preflight")).json()
+    assert checked["grading"]["gated"] is False
+    (ungated,) = [w for w in checked["warnings"] if w["code"] == "ungated"]
+    assert "UNGATED" in ungated["message"]
+    # A warning, not a blocker: an ungraded bench still dispatches exactly as before.
+    assert checked["ready"] is True
+
+
+async def test_a_gated_bench_names_its_tasks_without_hidden_tests(client):
+    await build(client)
+    await client.post(
+        "/api/v1/benches/gb/validations", json={"task_id": "retry", "evidence": evidence()}
+    )
+    checked = (await client.post("/api/v1/benches/gb/preflight")).json()
+    assert checked["grading"]["gated"] is True
+    codes = [w["code"] for w in checked["warnings"]]
+    assert "ungated" not in codes
+    (ungraded,) = [w for w in checked["warnings"] if w["code"] == "tasks_without_hidden_tests"]
+    assert ungraded["subjects"] == ["docs"]
+
+
 # --------------------------------------------------------------------------- #
 # The report
 # --------------------------------------------------------------------------- #
@@ -863,14 +892,12 @@ async def test_a_grade_under_another_validation_is_stale_never_merged(client, ap
     _, table, _ = app_and_table
     await build(client)
     flash = put_job(table, "flash")
-    # A CLI grade made under some other definition, on the same item the report reads.
-    GradeStore(table).put(
+    # A grade stored under some other definition (recorded before the fixture it is now
+    # held to), on the same item the report reads.
+    GradeStore(table).record(
         "gb",
-        [
-            GradesBody.model_validate(
-                {"grades": [grade_of(flash, "flash", validation="a" * 64)]}
-            ).grades[0]
-        ],
+        JobGrade.model_validate(grade_of(flash, "flash", validation="a" * 64)),
+        recorded_by="earlier",
     )
     report = (await client.get("/api/v1/agent-jobs/benchmarks/gb")).json()
     assert [j["job"] for j in report["grading"]["stale_jobs"]] == [flash]

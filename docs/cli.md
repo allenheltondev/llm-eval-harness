@@ -567,7 +567,7 @@ ref, commit, paths, command, report and expected count, the base, reference and 
 the image). That key is the task's **validation**: its grading definition. Change any of them and the task is
 unvalidated again; `bench run` then refuses it.
 
-`nimbus bench grade BENCHMARK_ID --suite bench.yaml [--task ID] [--regrade] [--host]
+`nimbus bench grade BENCHMARK_ID --suite bench.yaml [--task ID] [--regrade --justification TEXT] [--host]
 [--timeout-seconds N] [--since ISO] [--stack S] [--json]` grades the benchmark's finished
 jobs. For each trial of each task with `hidden_tests`, it fetches the job's pull request head
 from the benchmark repository and the hidden ref from the grading remote, overlays the hidden
@@ -577,7 +577,13 @@ the stack the validation each task is graded under (`PUT .../grading`, as `bench
 before dispatching): the report counts a grade only if it was made under that validation.
 
 - A job already graded on the same head under the same validation is skipped; `--regrade`
-  grades it again. A job with a grader `error` is always tried again. Change the hidden
+  grades it again. The stack keeps a grade on record unless the new one is the same: a
+  different one replaces it only with `--justification`, which `--regrade` requires (exit
+  2 without) and which is stored with the superseding grade. A grade the stack refuses is
+  named on stderr and in `--json`'s `refused`, and the command exits 1. Each grade carries
+  who graded (`graded_by`, `nimbus-cli:<login>`); grades go up 200 a request. A job with a
+  grader `error` is always tried again: the stack keeps the error as an attempt, not a
+  grade. Change the hidden
   tests, their command, report, count or image, validate again, and every job of the task is
   graded again: until all are, the report withholds the ranking.
 - A job that opened no pull request is recorded `not-run`, which counts as not passing. A

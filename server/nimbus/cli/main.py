@@ -541,7 +541,16 @@ def build_parser() -> argparse.ArgumentParser:
         f"(default: {bench_grading.DEFAULT_REPEATS})",
     )
     bench_grade.add_argument(
-        "--regrade", action="store_true", help="grade again the jobs that already have a grade"
+        "--regrade",
+        action="store_true",
+        help="grade again the jobs that already have a grade; a different result replaces "
+        "the one on record only with --justification",
+    )
+    bench_grade.add_argument(
+        "--justification",
+        metavar="TEXT",
+        help="why a regrade replaces grades on record; stored with each superseding grade "
+        "(required with --regrade)",
     )
     bench_grade.add_argument(
         "--host",

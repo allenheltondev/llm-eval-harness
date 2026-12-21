@@ -182,6 +182,11 @@ def estimate(to_send: Mapping[str, int], history: Mapping[str, Any]) -> dict[str
 # --------------------------------------------------------------------------- #
 
 
+#: Warning codes about how much dispatch enforces.
+UNGATED = "ungated"
+UNGRADED_TASKS = "tasks_without_hidden_tests"
+
+
 def _issue(code: str, message: str, subjects: Iterable[str] = ()) -> dict[str, Any]:
     return {"code": code, "message": message, "subjects": sorted(set(subjects))}
 
@@ -476,6 +481,29 @@ def preflight(
     if validations is not None:
         blocked = cell_blocks(bench, done, catalog=catalog, validations=validations)
         blockers += _block_issues(bench, blocked)
+        if not enforced(bench):
+            warnings.append(
+                _issue(
+                    UNGATED,
+                    "This bench is UNGATED: no task names a pinned base or a grading fixture "
+                    "and single_agent_teams is off, so dispatch refuses no cell beyond what "
+                    "Updraft refuses, each team run starts from whatever commit the first job "
+                    "ran, and no hidden-test grade is required before ranking. To gate it, "
+                    "create it with each task's base and grading fixture (and "
+                    "single_agent_teams where arms are compared).",
+                )
+            )
+        else:
+            ungraded = [t["id"] for t in tasks if t["id"] not in validations]
+            if ungraded and validations:
+                warnings.append(
+                    _issue(
+                        UNGRADED_TASKS,
+                        "These tasks of a graded bench have no grading fixture, so the report "
+                        "ranks no team on them by hidden tests: " + ", ".join(ungraded),
+                        ungraded,
+                    )
+                )
 
     if tasks and len(tasks) < SMALL_SAMPLE_TASKS:
         detail = (

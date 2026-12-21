@@ -34,6 +34,9 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from nimbus.agentjobs import hidden_tests
 
+#: The most job grades one request records (``nimbus bench grade`` sends more in batches).
+MAX_GRADES_PER_REQUEST = 200
+
 #: The fields of a task that make up its fixture (``base`` may stand alone: a pinned task).
 FIXTURE_KEYS = ("base", "grading", "hidden_tests", "reference", "faults")
 #: The fields whose presence makes a task graded; with any of them, all of
@@ -578,7 +581,7 @@ def evidence_digest(evidence: ValidationEvidence) -> str:
 def grade_problems(
     grade: Mapping[str, Any],
     *,
-    expected_total: int,
+    expected_total: int | None,
     validation: str,
     sha: str,
     head_sha: str | None,
@@ -588,7 +591,8 @@ def grade_problems(
     grade``'s shape) against its task's current fixture and its job.
 
     ``passed`` is every one of ``expected_total`` test cases passed, none failed, errored or
-    skipped; ``failed`` needs a failing test case or a ``reason``; ``not-run`` is a job that
+    skipped (with no ``expected_total`` on record, every test case the grade counted);
+    ``failed`` needs a failing test case or a ``reason``; ``not-run`` is a job that
     left no pull request. The head graded is the job's own head."""
     problems: list[str] = []
     status = grade.get("status")
@@ -616,12 +620,14 @@ def grade_problems(
     elif grade.get("head_sha") != head_sha:
         problems.append(f"head_sha: {grade.get('head_sha')!r} is not the job's head {head_sha!r}")
     total = counts["total"]
+    # A definition recorded before it named its count is held to the count the grade ran.
+    wanted = expected_total if expected_total is not None else total
     if status == "passed":
         if grade.get("reason"):
             problems.append("reason: a passed grade has none")
-        if total != expected_total or counts["passed"] != expected_total:
+        if not wanted or total != wanted or counts["passed"] != wanted:
             problems.append(
-                f"passed/total: a pass is all {expected_total} expected test cases passed; "
+                f"passed/total: a pass is all {wanted} expected test cases passed; "
                 f"got {counts['passed']}/{total}"
             )
         if counts["failed"] or counts["errored"]:
@@ -629,11 +635,7 @@ def grade_problems(
     elif status == "failed":
         if not grade.get("reason") and not counts["failed"]:
             problems.append("failed: a failed grade names a failing test case or a reason")
-        if (
-            not grade.get("reason")
-            and total == expected_total
-            and counts["passed"] == expected_total
-        ):
+        if not grade.get("reason") and wanted and total == wanted and counts["passed"] == wanted:
             problems.append("passed/total: every expected test case passed, yet it failed")
     if total is not None:
         parts = sum(counts[key] or 0 for key in ("passed", "failed", "errored"))

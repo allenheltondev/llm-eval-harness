@@ -13,16 +13,18 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 
 from nimbus.agentjobs import fixtures
 from nimbus.agentjobs.benches import BenchStore, pinned_base, progress, tag_summary
 from nimbus.agentjobs.benchmark import BENCHMARK_ID as BENCHMARK_ID_PATTERN
 from nimbus.agentjobs.benchmark import MAX_TRIALS, benchmark_report, comparability, list_runs
 from nimbus.agentjobs.compare import DEFAULT_KIND, GroupBy, compare_jobs
-from nimbus.agentjobs.grades import GradesRequest, GradeStore, GradingRequest, attach
+from nimbus.agentjobs.evidence import GradesBody, record_grades, recorder
+from nimbus.agentjobs.grades import GradeStore, GradingRequest, attach
 from nimbus.agentjobs.production import benchmark_context, production_comparison
 from nimbus.agentjobs.store import AgentJobStore
+from nimbus.agentjobs.validations import ValidationStore
 from nimbus.config import Settings, get_settings
 from nimbus.errors import AppError, BadRequestError, NotFoundError
 from nimbus.evals.ddb_reader import build_table
@@ -316,18 +318,31 @@ def get_benchmark_report(
 @router.put("/agent-jobs/benchmarks/{benchmark_id}/grades")
 def put_benchmark_grades(
     benchmark_id: str,
-    body: GradesRequest,
-    grades: GradeStore | None = Depends(get_grade_store),
+    body: GradesBody,
+    request: Request,
+    store: AgentJobStore | None = Depends(get_agent_job_store),
+    benches: BenchStore | None = Depends(get_optional_bench_store),
 ) -> dict[str, Any]:
     """Record the hidden-test grade of each named job of the benchmark (``nimbus bench
-    grade``). A job graded again is replaced."""
-    if grades is None:
+    grade``), by the same rules and the same code as ``POST /benches/{id}/grades``
+    (:func:`nimbus.agentjobs.evidence.record_grades`): each held to its job and its task's
+    grading definition, the same grade again a no-op, a different one only as a justified
+    ``regrade``, a grader error kept aside as an attempt."""
+    if store is None:
         raise AgentJobsUnavailableError(
             "Grades are stored in the deployed table; this server has none configured"
         )
     if not BENCHMARK_ID_PATTERN.match(benchmark_id):
         raise BadRequestError("Not a benchmark id", detail={"benchmark_id": benchmark_id})
-    return {"benchmark_id": benchmark_id, "recorded": grades.put(benchmark_id, body.grades)}
+    return record_grades(
+        benchmark_id=benchmark_id,
+        bench=benches.get(benchmark_id) if benches is not None else None,
+        body=body,
+        jobs=store,
+        grades=GradeStore(store.table),
+        validations=ValidationStore(store.table),
+        recorded_by=recorder(getattr(request.state, "user", None)),
+    )
 
 
 @router.put("/agent-jobs/benchmarks/{benchmark_id}/grading")

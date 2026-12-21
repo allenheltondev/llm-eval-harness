@@ -6,8 +6,10 @@ is redelivered, so a grade is never kept on it. Each grade is its own item::
     pk  BENCHMARK#{benchmark_id}   sk  GRADE#{stack}#{jobId}
 
 One query reads a benchmark's grades; :func:`attach` puts each on its job (``grade``) for
-the report to read. Only ``nimbus bench grade`` writes them
-(``PUT /agent-jobs/benchmarks/{id}/grades``).
+the report to read. They are written one way only, :meth:`GradeStore.record`, whichever
+route a grade came by (``nimbus bench grade``'s ``PUT /agent-jobs/benchmarks/{id}/grades``
+or ``record_bench_grades``' ``POST /benches/{id}/grades``), behind the same checks
+(:func:`nimbus.agentjobs.evidence.record_grades`).
 
 A grade is only comparable with another made under the same grading definition. So the
 benchmark also records, per task, that its jobs need a hidden-test grade and the
@@ -16,13 +18,12 @@ validation they are all held to (``sk GRADING#{task_id}``, one item a task; ``PU
 report reads it to make the hidden tests the metric from the first job on, and to leave
 out a grade made under any other definition. It holds no part of the hidden tests.
 
-``record_bench_grades`` (MCP, :meth:`GradeStore.record`) writes the very same ``GRADE#``
-item, held to stricter rules than the CLI's replace-on-write: a grade of the same head under
-the same validation is recorded once (sending it again returns it), a *different* grade of
-them is refused unless it is a regrade with a written justification, and every grade it
-writes is also kept in the job's history (``GRADEHIST#{job}#...``), the justification with
-the grade it superseded. A grader ``error`` is not a grade: it is kept as an attempt
-(``GRADEATTEMPT#{job}#...``) and the job stays ungraded and gradable.
+A grade of the same head under the same validation is recorded once (sending it again
+returns it); a *different* grade of them is refused unless it is a regrade with a written
+justification; every grade written is also kept in the job's history
+(``GRADEHIST#{job}#...``), the justification with the grade it superseded. A grader
+``error`` is not a grade: it is kept as an attempt (``GRADEATTEMPT#{job}#...``) and the job
+stays ungraded and gradable. Nothing replaces a grade any other way.
 """
 
 from __future__ import annotations
@@ -51,8 +52,6 @@ GRADING_PREFIX = "GRADING#"
 TASK_ID = r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
 #: The most tasks one benchmark holds.
 MAX_GRADED_TASKS = 500
-#: The most grades one request records: a benchmark's cells.
-MAX_GRADES = 8000
 
 
 class JobGrade(BaseModel):
@@ -64,12 +63,6 @@ class JobGrade(BaseModel):
     hidden_tests: HiddenTestsGrade
 
 
-class GradesRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    grades: list[JobGrade] = Field(min_length=1, max_length=MAX_GRADES)
-
-
 class TaskGrading(BaseModel):
     """One task's grading: the validation every job of it is held to."""
 
@@ -79,6 +72,8 @@ class TaskGrading(BaseModel):
     validation: str = Field(pattern=r"^[0-9a-f]{64}$")
     #: The hidden tests' frozen commit, for the record.
     sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    #: How many test cases a pass holds: what a grade's counts are checked against.
+    expected_total: int | None = Field(default=None, ge=1)
 
 
 class GradingRequest(BaseModel):
@@ -92,22 +87,6 @@ class GradeStore:
 
     def __init__(self, table: Any) -> None:
         self._table = table
-
-    def put(self, benchmark_id: str, grades: Iterable[JobGrade]) -> int:
-        """Record (or replace) each job's grade. Returns how many."""
-        count = 0
-        for grade in grades:
-            self._table.put_item(
-                Item={
-                    "pk": bench_key(benchmark_id),
-                    "sk": GRADE_PREFIX + grade.job,
-                    "grade": ddb_items.dump_json(
-                        {"hidden_tests": grade.hidden_tests.model_dump(exclude_none=True)}
-                    ),
-                }
-            )
-            count += 1
-        return count
 
     def current(self, benchmark_id: str, job: str) -> tuple[dict[str, Any] | None, str | None]:
         """A job's stored grade (its ``hidden_tests``) and the raw item value, for a
@@ -247,7 +226,15 @@ class GradeStore:
                     "pk": bench_key(benchmark_id),
                     "sk": GRADING_PREFIX + task.task_id,
                     "grading": ddb_items.dump_json(
-                        {"validation": task.validation, "sha": task.sha}
+                        {
+                            "validation": task.validation,
+                            "sha": task.sha,
+                            **(
+                                {"expected_total": task.expected_total}
+                                if task.expected_total is not None
+                                else {}
+                            ),
+                        }
                     ),
                 }
             )

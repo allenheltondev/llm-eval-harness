@@ -157,6 +157,8 @@ class World:
     def __init__(self) -> None:
         self.dispatched: list[tuple[dict[str, Any], httpx.Headers]] = []
         self.harness: list[httpx.Request] = []
+        #: What the stack answers a batch of grades with, when not just a bare 200.
+        self.grades_answer: dict[str, Any] | None = None
         #: taskId -> (status, body) answers to a whole request, in turn; default 200. A
         #: ``None`` status takes the request and loses its answer.
         self.refuse: dict[str, list[tuple[int, dict[str, Any]]]] = {}
@@ -231,6 +233,8 @@ class World:
             # What the CLI records on the stack: grades, and which tasks are graded.
             if self.refuse_records:
                 return httpx.Response(400, json={"error": {"message": "no table configured"}})
+            if path.endswith("/grades") and self.grades_answer is not None:
+                return httpx.Response(200, json=self.grades_answer)
             return httpx.Response(200, json={"benchmark_id": path.split("/")[-2]})
         if path == "/api/v1/agent-jobs/benchmarks":
             return httpx.Response(200, json=self.runs_page)

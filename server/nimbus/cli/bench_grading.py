@@ -45,6 +45,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import getpass
 import json
 import os
 import secrets
@@ -59,6 +60,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from nimbus.agentjobs import fixtures, hidden_tests
+from nimbus.agentjobs.fixtures import MAX_GRADES_PER_REQUEST
 from nimbus.cli import bench, remote, render
 from nimbus.config import user_data_dir
 from nimbus.errors import AppError
@@ -679,6 +681,7 @@ def grading_expectations(suite: bench.Suite, tasks: list[dict[str, Any]]) -> dic
                 "task_id": task["id"],
                 "validation": validation_key(suite, task),
                 "sha": task["hidden_tests"]["sha"],
+                "expected_total": task["hidden_tests"]["expected_total"],
             }
             for task in tasks
         ]
@@ -893,8 +896,29 @@ _COUNTS = ("passed", "failed", "errored", "total")
 NO_HEAD = "the job's pull request has no recorded head commit"
 
 
+def grader() -> str:
+    """Who ran ``nimbus bench grade``, as recorded with each grade."""
+    try:
+        return f"nimbus-cli:{getpass.getuser()}"
+    except Exception:  # noqa: BLE001 -- no login name in some containers
+        return "nimbus-cli"
+
+
+def _batches(grades: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    size = MAX_GRADES_PER_REQUEST
+    return [grades[i : i + size] for i in range(0, len(grades), size)]
+
+
 async def grade(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     suite: bench.Suite = args.bench_suite
+    justification = (getattr(args, "justification", None) or "").strip()
+    if args.regrade and not justification:
+        bench._write(
+            err,
+            "nimbus: --regrade needs --justification: a different grade replaces the one on "
+            "record only with a written reason, stored with it\n",
+        )
+        return bench.EXIT_USAGE
     tasks = _chosen(suite, list(dict.fromkeys(args.task or [])), args.suite, err)
     if tasks is None:
         return bench.EXIT_USAGE
@@ -944,7 +968,9 @@ async def grade(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         rows: list[dict[str, Any]] = []
         grades: list[dict[str, Any]] = []
         evidence = _load_grades(args.benchmark_id)
+        refused: list[dict[str, Any]] = []
         skipped = 0
+        graded_by = grader()
         for task in tasks:
             hidden = task["hidden_tests"]
             key = validation_key(suite, task)
@@ -980,7 +1006,13 @@ async def grade(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
                         if run.get("duration_ms") is not None
                         else {}
                     ),
+                    **(
+                        {"tests_digest": digest}
+                        if (digest := (validated.get(key) or {}).get("tests_digest"))
+                        else {}
+                    ),
                     "graded_at": datetime.now(UTC).isoformat(),
+                    "graded_by": graded_by,
                 }
                 grades.append({"job": trial["id"], "hidden_tests": entry})
                 row = {
@@ -1010,7 +1042,19 @@ async def grade(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
                 bench._write(err, f"| {where}: {entry['status']}{counts}{why}\n")
         if grades:
             _atomic_write(grades_path(args.benchmark_id), evidence)
-            await api.put(f"/agent-jobs/benchmarks/{args.benchmark_id}/grades", {"grades": grades})
+            for batch in _batches(grades):
+                body: dict[str, Any] = {"grades": batch}
+                if args.regrade:
+                    body.update(regrade=True, justification=justification)
+                answer = await api.put(f"/agent-jobs/benchmarks/{args.benchmark_id}/grades", body)
+                for result in (answer or {}).get("results") or []:
+                    if result.get("outcome") == "refused":
+                        refused.append(result)
+    for result in refused:
+        bench._write(
+            err,
+            f"nimbus: not recorded: {result.get('job')}: {result.get('reason') or 'refused'}\n",
+        )
     errors = sum(1 for row in rows if row["status"] == "error")
     bench._write(
         err,
@@ -1025,6 +1069,7 @@ async def grade(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         "graded": len(rows),
         "already_graded": skipped,
         "errors": errors,
+        "refused": [result.get("job") for result in refused],
         "grades": rows,
     }
     if args.json:
@@ -1043,4 +1088,4 @@ async def grade(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         ]
         headers = ["TASK", "ARM", "TRIAL", "STATUS", "PASSED", "HEAD"]
         bench._write(out, render.table(table, headers) + "\n")
-    return bench.EXIT_FAILED if errors else bench.EXIT_OK
+    return bench.EXIT_FAILED if errors or refused else bench.EXIT_OK

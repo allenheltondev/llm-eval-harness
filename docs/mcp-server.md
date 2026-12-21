@@ -250,8 +250,17 @@ as `{stack}#{jobId}`, optionally its `cell`, and `hidden_tests` with `status`, c
 call. Each must be of a job of this benchmark, of that job's own head, under its task's
 current validated fixture, with counts that fit (`passed` is every one of `expected_total`
 passed and none skipped); otherwise the batch is refused whole, naming job and field. Grades
-land on the same item `nimbus bench grade` writes. The same grade of the same head and
-validation again returns the one on record; a different one is refused unless `regrade` is
+land on the same item `nimbus bench grade` writes.
+
+**There is one write path for grades.** `record_bench_grades`, `POST /benches/{id}/grades`
+and the CLI's `PUT /agent-jobs/benchmarks/{id}/grades` all call the same function
+(`nimbus.agentjobs.evidence.record_grades`) and hold every grade to the same rules; no route
+replaces a grade on record. A task of a stored bench is held to its frozen fixture and its
+`ok` validation on record here. A task of a benchmark `nimbus bench run` made from a suite
+file has no fixture on the stack: it is held to the definition the CLI recorded for it
+(`PUT .../grading`: validation, hidden sha, `expected_total`), and its validation evidence
+stays on the machine that ran `bench validate`. A task with neither takes no grade. The
+same grade of the same head and validation again returns the one on record; a different one is refused unless `regrade` is
 true with a `justification`, stored with the grade it supersedes in the job's history. An
 `error` is not a grade: it is kept as an attempt, and the job stays ungraded and gradable.
 
@@ -266,7 +275,10 @@ cells they name: a graded task with no `ok` validation of exactly its fixture; a
 that is not a full SHA, or that Updraft answered `base_unavailable` for (Updraft's answer is
 the only fetchability evidence the stack has); an issue without the `updraft:team-run`
 label; a team that is not one enabled agent when the bench requires that (or, then, an
-unreadable catalog). A bench with none of these dispatches exactly as before.
+unreadable catalog). A bench with none of these dispatches exactly as before, and
+`preflight_bench` says so in a warning, code `ungated`, so a forgotten fixture is never
+mistaken for a gated bench. On a gated bench, tasks with no fixture are named in a
+`tasks_without_hidden_tests` warning: the report ranks no team on them by hidden tests.
 
 Every recording tool is a store write that answers well inside the request limit.
 

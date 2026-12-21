@@ -742,6 +742,7 @@ class TestRun:
                     "task_id": "t1",
                     "validation": bench_grading.validation_key(suite, suite.tasks[0]),
                     "sha": repos.hidden,
+                    "expected_total": 2,
                 }
             ]
         }
@@ -892,8 +893,20 @@ class TestGrade:
         assert evidence["updraft-prod#j1"]["validated_at"]
         # The stack is told the validation the task is graded under, before the grades.
         assert gradings(world) == [
-            {"tasks": [{"task_id": "t1", "validation": first["validation"], "sha": repos.hidden}]}
+            {
+                "tasks": [
+                    {
+                        "task_id": "t1",
+                        "validation": first["validation"],
+                        "sha": repos.hidden,
+                        "expected_total": 2,
+                    }
+                ]
+            }
         ]
+        # Every grade names who ran the grader; the stack refuses one that does not.
+        assert all(g["hidden_tests"]["graded_by"].startswith("nimbus-cli") for g in sent["grades"])
+        assert "regrade" not in sent
 
     def test_a_pull_request_with_no_recorded_head_is_an_error_not_a_failure(
         self, repos, world, ready
@@ -947,8 +960,48 @@ class TestGrade:
         assert document["already_graded"] == 1
         assert [row["job"] for row in document["grades"]] == ["updraft-prod#j2", "updraft-prod#j3"]
         assert "1 already graded" in result.err
-        again = cli("bench", "grade", "b1", "--suite", ready, "--host", "--json", "--regrade")
+        # A regrade replaces grades on record only with a written reason, sent with them.
+        unjustified = cli("bench", "grade", "b1", "--suite", ready, "--host", "--regrade")
+        assert unjustified.code == 2 and "--regrade needs --justification" in unjustified.err
+        again = cli(
+            "bench",
+            "grade",
+            "b1",
+            "--suite",
+            ready,
+            "--host",
+            "--json",
+            "--regrade",
+            "--justification",
+            "runner image fixed",
+        )
         assert json.loads(again.out)["graded"] == 3
+        last = puts(world)[-1]
+        assert last["regrade"] is True and last["justification"] == "runner image fixed"
+
+    def test_a_grade_the_stack_refuses_is_reported_and_fails_the_run(self, repos, world, ready):
+        world.reports = [report_of({"flash": [trial("j1", repos.head("first\nsecond\n"))]})]
+        world.grades_answer = {
+            "benchmark_id": "b1",
+            "recorded": 0,
+            "counts": {"refused": 1},
+            "results": [
+                {
+                    "job": "updraft-prod#j1",
+                    "outcome": "refused",
+                    "reason": "a different grade of this head under this validation is on record",
+                }
+            ],
+        }
+        result = cli("bench", "grade", "b1", "--suite", ready, "--host", "--json")
+        assert result.code == 1
+        assert json.loads(result.out)["refused"] == ["updraft-prod#j1"]
+        assert "not recorded: updraft-prod#j1: a different grade" in result.err
+
+    def test_many_grades_are_sent_in_batches_the_stack_accepts(self, monkeypatch):
+        monkeypatch.setattr(bench_grading, "MAX_GRADES_PER_REQUEST", 2)
+        batches = bench_grading._batches([{"job": str(n)} for n in range(5)])
+        assert [len(b) for b in batches] == [2, 2, 1]
 
     def test_nothing_new_to_grade_records_nothing(self, repos, world, ready):
         head = repos.head("first\nsecond\n")
