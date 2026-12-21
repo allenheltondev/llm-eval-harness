@@ -23,7 +23,7 @@ from nimbus.mcpserver.server import (
     build_server,
 )
 from nimbus.mcpserver.shared import DESTRUCTIVE, READ, WRITE
-from nimbus.mcpserver.tools.bench_dispatch import SPENDING_TOOLS
+from nimbus.mcpserver.tools.bench_dispatch import EVIDENCE_TOOLS, SPENDING_TOOLS
 from tests.fake_mcp_backend import FakeBackend, tool_context
 
 USER = KeyUser(sub="sub-1", username="ada", email="ada@example.com")
@@ -91,22 +91,28 @@ def test_local_registers_every_available_tool(monkeypatch):
     assert local == catalog | {"whoami"}
 
 
-def test_only_bench_write_reaches_a_tool_that_makes_updraft_spend(monkeypatch):
-    """A dispatch or a validation runs jobs on Updraft: no scope but ``bench:write``
-    (alone or in ``all:write``) registers any of them."""
+@pytest.mark.parametrize(
+    "guarded", [SPENDING_TOOLS, EVIDENCE_TOOLS], ids=["spends-on-updraft", "writes-evidence"]
+)
+def test_only_bench_write_reaches_a_tool_that_spends_or_writes_evidence(monkeypatch, guarded):
+    """A dispatch runs jobs on Updraft, and recorded validations and grades are what a
+    ranking rests on: no scope but ``bench:write`` (alone or in ``all:write``) registers
+    any of them."""
     catalog = every_tool(monkeypatch)
-    assert set(SPENDING_TOOLS) <= set(catalog)
-    for name in SPENDING_TOOLS:
+    assert guarded and set(guarded) <= set(catalog)
+    for name in guarded:
         assert catalog[name] == ("bench", WRITE), name
     for scope in SCOPES:
         seen = set(tools_of(build_server(key_grant(scope), deps())))
         if scope == "bench:write":
-            assert set(SPENDING_TOOLS) <= seen
+            assert set(guarded) <= seen
         else:
-            assert not seen & set(SPENDING_TOOLS), scope
+            assert not seen & set(guarded), scope
     everything_else = [s for s in SCOPES if s != "bench:write"]
     seen = set(tools_of(build_server(key_grant(*everything_else), deps())))
-    assert not seen & set(SPENDING_TOOLS)
+    assert not seen & set(guarded)
+    # A read-only key never sees them registered.
+    assert not set(tools_of(build_server(key_grant("all:read"), deps()))) & set(guarded)
 
 
 # -- the registrar, with a demonstration area ----------------------------------- #

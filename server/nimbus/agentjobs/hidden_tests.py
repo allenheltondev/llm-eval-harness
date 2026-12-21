@@ -465,6 +465,10 @@ class HiddenTestsGrade(BaseModel):
     validation: str | None = Field(default=None, max_length=64)
     duration_ms: int | None = Field(default=None, ge=0)
     graded_at: str = Field(max_length=64)
+    #: The digest of the test cases the report held (``tests_digest``): which tests ran.
+    tests_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    #: Who ran the grader (a login or machine), when the grader says.
+    graded_by: str | None = Field(default=None, max_length=200)
 
 
 def passed(

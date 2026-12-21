@@ -17,6 +17,11 @@ is nearly spent (:data:`REQUEST_LIMIT_SECONDS`), then says to call again.
 The one tool that makes Updraft spend is ``bench:write``: it is the only scope that
 reaches it (:data:`SPENDING_TOOLS`). The Updraft key is the stack's configuration, read
 by the route; no tool takes it.
+
+Grading evidence is recorded by ``bench:write`` tools too (:data:`EVIDENCE_TOOLS`):
+``record_bench_validation`` and ``record_bench_grades`` store what ``nimbus bench
+validate`` / ``bench grade`` produced wherever they ran. They take refs, SHAs, counts and
+digests -- never test content, a patch or a grading-remote credential -- and run nothing.
 """
 
 from __future__ import annotations
@@ -32,6 +37,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from nimbus.agentjobs.benches import DISPATCH_BUDGET_SECONDS
 from nimbus.agentjobs.benchmark import MAX_TRIALS
+from nimbus.agentjobs.evidence import MAX_GRADES_PER_REQUEST, MAX_JUSTIFICATION, GradeEntry
 from nimbus.mcpserver.shared import (
     READ,
     WRITE,
@@ -50,6 +56,8 @@ API = "/api/v1"
 #: The tools that can make Updraft run something that costs money: a benchmark job.
 #: Only ``bench:write`` reaches them.
 SPENDING_TOOLS: tuple[str, ...] = ("dispatch_bench",)
+#: The tools that write grading evidence a ranking rests on. Only ``bench:write`` too.
+EVIDENCE_TOOLS: tuple[str, ...] = ("record_bench_validation", "record_bench_grades")
 
 #: How long one MCP request may take in all: the Lambda behind CloudFront and API Gateway
 #: is cut off at about 30 seconds; this leaves room for the MCP exchange around the tool.
@@ -97,20 +105,80 @@ PassId = Annotated[
         ),
     ),
 ]
+SingleAgentTeams = Annotated[
+    bool | None,
+    Field(
+        default=None,
+        description="Optional: every team must be one enabled agent (a fixed model); a "
+        "team that is not is refused at dispatch.",
+    ),
+]
 #: A benchmark's trials: the stored bench's own limit.
 Trials = Annotated[
     int | None, Field(default=None, ge=1, le=MAX_TRIALS, description="Trials per cell (1).")
 ]
 
 
+class GradingSpec(BaseModel):
+    """Where a task's hidden tests live and run. Never a credential."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    remote: str = Field(
+        description="The private grading repository's git URL (not the benchmark repository; "
+        "no credentials in it): where the hidden tests, reference and faults live."
+    )
+    image: str = Field(
+        description="The container image grading runs in, pinned by digest (name@sha256:<64 hex>)."
+    )
+    runtime: Literal["docker", "podman"] | None = Field(default=None, description="docker.")
+    network: str | None = Field(default=None, description="The container network (none).")
+
+
+class HiddenTestsSpec(BaseModel):
+    """A task's hidden tests by ref and commit: never their content."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ref: str = Field(description="The ref in the grading remote, e.g. refs/nimbus/hidden/x-v1.")
+    sha: str = Field(description="The full commit SHA the ref is frozen at.")
+    paths: list[str] = Field(description="The paths overlaid from that commit.")
+    command: str = Field(
+        description="The command that runs them; it starts from hidden files or calls the "
+        "test runner directly."
+    )
+    report: str = Field(description="The JUnit XML report the command writes.")
+    expected_total: int = Field(description="A pass needs exactly this many test cases.")
+
+
 class BenchTask(BaseModel):
-    """One task: an issue in the benchmark repository every team is given."""
+    """One task: an issue in the benchmark repository every team is given, optionally with
+    its grading fixture (refs and SHAs only)."""
 
     model_config = ConfigDict(extra="forbid")
 
     id: str = Field(description="The task's id (letters, digits, '_', '.', '-').")
     issue: int = Field(description="The issue number in the benchmark repository.")
     tags: list[str] | None = Field(default=None, description="Optional report tags.")
+    base: str | None = Field(
+        default=None,
+        description="Optional: the full 40-character commit every team starts from. Required "
+        "with a grading fixture.",
+    )
+    grading: GradingSpec | None = Field(
+        default=None, description="Optional: this task's own grading, over the bench's."
+    )
+    hidden_tests: HiddenTestsSpec | None = Field(
+        default=None,
+        description="Optional grading fixture: with it, base and reference are required.",
+    )
+    reference: str | None = Field(
+        default=None, description="A ref in the grading remote holding a known-good solution."
+    )
+    faults: list[str] | None = Field(
+        default=None,
+        description="Refs in the grading remote holding broken solutions the tests must fail.",
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -143,6 +211,15 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
                 "left out when Updraft has only one.",
             ),
         ] = None,
+        grading: Annotated[
+            GradingSpec | None,
+            Field(
+                default=None,
+                description="Optional: the grading remote and digest-pinned image graded "
+                "tasks share (a task may name its own).",
+            ),
+        ] = None,
+        single_agent_teams: SingleAgentTeams = None,
     ) -> Any:
         spec = {
             "workflow": workflow,
@@ -150,6 +227,8 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             "benchmark_id": benchmark_id,
             "trials": trials,
             "actor": actor,
+            "grading": grading.model_dump(exclude_none=True) if grading else None,
+            "single_agent_teams": single_agent_teams,
         }
         body = {key: value for key, value in spec.items() if value is not None}
         return await backend.request("POST", _path("benches"), json=body)
@@ -224,8 +303,12 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
         description=(
             "Add tasks (an issue, optionally tags) to a bench, in order; every team runs each "
             "on the next dispatch. Sending a task that is already there only updates its "
-            "tags. If one is refused, the ones before it are kept and the error says which. "
-            "Dispatches nothing."
+            "tags. A task may pin its base commit and carry a grading fixture (base, "
+            "hidden_tests by ref and SHA, reference, faults, grading): refs and SHAs only, "
+            "never test content; a partial fixture is refused naming what is missing, and a "
+            "fixture never changes once added. A graded task is dispatched only once "
+            "record_bench_validation has an ok validation of exactly its fixture. If one is "
+            "refused, the ones before it are kept and the error says which. Dispatches nothing."
         ),
         annotations=WRITE,
         requires=_requires_bench_stack,
@@ -246,9 +329,12 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             "What dispatching a bench now would send (cells per team), whether its workflow "
             "and actor are still allowed, what it may cost (estimates from each team's past "
             "jobs), its "
-            "blockers and its warnings. Writes and dispatches nothing. Before dispatching, "
-            "show the user the cells to send, the cost estimate and every blocker and "
-            "warning, and ask them to confirm; then call dispatch_bench."
+            "blockers and its warnings, and for graded tasks whether each is validated. "
+            "Writes and dispatches nothing. A blocker of a graded or pinned bench (an "
+            "unvalidated fixture, an unusable base, an unlabeled issue, a team that is not "
+            "one agent when required) is a cell dispatch_bench will refuse. Before "
+            "dispatching, show the user the cells to send, the cost estimate and every "
+            "blocker and warning, and ask them to confirm; then call dispatch_bench."
         ),
         annotations=READ,
         requires=_requires_bench_stack,
@@ -270,6 +356,7 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
         started = clock()
         sent: list[Any] = []
         refused: list[Any] = []
+        blocked: list[Any] = []
         answer: dict[str, Any] = {}
         calls = 0
         while True:
@@ -290,6 +377,8 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             calls += 1
             sent.extend(answer.get("sent") or [])
             refused.extend(answer.get("refused") or [])
+            # The same blocked cells on every call: the last answer says which still are.
+            blocked = list(answer.get("blocked") or [])
             progressed = answer.get("sent") or answer.get("refused")
             elapsed = clock() - started
             room = REQUEST_LIMIT_SECONDS - DISPATCH_BUDGET_SECONDS - DISPATCH_CALL_SLACK_SECONDS
@@ -307,8 +396,11 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             "held": held,
             "total": answer.get("total"),
             "calls": calls,
-            "done": remaining == 0 and not held,
+            "done": remaining == 0 and not held and not blocked,
         }
+        if blocked:
+            # Refused before Updraft, each with its reasons: never sent, no override.
+            result["blocked"] = blocked
         if remaining:
             result["next"] = (
                 f"{remaining} cells remain in this pass: call this tool again with "
@@ -320,6 +412,15 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
                 f"{held} cells wait for a trial whose request got no answer: a new pass replays "
                 "it and then sends them. Call this tool again with benchmark_id "
                 f"{benchmark_id!r}, without pass_id, and without idempotency_key or with a new one."
+            )
+        elif blocked:
+            result["next"] = (
+                f"{len(blocked)} cells were not sent: each one's reasons say why (hidden "
+                "tests not validated for exactly the task's fixture, a pinned base Updraft "
+                "cannot use, an issue without the team run label, a team that is not one "
+                "agent). Fix the cause (for a validation: run nimbus bench validate and "
+                "record_bench_validation), then call this tool again with benchmark_id "
+                f"{benchmark_id!r} and without pass_id. There is no override."
             )
         elif refused:
             result["next"] = (
@@ -345,10 +446,14 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             "remain, call again with the same benchmark_id and pass_id set to the returned "
             "pass. Repeating is safe: Updraft starts one job per cell however often it is "
             "sent, and a finished pass sends nothing. To retry refused cells, start a new "
-            "pass: omit pass_id, and omit idempotency_key or use a new one. If Updraft "
-            "rejects this stack's API key or its scope, dispatching cannot work until an "
-            "admin sets a valid key under Settings: tell the user, do not retry. The Updraft "
-            "key is never an argument."
+            "pass: omit pass_id, and omit idempotency_key or use a new one. Cells the "
+            "preflight blocks (a graded task with no ok validation of its fixture, an "
+            "unusable pinned base, an unlabeled issue, a team that is not one agent when "
+            "the bench requires it) are refused and listed in blocked with their reasons; "
+            "the rest still go. A task that pins its base names it in every request. If "
+            "Updraft rejects this stack's API key or its scope, dispatching cannot work until "
+            "an admin sets a valid key under Settings: tell the user, do not retry. The "
+            "Updraft key is never an argument."
         ),
         annotations=WRITE,
         requires=_requires_bench_stack,
@@ -381,8 +486,14 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
                 "allowed actor).",
             ),
         ] = None,
+        single_agent_teams: SingleAgentTeams = None,
     ) -> Any:
-        spec: dict[str, Any] = {"benchmark_id": benchmark_id, "trials": trials, "actor": actor}
+        spec: dict[str, Any] = {
+            "benchmark_id": benchmark_id,
+            "trials": trials,
+            "actor": actor,
+            "single_agent_teams": single_agent_teams,
+        }
         body = {
             "workflow": workflow,
             "teams": teams,
@@ -408,7 +519,129 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
         title="Launch a suite version",
         description=(
             "Create a new benchmark of a stored suite version's tasks on the given teams. "
-            "Dispatches nothing: then preflight_bench and dispatch_bench."
+            "Its tasks keep their grading fixtures and pinned bases, and the version's "
+            "grading. Dispatches nothing: then preflight_bench and dispatch_bench."
+        ),
+        annotations=WRITE,
+        requires=_requires_bench_stack,
+    )
+
+    # ----------------------------------------------------------------------- #
+    # Grading evidence
+    # ----------------------------------------------------------------------- #
+
+    async def record_bench_validation(
+        task_id: Annotated[str, Field(min_length=1, max_length=64, description="The task.")],
+        evidence: Annotated[
+            dict[str, Any],
+            Field(
+                description="The task's entry of `nimbus bench validate --json` (its "
+                "`tasks[]` item: status, ok, key, identity, ref, sha, base_sha, reference, "
+                "reference_sha, expected_total, tests_digest, image, isolation, base_runs, "
+                "reference_runs, faults, error), plus validated_at (ISO 8601) and "
+                "validated_by (who ran it). Refs, SHAs, counts and digests only."
+            ),
+        ],
+        benchmark_id: Annotated[
+            str | None,
+            Field(default=None, max_length=64, description="The bench the task is in."),
+        ] = None,
+        suite_id: Annotated[
+            str | None,
+            Field(default=None, max_length=64, description="Or the suite the task is in."),
+        ] = None,
+        revision: Annotated[
+            int | Literal["latest"] | None,
+            Field(default=None, description="With suite_id: the version (latest)."),
+        ] = None,
+    ) -> Any:
+        if (benchmark_id is None) == (suite_id is None):
+            raise ToolError("Name exactly one of benchmark_id or suite_id.")
+        if revision is not None and suite_id is None:
+            raise ToolError("revision goes with suite_id.")
+        body = {"task_id": task_id, "evidence": evidence}
+        if benchmark_id is not None:
+            return await backend.request(
+                "POST", _path("benches", benchmark_id, "validations"), json=body
+            )
+        assert suite_id is not None
+        return await backend.request(
+            "POST",
+            _path("suites", suite_id, "revisions", str(revision or "latest"), "validations"),
+            json=body,
+        )
+
+    registrar.register(
+        "record_bench_validation",
+        record_bench_validation,
+        title="Record a hidden-test validation",
+        description=(
+            "Record the evidence `nimbus bench validate` produced for one graded task (it "
+            "runs outside the stack: this tool runs nothing and fetches nothing). The "
+            "evidence's identity must match the task's frozen fixture exactly, and an ok "
+            "must hold together: isolated, a hidden test failing by assertion on base every "
+            "repeat, the reference passing exactly expected_total with none skipped, every "
+            "fault caught; a mismatch is refused naming the field. Recording the same "
+            "evidence again changes nothing; a newer validation supersedes, history kept. "
+            "A task is validated (and can be dispatched) only when an ok record matches its "
+            "current fixture."
+        ),
+        annotations=WRITE,
+        requires=_requires_bench_stack,
+    )
+
+    async def record_bench_grades(
+        benchmark_id: BenchmarkId,
+        grades: Annotated[
+            list[GradeEntry],
+            Field(
+                min_length=1,
+                max_length=MAX_GRADES_PER_REQUEST,
+                description="Per job, `nimbus bench grade`'s record: job ({stack}#{jobId}), "
+                "optional cell {task_id, team, trial}, and hidden_tests {status: passed | "
+                "failed | not-run | error, reason, passed, failed, errored, total, sha, "
+                "head_sha, validation, tests_digest, graded_at, graded_by, duration_ms}.",
+            ),
+        ],
+        regrade: Annotated[
+            bool,
+            Field(
+                description="Replace a different grade already on record for the same "
+                "head and validation. Needs justification."
+            ),
+        ] = False,
+        justification: Annotated[
+            str | None,
+            Field(
+                default=None,
+                max_length=MAX_JUSTIFICATION,
+                description="Why the regrade: stored with the grade it supersedes.",
+            ),
+        ] = None,
+    ) -> Any:
+        body: dict[str, Any] = {
+            "grades": [entry.model_dump(exclude_none=True) for entry in grades],
+            "regrade": regrade,
+        }
+        if justification is not None:
+            body["justification"] = justification
+        return await backend.request("POST", _path("benches", benchmark_id, "grades"), json=body)
+
+    registrar.register(
+        "record_bench_grades",
+        record_bench_grades,
+        title="Record hidden-test grades",
+        description=(
+            "Record jobs' hidden-test grades `nimbus bench grade` produced (it runs outside "
+            "the stack: this tool runs nothing). Each grade must be of a job of this "
+            "benchmark, of that job's own head, under its task's current validated "
+            "fixture, with counts that fit its outcome (passed = every expected test case "
+            "passed, none skipped); one that does not is refused, naming job and field, and "
+            "nothing in the batch is recorded. The same grade again returns the one on "
+            "record; a different grade of the same head and validation is refused unless "
+            "regrade is true with a justification (history kept). An error is kept as an "
+            "attempt, not a grade: the job stays ungraded. get_bench_report ranks only once "
+            "every decided job of a graded task has a grade under its one current validation."
         ),
         annotations=WRITE,
         requires=_requires_bench_stack,

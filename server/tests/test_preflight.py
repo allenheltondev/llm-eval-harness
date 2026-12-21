@@ -374,7 +374,8 @@ async def test_the_preflight_writes_nothing_and_dispatches_nothing(client, table
     result = response.json()
     assert result["cells"]["to_send"] == 1
     assert result["estimates"]["per_team"]["flash"]["cost_usd"] == pytest.approx(2.5)
-    assert codes(result, "warnings") == ["small_sample"]
+    # An ungraded bench: dispatch gates nothing, and preflight says so.
+    assert codes(result, "warnings") == ["ungated", "small_sample"]
     assert (table.writes, len(_posts(updraft))) == (writes, posts)
     after = (await client.get("/api/v1/benches/pilot")).json()
     assert after == before

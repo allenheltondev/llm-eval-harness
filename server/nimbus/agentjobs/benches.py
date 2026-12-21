@@ -17,9 +17,15 @@ team's job once per run key, so sending a request again starts only the teams th
 started (the rest answer ``duplicate``). The first request of a task that Updraft answers
 names the commit its teams start from (``baseSha``); every later request of that task --
 another trial, a team appended, a retry -- sends that commit, so all of the task's jobs
-start from it. Nothing else is
-checked before dispatch: whether the arms of a task ran the same work is read from each
-job's ``ran`` once it finishes (:mod:`nimbus.agentjobs.benchmark`).
+start from it. A task that pins its ``base`` sends that commit with every request, its
+first included, and never takes one from Updraft. Whether the arms of a task ran the same
+work is read from each job's ``ran`` once it finishes (:mod:`nimbus.agentjobs.benchmark`).
+
+A task may carry a **grading fixture** (:mod:`nimbus.agentjobs.fixtures`): its base, where
+its hidden tests live and run, and their ref and commit -- never their content. A bench may
+name a default ``grading`` (remote and image) its tasks share. A graded task is dispatched
+only once a validation of exactly its fixture is on record (``ok``); the route works out
+which cells are blocked and :func:`run_bench` skips them (``blocked``), sending the rest.
 
 Appending may add teams and tasks and change a task's tags (they only group tasks in the
 report). A task's issue may not change: the cells already sent under its id would mean
@@ -46,6 +52,7 @@ import httpx
 from boto3.dynamodb.conditions import Attr, Key
 from botocore.exceptions import ClientError
 
+from nimbus.agentjobs import fixtures
 from nimbus.agentjobs import updraft as contract
 from nimbus.agentjobs.benchmark import MAX_ARMS, MAX_CELLS, MAX_TASKS, MAX_TRIALS
 from nimbus.agentjobs.compare import wilson
@@ -169,8 +176,22 @@ def new_bench(spec: Mapping[str, Any], catalog: Mapping[str, Any]) -> dict[str, 
     trials = spec.get("trials", 1)
     if type(trials) is not int or not 1 <= trials <= MAX_TRIALS:
         raise BadRequestError(f"trials must be a whole number from 1 to {MAX_TRIALS}")
+    extra: dict[str, Any] = {}
+    if spec.get("grading") is not None:
+        grading, problems = fixtures.grading_problems(spec["grading"], "grading")
+        if problems:
+            raise BadRequestError("; ".join(problems), detail={"problems": problems})
+        extra["grading"] = grading
+    single = spec.get("single_agent_teams")
+    if single is not None:
+        if not isinstance(single, bool):
+            raise BadRequestError("single_agent_teams must be true or false")
+        if single:
+            # Each arm is one fixed agent (model): a pool of several is refused at dispatch.
+            extra["single_agent_teams"] = True
     now = _now()
     return {
+        **extra,
         "benchmark_id": benchmark_id,
         "repository": catalog["repository"],
         "workflow": workflow["id"],
@@ -220,14 +241,34 @@ def _task_tags(raw: Any) -> list[str]:
     return list(dict.fromkeys(tags))
 
 
+def checked_fixture(
+    raw: Mapping[str, Any], task_id: str, default: Mapping[str, Any] | None
+) -> dict[str, Any]:
+    """A task's grading fixture (:func:`nimbus.agentjobs.fixtures.task_fixture`), with the
+    grading it runs under from the task or ``default``; refused naming every problem."""
+    where = f"tasks[{task_id}]"
+    try:
+        found = fixtures.task_fixture(raw, where)
+    except fixtures.FixtureError as exc:
+        raise BadRequestError(str(exc), detail={"task": task_id, "problems": exc.problems}) from exc
+    if fixtures.missing_grading(found, default):
+        problem = (
+            f"{where}: a task with a grading fixture needs grading (remote and image), its own "
+            "or the benchmark's; missing: grading"
+        )
+        raise BadRequestError(problem, detail={"task": task_id, "problems": [problem]})
+    return found
+
+
 def add_task(bench: dict[str, Any], raw: Mapping[str, Any]) -> dict[str, Any]:
     """The bench with task ``raw`` added -- or, for a task already there, its tags updated;
-    a task already there on another issue is refused."""
+    a task already there on another issue, or with another grading fixture, is refused."""
     task_id = _id(raw.get("id"), "task id")
     issue = raw.get("issue")
     if type(issue) is not int or issue < 1:
         raise BadRequestError("issue must be the number of an issue in the benchmark repository")
     tags = _task_tags(raw.get("tags"))
+    fixture = checked_fixture(raw, task_id, bench.get("grading"))
     tasks = [dict(task) for task in bench["tasks"]]
     existing = next((task for task in tasks if task["id"] == task_id), None)
     if existing is not None:
@@ -236,13 +277,37 @@ def add_task(bench: dict[str, Any], raw: Mapping[str, Any]) -> dict[str, Any]:
                 "That task is another issue; add it under a new id",
                 detail={"task": task_id, "issue": existing["issue"]},
             )
+        named = any(raw.get(key) is not None for key in fixtures.FIXTURE_KEYS)
+        if named and fixture != fixtures.fixture_view(existing):
+            # Its cells and evidence are of the fixture it was added with.
+            raise ConflictError(
+                "That task has another grading fixture; a fixture never changes: add the "
+                "task under a new id",
+                detail={"task": task_id},
+            )
         existing["tags"] = tags
         return {**bench, "tasks": tasks}
     if len(tasks) >= MAX_TASKS:
         raise BadRequestError(f"One benchmark holds at most {MAX_TASKS} tasks")
     _check_cells(len(bench["teams"]), len(tasks) + 1, bench["trials"])
-    tasks.append({"id": task_id, "issue": issue, "tags": tags})
+    tasks.append({"id": task_id, "issue": issue, "tags": tags, **fixture})
     return {**bench, "tasks": tasks}
+
+
+def pinned_base(task: Mapping[str, Any]) -> str | None:
+    """The commit a task pins every team to, if it names one."""
+    base = task.get("base")
+    return base if isinstance(base, str) else None
+
+
+def enforced(bench: Mapping[str, Any]) -> bool:
+    """Whether dispatching the bench is gated (a task pins a base or carries a fixture, or
+    the bench requires single-agent teams). A bench with none of these dispatches exactly
+    as one always has."""
+    return bool(bench.get("single_agent_teams")) or any(
+        any(task.get(key) is not None for key in fixtures.FIXTURE_KEYS)
+        for task in bench.get("tasks") or []
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -443,6 +508,11 @@ class BenchStore:
     def __init__(self, table: Any) -> None:
         self._table = table
 
+    @property
+    def table(self) -> Any:
+        """The table the benches are on: where their validations and grades are kept too."""
+        return self._table
+
     def get(self, benchmark_id: str) -> dict[str, Any] | None:
         item = self._table.get_item(
             Key={"pk": bench_key(benchmark_id), "sk": META_SK}, ConsistentRead=True
@@ -555,7 +625,11 @@ def maybe_pinned(result: Mapping[str, Any]) -> bool:
 
 
 def _task_base(done: Mapping[str, Mapping[str, Any]], bench: Mapping[str, Any], task_id: str):
-    """The commit a task's teams start from: the first Updraft named for it, if any."""
+    """The commit a task's teams start from: the one it pins, else the first Updraft named
+    for it, if any."""
+    task = next((t for t in bench["tasks"] if t["id"] == task_id), None)
+    if task is not None and pinned_base(task):
+        return pinned_base(task)
     for _, team, trial in (c for c in cells(bench) if c[0]["id"] == task_id):
         base = (done.get(cell_key(task_id, team, trial)) or {}).get("base_sha")
         if base:
@@ -585,6 +659,7 @@ def run_bench(
     batch: int = DISPATCH_BATCH,
     pass_id: str | None = None,
     budget: float = DISPATCH_BUDGET_SECONDS,
+    blocked: Mapping[str, list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Send up to ``batch`` team runs, one per task and trial, of the teams not yet
     dispatched there; record how each team went.
@@ -601,8 +676,14 @@ def run_bench(
     start it from a later commit, and a retry carrying that commit would conflict with the
     first pin. So the task is held: only the unanswered trial is replayed, with the same tags
     and no base, until an answer names the commit. Held cells count in ``held``, not
-    ``remaining``: they wait for a later pass.
+    ``remaining``: they wait for a later pass. A task that pins its base is never held:
+    every request names that commit.
+
+    ``blocked`` maps a cell key to why it may not be dispatched now (its task's hidden
+    tests not validated, ...): those cells are neither sent nor recorded, and are listed
+    in ``blocked`` with their reasons; every other cell goes as usual.
     """
+    blocked = blocked or {}
     if not bench["teams"] or not bench["tasks"]:
         raise BadRequestError("Add at least one team and one task before running")
     deadline = updraft.clock() + budget
@@ -626,6 +707,8 @@ def run_bench(
         for trial in range(1, bench["trials"] + 1):
             teams, unsent = [], False
             for team in bench["teams"]:
+                if cell_key(task["id"], team, trial) in blocked:
+                    continue
                 result = done.get(cell_key(task["id"], team, trial))
                 if result is None:
                     teams.append(team)
@@ -706,7 +789,7 @@ def run_bench(
     stopped = sum(n for _, n in answers)
     held += stopped
     left = sum(len(teams) for _, _, teams in todo) - len(results) - stopped
-    return {
+    answer: dict[str, Any] = {
         "benchmark_id": bench["benchmark_id"],
         "sent": [r for r in results if dispatched(r)],
         "refused": [r for r in results if not dispatched(r)],
@@ -714,6 +797,14 @@ def run_bench(
         "held": held,
         "total": len(cells(bench)),
     }
+    if blocked:
+        answer["blocked"] = [
+            {"task_id": task["id"], "team": team, "trial": trial, "reasons": reasons}
+            for task, team, trial in cells(bench)
+            if (reasons := blocked.get(cell_key(task["id"], team, trial))) is not None
+            and not dispatched(done.get(cell_key(task["id"], team, trial)) or {})
+        ]
+    return answer
 
 
 def progress(bench: Mapping[str, Any], store: BenchStore) -> dict[str, int]:

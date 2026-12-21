@@ -45,10 +45,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
-import hashlib
+import getpass
 import json
 import os
-import re
 import secrets
 import shutil
 import signal
@@ -60,7 +59,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TextIO
 
-from nimbus.agentjobs import hidden_tests
+from nimbus.agentjobs import fixtures, hidden_tests
+from nimbus.agentjobs.fixtures import MAX_GRADES_PER_REQUEST
 from nimbus.cli import bench, remote, render
 from nimbus.config import user_data_dir
 from nimbus.errors import AppError
@@ -104,11 +104,7 @@ def grading_remote(suite: bench.Suite) -> str:
 
 
 def _same_remote(a: str, b: str) -> bool:
-    def identity(url: str) -> str:
-        url = re.sub(r"^(?:https?://|ssh://|git://)(?:[^@/]+@)?|^[^@/]+@", "", url.strip())
-        return re.sub(r"(?:\.git)?/*$", "", url.replace(":", "/", 1)).lower()
-
-    return identity(a) == identity(b)
+    return fixtures.same_remote(a, b)
 
 
 def isolated(suite: bench.Suite) -> bool:
@@ -493,6 +489,8 @@ def validate_task(
         "status": ERROR,
         "ok": False,
         "key": validation_key(suite, task),
+        # What the key covers: the stack holds recorded evidence to it.
+        "identity": validation_identity(suite, task),
         "ref": hidden["ref"],
         "sha": hidden["sha"],
         "base_sha": task["base"],
@@ -616,16 +614,21 @@ def validation_key(suite: bench.Suite, task: dict[str, Any]) -> str:
     """What a validation covers: the repository, the grading remote, the hidden tests
     (ref, commit, paths, command, expected count), the base, reference and faults they
     ran on, and the image they ran in. Any change to one is another, unvalidated, thing."""
-    covered = {
-        "repository": suite.repository,
-        "remote": grading_remote(suite),
-        "hidden_tests": task["hidden_tests"],
-        "base": task["base"],
-        "reference": task.get("reference"),
-        "faults": task.get("faults") or [],
-        "sandbox": sandbox_of(suite),
-    }
-    return hashlib.sha256(json.dumps(covered, sort_keys=True).encode()).hexdigest()
+    return fixtures.key_of(validation_identity(suite, task))
+
+
+def validation_identity(suite: bench.Suite, task: dict[str, Any]) -> dict[str, Any]:
+    """Everything one validation covers (:func:`nimbus.agentjobs.fixtures.covered`): what
+    the stack holds a recorded validation to (``record_bench_validation``)."""
+    return fixtures.covered(
+        repository=suite.repository,
+        remote=grading_remote(suite),
+        hidden=task["hidden_tests"],
+        base=task["base"],
+        reference=task.get("reference"),
+        faults=task.get("faults"),
+        sandbox=sandbox_of(suite),
+    )
 
 
 def load_validated() -> dict[str, Any]:
@@ -671,13 +674,22 @@ def graded_tasks(suite: bench.Suite) -> list[dict[str, Any]]:
 def grading_expectations(suite: bench.Suite, tasks: list[dict[str, Any]]) -> dict[str, Any]:
     """What the stack is told of each task's grading (``PUT .../grading``): that its jobs
     need a hidden-test grade, and the validation every one of them is held to. Nothing of
-    the hidden tests themselves."""
+    the hidden tests themselves beyond the digest of the test cases a pass runs."""
+    validated = load_validated()
     return {
         "tasks": [
             {
                 "task_id": task["id"],
                 "validation": validation_key(suite, task),
                 "sha": task["hidden_tests"]["sha"],
+                "expected_total": task["hidden_tests"]["expected_total"],
+                **(
+                    {"tests_digest": digest}
+                    if (digest := (validated.get(validation_key(suite, task)) or {}).get(
+                        "tests_digest"
+                    ))
+                    else {}
+                ),
             }
             for task in tasks
         ]
@@ -892,8 +904,29 @@ _COUNTS = ("passed", "failed", "errored", "total")
 NO_HEAD = "the job's pull request has no recorded head commit"
 
 
+def grader() -> str:
+    """Who ran ``nimbus bench grade``, as recorded with each grade."""
+    try:
+        return f"nimbus-cli:{getpass.getuser()}"
+    except Exception:  # noqa: BLE001 -- no login name in some containers
+        return "nimbus-cli"
+
+
+def _batches(grades: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    size = MAX_GRADES_PER_REQUEST
+    return [grades[i : i + size] for i in range(0, len(grades), size)]
+
+
 async def grade(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     suite: bench.Suite = args.bench_suite
+    justification = (getattr(args, "justification", None) or "").strip()
+    if args.regrade and not justification:
+        bench._write(
+            err,
+            "nimbus: --regrade needs --justification: a different grade replaces the one on "
+            "record only with a written reason, stored with it\n",
+        )
+        return bench.EXIT_USAGE
     tasks = _chosen(suite, list(dict.fromkeys(args.task or [])), args.suite, err)
     if tasks is None:
         return bench.EXIT_USAGE
@@ -943,7 +976,9 @@ async def grade(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         rows: list[dict[str, Any]] = []
         grades: list[dict[str, Any]] = []
         evidence = _load_grades(args.benchmark_id)
+        refused: list[dict[str, Any]] = []
         skipped = 0
+        graded_by = grader()
         for task in tasks:
             hidden = task["hidden_tests"]
             key = validation_key(suite, task)
@@ -979,7 +1014,13 @@ async def grade(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
                         if run.get("duration_ms") is not None
                         else {}
                     ),
+                    **(
+                        {"tests_digest": digest}
+                        if (digest := (validated.get(key) or {}).get("tests_digest"))
+                        else {}
+                    ),
                     "graded_at": datetime.now(UTC).isoformat(),
+                    "graded_by": graded_by,
                 }
                 grades.append({"job": trial["id"], "hidden_tests": entry})
                 row = {
@@ -1009,7 +1050,19 @@ async def grade(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
                 bench._write(err, f"| {where}: {entry['status']}{counts}{why}\n")
         if grades:
             _atomic_write(grades_path(args.benchmark_id), evidence)
-            await api.put(f"/agent-jobs/benchmarks/{args.benchmark_id}/grades", {"grades": grades})
+            for batch in _batches(grades):
+                body: dict[str, Any] = {"grades": batch}
+                if args.regrade:
+                    body.update(regrade=True, justification=justification)
+                answer = await api.put(f"/agent-jobs/benchmarks/{args.benchmark_id}/grades", body)
+                for result in (answer or {}).get("results") or []:
+                    if result.get("outcome") == "refused":
+                        refused.append(result)
+    for result in refused:
+        bench._write(
+            err,
+            f"nimbus: not recorded: {result.get('job')}: {result.get('reason') or 'refused'}\n",
+        )
     errors = sum(1 for row in rows if row["status"] == "error")
     bench._write(
         err,
@@ -1024,6 +1077,7 @@ async def grade(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         "graded": len(rows),
         "already_graded": skipped,
         "errors": errors,
+        "refused": [result.get("job") for result in refused],
         "grades": rows,
     }
     if args.json:
@@ -1042,4 +1096,4 @@ async def grade(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         ]
         headers = ["TASK", "ARM", "TRIAL", "STATUS", "PASSED", "HEAD"]
         bench._write(out, render.table(table, headers) + "\n")
-    return bench.EXIT_FAILED if errors else bench.EXIT_OK
+    return bench.EXIT_FAILED if errors or refused else bench.EXIT_OK

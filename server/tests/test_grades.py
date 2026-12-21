@@ -7,7 +7,7 @@ from typing import Any
 
 from nimbus.agentjobs import benchmark as bench
 from nimbus.agentjobs import hidden_tests
-from nimbus.agentjobs.grades import GradesRequest, GradeStore, GradingRequest, attach
+from nimbus.agentjobs.grades import GradeStore, GradingRequest, JobGrade, attach
 from tests.fake_table import FakeTable
 from tests.test_agentjobs_benchmark import (  # noqa: F401 - fixtures
     WINDOW,
@@ -61,21 +61,31 @@ def expecting(*cases: str, validation: str = V1) -> dict[str, dict[str, Any]]:
 # --------------------------------------------------------------------------- #
 
 
-def test_grades_are_kept_per_benchmark_and_a_regrade_replaces():
+def record(store: GradeStore, benchmark: str, job_id: str, hidden: dict[str, Any], **kw: Any):
+    return store.record(
+        benchmark,
+        JobGrade.model_validate({"job": job_id, "hidden_tests": hidden}),
+        recorded_by="test",
+        **kw,
+    )
+
+
+def test_grades_are_kept_per_benchmark_and_a_regrade_needs_a_justification():
     store = GradeStore(FakeTable())
-    request = GradesRequest.model_validate(
-        {
-            "grades": [
-                {"job": "updraft-prod#j1", "hidden_tests": grade("failed", "flash", failed=1)},
-                {"job": "updraft-prod#j2", "hidden_tests": grade("passed", "baseline")},
-            ]
-        }
+    failed = grade("failed", "flash", failed=1)
+    assert record(store, "run-1", "updraft-prod#j1", failed)["outcome"] == "recorded"
+    assert record(store, "run-1", "updraft-prod#j2", grade("passed", "baseline"))["outcome"] == (
+        "recorded"
     )
-    assert store.put("run-1", request.grades) == 2
-    again = GradesRequest.model_validate(
-        {"grades": [{"job": "updraft-prod#j1", "hidden_tests": grade("passed", "flash")}]}
+    # The same grade again is a no-op; a different one is refused unless a justified regrade.
+    assert record(store, "run-1", "updraft-prod#j1", failed)["outcome"] == "unchanged"
+    passed = grade("passed", "flash")
+    assert record(store, "run-1", "updraft-prod#j1", passed)["outcome"] == "refused"
+    assert store.of("run-1")["updraft-prod#j1"]["hidden_tests"]["status"] == "failed"
+    regraded = record(
+        store, "run-1", "updraft-prod#j1", passed, regrade=True, justification="flaky runner"
     )
-    store.put("run-1", again.grades)
+    assert regraded["outcome"] == "regraded"
     found = store.of("run-1")
     assert sorted(found) == ["updraft-prod#j1", "updraft-prod#j2"]
     assert found["updraft-prod#j1"]["hidden_tests"]["status"] == "passed"
@@ -89,10 +99,8 @@ def test_a_long_list_of_grades_is_read_page_by_page():
             return super().query(**kwargs, Limit=1)
 
     store = GradeStore(Paged())
-    request = GradesRequest.model_validate(
-        {"grades": [{"job": f"s#j{n}", "hidden_tests": grade("passed", "flash")} for n in range(3)]}
-    )
-    store.put("run-1", request.grades)
+    for n in range(3):
+        record(store, "run-1", f"s#j{n}", grade("passed", "flash"))
     assert sorted(store.of("run-1")) == ["s#j0", "s#j1", "s#j2"]
 
 
@@ -259,7 +267,11 @@ def test_a_task_regraded_for_only_some_teams_is_not_ranked():
 def test_grades_of_mixed_definitions_are_not_comparable_even_with_no_record():
     jobs = [graded("c1", "flash", "passed", V2), graded("c1", "baseline", "passed", V1)]
     report = bench.benchmark_report(jobs, "run-1")
-    assert report["grading"] == {"required_tasks": [], "mixed_tasks": ["c1"]}
+    grading = report["grading"]
+    assert (grading["required_tasks"], grading["mixed_tasks"]) == ([], ["c1"])
+    # Each job the ranking waits on is named: both were graded under no one definition.
+    assert grading["ungraded_jobs"] == []
+    assert sorted(job["arm"] for job in grading["stale_jobs"]) == ["baseline", "flash"]
     results = report["tasks"][0]["results"]
     assert results["flash"]["hidden_tests_passed"] is None
     assert results["baseline"]["hidden_tests_passed"] is None
@@ -421,18 +433,25 @@ async def test_the_api_records_grades_and_the_report_reads_them(client, table): 
     flash = before["tasks"][0]["results"]["flash"]["id"]
     baseline = before["tasks"][0]["results"]["baseline"]["id"]
 
+    task = {"task_id": "c1", "validation": V1, "sha": HIDDEN_SHA, "expected_total": 4}
+    assert (await client.put(GRADING, json={"tasks": [task]})).status_code == 200
+    more = {"validation": V1, "graded_by": "nimbus-cli:test"}
     body = {
         "grades": [
-            {"job": flash, "hidden_tests": grade("passed", "flash", passed=4, failed=0, total=4)},
+            {
+                "job": flash,
+                "hidden_tests": grade("passed", "flash", passed=4, failed=0, total=4, **more),
+            },
             {
                 "job": baseline,
-                "hidden_tests": grade("failed", "baseline", passed=3, failed=1, total=4),
+                "hidden_tests": grade("failed", "baseline", passed=3, failed=1, total=4, **more),
             },
         ]
     }
     recorded = await client.put(GRADES, json=body)
     assert recorded.status_code == 200
-    assert recorded.json() == {"benchmark_id": "run-1", "recorded": 2}
+    assert recorded.json()["recorded"] == 2
+    assert recorded.json()["counts"] == {"recorded": 2}
 
     after = (await client.get(REPORT, params=WINDOW)).json()
     assert after["primary_metric"] == "hidden_test_pass_rate"
@@ -486,3 +505,48 @@ async def test_a_server_without_the_table_records_no_grades():
     assert refused.json()["error"]["code"] == "agent_jobs_unavailable"
     assert unrecorded.status_code == 400
     assert unrecorded.json()["error"]["code"] == "agent_jobs_unavailable"
+
+
+async def test_the_cli_route_holds_grades_to_the_same_rules(client, table):  # noqa: F811
+    """``PUT .../grades`` (``nimbus bench grade``) is no back door: it writes through the
+    same checks as ``record_bench_grades``."""
+    seed(table, "c1", "flash", pr=pr("flash"))
+    flash = (await client.get(REPORT, params=WINDOW)).json()["tasks"][0]["results"]["flash"]["id"]
+    more = {"validation": V1, "graded_by": "nimbus-cli:test"}
+    failed = {"job": flash, "hidden_tests": grade("failed", "flash", failed=1, total=4, **more)}
+    failed["hidden_tests"]["passed"] = 3
+
+    # No grading definition on record: nothing to hold the grade to, so nothing is written.
+    refused = await client.put(GRADES, json={"grades": [failed]})
+    assert refused.status_code == 400
+    assert "no grading definition" in str(refused.json())
+
+    task = {"task_id": "c1", "validation": V1, "sha": HIDDEN_SHA, "expected_total": 4}
+    await client.put(GRADING, json={"tasks": [task]})
+    # Who graded is required; counts must agree with the outcome and expected_total.
+    anonymous = {**failed, "hidden_tests": {**failed["hidden_tests"], "graded_by": None}}
+    assert (await client.put(GRADES, json={"grades": [anonymous]})).status_code == 400
+    lying = {**failed, "hidden_tests": {**failed["hidden_tests"], "status": "passed"}}
+    assert (await client.put(GRADES, json={"grades": [lying]})).status_code == 400
+    stale = {**failed, "hidden_tests": {**failed["hidden_tests"], "validation": V2}}
+    assert (await client.put(GRADES, json={"grades": [stale]})).status_code == 400
+
+    first = await client.put(GRADES, json={"grades": [failed]})
+    assert first.json()["counts"] == {"recorded": 1}
+    again = await client.put(GRADES, json={"grades": [failed]})
+    assert again.json()["counts"] == {"unchanged": 1}
+
+    passed = {
+        "job": flash,
+        "hidden_tests": grade("passed", "flash", passed=4, failed=0, total=4, **more),
+    }
+    replaced = await client.put(GRADES, json={"grades": [passed]})
+    assert replaced.json()["counts"] == {"refused": 1}
+    unjustified = await client.put(GRADES, json={"grades": [passed], "regrade": True})
+    assert unjustified.status_code == 400
+    justified = await client.put(
+        GRADES, json={"grades": [passed], "regrade": True, "justification": "runner was down"}
+    )
+    assert justified.json()["counts"] == {"regraded": 1}
+    history = GradeStore(table).history("run-1", flash)
+    assert any((h.get("regrade") or {}).get("justification") == "runner was down" for h in history)

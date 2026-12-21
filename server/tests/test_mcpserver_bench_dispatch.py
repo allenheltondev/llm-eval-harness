@@ -23,6 +23,7 @@ from nimbus.mcpserver.server import ServerDeps, build_server
 from nimbus.mcpserver.shared import READ, WRITE, ToolError
 from nimbus.mcpserver.tools import bench_dispatch
 from nimbus.routers import benches
+from tests import test_grading_evidence as evidence_mod
 from tests.fake_mcp_backend import FakeBackend
 from tests.fake_table import FakeTable
 from tests.test_benches import FakeUpdraft
@@ -128,8 +129,11 @@ def test_every_tool_is_bench_write_but_the_preflight():
         "preflight_bench",
         "dispatch_bench",
         "launch_bench_suite",
+        "record_bench_validation",
+        "record_bench_grades",
     }
     assert bench_dispatch.SPENDING_TOOLS == ("dispatch_bench",)
+    assert bench_dispatch.EVIDENCE_TOOLS == ("record_bench_validation", "record_bench_grades")
     assert tools.pop("preflight_bench").annotations == READ
     assert all(tool.annotations == WRITE for tool in tools.values())
     assert {catalog.areas[name] for name in tools} == {"bench"}
@@ -376,13 +380,128 @@ async def test_a_refused_task_keeps_the_ones_before_it(server):
     assert "Nothing was added; " in first
 
 
-async def test_a_task_carries_only_an_id_an_issue_and_tags(server):
+async def test_a_task_carries_refs_and_shas_never_test_content(server):
     await call(server, "create_bench", {"benchmark_id": "b1", "workflow": "build"})
+    # Hidden tests are named by ref and commit; a mapping of anything else is refused.
     with pytest.raises(SdkToolError, match="hidden_tests"):
         await server.call_tool(
             "add_bench_tasks",
             {"benchmark_id": "b1", "tasks": [{"id": "t", "issue": 17, "hidden_tests": {}}]},
         )
+    with pytest.raises(SdkToolError, match="content"):
+        await server.call_tool(
+            "add_bench_tasks",
+            {
+                "benchmark_id": "b1",
+                "tasks": [
+                    {
+                        "id": "t",
+                        "issue": 17,
+                        "hidden_tests": {**evidence_mod.HIDDEN, "content": "def test(): ..."},
+                    }
+                ],
+            },
+        )
+
+
+async def test_a_partial_fixture_is_refused_naming_what_is_missing(server):
+    await call(
+        server,
+        "create_bench",
+        {"benchmark_id": "b1", "workflow": "build", "grading": evidence_mod.GRADING},
+    )
+    task = evidence_mod.graded_task(reference=None)
+    text = await refused(server, "add_bench_tasks", {"benchmark_id": "b1", "tasks": [task]})
+    assert "missing: reference" in text and "Nothing was added" in text
+
+
+# --------------------------------------------------------------------------- #
+# Grading evidence
+# --------------------------------------------------------------------------- #
+
+
+async def build_graded(server) -> None:
+    await call(
+        server,
+        "create_bench",
+        {"benchmark_id": "b1", "workflow": "build", "grading": evidence_mod.GRADING},
+    )
+    await call(server, "add_bench_team", {"benchmark_id": "b1", "name": "flash"})
+    await call(
+        server,
+        "add_bench_tasks",
+        {"benchmark_id": "b1", "tasks": [evidence_mod.graded_task(), {"id": "d", "issue": 17}]},
+    )
+
+
+async def test_an_unvalidated_task_is_blocked_until_its_validation_is_recorded(server, updraft):
+    await build_graded(server)
+    checked = await call(server, "preflight_bench", {"benchmark_id": "b1"})
+    assert "hidden_tests_not_validated" in {b["code"] for b in checked["blockers"]}
+    ran = await call(server, "dispatch_bench", {"benchmark_id": "b1"})
+    assert ran["done"] is False and "no override" in ran["next"].lower()
+    assert [c["task_id"] for c in ran["blocked"]] == ["retry"]
+    assert cells_sent(updraft) == [("d", "flash")]
+
+    recorded = await call(
+        server,
+        "record_bench_validation",
+        {"benchmark_id": "b1", "task_id": "retry", "evidence": evidence_mod.evidence()},
+    )
+    assert recorded["outcome"] == "recorded" and recorded["validation"]["validated"] is True
+    again = await call(
+        server,
+        "record_bench_validation",
+        {"benchmark_id": "b1", "task_id": "retry", "evidence": evidence_mod.evidence()},
+    )
+    assert again["outcome"] == "unchanged"
+    ran = await call(server, "dispatch_bench", {"benchmark_id": "b1"})
+    assert ran["done"] is True and "blocked" not in ran
+    assert [b["baseSha"] for b in runs_sent(updraft) if b["tags"]["taskId"] == "retry"] == [
+        evidence_mod.BASE
+    ]
+
+
+async def test_mismatched_evidence_is_refused_naming_the_field(server):
+    await build_graded(server)
+    body = evidence_mod.evidence(expected_total=5)
+    text = await refused(
+        server,
+        "record_bench_validation",
+        {"benchmark_id": "b1", "task_id": "retry", "evidence": body},
+    )
+    assert "expected_total" in text
+    text = await refused(
+        server,
+        "record_bench_validation",
+        {"task_id": "retry", "evidence": evidence_mod.evidence()},
+    )
+    assert "exactly one of benchmark_id or suite_id" in text
+
+
+async def test_grades_are_recorded_through_the_tool(server, table):
+    await build_graded(server)
+    await call(
+        server,
+        "record_bench_validation",
+        {"benchmark_id": "b1", "task_id": "retry", "evidence": evidence_mod.evidence()},
+    )
+    job = evidence_mod.put_job(table, "flash", benchmark="b1")
+    grade = evidence_mod.grade_of(job, "flash")
+    done = await call(server, "record_bench_grades", {"benchmark_id": "b1", "grades": [grade]})
+    assert done["counts"] == {"recorded": 1}
+    again = await call(server, "record_bench_grades", {"benchmark_id": "b1", "grades": [grade]})
+    assert again["counts"] == {"unchanged": 1}
+    text = await refused(
+        server,
+        "record_bench_grades",
+        {
+            "benchmark_id": "b1",
+            "grades": [evidence_mod.grade_of(job, "flash", "failed")],
+            "regrade": True,
+        },
+    )
+    assert "justification" in text
 
 
 # --------------------------------------------------------------------------- #
