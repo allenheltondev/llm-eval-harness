@@ -82,6 +82,23 @@ class Layers(unittest.TestCase):
         self.assertEqual(os.listdir(self.root / "a"), ["new"])
         self.assertEqual(os.listdir(self.root / "b"), ["kept"])
 
+    def test_a_whiteout_hides_the_layers_below_wherever_it_comes(self) -> None:
+        self.unpack(("file", "a/b/old", ""), ("file", "c/name", "old"), ("file", "c/d/old", ""))
+        self.unpack(
+            *(("file", "a/b/new", ""), ("file", "a/.wh..wh..opq", "")),
+            *(("file", "c/name", "new"), ("file", "c/.wh.name", "")),
+            *(("file", "c/d/new", ""), ("file", "c/.wh.d", "")),
+        )
+        self.assertEqual(os.listdir(self.root / "a/b"), ["new"])
+        self.assertEqual((self.root / "c/name").read_text(), "new")
+        self.assertEqual(os.listdir(self.root / "c/d"), ["new"])
+
+    def test_a_directory_replaces_a_link_to_one(self) -> None:
+        self.unpack(("file", "real/kept", ""), ("sym", "way", "real"))
+        self.unpack(("dir", "way", ""), ("file", "way/new", ""))
+        self.assertFalse((self.root / "way").is_symlink())
+        self.assertEqual(os.listdir(self.root / "real"), ["kept"])
+
     def test_no_link_leads_out_of_the_root(self) -> None:
         for target in (str(self.outside), "../outside", "../../../../../../" + str(self.outside)):
             self.unpack(("sym", "way", target))

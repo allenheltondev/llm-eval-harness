@@ -79,6 +79,8 @@ exec /bin/sh -c "$last"
 class Machines:
     """CodeBuild: the builds started, run when the test says so."""
 
+    host = validation_runs.CODEBUILD
+
     def __init__(self, table: FakeTable) -> None:
         self.table = table
         self.started: list[tuple[str, str]] = []
@@ -546,6 +548,38 @@ def test_a_run_whose_machine_is_gone_is_over_and_can_say_nothing_more(table, mac
     runs = RunStore(table)
     assert runs.advance(key, first, state="finished") is None
     assert runs.get(key)["run_id"] == machines.started[1][1] != first
+
+
+@pytest.mark.parametrize(
+    ("before", "after"), [("codebuild", "microvm"), ("microvm", "codebuild"), (None, "microvm")]
+)
+def test_a_run_left_on_the_other_host_is_neither_asked_about_nor_stuck(
+    table, machines, monkeypatch, before, after
+):
+    runs = RunStore(table)
+    machines.host = before or "codebuild"
+    ask(table, machines)
+    key, first = machines.started[0]
+    assert runs.get(key)["host"] == machines.host
+    if before is None:  # stored before a run said its host
+        runs.change(key, lambda run: {k: v for k, v in run.items() if k != "host"})
+    machines.host = after
+    monkeypatch.setattr(machines, "ended", lambda _: pytest.fail("asked the wrong service"))
+
+    soon, late = NOW + timedelta(minutes=30), NOW + timedelta(minutes=61)
+    assert ask(table, machines, now=soon)["tasks"][0]["state"] == "queued"
+    # Validation turned off altogether is no different, and starts nothing.
+    assert ask(table, None, now=soon, rerun=True)["tasks"][0]["state"] == "queued"
+    kept = runs.get(key)
+    (task,) = ask(table, machines, now=late)["tasks"]
+    assert task["state"] == "failed" and task["result"]["error"] == "runner_host_changed"
+
+    # Asked for again it need not wait, and the old machine has no say in the new run.
+    runs.change(key, lambda _: kept)
+    assert ask(table, machines, now=soon, rerun=True)["tasks"][0]["state"] == "queued"
+    current = runs.get(key)
+    assert current["run_id"] == machines.started[1][1] != first and current["host"] == after
+    assert runs.advance(key, first, state="running") is None
 
 
 def test_a_run_claimed_and_never_started_is_abandoned_after_a_while(table, machines):

@@ -317,7 +317,9 @@ the `hidden_tests_not_validated` blocker.
 
 **One run per fixture.** The run is claimed with a conditional write on the validation key, so
 concurrent calls, and benches that share a fixture, start one. A machine that dies without
-reporting is noticed on the next call (`runner_stopped`). No model is called, and its
+reporting is noticed on the next call (`runner_stopped`). A run still going when the stack moved
+between CodeBuild and MicroVMs cannot be asked about: it is given up after an hour, or at once
+with `rerun: true` (`runner_host_changed`). No model is called, and its
 role cannot call one.
 
 ### Recording grades and reading them

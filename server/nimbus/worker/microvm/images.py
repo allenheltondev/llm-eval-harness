@@ -146,31 +146,33 @@ def _remove(path: str) -> None:  # pragma: no cover
         os.unlink(path)
 
 
+def _whiteouts(layer: tarfile.TarFile) -> None:  # pragma: no cover
+    """Remove what a layer hides of the ones below it. A pass of its own, before any entry of
+    the layer is there: a whiteout never hides those, wherever in the tar it comes."""
+    for member in layer:
+        parent, name = os.path.split(os.path.normpath("/" + member.name))
+        if name == ".wh..wh..opq":
+            for entry in os.listdir(parent) if os.path.isdir(parent) else ():
+                _remove(os.path.join(parent, entry))
+        elif name.startswith(".wh.") and name[4:] not in ("", ".", ".."):
+            _remove(os.path.join(parent, name[4:]))
+
+
 def _apply(layer: tarfile.TarFile) -> None:  # pragma: no cover
-    """One layer over the current root ("/", after the chroot): whiteouts, then files."""
-    added: set[str] = set()
+    """A layer's own entries, over the current root ("/", after the chroot)."""
     directories: list[tuple[str, tarfile.TarInfo]] = []
     for member in layer:
         path = os.path.normpath("/" + member.name)
         parent, name = os.path.split(path)
-        if name == ".wh..wh..opq":
-            # The directory's older content goes; what this layer already put there stays.
-            for entry in os.listdir(parent) if os.path.isdir(parent) else ():
-                kept = os.path.join(parent, entry)
-                if not any(item == kept or item.startswith(kept + "/") for item in added):
-                    _remove(kept)
-            continue
         if name.startswith(".wh."):
-            _remove(os.path.join(parent, name[4:]))
-            continue
+            continue  # _whiteouts
         if not (member.isreg() or member.isdir() or member.issym() or member.islnk()):
             continue  # devices and pipes: the sandbox brings its own /dev
         if path == "/":
             continue
         os.makedirs(parent, exist_ok=True)
-        if not (member.isdir() and os.path.isdir(path)):
+        if not (member.isdir() and os.path.isdir(path) and not os.path.islink(path)):
             _remove(path)
-        added.add(path)
         if member.isdir():
             os.makedirs(path, exist_ok=True)
             directories.append((path, member))
@@ -207,9 +209,11 @@ def _unpack(blob: Path, media_type: str, root: Path) -> None:
                 os.chroot(root)
                 os.chdir("/")
                 os.umask(0)
-                stream = gzip.GzipFile(fileobj=raw) if _is_gzip(raw) else raw
-                with tarfile.open(fileobj=stream, mode="r|") as layer:
-                    _apply(layer)
+                for step in (_whiteouts, _apply):
+                    raw.seek(0)
+                    stream = gzip.GzipFile(fileobj=raw) if _is_gzip(raw) else raw
+                    with tarfile.open(fileobj=stream, mode="r|") as layer:
+                        step(layer)
                 code = 0
             except BaseException as exc:  # noqa: BLE001 - the child must not return
                 os.write(2, f"layer: {type(exc).__name__}: {exc}\n".encode())
