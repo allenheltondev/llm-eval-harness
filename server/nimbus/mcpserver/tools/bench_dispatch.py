@@ -29,6 +29,7 @@ answered in counts, hashes and error names (:mod:`nimbus.agentjobs.validation_ru
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import secrets
 import time
@@ -36,12 +37,13 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 from urllib.parse import quote
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, WithJsonSchema
 
 from nimbus.agentjobs import updraft as contract
 from nimbus.agentjobs.benches import DISPATCH_BUDGET_SECONDS
 from nimbus.agentjobs.benchmark import MAX_TRIALS
 from nimbus.agentjobs.evidence import MAX_GRADES_PER_REQUEST, MAX_JUSTIFICATION, GradeEntry
+from nimbus.agentjobs.fixture_store import hashes
 from nimbus.mcpserver.shared import (
     READ,
     WRITE,
@@ -226,6 +228,56 @@ class BenchTask(BaseModel):
     )
 
 
+class FixtureFile(BaseModel):
+    """One file of a grading fixture, as text or, when it is not UTF-8 text, base64."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    path: str = Field(
+        description="hidden/<path in the repository>, reference.patch or faults/<name>.patch."
+    )
+    text: str | None = Field(
+        default=None,
+        description="The file's exact text, final newline included (a patch needs one).",
+    )
+    content_base64: str | None = Field(
+        default=None, description="Instead of text: the file's bytes, for one that is not text."
+    )
+    executable: bool = Field(default=False, description="Whether the file is executable.")
+
+
+_FIXTURE_FILES = TypeAdapter(list[FixtureFile])
+
+
+def fixture_files(raw: Any) -> dict[str, dict[str, Any]]:
+    """The upload the route takes. A refusal says what is wrong and where, and quotes
+    nothing: what it was given is a hidden test."""
+    try:
+        given = _FIXTURE_FILES.validate_python(raw)
+    except ValidationError as exc:
+        problems = [
+            f"files.{'.'.join(str(part) for part in error['loc'])}: {error['msg']}"
+            for error in exc.errors(include_input=False, include_url=False)[:5]
+        ]
+        raise ToolError("Not a fixture's files: " + "; ".join(problems)) from None
+    found: dict[str, dict[str, Any]] = {}
+    for index, file in enumerate(given):
+        if (file.text is None) == (file.content_base64 is None):
+            raise ToolError(f"files.{index}: give exactly one of text and content_base64")
+        if file.path in found:
+            raise ToolError(f"files.{index}: an earlier file has the same path")
+        content = file.content_base64
+        if content is None:
+            try:
+                content = base64.b64encode(str(file.text).encode()).decode()
+            except UnicodeEncodeError:
+                raise ToolError(
+                    f"files.{index}: its text is not valid Unicode; send content_base64"
+                ) from None
+        found[file.path] = {"content": content, "executable": file.executable}
+    return found
+
+
 # --------------------------------------------------------------------------- #
 # Building a bench
 # --------------------------------------------------------------------------- #
@@ -356,6 +408,50 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             "only once validate_bench (or record_bench_validation) has an ok validation of "
             "exactly its fixture. If one is "
             "refused, the ones before it are kept and the error says which. Dispatches nothing."
+        ),
+        annotations=WRITE,
+        requires=_requires_bench_stack,
+    )
+
+    async def upload_bench_fixture(
+        # Checked by fixture_files: the SDK's own refusal would quote what it was given.
+        files: Annotated[
+            Any,
+            WithJsonSchema(
+                {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": FixtureFile.model_json_schema(),
+                    "description": "Every file of the fixture, in one call.",
+                }
+            ),
+        ],
+        label: Annotated[
+            str | None,
+            Field(default=None, max_length=100, description="Optional: a name to list it by."),
+        ] = None,
+    ) -> Any:
+        given = fixture_files(files)
+        kept = await backend.request(
+            "POST", _path("fixtures"), json={"label": label, "files": given}
+        )
+        return {**kept, "sha256": hashes(given)}
+
+    registrar.register(
+        "upload_bench_fixture",
+        upload_bench_fixture,
+        title="Upload a grading fixture",
+        description=(
+            "Keep one task's hidden tests in Nimbus: hidden/** (files at repository-relative "
+            "paths, laid over the checkout), reference.patch (the known-good solution, as a patch "
+            "of the task's base) and, optionally, faults/*.patch (broken solutions the tests must "
+            "fail). At most 3.5 MB in all. Returns the fixture's id, which a task names as "
+            "stored_fixture, with counts and each file's SHA-256: compare those with the "
+            "originals', since one changed character is another fixture. The same files again are "
+            "the same fixture; a fixture never changes. No tool reads the content back. You see "
+            "the hidden tests by sending them, so do not use this from an agent or model session "
+            "that takes part in the benchmark. `nimbus bench fixture push` uploads a directory "
+            "without that. Runs and dispatches nothing."
         ),
         annotations=WRITE,
         requires=_requires_bench_stack,

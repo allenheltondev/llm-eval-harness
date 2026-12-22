@@ -127,6 +127,7 @@ def test_every_tool_is_bench_write_but_the_preflight():
         "create_bench",
         "add_bench_team",
         "add_bench_tasks",
+        "upload_bench_fixture",
         "preflight_bench",
         "dispatch_bench",
         "launch_bench_suite",

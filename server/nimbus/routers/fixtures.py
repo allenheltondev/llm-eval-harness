@@ -1,9 +1,8 @@
 """``/fixtures``: the grading fixtures this user keeps in Nimbus
 (:mod:`nimbus.agentjobs.fixture_store`).
 
-Uploading and reading content back take the user's own sign-in. An MCP key acts as its user
-everywhere else, but not here: what a tool is given or answers goes through a model, and a
-hidden test that has been there is no longer hidden. A key may list them.
+An MCP key acts as its user here too, and may upload, but never reads content back: what a
+tool answers goes through a model. Whoever uploads through one has already shown it the files.
 """
 
 from __future__ import annotations
@@ -51,7 +50,8 @@ def get_fixture_store(
 def signed_in_only(request: Request) -> None:
     if request.scope.get(MCP_GRANT_SCOPE_KEY) is not None:
         raise ForbiddenError(
-            "A fixture's content takes your own sign-in, not an MCP key: use nimbus bench fixture"
+            "Reading a fixture's content back takes your own sign-in, not an MCP key: use "
+            "nimbus bench fixture pull"
         )
 
 
@@ -64,7 +64,7 @@ class FixtureUpload(BaseModel):
     files: dict[str, Any]
 
 
-@router.post("/fixtures", status_code=201, dependencies=[Depends(signed_in_only)])
+@router.post("/fixtures", status_code=201)
 def add_fixture(
     request: Request,
     response: Response,

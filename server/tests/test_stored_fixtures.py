@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import io
 import json
 import logging
+from dataclasses import replace
 from typing import Any
 
 import httpx
@@ -265,7 +267,7 @@ async def test_a_user_reads_back_their_own_and_each_read_is_logged(table, s3, ca
         assert (await bob.get("/fixtures")).json() == {"items": []}
 
 
-async def test_an_mcp_key_neither_uploads_nor_reads_content(table, s3):
+async def test_an_mcp_key_uploads_and_lists_but_never_reads_content(table, s3):
     app = fixture_app(table, s3)
     kept, _ = store(table, s3, ADA).add(case(), label=None, added_by="ada")
 
@@ -274,7 +276,8 @@ async def test_an_mcp_key_neither_uploads_nor_reads_content(table, s3):
 
     async with http(as_key) as key:
         assert (await key.get(f"/fixtures/{kept['id']}/content")).status_code == 403
-        assert (await key.post("/fixtures", json={"files": case()})).status_code == 403
+        again = await key.post("/fixtures", json={"files": case()})
+        assert (again.status_code, again.json()["id"]) == (200, kept["id"])
         assert len((await key.get("/fixtures")).json()["items"]) == 1
 
 
@@ -497,6 +500,72 @@ async def test_a_stored_fixture_is_validated_and_the_preflight_clears(
     listed = await call(server, "list_bench_fixtures", {})
     assert [item["id"] for item in listed["items"]] == [found]
     assert "check.sh" not in json.dumps(listed)
+
+
+def as_text(files: dict[str, Any]) -> list[dict[str, Any]]:
+    return [
+        {
+            "path": path,
+            "text": base64.b64decode(given["content"]).decode(),
+            "executable": given["executable"],
+        }
+        for path, given in files.items()
+    ]
+
+
+async def test_a_fixture_uploaded_by_the_tool_is_the_one_the_cli_would_push_and_validates(
+    server, repos, table, s3, machines
+):
+    script = b"\xff\x00"
+    extra = {"path": "hidden/data.bin", "content_base64": base64.b64encode(script).decode()}
+    files = case(**{"hidden/data.bin": file(script)})
+    sent = [*as_text(case()), extra]
+    made = await call(server, "upload_bench_fixture", {"files": sent, "label": "retry"})
+    assert made["id"] == fixture_id(checked_files(files)) and made["added"] is True
+    assert made["label"] == "retry" and made["faults"] == 2
+    assert made["sha256"]["hidden/data.bin"] == hashlib.sha256(script).hexdigest()
+    assert store(table, s3).content(made["id"]) == checked_files(files)
+    assert CHECK.splitlines()[0] not in json.dumps(made)
+    again = await call(server, "upload_bench_fixture", {"files": sent})
+    assert again["added"] is False and again["id"] == made["id"]
+
+    spec = {"benchmark_id": "b1", "workflow": "build", "grading": {"image": IMAGE}}
+    await call(server, "create_bench", spec)
+    await call(server, "add_bench_team", {"benchmark_id": "b1", "name": "flash"})
+    tasks = [stored_task(repos.base, made["id"])]
+    await call(server, "add_bench_tasks", {"benchmark_id": "b1", "tasks": tasks})
+    assert (await validated(server, machines))["state"] == "validated"
+
+
+@pytest.mark.parametrize(
+    ("files", "said"),
+    [
+        ("SECRET", "files.: Input should be a valid list"),
+        ([{"path": "hidden/x", "text": ["SECRET"]}], "files.0.text"),
+        ([{"path": "hidden/x", "SECRET-free": 1}], "files.0"),
+        ([{"path": "hidden/x"}], "exactly one of text"),
+        ([{"path": "hidden/x", "text": "SECRET", "content_base64": "aa=="}], "exactly one"),
+        ([{"path": "hidden/x", "content_base64": "SECRET!"}], "not base64"),
+        ([{"path": "hidden/x", "text": "SECRET \ud800"}], "not valid Unicode"),
+        ([{"path": "hidden/x", "text": "SECRET"}] * 2, "same path"),
+        ([{"path": "x", "text": "SECRET"}], "not a fixture's file"),
+        ([{"path": "hidden/x", "text": "SECRET"}], "needs reference.patch"),
+    ],
+)
+async def test_a_refused_upload_says_where_and_quotes_no_content(server, table, files, said):
+    text = await refused(server, "upload_bench_fixture", {"files": files})
+    assert said in text and "SECRET" not in text.replace("SECRET-free", "")
+    assert table.items == []
+
+
+def test_a_key_that_only_reads_is_offered_no_upload(monkeypatch):
+    monkeypatch.setattr(bench_dispatch, "updraft_connected", lambda ctx: True)
+    grant = replace(local_grant(), scopes=("bench:read",))
+    backend = InProcessBackend(FastAPI(), grant, "cid")
+    deps = ServerDeps(Settings(eval_table="t"), backend, "cid")
+    names = {tool.name for tool in build_server(grant, deps).list_tools()}
+    assert "preflight_bench" in names
+    assert "list_bench_fixtures" in names and "upload_bench_fixture" not in names
 
 
 async def test_a_stored_fixture_needs_no_grading_credential(

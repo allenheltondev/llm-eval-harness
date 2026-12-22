@@ -369,13 +369,15 @@ faults/*.patch     deliberately broken solutions (optional)
 
 `nimbus bench fixture push DIR` keeps it and prints its id: the SHA-256 of every file's path,
 content and executable bit. A task names it as `stored_fixture`. Any change to a file is
-another id, so a fixture no validation covers. At most 3.5 MB in all.
+another id, so a fixture no validation covers. At most 3.5 MB in all. The MCP tool
+`upload_bench_fixture` keeps one the same way, from the files' text; the assistant that sends
+them sees the hidden tests, so use one that takes no part in the benchmark.
 
 - **Where it is.** The files are in the stack's fixture bucket under the user's own prefix;
   the table has the id, label, counts and sizes. The bucket outlives the stack.
 - **Who reads it.** The user who stored it, signed in themselves
   (`GET /fixtures/{id}/content`, `nimbus bench fixture pull`); each read is logged. An MCP key
-  cannot upload or read content, only list. Another user's fixture is "not found".
+  may list and (with `bench:write`) upload, but never read content back. Another user's fixture is "not found".
 - **Validating.** `validate_bench` runs the same gates, in a MicroVM only
   (`BENCH_VALIDATION=microvm`): the broker hands the run its files. On CodeBuild the task is
   refused with `stored_fixture_needs_microvm`. That is the only way: evidence recorded by hand
