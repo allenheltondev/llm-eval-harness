@@ -428,6 +428,12 @@ switch. Two things are set up by hand, once:
    Apply it again if you applied an earlier version: a deploy checks for the current one before it
    starts, and stops with this command if it is missing.
 
+   Coming from a version that ran the validator on CodeBuild (`BENCH_VALIDATION=true`): apply
+   the policy, then deploy. It keeps what the deploy needs to remove the old project, or to put
+   it back if the deploy rolls back. From the moment it is applied until that deploy succeeds,
+   validations on CodeBuild fail and record nothing: the boundary no longer allows them the
+   GitHub token or the table.
+
    It also creates the validator role's permissions boundary, the most that role can ever do,
    without which the role cannot be created. The boundary limits this policy's grants only:
    a deploy role whose other policies allow `iam:*Role*` broadly can still go around it.

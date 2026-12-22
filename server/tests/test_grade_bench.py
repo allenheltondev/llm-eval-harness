@@ -129,6 +129,23 @@ async def test_a_bench_whose_fixture_was_in_a_git_repository_is_not_graded(
     assert machines.started == [] and GradeStore(table).of("gb") == {}
 
 
+@pytest.mark.parametrize("kind", OLD_KINDS)
+async def test_a_retired_tasks_job_with_no_pull_request_gets_no_new_grade(
+    server, table, machines, kind
+):
+    BenchStore(table).create(old_bench(kind))
+    sha = "d" * 40 if kind == "ref" else "7" * 40
+    record(ValidationStore(table), evidence_of(key=OLD_KEYS[kind], sha=sha))
+    put_job(table, "flash", head=None)
+    before = json.dumps(table.items)
+    for more in ({}, {"rerun": True}, {"regrade_reason": "again"}):
+        asked = await call(server, "grade_bench", {"benchmark_id": "gb", **more})
+        (found,) = asked["jobs"]
+        assert (found["state"], found["error"]) == ("failed", "fixture_retired")
+        assert "grade" not in found and asked["all_graded"] is False
+    assert machines.started == [] and json.dumps(table.items) == before
+
+
 async def test_an_unvalidated_tasks_jobs_wait_for_validate_bench(
     server, repos, table, s3, machines
 ):

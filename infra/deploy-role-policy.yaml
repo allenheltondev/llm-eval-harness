@@ -125,6 +125,25 @@ Resources:
             Condition:
               StringEquals:
                 iam:PassedToService: lambda.amazonaws.com
+          # Retiring the CodeBuild project earlier versions ran the validator in. This policy is
+          # applied before the deploy that removes the project, which then reads and deletes
+          # it, or puts it back if it rolls back. No template creates it any more: drop these
+          # two statements once every stack has deployed without it.
+          - Sid: RetiredProject
+            Effect: Allow
+            Action:
+              - codebuild:BatchGetProjects
+              - codebuild:DeleteProject
+              - codebuild:CreateProject
+              - codebuild:UpdateProject
+            Resource: !Sub arn:${AWS::Partition}:codebuild:${AWS::Region}:${AWS::AccountId}:project/${AppStackName}-bench-validator
+          - Sid: RetiredProjectRole
+            Effect: Allow
+            Action: iam:PassRole
+            Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AppStackName}-BenchValidatorRole-*
+            Condition:
+              StringEquals:
+                iam:PassedToService: codebuild.amazonaws.com
           - Sid: ValidatorLogs
             Effect: Allow
             Action:

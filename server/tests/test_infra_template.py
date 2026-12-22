@@ -17,8 +17,10 @@ configured:
 from __future__ import annotations
 
 import importlib
+import json
 import os
 import pathlib
+import re
 import subprocess
 
 import pytest
@@ -720,6 +722,28 @@ def test_the_deploy_role_policy_covers_the_validators_resources_and_no_others(
     # The deploy role never deploys its own grant.
     for workflow in ("deploy.yaml", "pull-request.yaml"):
         assert "deploy-role-policy" not in _workflow(workflow)
+
+
+def test_the_deploy_role_can_still_retire_the_codebuild_project(resources: dict) -> None:
+    """The policy is applied first; the deploy after it deletes the project, or restores it."""
+    text = (TEMPLATE.parent / "deploy-role-policy.yaml").read_text()
+    policy = yaml.load(text, Loader=_CfnLoader)["Resources"]["BenchValidatorDeployPolicy"]
+    document = policy["Properties"]["PolicyDocument"]
+    statements = {s["Sid"]: s for s in document["Statement"]}
+    assert not [r for r in resources.values() if r["Type"].startswith("AWS::CodeBuild::")]
+    assert set(statements["RetiredProject"]["Action"]) == {
+        f"codebuild:{action}Project{end}"
+        for action, end in (("BatchGet", "s"), ("Create", ""), ("Update", ""), ("Delete", ""))
+    }
+    project = statements["RetiredProject"]["Resource"]["Fn::Sub"]
+    assert project.endswith(":project/${AppStackName}-bench-validator")
+    handed = statements["RetiredProjectRole"]
+    assert "-BenchValidatorRole-*" in handed["Resource"]["Fn::Sub"]
+    assert handed["Condition"] == {
+        "StringEquals": {"iam:PassedToService": "codebuild.amazonaws.com"}
+    }
+    # IAM's limit on a managed policy, without white space; the names filled in are longer.
+    assert len(re.sub(r"\s", "", json.dumps(document, default=str))) < 5600
 
 
 def test_the_validators_boundary_allows_what_its_role_needs_and_nothing_more(

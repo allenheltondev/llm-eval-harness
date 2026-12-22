@@ -152,6 +152,10 @@ def request_grades(
             left += place >= start
             continue
         looked, last = looked + 1, ref
+        # Before anything that could record a grade: what it has is kept, and nothing is added.
+        if fixtures.retired(tasks[name]):
+            view.update(state="failed", error=fixtures.FIXTURE_RETIRED)
+            continue
         if not definition["validated"]:
             view["state"] = "not_validated"
             continue
@@ -162,9 +166,6 @@ def request_grades(
             else:
                 grade = _grade({"status": "not-run"}, None, definition, now)
                 to_record.append({"job": ref, "hidden_tests": grade})
-            continue
-        if fixtures.retired(tasks[name]):
-            view.update(state="failed", error=fixtures.FIXTURE_RETIRED)
             continue
         key = run_key(benchmark_id, ref, head, definition)
         run = settled(runs.get(key), runs, starter, now, rerun)
