@@ -686,6 +686,14 @@ Resources:
   BenchValidatorImage:
     Type: AWS::Lambda::MicrovmImage
     Condition: DeployBenchValidatorMicrovm
+    Metadata:
+      # The cfn-lint in SAM CLI 1.175.0 predates x86_64 MicroVMs (November 2026) and
+      # knows ARM_64 alone; a current cfn-lint passes without this. Remove it once
+      # `make validate-template` does too.
+      cfn-lint:
+        config:
+          ignore_checks:
+            - E3030
     Properties:
       # Named for the same reason as the project below.
       Name: !Sub ${AWS::StackName}-bench-validator
