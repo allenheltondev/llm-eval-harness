@@ -386,7 +386,7 @@ another id, so a fixture no validation covers. At most 3.5 MB in all.
   files are ignored. It finds exact copies only, not an edited one. A fixture whose every
   hidden file is in `base` fails as `nothing_hidden`. So does one whose tests all pass on the
   reference without the files that are not in `base`: another file beside a public test hides
-  nothing.
+  nothing, whether the fixture holds that test or the command finds it in the repository.
 - **Grading: not yet.** Nothing grades a job by a stored fixture so far, so preflight blocks
   dispatching such a task with `stored_fixture_not_gradable`, validated or not.
 

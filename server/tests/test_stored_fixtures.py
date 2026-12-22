@@ -446,13 +446,17 @@ def server(table, machines, monkeypatch):
     return build_server(local_grant(), ServerDeps(Settings(), backend, "cid"))
 
 
-async def make(server, repos: Repos, table: FakeTable, s3: S3, **files: Any) -> str:
+async def make(
+    server, repos: Repos, table: FakeTable, s3: S3, command: str | None = None, **files: Any
+) -> str:
     """A bench whose one task has a stored fixture, no grading remote anywhere."""
     kept, _ = store(table, s3).add(case(**files), label=None, added_by="allen")
     spec = {"benchmark_id": "b1", "workflow": "build", "grading": {"image": IMAGE}}
     await call(server, "create_bench", spec)
     await call(server, "add_bench_team", {"benchmark_id": "b1", "name": "flash"})
     tasks = [stored_task(repos.base, kept["id"])]
+    if command:
+        tasks[0]["hidden_tests"]["command"] = command
     await call(server, "add_bench_tasks", {"benchmark_id": "b1", "tasks": tasks})
     return kept["id"]
 
@@ -491,7 +495,7 @@ async def test_a_stored_fixture_is_validated_and_only_grading_still_blocks(
     after = await call(server, "preflight_bench", {"benchmark_id": "b1"})
     assert [b["code"] for b in after["blockers"]] == ["stored_fixture_not_gradable"]
     runs = [line for line in docker.read_text().splitlines() if line.startswith("run ")]
-    assert len(runs) == 8 and all("--network none" in line for line in runs)
+    assert len(runs) == 9 and all("--network none" in line for line in runs)
 
     listed = await call(server, "list_bench_fixtures", {})
     assert [item["id"] for item in listed["items"]] == [found]
@@ -570,6 +574,42 @@ async def test_a_private_file_the_tests_do_not_use_hides_nothing(
         "nothing_hidden",
     )
     assert evidence_items(table) == []
+
+
+async def test_tests_the_command_finds_in_the_repository_are_not_hidden(
+    server, repos, table, s3, machines
+):
+    """As ``pytest`` does: nothing in the command says which files its tests are in, and the
+    fixture does not hold them."""
+    repos.base = commit(repos.bench, {"hidden/check.sh": CHECK}, "tests in the open")
+    files = {"hidden/hidden/check.sh": None, "hidden/hidden/notes.txt": file("mine")}
+    await make(server, repos, table, s3, command="cat hidden/*.sh | sh -s", **files)
+    task = await validated(server, machines)
+    assert task["state"] == "failed", task
+    assert (task["result"]["failing_gate"], task["result"]["error"]) == (
+        "isolation",
+        "nothing_hidden",
+    )
+    assert evidence_items(table) == []
+
+
+async def test_a_reference_that_removes_a_public_test_does_not_make_it_hidden(
+    server, repos, table, s3, machines
+):
+    repos.base = commit(repos.bench, {"hidden/check.sh": CHECK}, "tests in the open")
+    commit(repos.bench, {"app.txt": "first\nsecond\n"}, "fixed")
+    git(repos.bench, "rm", "-q", "hidden/check.sh")
+    git(repos.bench, "commit", "-q", "-m", "and its test gone")
+    patch = git(repos.bench, "diff", repos.base, "HEAD") + "\n"
+    git(repos.bench, "reset", "-q", "--hard", repos.base)
+    files = {
+        "hidden/hidden/notes.txt": file("mine"),
+        "reference.patch": file(patch),
+        "faults/incremental.patch": None,
+    }
+    await make(server, repos, table, s3, **files)
+    task = await validated(server, machines)
+    assert task["result"]["error"] == "nothing_hidden", task
 
 
 async def test_a_public_runner_of_private_tests_is_validated(server, repos, table, s3, machines):

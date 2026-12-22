@@ -104,6 +104,8 @@ _BASE = "refs/nimbus-grading/base"
 _TESTS = "refs/nimbus-grading/tests"
 #: Only the files overlaid, as a commit of their own: all a workspace gets of the fixtures.
 _HIDDEN = "refs/nimbus-grading/hidden"
+#: Of a stored fixture's hidden files, those ``base`` has too.
+_SUPPORT = "refs/nimbus-grading/support"
 _REFERENCE = "refs/nimbus-grading/reference"
 _HEAD = "refs/nimbus-grading/head"
 _FAULT = "refs/nimbus-grading/fault-{}"
@@ -457,23 +459,22 @@ def run_command(
     }
 
 
-def _workspace(store: Path, ref: str, *, overlay: bool = True) -> Path:
+def _workspace(store: Path, ref: str, *, overlay: str = _HIDDEN) -> Path:
     """A new repository, for one run, with ``ref`` of the store checked out and the hidden
     files over it. Only those two trees are copied, without their history: nothing else the
-    store fetched is in it, nor where the store is. Without ``overlay``, only ``ref``. The
-    caller removes it."""
-    trees = [f"+{ref}:{_HEAD}", *([f"+{_HIDDEN}:{_HIDDEN}"] if overlay else [])]
+    store fetched is in it, nor where the store is. ``overlay`` is what goes over ``ref``.
+    The caller removes it."""
     workspace = Path(tempfile.mkdtemp(prefix="nimbus-bench-workspace-"))
     try:
         _git(workspace, "init", "-q")
         _git(
             workspace,
             *("fetch", "--no-tags", "--depth=1", "--quiet", "--no-write-fetch-head"),
-            *(store.as_uri(), *trees),
+            *(store.as_uri(), f"+{ref}:{_HEAD}", f"+{overlay}:{overlay}"),
         )
         _git(workspace, "checkout", "-q", "-f", "--detach", _HEAD)
-        if overlay:
-            _git(workspace, "checkout", "-q", _HIDDEN, "--", ".")
+        if _git(workspace, "ls-tree", overlay):
+            _git(workspace, "checkout", "-q", overlay, "--", ".")
     except BaseException:
         shutil.rmtree(workspace, ignore_errors=True)
         raise
@@ -652,11 +653,24 @@ def _hides_nothing(
     timeout_seconds: float,
     sandbox: dict[str, str] | None,
     tests_digest: str,
+    in_base: set[str],
 ) -> bool:
-    """Whether the same tests pass on the reference with none of the hidden files there: they
-    are then in ``base`` for any entrant to read, whatever else ``hidden/`` holds. Seen by
-    running them, for a command does not say which files its tests are in."""
-    workspace = _workspace(scratch, _REFERENCE, overlay=False)
+    """Whether the same tests pass on the reference with only the hidden files ``in_base``
+    laid over it: they are then in the repository for any entrant to read, whatever else
+    ``hidden/`` holds. Seen by running them, for a command does not say which files its tests
+    are in (``pytest`` finds the repository's own)."""
+    entries = _git_bytes(scratch, "ls-tree", "-r", "-z", f"{_TESTS}:case/hidden").split(b"\0")
+    support = [
+        entry
+        for entry in entries
+        if entry and "hidden/" + os.fsdecode(entry.split(b"\t", 1)[1]) in in_base
+    ]
+    _git(scratch, "read-tree", "--empty")
+    _git(scratch, "update-index", "-z", "--index-info", stdin=b"".join(e + b"\0" for e in support))
+    tree = _git(scratch, "write-tree")
+    commit = _git(scratch, "commit-tree", tree, "-m", "support", env=_PATCH_ENV)
+    _git(scratch, "update-ref", _SUPPORT, commit)
+    workspace = _workspace(scratch, _REFERENCE, overlay=_SUPPORT)
     try:
         run = run_command(
             hidden, workspace, timeout_seconds, tests_digest=tests_digest, sandbox=sandbox
@@ -973,11 +987,13 @@ def validate_task(
                 result["status"] = FLAKY
                 return result
 
-        if in_base:
+        if task.get("stored_fixture"):
             gate = "isolation"
-            if _hides_nothing(scratch, hidden, timeout_seconds, sandbox, result["tests_digest"]):
+            if _hides_nothing(
+                scratch, hidden, timeout_seconds, sandbox, result["tests_digest"], in_base
+            ):
                 raise _StepError(
-                    "the same tests pass without the files that are not in base", "nothing_hidden"
+                    "the same tests pass without the files base does not have", "nothing_hidden"
                 )
 
         gate = "faults"
