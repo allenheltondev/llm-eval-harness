@@ -18,6 +18,7 @@ import httpx
 import pytest
 from botocore.exceptions import ClientError
 from fastapi import Depends, FastAPI, Request
+from mcp.shared.memory import create_connected_server_and_client_session
 
 from nimbus.agentjobs import fixture_store, fixtures, validation_runs
 from nimbus.agentjobs.benches import BenchStore
@@ -502,6 +503,14 @@ async def test_a_stored_fixture_is_validated_and_the_preflight_clears(
     assert "check.sh" not in json.dumps(listed)
 
 
+async def refused_over_mcp(server, name: str, arguments: dict[str, Any]) -> str:
+    """What a client is told: the SDK checks arguments before the tool's own body runs."""
+    async with create_connected_server_and_client_session(server.lowlevel) as session:
+        result = await session.call_tool(name, arguments)
+    assert result.isError
+    return result.content[0].text
+
+
 def as_text(files: dict[str, Any]) -> list[dict[str, Any]]:
     return [
         {
@@ -540,7 +549,8 @@ async def test_a_fixture_uploaded_by_the_tool_is_the_one_the_cli_would_push_and_
 @pytest.mark.parametrize(
     ("files", "said"),
     [
-        ("SECRET", "files.: Input should be a valid list"),
+        ("SECRET", "Input should be a valid list"),
+        ([], "at least 1 item"),
         ([{"path": "hidden/x", "text": ["SECRET"]}], "files.0.text"),
         ([{"path": "hidden/x", "SECRET-free": 1}], "files.0"),
         ([{"path": "hidden/x"}], "exactly one of text"),
@@ -552,9 +562,32 @@ async def test_a_fixture_uploaded_by_the_tool_is_the_one_the_cli_would_push_and_
         ([{"path": "hidden/x", "text": "SECRET"}], "needs reference.patch"),
     ],
 )
-async def test_a_refused_upload_says_where_and_quotes_no_content(server, table, files, said):
-    text = await refused(server, "upload_bench_fixture", {"files": files})
+async def test_a_refused_upload_says_where_and_quotes_no_content(
+    server, table, caplog, files, said
+):
+    text = await refused_over_mcp(server, "upload_bench_fixture", {"files": files})
     assert said in text and "SECRET" not in text.replace("SECRET-free", "")
+    assert "SECRET" not in caplog.text
+    assert table.items == []
+
+
+@pytest.mark.parametrize(
+    ("arguments", "said"),
+    [
+        ({"file": [{"path": "hidden/a", "text": "SECRET"}]}, "files\n  Field required"),
+        ({}, "files\n  Field required"),
+        ({"files": None, "note": "SECRET"}, "files\n"),
+        ({"files": as_text(case()), "label": ["SECRET"]}, "label\n"),
+        ({"files": as_text(case()), "label": "SECRET" * 20}, "label\n"),
+        ({"files": [{"path": "hidden/a", "text": "SECRET"}], "extra": "SECRET"}, "reference.patch"),
+    ],
+)
+async def test_the_sdks_own_refusal_of_an_upload_quotes_nothing_it_was_sent(
+    server, table, caplog, arguments, said
+):
+    text = await refused_over_mcp(server, "upload_bench_fixture", arguments)
+    assert said in text and "SECRET" not in text and "first" not in text
+    assert "input_value" not in text and "SECRET" not in caplog.text
     assert table.items == []
 
 

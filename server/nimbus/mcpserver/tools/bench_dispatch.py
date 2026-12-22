@@ -37,7 +37,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 from urllib.parse import quote
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, WithJsonSchema
+from pydantic import BaseModel, ConfigDict, Field
 
 from nimbus.agentjobs import updraft as contract
 from nimbus.agentjobs.benches import DISPATCH_BUDGET_SECONDS
@@ -246,20 +246,9 @@ class FixtureFile(BaseModel):
     executable: bool = Field(default=False, description="Whether the file is executable.")
 
 
-_FIXTURE_FILES = TypeAdapter(list[FixtureFile])
-
-
-def fixture_files(raw: Any) -> dict[str, dict[str, Any]]:
+def fixture_files(given: list[FixtureFile]) -> dict[str, dict[str, Any]]:
     """The upload the route takes. A refusal says what is wrong and where, and quotes
     nothing: what it was given is a hidden test."""
-    try:
-        given = _FIXTURE_FILES.validate_python(raw)
-    except ValidationError as exc:
-        problems = [
-            f"files.{'.'.join(str(part) for part in error['loc'])}: {error['msg']}"
-            for error in exc.errors(include_input=False, include_url=False)[:5]
-        ]
-        raise ToolError("Not a fixture's files: " + "; ".join(problems)) from None
     found: dict[str, dict[str, Any]] = {}
     for index, file in enumerate(given):
         if (file.text is None) == (file.content_base64 is None):
@@ -414,17 +403,9 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
     )
 
     async def upload_bench_fixture(
-        # Checked by fixture_files: the SDK's own refusal would quote what it was given.
         files: Annotated[
-            Any,
-            WithJsonSchema(
-                {
-                    "type": "array",
-                    "minItems": 1,
-                    "items": FixtureFile.model_json_schema(),
-                    "description": "Every file of the fixture, in one call.",
-                }
-            ),
+            list[FixtureFile],
+            Field(min_length=1, description="Every file of the fixture, in one call."),
         ],
         label: Annotated[
             str | None,
