@@ -1,0 +1,24 @@
+{
+  "kids-and-dragons": {
+    "repository": "allenheltondev/kids-and-dragons",
+    "lock_commit": "f1956a9a05d285ea3be3e061865f15768c14c3ba",
+    "manifests": [
+      "package.json",
+      "package-lock.json",
+      "packages/canon/package.json",
+      "packages/client/package.json",
+      "packages/server/package.json",
+      "packages/shared/package.json"
+    ]
+  },
+  "audio-enhancer": {
+    "repository": "allenheltondev/audio-enhancer",
+    "lock_commit": "4c9d6a3ee1810aa6f49655ac0ec76e57d88c31a6",
+    "manifests": ["web/package.json", "web/package-lock.json"]
+  },
+  "llm-eval-harness": {
+    "repository": "allenheltondev/llm-eval-harness",
+    "lock_commit": "c22370300209f1d096af16f9dcf5023a9e96c6db",
+    "manifests": ["server/pyproject.toml", "server/uv.lock"]
+  }
+}

@@ -1,0 +1,78 @@
+name: Grading images
+
+# Builds, proves and publishes what the benchmark repositories' hidden tests run in
+# (docs/grading-images.md). A bench pins an image by digest, so publishing one changes nothing
+# until a bench names it; every build keeps its own tag, so a pinned one is never untagged.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - grading-images/**
+      - .github/workflows/grading-images.yaml
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    name: ${{ matrix.environment }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        environment: [kids-and-dragons, audio-enhancer, llm-eval-harness]
+    env:
+      IMAGE: ghcr.io/allenheltondev/nimbus-grading-${{ matrix.environment }}
+      TAG: ${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --dev
+        working-directory: server
+      - name: Build
+        run: python3 grading-images/build.py ${{ matrix.environment }} --tag "$IMAGE:$TAG"
+      - name: Verify
+        run: uv run python ../grading-images/verify.py ${{ matrix.environment }} "$IMAGE:$TAG"
+        working-directory: server
+      - name: Publish
+        id: publish
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "$GITHUB_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker push "$IMAGE:$TAG" | tee push.log
+          docker logout ghcr.io
+          digest="$(sed -n 's/.*digest: \(sha256:[0-9a-f]\{64\}\) .*/\1/p' push.log)"
+          test -n "$digest"
+          # As the validator pulls it, without credentials. A new package takes a moment.
+          for wait in 5 15 30 0; do
+            if docker buildx imagetools inspect "$IMAGE@$digest" > /dev/null; then
+              echo "digest=$digest" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep "$wait"
+          done
+          echo "::error::$IMAGE@$digest cannot be pulled anonymously: make the package public"
+          exit 1
+      # What grades is not docker: the validator's own puller and unpacker, and bubblewrap. A
+      # digest is a pin only once it has run there.
+      - name: Verify what was published, in the microVM's sandbox
+        env:
+          DIGEST: ${{ steps.publish.outputs.digest }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -yq bubblewrap
+          # Ubuntu keeps user namespaces from ordinary users; the microVM does not.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          # The script stops being root, and that user must reach the checkout and its python.
+          sudo chmod o+x "$HOME"
+          sudo server/.venv/bin/python -B grading-images/verify.py --sandbox \
+            ${{ matrix.environment }} "$IMAGE@$DIGEST"
+          echo "PIN $IMAGE@$DIGEST" | tee -a "$GITHUB_STEP_SUMMARY"
