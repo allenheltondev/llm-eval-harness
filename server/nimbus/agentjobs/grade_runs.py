@@ -46,8 +46,11 @@ from nimbus.errors import BadRequestError, NotFoundError
 
 GRADED_BY = "nimbus grade_bench"
 GRADED = ("passed", "failed", "not-run")
-#: Records checked grades: ``[{"job", "hidden_tests"}]`` to each one's result.
-Record = Callable[[list[dict[str, Any]]], list[dict[str, Any]]]
+#: How many jobs without a grade one call looks into, and how many jobs it lists.
+MAX_LOOKED_INTO = 500
+#: Records checked grades, ``[{"job", "hidden_tests"}]``, each to its result; with why they
+#: replace the ones on record, when they do.
+Record = Callable[[list[dict[str, Any]], str | None], list[dict[str, Any]]]
 
 
 def run_key(benchmark_id: str, job: str, head_sha: str, definition: Mapping[str, Any]) -> str:
@@ -72,11 +75,20 @@ def _current(grade: Mapping[str, Any] | None, head: str | None, validation: str)
     )
 
 
+def _stale(grade: Mapping[str, Any], definition: Mapping[str, Any]) -> bool:
+    """Whether a current grade is a pass of other test cases than the fixture's validation now
+    names, which the report does not count either (:mod:`.benchmark`)."""
+    digest = definition["tests_digest"]
+    return bool(digest) and grade["status"] == "passed" and grade.get("tests_digest") != digest
+
+
 def request_grades(
     bench: Mapping[str, Any],
     *,
     task_id: str | None,
     rerun: bool,
+    regrade_reason: str | None = None,
+    after: str | None = None,
     jobs: Iterable[Mapping[str, Any]],
     grades: Mapping[str, Mapping[str, Any]],
     definitions: Mapping[str, Mapping[str, Any]],
@@ -89,9 +101,17 @@ def request_grades(
 ) -> dict[str, Any]:
     """Each finished job's grade, its grading started where there is none.
 
-    A job with a grade of its head under its task's current validation is answered from it. One
-    whose grading ended is recorded now; one whose grading failed is answered with that failure
-    until ``rerun`` starts it over. Never replaces a grade on record."""
+    ``jobs`` are all of the benchmark's, oldest first. A job with a grade of its head under its
+    task's current validation is answered from it. One whose grading ended is recorded now; one
+    whose grading failed is answered with that failure until ``rerun`` starts it over.
+
+    A grade on record is replaced only when it is stale (:func:`_stale`) and ``regrade_reason``
+    says why; the reason is kept by the run, and stored with the new grade.
+
+    One call looks into :data:`MAX_LOOKED_INTO` jobs with no grade, from the one that follows
+    ``after``. The others are counted ``not_looked_into`` and ``next_after`` is where to go on;
+    graded ones take no room, so the same call again gets further by itself unless failures
+    fill it. ``counts`` and ``all_graded`` are of every job, always."""
     now = now or datetime.now(UTC)
     tasks = {
         task["id"]: task
@@ -105,12 +125,18 @@ def request_grades(
     benchmark_id = bench["benchmark_id"]
     views: dict[str, dict[str, Any]] = {}
     to_record: list[dict[str, Any]] = []
+    #: Of a stale grade, by why it is replaced.
+    to_replace: dict[str, list[dict[str, Any]]] = {}
     waiting: list[tuple[str, Mapping[str, Any], str, dict[str, Any] | None]] = []
-    for job in jobs:
-        tags = job.get("tags") or {}
-        name = tags.get("task_id")
-        if tags.get("benchmark_id") != benchmark_id or name not in tasks:
-            continue
+    mine_of = [job for job in jobs if (job.get("tags") or {}).get("task_id") in tasks]
+    places = {job["id"]: place for place, job in enumerate(mine_of)}
+    if after is not None and after not in places:
+        raise BadRequestError("after is not a job of these tasks", detail={"after": after})
+    start = places[after] + 1 if after is not None else 0
+    looked, last, left = 0, None, 0
+    for place, job in enumerate(mine_of):
+        tags = job["tags"]
+        name = tags["task_id"]
         ref, definition, pr = job["id"], definitions[name], job.get("pr") or {}
         head = pr.get("head_sha")
         view = views[ref] = {
@@ -119,12 +145,21 @@ def request_grades(
             "trial": tags.get("trial") or 1,
             **({"head_sha": head} if head else {}),
         }
+        stored = (grades.get(ref) or {}).get("hidden_tests")
+        if definition["validated"] and _current(stored, head, definition["validation"]):
+            assert stored is not None
+            view["grade"] = dict(stored)
+            if not _stale(stored, definition):
+                view["state"] = "graded"
+                continue
+            view["stale_because"] = "tests_digest"
+        if place < start or looked == MAX_LOOKED_INTO:
+            view["state"] = "not_looked_into"
+            left += place >= start
+            continue
+        looked, last = looked + 1, ref
         if not definition["validated"]:
             view["state"] = "not_validated"
-            continue
-        stored = (grades.get(ref) or {}).get("hidden_tests")
-        if _current(stored, head, definition["validation"]):
-            view.update(state="graded", grade=dict(stored or {}))
             continue
         if not head:
             if pr.get("number"):
@@ -144,11 +179,17 @@ def request_grades(
     ):
         ref, task, definition, view = job["id"], tasks[name], definitions[name], views[job["id"]]
         outcome = (run or {}).get("outcome") or {}
+        stale = "stale_because" in view
+        reason = ((run or {}).get("regrade_reason") or regrade_reason) if stale else None
         if run is not None and run["state"] in ACTIVE:
             _show(view, run)
             continue
+        if stale and not reason:
+            view["state"] = "stale"
+            continue
         if outcome.get("ok"):
-            to_record.append({"job": ref, "hidden_tests": outcome["grade"]})
+            entry = {"job": ref, "hidden_tests": outcome["grade"]}
+            (to_replace.setdefault(reason, []) if reason else to_record).append(entry)
             continue
         if run is not None and not rerun:
             _show(view, run)
@@ -178,6 +219,7 @@ def request_grades(
             "files": (evidence.get("identity") or {}).get("files"),
             "head_sha": view["head_sha"],
             "pull_request": (job.get("pr") or {}).get("number"),
+            **({"regrade_reason": reason} if reason else {}),
         }
         seen = run["run_id"] if run else None
 
@@ -196,20 +238,31 @@ def request_grades(
         assert stored_run is not None
         _show(view, stored_run)
 
-    for result in record(to_record) if to_record else []:
+    results = record(to_record, None) if to_record else []
+    for reason, entries in to_replace.items():
+        results += record(entries, reason)
+    for result in results:
         view = views[result["job"]]
         if result["outcome"] == "refused":
             view.update(state="failed", error="grade_not_recorded")
         else:
             view.update(state="graded", grade=result["hidden_tests"])
+            view.pop("stale_because", None)
     counts: dict[str, int] = {}
     for view in views.values():
         counts[view["state"]] = counts.get(view["state"], 0) + 1
+    # What this call looked into comes first; every job is in the counts.
+    listed = sorted(
+        (view for view in views.values() if view["state"] != "not_looked_into"),
+        key=lambda view: view["state"] == "graded",
+    )[:MAX_LOOKED_INTO]
     return {
         "benchmark_id": benchmark_id,
         "all_graded": bool(views) and counts.get("graded", 0) == len(views),
         "counts": counts,
-        "jobs": list(views.values()),
+        "jobs": listed,
+        **({"jobs_not_listed": len(views) - len(listed)} if len(views) > len(listed) else {}),
+        **({"next_after": last} if left else {}),
     }
 
 

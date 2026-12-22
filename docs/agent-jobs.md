@@ -404,7 +404,15 @@ The call answers at once with each job as `graded`, `queued`, `running`, `failed
 `error`), `not_started` or `not_validated`. **A grade that is ready is recorded by the next
 call**, not by the machine, so call it until none is queued or running. At most 20 machines
 start per call. A job that left no pull request is graded `not-run` without one. A failed
-grading is no grade, and starts over only with `rerun`. A grade on record is never replaced.
+grading is no grade, and starts over only with `rerun`.
+
+A grade on record is replaced in one case only. A pass is `stale` when a newer validation of the
+same fixture recorded other test cases, and the report does not count it. With a
+`regrade_reason` such jobs are graded again; the reason and the old grade stay in the history.
+
+Every job of the bench is counted, however many the stack holds. One call looks into 500 without
+a grade and lists as many; the rest are `not_looked_into`, and `next_after`, passed as `after`,
+goes on from there. `all_graded` is true only when every finished job is graded.
 
 The machine is believed only for a status, a known reason and counts, which must agree with the
 validated test count; the head, validation and test digest in the grade are the run's own.

@@ -124,13 +124,12 @@ async def test_a_job_whose_final_commit_is_unknown_is_not_graded(
     server, repos, table, ready, monkeypatch
 ):
     job(table, repos, FIXED)
-    original = AgentJobStore.between
+    original = AgentJobStore.of_benchmark
 
-    def between(self, since, until):
-        jobs, truncated = original(self, since, until)
-        return [{**each, "pr": {"number": 34}} for each in jobs], truncated
+    def of_benchmark(self, *given):
+        return [{**each, "pr": {"number": 34}} for each in original(self, *given)]
 
-    monkeypatch.setattr(AgentJobStore, "between", between)
+    monkeypatch.setattr(AgentJobStore, "of_benchmark", of_benchmark)
     (found,) = (await grade(server))["jobs"]
     assert (found["state"], found["error"]) == ("failed", "head_unknown")
     assert GradeStore(table).of("b1") == {}
@@ -235,6 +234,91 @@ async def test_only_so_many_start_in_one_call_and_the_rest_in_the_next(
     first = await grade(server)
     assert first["counts"] == {"queued": 2, "not_started": 1}
     assert (await grade(server))["counts"] == {"queued": 3}
+
+
+async def test_jobs_beyond_what_one_read_takes_are_graded_too(
+    server, repos, table, ready, monkeypatch
+):
+    """Other benchmarks' jobs, and this one's first, take no room from the rest."""
+    monkeypatch.setitem(AgentJobStore.between.__kwdefaults__, "max_jobs", 2)
+    for trial in (1, 2, 3):
+        put_job(table, "flash", trial=trial, benchmark="other", task="t1")
+    jobs = [job(table, repos, None, trial) for trial in (1, 2, 3)]
+    done = await grade(server, task_id="t1")
+    assert done["all_graded"] is True and done["counts"] == {"graded": 3}
+    assert set(GradeStore(table).of("b1")) == set(jobs)
+
+
+async def test_a_call_says_what_it_did_not_look_into_and_goes_on_from_there(
+    server, repos, table, ready, monkeypatch
+):
+    monkeypatch.setattr(grade_runs, "MAX_LOOKED_INTO", 2)
+    # Failures, which would fill every call.
+    stuck = [
+        put_job(table, "flash", trial=trial, head=str(trial) * 40, benchmark="b1", task="t1")
+        for trial in (1, 2)
+    ]
+    first = await grade(server)
+    assert first["counts"] == {"queued": 2} and "next_after" not in first
+    ready.run(1), ready.run(2)
+    last = job(table, repos, None, 3)
+    full = await grade(server)
+    assert full["counts"] == {"failed": 2, "not_looked_into": 1}
+    assert full["all_graded"] is False and full["next_after"] == stuck[1]
+    assert [each["job"] for each in full["jobs"]] == stuck and full["jobs_not_listed"] == 1
+    assert "after set to next_after" in full["next"]
+
+    rest = await grade(server, after=full["next_after"])
+    assert rest["counts"] == {"graded": 1, "not_looked_into": 2}
+    assert rest["all_graded"] is False and "next_after" not in rest
+    assert "the last of the jobs" in rest["next"]
+    assert set(GradeStore(table).of("b1")) == {last}
+    assert "not a job" in await refused(
+        server, "grade_bench", {"benchmark_id": "b1", "after": "nope"}
+    )
+
+
+async def test_a_pass_of_other_test_cases_is_stale_until_graded_again_for_a_reason(
+    server, repos, table, machines
+):
+    """A newer validation of the same fixture, with the same key, names other test cases."""
+    await make_from_remote(server, repos, by_ref(repos))
+    assert (await validated(server, machines))["state"] == "validated"
+    good, bad = job(table, repos, FIXED, 1), job(table, repos, HALF, 2)
+    done = await graded(server, machines)
+    assert {done[good]["state"], done[bad]["state"]} == {"graded"}
+    # As if the pass was of the cases an earlier validation saw.
+    (item,) = [i for i in table.items if i["sk"] == GRADE_PREFIX + good]
+    old = json.loads(item["grade"])
+    old["hidden_tests"]["tests_digest"] = "0" * 64
+    item["grade"] = json.dumps(old)
+    # The run that made it was of those cases too.
+    table.items[:] = [
+        i for i in table.items if i["sk"] != validation_runs.RUN_SK or '"grade"' not in i["run"]
+    ]
+
+    count = len(machines.started)
+    for given in ({}, {"rerun": True}):
+        seen = await grade(server, **given)
+        assert seen["counts"] == {"graded": 1, "stale": 1} and seen["all_graded"] is False
+        assert "regrade_reason" in seen["next"]
+    assert len(machines.started) == count
+    assert GradeStore(table).of("b1")[good] == old
+
+    why = "the fixture was validated again"
+    assert (await grade(server, regrade_reason=why))["counts"] == {"graded": 1, "queued": 1}
+    assert len(machines.started) == count + 1
+    machines.run()
+    # The run keeps the reason: following it needs none.
+    after = {each["job"]: each for each in (await grade(server))["jobs"]}
+    assert after[good]["state"] == "graded" and "stale_because" not in after[good]
+    assert after[good]["grade"]["tests_digest"] != "0" * 64
+    entry = GradeStore(table).history("b1", good)[-1]
+    assert entry["regrade"] == {"justification": why, "supersedes": old["hidden_tests"]}
+    # A grade that is not stale is not replaced, whatever the reason.
+    items = json.dumps(table.items)
+    assert (await grade(server, regrade_reason=why))["all_graded"] is True
+    assert json.dumps(table.items) == items
 
 
 async def test_two_calls_at_once_start_one_machine(server, repos, table, ready, monkeypatch):

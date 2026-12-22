@@ -227,6 +227,17 @@ class AgentJobStore:
             jobs.append(record_of(item))
         return jobs, False
 
+    def of_benchmark(
+        self, benchmark_id: str, since: datetime, until: datetime
+    ) -> list[dict[str, Any]]:
+        """Every job of the benchmark finished in ``[since, until]``, oldest first: all of
+        them, however many others finished in between."""
+        return [
+            job
+            for item in self._walk(since, until)
+            if ((job := record_of(item)).get("tags") or {}).get("benchmark_id") == benchmark_id
+        ]
+
     def _walk(self, since: datetime, until: datetime) -> Iterator[dict[str, Any]]:
         condition = Key(GSI1_PK).eq(AGENTJOB_PARTITION) & Key(GSI1_SK).between(
             _aware(since).astimezone(UTC).isoformat(), _aware(until).astimezone(UTC).isoformat()
