@@ -26,6 +26,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from nimbus.agentjobs import fixtures
+from nimbus.agentjobs.evidence import VALIDATION_CHANGED
 from nimbus.agentjobs.grades import stale_pass
 from nimbus.agentjobs.hidden_tests import HiddenTestsGrade
 from nimbus.agentjobs.validation_runs import (
@@ -49,8 +50,8 @@ GRADED_BY = "nimbus grade_bench"
 GRADED = ("passed", "failed", "not-run")
 #: How many jobs without a grade one call looks into, and how many jobs it lists.
 MAX_LOOKED_INTO = 500
-#: Records checked grades, ``[{"job", "hidden_tests"}]``, each to its result; with why they
-#: replace the ones on record, when they do.
+#: Records checked grades, ``[{"job", "hidden_tests"}]``, each to its result; with why, when
+#: each replaces the one on record it names (``replaces``).
 Record = Callable[[list[dict[str, Any]], str | None], list[dict[str, Any]]]
 
 
@@ -184,6 +185,8 @@ def request_grades(
             continue
         if outcome.get("ok"):
             entry = {"job": ref, "hidden_tests": outcome["grade"]}
+            if stale:
+                entry["replaces"] = view["grade"]
             (to_replace.setdefault(reason, []) if reason else to_record).append(entry)
             continue
         if run is not None and not rerun:
@@ -239,7 +242,10 @@ def request_grades(
     for result in results:
         view = views[result["job"]]
         if result["outcome"] == "refused":
-            view.update(state="failed", error="grade_not_recorded")
+            changed = result.get("reason") == VALIDATION_CHANGED
+            view.update(
+                state="failed", error=VALIDATION_CHANGED if changed else "grade_not_recorded"
+            )
         else:
             view.update(state="graded", grade=result["hidden_tests"])
             view.pop("stale_because", None)

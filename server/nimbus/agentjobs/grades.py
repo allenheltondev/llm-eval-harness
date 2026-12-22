@@ -120,16 +120,16 @@ class GradeStore:
         recorded_by: str,
         regrade: bool = False,
         justification: str | None = None,
-        stale_only: bool = False,
+        replaces: Mapping[str, Any] | None = None,
         now: datetime | None = None,
     ) -> dict[str, Any]:
         """Record one checked job grade (module docstring). Returns ``{job, outcome,
         hidden_tests}``: ``outcome`` is ``recorded``, ``unchanged``, ``regraded``,
         ``attempt`` (a grader error, kept aside) or ``refused`` (with ``reason``).
 
-        ``stale_only``: a regrade replaces only a :func:`stale_pass` of other test cases than
-        the new grade's. Told from the grade the write is conditional on, so one recorded since
-        the caller looked is kept, and answered as ``unchanged``."""
+        ``replaces``: the grade a regrade was chosen for, and the only one it replaces. Told
+        from the grade the write is conditional on, so one recorded since the caller looked is
+        kept, whatever it is of, and answered as ``unchanged``."""
         at = (now or datetime.now(UTC)).isoformat()
         new = grade.hidden_tests.model_dump(exclude_none=True)
         signature = hashlib.sha256(
@@ -166,7 +166,7 @@ class GradeStore:
                     "record; to replace it, send regrade: true with a justification",
                     "hidden_tests": current,
                 }
-            if stale_only and not stale_pass(current, new.get("tests_digest")):
+            if replaces is not None and current != replaces:
                 return {"job": grade.job, "outcome": "unchanged", "hidden_tests": current}
             superseded = current
         entry: dict[str, Any] = {

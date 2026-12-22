@@ -24,6 +24,8 @@ from nimbus.errors import BadRequestError, NotFoundError
 #: The most grades one ``record_bench_grades`` request carries: each is a job read.
 MAX_GRADES_PER_REQUEST = fixtures.MAX_GRADES_PER_REQUEST
 MAX_JUSTIFICATION = 2000
+#: Why a grade the stack made is not recorded: its task was validated anew meanwhile.
+VALIDATION_CHANGED = "validation_changed"
 
 
 def recorder(user: Mapping[str, Any] | None) -> str:
@@ -232,6 +234,7 @@ def record_grades(
     validations: ValidationStore,
     recorded_by: str,
     by_stack: bool = False,
+    replaces: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """The one way a grade is written, whichever route it came by (``record_bench_grades``
     or ``nimbus bench grade``): check every grade of a batch against its job and the
@@ -240,14 +243,17 @@ def record_grades(
     validation only as a justified regrade, history kept, errors kept aside). A batch with
     any grade that does not hold together is refused whole, each problem named by job and
     field. ``by_stack``: they come from the stack's own runs (``grade_bench``), the only ones
-    that read a stored fixture; anyone else's grade by one is refused. Their regrades
-    replace only a stale grade."""
+    that read a stored fixture; anyone else's grade by one is refused. A run is of
+    one validation and its test cases, so a grade of any status is ``refused`` alone, without
+    the rest of the batch, once another has taken its place. ``replaces`` is the grade each
+    job's regrade was chosen for, the only one it replaces."""
     if body.regrade and not (body.justification or "").strip():
         raise BadRequestError("regrade needs a written justification, stored with the grade")
     definitions = grading_definitions(benchmark_id, bench, grades, validations)
     stored = {task["id"] for task in (bench or {}).get("tasks", []) if task.get("stored_fixture")}
     problems: list[str] = []
     seen: set[str] = set()
+    superseded: set[str] = set()
     for entry in body.grades:
         where = f"grades[{entry.job}]"
         if entry.job in seen:
@@ -286,6 +292,13 @@ def record_grades(
                 f"{where}: task {task_id} has a stored fixture, which only grade_bench grades by"
             )
             continue
+        if by_stack and not (
+            definition["validated"]
+            and entry.hidden_tests.validation == definition["validation"]
+            and entry.hidden_tests.tests_digest == definition.get("tests_digest")
+        ):
+            superseded.add(entry.job)
+            continue
         if not definition["validated"]:
             problems.append(
                 f"{where}.hidden_tests.validation: task {task_id} has no ok validation of its "
@@ -320,9 +333,14 @@ def record_grades(
             recorded_by=recorded_by,
             regrade=body.regrade,
             justification=body.justification,
-            stale_only=by_stack,
+            replaces=(replaces or {}).get(entry.job),
         )
         for entry in body.grades
+        if entry.job not in superseded
+    ]
+    results += [
+        {"job": job, "outcome": "refused", "reason": VALIDATION_CHANGED}
+        for job in sorted(superseded)
     ]
     counts: dict[str, int] = {}
     for result in results:

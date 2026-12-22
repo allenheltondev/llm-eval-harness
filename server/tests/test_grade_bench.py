@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from nimbus.agentjobs import grade_runs, validation_broker, validation_runs
+from nimbus.agentjobs import evidence, grade_runs, validation_broker, validation_runs
 from nimbus.agentjobs.grade_runs import GRADED_BY
 from nimbus.agentjobs.grades import GRADE_PREFIX, GradeStore
 from nimbus.agentjobs.store import AgentJobStore
@@ -369,6 +369,61 @@ async def test_a_regrade_never_replaces_a_grade_recorded_since_it_was_chosen(
     # Lost the race at the write itself: the next call answers what is on record.
     done = (await grade(server))["jobs"][0]
     assert done["state"] == "graded" and done["grade"]["graded_by"] == "someone else"
+
+
+@pytest.mark.parametrize("when", ["before the definition is read", "after"])
+@pytest.mark.parametrize("passed_since", [True, False])
+@pytest.mark.parametrize("found", ["failed", "passed"])
+async def test_a_regrade_under_a_validation_superseded_meanwhile_replaces_no_newer_grade(
+    server, repos, table, ready, monkeypatch, when, passed_since, found
+):
+    """Stale under A, graded again under B; C is recorded, maybe with a pass of its cases,
+    while B's result is."""
+    good = job(table, repos, FIXED)
+    valid = (await graded(server, ready))[good]["grade"]
+    (item,) = [i for i in table.items if i["sk"] == GRADE_PREFIX + good]
+    stale = json.dumps({"hidden_tests": {**valid, "tests_digest": "a" * 64}})
+    newer = json.dumps({"hidden_tests": {**valid, "tests_digest": "c" * 64}})
+    item["grade"] = stale
+    table.items[:] = [
+        i for i in table.items if i["sk"] != validation_runs.RUN_SK or '"grade"' not in i["run"]
+    ]
+    await grade(server, regrade_reason="validated again")
+    if found == "failed":
+        said = {"status": "failed", "reason": "no_report"}
+        monkeypatch.setattr(bench_validator, "work", lambda *_: {"grade": said})
+    ready.run()
+
+    def supersede() -> None:
+        for each in table.items:
+            if each["pk"].startswith("VALIDATION#") and each["sk"] != validation_runs.RUN_SK:
+                for name, value in each.items():
+                    if isinstance(value, str):
+                        each[name] = value.replace(valid["tests_digest"], "c" * 64)
+        if passed_since:
+            item["grade"] = newer
+
+    original, reads = evidence.grading_definitions, []
+
+    def definitions(*given):
+        if when != "after":
+            supersede()
+        read = original(*given)
+        supersede()
+        reads.append(read)
+        return read
+
+    monkeypatch.setattr(evidence, "grading_definitions", definitions)
+    asked = (await grade(server))["jobs"][0]
+    assert reads
+    if passed_since:
+        assert item["grade"] == newer
+        assert "regrade" not in GradeStore(table).history("b1", good)[-1]
+    elif when != "after":
+        assert item["grade"] == stale
+        assert (asked["state"], asked["error"]) == ("failed", "validation_changed")
+    if passed_since:
+        assert (await grade(server))["all_graded"] is True
 
 
 async def test_two_calls_at_once_start_one_machine(server, repos, table, ready, monkeypatch):

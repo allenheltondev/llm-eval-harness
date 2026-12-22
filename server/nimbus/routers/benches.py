@@ -445,17 +445,19 @@ def grade_bench(
         results: list[dict[str, Any]] = []
         for at in range(0, len(entries), fixtures.MAX_GRADES_PER_REQUEST):
             batch = entries[at : at + fixtures.MAX_GRADES_PER_REQUEST]
+            given = [{k: v for k, v in each.items() if k != "replaces"} for each in batch]
             results += record_grades(
                 benchmark_id=benchmark_id,
                 bench=bench,
                 body=GradesBody.model_validate(
-                    {"grades": batch, "regrade": reason is not None, "justification": reason}
+                    {"grades": given, "regrade": reason is not None, "justification": reason}
                 ),
                 jobs=jobs,
                 grades=grades,
                 validations=validations,
                 recorded_by=by,
                 by_stack=True,
+                replaces={each["job"]: each["replaces"] for each in batch if "replaces" in each},
             )["results"]
         return results
 
