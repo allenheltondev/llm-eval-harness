@@ -5,14 +5,18 @@ Benches, suites, grades and validation evidence are kept under their user's Cogn
 (server/nimbus/tenants.py). What was stored before that names nobody, so nobody sees it.
 Run once per stack, with AWS credentials for its account, this:
 
-1. copies every such item to the user's keys;
+1. copies every such bench, suite and validation to the user's keys, each whole or not at all;
 2. makes the Updraft installations of the stored jobs, and of the stack's Updraft API key,
    the user's;
 3. copies that key to the user's own secret.
 
-It changes nothing without ``--apply``. It never overwrites what the user already has, so it
-can be run again. The old items stay, unseen, until ``--delete-old``: that removes only those
-with a copy, and only makes sense once the stack runs the version that reads the copies.
+It changes nothing without ``--apply``. One whose id the user already used for something of
+their own is left where it is, and said: two are never mixed. A ``MOVED#`` item records whose
+each became and whether all of it was copied, so a run that was cut short is finished by the
+next, and one that was not is never repeated over what the user did since.
+
+The old items stay, unseen, until ``--delete-old``, which removes only what was moved whole.
+Run this once the stack has the version that reads the copies, not before.
 
 Usage, from AWS CloudShell or anywhere with python3 and boto3::
 
@@ -32,7 +36,7 @@ from collections.abc import Iterator
 from typing import Any
 
 import boto3
-from boto3.dynamodb.conditions import Attr
+from boto3.dynamodb.conditions import Attr, Key
 from botocore.exceptions import ClientError
 
 # As the server spells them (tests/test_move_benches.py checks that it still does).
@@ -73,25 +77,69 @@ def moved(item: dict[str, Any], sub: str) -> dict[str, Any] | None:
     return copy
 
 
-def old_items(table: Any, sub: str) -> list[tuple[dict[str, Any], dict[str, Any]]]:
-    pairs = []
+def old_partitions(table: Any, sub: str) -> dict[str, list[tuple[dict[str, Any], dict[str, Any]]]]:
+    """Each old bench, suite and validation: its items and their copies, by its key."""
+    found: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = {}
     for partition in PARTITIONS:
         for item in scan(table, Attr("pk").begins_with(partition + "#")):
             copy = moved(item, sub)
             if copy is not None:
-                pairs.append((item, copy))
-    return pairs
+                found.setdefault(item["pk"], []).append((item, copy))
+    # First what its id is taken by: a bench's META, a suite's first revision.
+    for pairs in found.values():
+        pairs.sort(key=lambda pair: (pair[0]["sk"] != "META", pair[0]["sk"]))
+    return found
 
 
-def put_new(table: Any, item: dict[str, Any]) -> bool:
-    """Store an item unless one is there; whether it did."""
+def marker_key(old_pk: str) -> dict[str, str]:
+    return {"pk": f"MOVED#{old_pk}", "sk": "META"}
+
+
+def standing(table: Any, old_pk: str, pairs: list[Any], sub: str) -> str:
+    """Where one is: ``new``, ``started``, ``done``, or why it cannot be moved."""
+    marker = table.get_item(Key=marker_key(old_pk), ConsistentRead=True).get("Item")
+    if marker:
+        if marker["to"] != sub:
+            return "already moved to another user"
+        if marker["state"] == "done" and len(pairs) > marker["items"]:
+            return "already moved, but the old one has been added to since"
+        return marker["state"]
+    taken = table.query(
+        KeyConditionExpression=Key("pk").eq(pairs[0][1]["pk"]), ConsistentRead=True, Limit=1
+    ).get("Items")
+    return "they have one of their own with that id" if taken else "new"
+
+
+def copy_partition(table: Any, old_pk: str, pairs: list[Any], sub: str, state: str) -> bool:
+    """Copy one whole; ``False``, with none of it copied, when its id was taken meanwhile."""
+    marker = {**marker_key(old_pk), "to": sub, "items": len(pairs)}
+    if state == "new":
+        new = "attribute_not_exists(pk)"
+        puts = [{**marker, "state": "started"}, pairs[0][1]]
+        try:
+            table.meta.client.transact_write_items(
+                TransactItems=[
+                    {"Put": {"TableName": table.name, "Item": i, "ConditionExpression": new}}
+                    for i in puts
+                ]
+            )
+        except ClientError as exc:
+            if code_of(exc) == "TransactionCanceledException":
+                return False
+            raise
+    for _, copy in pairs:
+        put_new(table, copy)
+    table.put_item(Item={**marker, "state": "done"})
+    return True
+
+
+def put_new(table: Any, item: dict[str, Any]) -> None:
+    """Store an item unless an earlier, unfinished run did."""
     try:
         table.put_item(Item=item, ConditionExpression=Attr("pk").not_exists())
     except ClientError as exc:
-        if code_of(exc) == "ConditionalCheckFailedException":
-            return False
-        raise
-    return True
+        if code_of(exc) != "ConditionalCheckFailedException":
+            raise
 
 
 def claim(table: Any, sub: str, installations: set[str], apply: bool) -> tuple[set[str], set[str]]:
@@ -130,11 +178,15 @@ def api_key(value: str | None) -> str | None:
     return parsed.get("apiKey") if isinstance(parsed, dict) else None
 
 
-def move(table: Any, secrets: Any, stack: str, sub: str, *, apply: bool, delete_old: bool) -> None:
-    pairs = old_items(table, sub)
-    benches = [old["pk"].split("#", 1)[1] for old, _ in pairs
-               if old["pk"].startswith("BENCHMARK#") and old["sk"] == "META"]  # fmt: skip
-    print(f"{len(pairs)} old items; benches: {', '.join(sorted(benches)) or 'none'}")
+def move(table: Any, secrets: Any, stack: str, sub: str, *, apply: bool, delete_old: bool) -> bool:
+    """Whether everything there was is the user's, or would be."""
+    partitions = old_partitions(table, sub)
+    states = {pk: standing(table, pk, pairs, sub) for pk, pairs in partitions.items()}
+    for pk, state in states.items():
+        said = {"new": "to move", "started": "to finish moving", "done": "already moved"}
+        print(f"{pk} ({len(partitions[pk])} items): {said.get(state, 'LEFT ALONE, ' + state)}")
+    if not partitions:
+        print("No old benches, suites or validations")
 
     key = api_key(read_secret(secrets, f"/nimbus/{stack}/updraft-api-key"))
     named = ISSUED_KEY.fullmatch(key or "")
@@ -159,27 +211,34 @@ def move(table: Any, secrets: Any, stack: str, sub: str, *, apply: bool, delete_
     else:
         print("Updraft API key: to copy to their own secret")
         if apply:
-            value = json.dumps({"apiKey": key})
             try:
                 secrets.create_secret(
                     Name=own,
                     Description="Nimbus -- one user's Updraft API key (write-only from the app)",
-                    SecretString=value,
+                    SecretString=json.dumps({"apiKey": key}),
                 )
             except ClientError as exc:
                 if code_of(exc) != "ResourceExistsException":
                     raise
-                secrets.put_secret_value(SecretId=own, SecretString=value)
+                # Saved under Settings since it was looked for: theirs is the one to keep.
+                print("  not copied: their own secret is there now")
 
+    if apply:
+        for pk, state in states.items():
+            if state in ("new", "started"):
+                done = copy_partition(table, pk, partitions[pk], sub, state)
+                states[pk] = "done" if done else "its id was just taken, or the table was busy"
+                if not done:
+                    print(f"{pk}: LEFT ALONE, {states[pk]}")
+        print(f"Moved: {sum(state == 'done' for state in states.values())} of {len(states)}")
+    if delete_old:
+        for pk in (pk for pk, state in states.items() if state == "done"):
+            for old, _ in partitions[pk]:
+                table.delete_item(Key={"pk": old["pk"], "sk": old["sk"]})
+            print(f"Deleted the old {pk}")
     if not apply:
         print("Nothing was changed: run it again with --apply")
-        return
-    copied = sum(put_new(table, copy) for _, copy in pairs)
-    print(f"Copied {copied} items; {len(pairs) - copied} were already theirs")
-    if delete_old:
-        for old, _ in pairs:
-            table.delete_item(Key={"pk": old["pk"], "sk": old["sk"]})
-        print(f"Deleted the {len(pairs)} old items")
+    return all(state in ("new", "started", "done") for state in states.values())
 
 
 def find_sub(cognito: Any, pool: str, email: str) -> str:
@@ -215,7 +274,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{args.stack}: to {args.email} ({sub})")
         table = boto3.resource("dynamodb", region_name=args.region).Table(outputs["TableName"])
         secrets = boto3.client("secretsmanager", region_name=args.region)
-        move(table, secrets, args.stack, sub, apply=args.apply, delete_old=args.delete_old)
+        whole = move(table, secrets, args.stack, sub, apply=args.apply, delete_old=args.delete_old)
+        if not whole:
+            raise MoveError("some were left alone, as said above; their old items are kept")
     except MoveError as exc:
         print(f"move_benches_to_user: {exc}", file=sys.stderr)
         return 1

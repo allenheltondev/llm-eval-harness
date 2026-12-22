@@ -306,8 +306,9 @@ python3 scripts/move_benches_to_user.py --stack llm-eval-harness --email you@exa
 
 It lists what it would do; add `--apply` to do it. It copies the benches, suites, grades and
 evidence, the ownership of the Updraft installations whose jobs are stored, and the stack's
-Updraft API key. It never overwrites what the user has. The old items stay, unseen, until it
-is run with `--apply --delete-old`.
+Updraft API key. It never overwrites what the user has: a bench or suite whose id they already
+used again is left where it is, and said. The old items stay, unseen, until it is run with
+`--apply --delete-old`, which removes only what was moved whole.
 
 | Whose | Key |
 |---|---|

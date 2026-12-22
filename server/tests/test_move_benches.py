@@ -84,8 +84,8 @@ def secrets() -> Secrets:
     return secrets
 
 
-def run(table: Table, secrets: Secrets, *, apply: bool = True, delete_old: bool = False) -> None:
-    move.move(table, secrets, "s", SUB, apply=apply, delete_old=delete_old)
+def run(table: Table, secrets: Secrets, *, apply: bool = True, delete_old: bool = False) -> bool:
+    return move.move(table, secrets, "s", SUB, apply=apply, delete_old=delete_old)
 
 
 def test_it_spells_what_the_server_does():
@@ -98,7 +98,7 @@ def test_nothing_changes_until_told_to(table, secrets, capsys):
     run(table, secrets, apply=False)
     assert table.items == before and secrets.values == kept
     said = capsys.readouterr().out
-    assert "benches: pilot" in said and "Nothing was changed" in said
+    assert "BENCHMARK#pilot (2 items): to move" in said and "Nothing was changed" in said
     assert issued("1") not in said
 
 
@@ -133,6 +133,92 @@ def test_again_it_overwrites_nothing_and_can_remove_the_old(table, secrets):
     assert json.loads(secrets.values[OWN_SECRET]) == {"apiKey": issued("1", "c")}
     assert "BENCHMARK#pilot" not in now and suite_key("core") not in now
     assert "RUN#elsewhere" in now and "AGENTJOB#updraft#job" in now
+
+
+def rows(table: Table, pk: str) -> list[dict[str, Any]]:
+    return [i for i in table.items if i["pk"] == pk]
+
+
+@pytest.mark.parametrize("when", ["before", "during"])
+def test_a_bench_or_suite_of_their_own_with_that_id_is_never_mixed_with_the_old(
+    table, secrets, capsys, monkeypatch, when
+):
+    old = {pk: rows(table, pk) for pk in ("BENCHMARK#pilot", suite_key("core"))}
+    own_suite = {"pk": suite_key("core", SUB), "sk": "REV#1", "suite": "theirs"}
+
+    def make_their_own() -> None:
+        if rows(table, own_suite["pk"]):
+            return
+        BenchStore(table, tenant=SUB).create({**full(benchmark_id="pilot"), "created_at": "mine"})
+        table.add(own_suite, {**own_suite, "sk": "REV#2"})
+
+    if when == "before":
+        make_their_own()
+    else:
+        claim = move.claim
+        monkeypatch.setattr(move, "claim", lambda *a: (make_their_own(), claim(*a))[1])
+    for _ in range(2):
+        assert run(table, secrets, delete_old=True) is False
+        assert [i["sk"] for i in rows(table, f"BENCHMARK#T#{SUB}#pilot")] == ["META"]
+        assert BenchStore(table, tenant=SUB).get("pilot")["created_at"] == "mine"
+        assert [i.get("suite") for i in rows(table, own_suite["pk"])] == ["theirs", "theirs"]
+        assert {pk: rows(table, pk) for pk in old} == old
+        assert capsys.readouterr().out.count("LEFT ALONE") == 2
+    # What had no such trouble was moved.
+    assert ValidationStore(table, tenant=SUB).current("k") is not None
+    assert rows(table, validation_pk("k")) == [
+        i for i in rows(table, validation_pk("k")) if i["sk"] == RUN_SK
+    ]
+
+
+def test_a_move_cut_short_is_finished_and_never_done_again(table, secrets, monkeypatch):
+    put = move.put_new
+
+    def cut(table: Any, item: dict[str, Any]) -> None:
+        if item["sk"] != "META":
+            raise KeyboardInterrupt
+        put(table, item)
+
+    monkeypatch.setattr(move, "put_new", cut)
+    with pytest.raises(KeyboardInterrupt):
+        run(table, secrets)
+    assert len(rows(table, f"BENCHMARK#T#{SUB}#pilot")) == 1
+    monkeypatch.setattr(move, "put_new", put)
+    assert run(table, secrets) is True
+    copies = rows(table, f"BENCHMARK#T#{SUB}#pilot")
+    assert len(copies) == 2
+    # Something the user removed since stays removed, though the old item is still there.
+    gone = next(i for i in copies if i["sk"] != "META")
+    table.delete_item(Key={"pk": gone["pk"], "sk": gone["sk"]})
+    assert run(table, secrets) is True
+    assert len(rows(table, f"BENCHMARK#T#{SUB}#pilot")) == 1
+
+
+def test_what_became_one_users_does_not_become_anothers_too(table, secrets):
+    run(table, secrets)
+    assert move.move(table, secrets, "s", "eve", apply=True, delete_old=True) is False
+    assert rows(table, "BENCHMARK#T#eve#pilot") == [] and len(rows(table, "BENCHMARK#pilot")) == 2
+
+
+def test_old_items_added_after_the_move_are_not_deleted(table, secrets):
+    run(table, secrets)
+    table.add({"pk": "BENCHMARK#pilot", "sk": "CELL#late"})
+    assert run(table, secrets, delete_old=True) is False
+    assert len(rows(table, "BENCHMARK#pilot")) == 3
+    assert rows(table, suite_key("core")) == []
+
+
+def test_a_key_saved_under_settings_meanwhile_is_kept(table, secrets, monkeypatch, capsys):
+    theirs = json.dumps({"apiKey": issued("1", "c")})
+
+    def create_secret(**given: Any) -> None:
+        secrets.values[given["Name"]] = theirs
+        raise ClientError({"Error": {"Code": "ResourceExistsException"}}, "CreateSecret")
+
+    monkeypatch.setattr(secrets, "create_secret", create_secret)
+    run(table, secrets)
+    assert secrets.values[OWN_SECRET] == theirs
+    assert "their own secret is there now" in capsys.readouterr().out
 
 
 def test_another_users_installation_is_left_theirs(table, secrets, capsys):
@@ -199,3 +285,9 @@ def test_the_command_finds_the_user_and_the_stack(aws, table, capsys):
     aws.denied = True
     assert move.main(argv) == 1
     assert "AWS refused" in capsys.readouterr().err
+
+
+def test_the_command_fails_when_something_was_left_alone(aws, table, capsys):
+    BenchStore(table, tenant=SUB).create(full(benchmark_id="pilot"))
+    assert move.main(["--stack", "s", "--email", "a@b.c", "--apply"]) == 1
+    assert "left alone" in capsys.readouterr().err
