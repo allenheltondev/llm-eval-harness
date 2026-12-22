@@ -1385,6 +1385,80 @@ export interface BenchmarkTask {
   results: Record<string, BenchmarkCellResult>
 }
 
+/** One normalized attempt in a trajectory comparison (#122). */
+export interface TrajectoryAttempt {
+  source: 'native_run' | 'updraft_job'
+  evidence_level: 'detailed' | 'step_summary' | 'aggregate' | 'identity_only'
+  identity: {
+    attempt_id: string | null
+    task_id: string | null
+    benchmark_id: string | null
+    arm: string | null
+    trial: number | null
+    repository: string | null
+    issue: number | null
+    kind: string | null
+  }
+  starting_revision: string | null
+  task_fingerprint: string | null
+  outcome: {
+    status: string | null
+    outcome_class: string
+    verification_passed: boolean | null
+    error: unknown
+  }
+  credited_step: {
+    index: number
+    source_id: string | null
+    kind: string | null
+    agent: string | null
+    model: string | null
+    effort: string | null
+  } | null
+  steps: Array<{
+    index: number
+    kind: string | null
+    source_id: string | null
+    name?: string | null
+    agent?: string | null
+    model?: string | null
+    outcome?: string | null
+    error?: unknown
+    credited: boolean
+    missing_fields: string[]
+  }>
+  usage: Record<string, unknown> | null
+  missing_fields: string[]
+}
+
+/** `GET /agent-jobs/trajectory-compare` — two attempts side by side (#122). */
+export interface TrajectoryComparison {
+  attempts: [TrajectoryAttempt, TrajectoryAttempt]
+  flags: Array<{ code: string; severity: string; message: string }>
+  paired_conclusion: {
+    level: 'detailed' | 'outcome_only' | 'none'
+    allowed: boolean
+    reasons: string[]
+  }
+}
+
+export type TrajectorySource = 'run' | 'job' | 'benchmark'
+
+export interface TrajectoryCompareParams {
+  left_source: TrajectorySource
+  right_source: TrajectorySource
+  left_id?: string
+  right_id?: string
+  left_benchmark_id?: string
+  left_case_id?: string
+  left_arm?: string
+  left_trial?: number
+  right_benchmark_id?: string
+  right_case_id?: string
+  right_arm?: string
+  right_trial?: number
+}
+
 export interface BenchmarkTierRecommendation {
   metric: 'success' | 'merge_ready' | 'hidden_tests'
   margin?: number
@@ -1598,8 +1672,6 @@ export interface CatalogAgent {
   adapter: string
   model: string
   effort?: string
-  /** Only in `pools`; absent means enabled. */
-  enabled?: boolean
 }
 
 /**
@@ -1615,10 +1687,8 @@ export interface BenchmarkCatalog {
   issues?: { number: number; title: string }[]
   issuesTruncated?: boolean
   repositories?: { repository: string }[]
-  /** The teams (pools with an enabled agent) a team run can name, with those agents. */
-  teams?: { name: string; agents?: CatalogAgent[] }[]
-  /** Every pool with every agent, `enabled` or not; absent from an older Updraft. */
-  pools?: { name: string; agents: CatalogAgent[] }[]
+  /** The teams (pools) a team run can name. */
+  teams?: { name: string }[]
 }
 
 export interface BenchTask {
@@ -1669,8 +1739,6 @@ export interface BenchCellResult {
   trial: number | null
   status: number | null
   disposition: string | null
-  /** Updraft's own words for a refusal, and whether only a new benchmark helps. */
-  message?: string | null
   job_id?: string | null
   base_sha?: string | null
 }
@@ -1701,8 +1769,6 @@ export interface BenchTeamEstimate {
 export interface BenchPreflight {
   benchmark_id: string
   ready: boolean
-  /** The Updraft config version checked; `null` when its catalog could not be read. */
-  config_version?: number | null
   cells: {
     total: number
     dispatched: number
@@ -1728,25 +1794,14 @@ export interface BenchPreflight {
   warnings: BenchPreflightIssue[]
 }
 
-/** A cell that was not sent, and why: its team has no enabled agent, for one. */
-export interface BenchBlockedCell {
-  task_id: string
-  team: string
-  trial: number
-  reasons: { code: string; message: string }[]
-}
-
 export interface BenchDispatchResult {
   benchmark_id: string
   sent: BenchCellResult[]
   refused: BenchCellResult[]
   remaining: number
-  /** Cells waiting for an unanswered trial of their task to name its base, or that another
-   *  dispatch is sending: settled in a later pass. */
+  /** Cells waiting for an unanswered trial of their task to name its base: sent in a later pass. */
   held: number
   total: number
-  /** Cells Nimbus did not send, the same ones on every call of a pass; absent with none. */
-  blocked?: BenchBlockedCell[]
 }
 
 /* -------------------------------------------------------------------------- */
