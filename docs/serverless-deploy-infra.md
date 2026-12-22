@@ -694,7 +694,9 @@ the measurement.
 - **The MicroVM host** (`BENCH_VALIDATION=microvm`). The image was built from AWS's x86_64 base
   and its gates compared with real docker's on an ordinary Linux machine. Not yet observed:
   whether an ordinary user can make the sandbox's namespaces under the MicroVM's kernel, the
-  image resource in a deploy, and how long a run takes to start.
+  image resource in a deploy, and how long a run takes to start. The broker was run behind a
+  stand-in for Lambda's Invoke, so its roles, and the microVM's one permission to call it, are
+  untried too.
 
 **Streaming through CloudFront**
 

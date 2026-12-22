@@ -66,6 +66,7 @@ import stat
 import subprocess
 import tempfile
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TextIO
@@ -695,6 +696,7 @@ def validate_task(
     sandbox: dict[str, str] | None,
     *,
     failure: dict[str, str] | None = None,
+    before_tests: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Qualify one task's hidden tests (module docstring) in a scratch repository.
 
@@ -702,7 +704,8 @@ def validate_task(
     (:mod:`nimbus.worker.bench_validator`) calls it too. ``failure``, when given, is filled
     for an ``error`` or a ``patch_failed`` with the ``gate`` it happened at
     (:data:`nimbus.agentjobs.validation_runs.GATES`) and the ``error``'s name, neither of
-    which quotes the fixture."""
+    which quotes the fixture. ``before_tests``, when given, is called once everything has been
+    fetched and before any of the fixture's code runs: git needs no credential after it."""
     gate = "fetch"
     hidden = task["hidden_tests"]
     source = task.get("fixture_source")
@@ -779,6 +782,8 @@ def validate_task(
                 fault_shas.append(sha)
                 semantics[fault] = shape
 
+        if before_tests is not None:
+            before_tests()
         known: frozenset[str] = frozenset()
         for _ in range(repeats):
             gate = "base"

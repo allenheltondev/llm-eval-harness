@@ -62,10 +62,10 @@ Resources:
               ForAllValues:StringLike:
                 dynamodb:LeadingKeys:
                   - VALIDATION#*
-          - Sid: EndItsMicrovm
+          - Sid: Broker
             Effect: Allow
-            Action: lambda:TerminateMicrovm
-            Resource: !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:microvm-image:${AppStackName}-bench-validator
+            Action: lambda:InvokeFunction
+            Resource: !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AppStackName}-BenchValidatorBroker-*
   BenchValidatorDeployPolicy:
     Type: AWS::IAM::ManagedPolicy
     Properties:
