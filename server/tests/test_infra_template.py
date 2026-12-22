@@ -16,6 +16,7 @@ configured:
 
 from __future__ import annotations
 
+import importlib
 import os
 import pathlib
 import subprocess
@@ -613,10 +614,10 @@ def test_the_validators_microvm_image_is_built_from_the_packaged_artifact(
     assert (root / "Makefile").read_text().count(
         f"EVAL_WORKER_DOCKERFILE=$(CURDIR)/{dockerfile}"
     ) == 2
-    # Everything hooks.py hands to the validator is in the image's environment.
+    # All of what hooks.py reads of the image's environment.
     from nimbus.worker.microvm import hooks
 
-    assert {v["Key"] for v in props["EnvironmentVariables"]} == set(hooks.PASSED_ON)
+    assert {v["Key"] for v in props["EnvironmentVariables"]} == set(hooks.SETTINGS)
     assert props["Hooks"]["Port"] == hooks.PORT
     # The server may start and look at microVMs of this image, with this role, and no other.
     policies = resources["ServerFunction"]["Properties"]["Policies"]
@@ -644,6 +645,46 @@ def test_only_the_validator_reads_the_grading_credential_and_it_reads_nothing_el
     assert table["Action"] == ["dynamodb:GetItem", "dynamodb:PutItem"]
     leading = table["Condition"]["ForAllValues:StringLike"]["dynamodb:LeadingKeys"]
     assert leading == ["VALIDATION#*"]
+
+
+def test_a_microvms_role_reaches_the_broker_and_nobodys_data(resources: dict) -> None:
+    """Every user's hidden tests run under it."""
+    (policy,) = resources["BenchValidatorRole"]["Properties"]["Policies"]
+    on_codebuild = []
+    on_microvm = []
+    for statement in policy["PolicyDocument"]["Statement"]:
+        host, given, _ = statement.get("Fn::If", (None, statement, None))
+        if host != "DeployBenchValidatorProject":
+            on_microvm.append(given)
+        if host != "DeployBenchValidatorMicrovm":
+            on_codebuild.append(given)
+    microvm = [
+        a for s in on_microvm for a in ([s["Action"]] if type(s["Action"]) is str else s["Action"])
+    ]
+    assert [a for a in microvm if not a.startswith(("logs:", "s3:Get"))] == [
+        "lambda:InvokeFunction"
+    ]
+    (invoke,) = [s for s in on_microvm if s["Action"] == "lambda:InvokeFunction"]
+    assert invoke["Resource"] == {"Fn::GetAtt": "BenchValidatorBroker.Arn"}
+    assert "lambda:" not in str(on_codebuild)
+
+    broker = resources["BenchValidatorBroker"]
+    assert broker["Condition"] == "DeployBenchValidatorMicrovm"
+    props = broker["Properties"]
+    module, name = props["Handler"].rsplit(".", 1)
+    assert callable(getattr(importlib.import_module(module), name))
+    assert props["CodeUri"]["Key"] == {"Fn::Ref": "BenchValidatorArtifactKey"}
+    statements = {str(s["Action"]): s for s in props["Policies"][0]["Statement"]}
+    assert set(statements) == {
+        "secretsmanager:GetSecretValue",
+        "['dynamodb:GetItem', 'dynamodb:PutItem']",
+        "lambda:TerminateMicrovm",
+    }
+    table = statements["['dynamodb:GetItem', 'dynamodb:PutItem']"]["Condition"]
+    assert table == {"ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["VALIDATION#*"]}}
+    image = resources["BenchValidatorImage"]["Properties"]["Name"]["Fn::Sub"]
+    ends = statements["lambda:TerminateMicrovm"]["Resource"]["Fn::Sub"]
+    assert ends.endswith(f":microvm-image:{image}")
 
 
 def test_the_validators_build_runs_the_packaged_script(resources: dict) -> None:

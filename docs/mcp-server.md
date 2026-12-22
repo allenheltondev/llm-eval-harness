@@ -299,7 +299,8 @@ checked. `failing_gate` is `runner` when the gates were never reached (`image_pu
 **Where it runs.** The server is a Lambda, with no container runtime, git or grading
 credential. It starts one build of the stack's CodeBuild project per fixture
 (`BenchValidatorProject`), or one MicroVM of its image (`BenchValidatorImage`), passing a
-validation key and a run id. That machine runs the CLI's own
+validation key, a run id and the caller's tenant, and to a MicroVM the run's one-time token.
+That machine runs the CLI's own
 gate function (`nimbus.cli.bench_grading.validate_task`, 3 repeats, 10 minutes a run) and the
 hidden tests' command runs in the task's image with `--network none`, as an ordinary user, with
 only the workspace mounted. There is no fallback to running on the host: with no docker or no

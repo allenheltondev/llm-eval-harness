@@ -51,17 +51,15 @@ def _task(tasks: list[Mapping[str, Any]], task_id: Any) -> Mapping[str, Any]:
 # --------------------------------------------------------------------------- #
 
 
-def record_validation(
-    store: ValidationStore,
+def checked_evidence(
     *,
     repository: str,
     default_grading: Mapping[str, Any] | None,
     tasks: list[Mapping[str, Any]],
     body: Mapping[str, Any],
-    recorded_by: str,
-    recorded_for: Mapping[str, Any],
-) -> dict[str, Any]:
-    """Check one task's validation evidence against its fixture and store it."""
+) -> fixtures.ValidationEvidence:
+    """One task's validation evidence, refused unless it is of the task's fixture and holds
+    together."""
     task_id = body.get("task_id")
     task = _task(tasks, task_id)
     expected = fixtures.identity(repository, task, default_grading)
@@ -91,17 +89,34 @@ def record_validation(
         raise _refuse(
             "The evidence does not match the task's fixture or itself", problems, task_id=task_id
         )
+    return evidence
+
+
+def record_validation(
+    store: ValidationStore,
+    *,
+    repository: str,
+    default_grading: Mapping[str, Any] | None,
+    tasks: list[Mapping[str, Any]],
+    body: Mapping[str, Any],
+    recorded_by: str,
+    recorded_for: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Check one task's validation evidence against its fixture and store it."""
+    evidence = checked_evidence(
+        repository=repository, default_grading=default_grading, tasks=tasks, body=body
+    )
+    task_id = body.get("task_id")
     stored = store.record(
         evidence,
         recorded_by=recorded_by,
         recorded_for={**recorded_for, "task_id": task_id},
     )
-    key = fixtures.key_of(expected)
     return {
         **recorded_for,
         "task_id": task_id,
         "outcome": stored["outcome"],
-        "validation": status_of(stored["current"], key),
+        "validation": status_of(stored["current"], evidence.key),
         "record": stored["record"],
     }
 

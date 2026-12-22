@@ -85,14 +85,16 @@ class Machines:
         self.table = table
         self.started: list[tuple[str, str]] = []
         self.tenants: list[str] = []
+        self.tokens: list[str] = []
         self.gone: set[str] = set()
         self.refuse = False
 
-    def start(self, key: str, run_id: str, tenant: str) -> str:
+    def start(self, key: str, run_id: str, tenant: str, token: str) -> str:
         if self.refuse:
             raise ClientError({"Error": {"Code": "AccountLimitExceededException"}}, "StartBuild")
         self.started.append((key, run_id))
         self.tenants.append(tenant)
+        self.tokens.append(token)
         return f"validator:{run_id}"
 
     def ended(self, build_id: str) -> bool:
@@ -813,6 +815,53 @@ def test_an_unexpected_failure_still_finishes_the_run(table, machines, monkeypat
     assert "secret detail" not in json.dumps(table.items)
 
 
+@pytest.mark.parametrize("given", [True, False])
+def test_the_credential_is_gone_before_the_fixtures_code_runs(
+    table, machines, repos, monkeypatch, tmp_path, given
+):
+    """And if it cannot be taken away, nothing runs."""
+    held = [True]
+
+    def forget() -> None:
+        if not given:
+            raise OSError("no answer")
+        held.clear()
+
+    overlay = bench_validator.bench_grading._overlay_and_run
+    ran: list[bool] = []
+
+    def watched(*args: Any, **kwargs: Any) -> Any:
+        ran.append(bool(held))
+        return overlay(*args, **kwargs)
+
+    monkeypatch.setattr(bench_validator.bench_grading, "_overlay_and_run", watched)
+    monkeypatch.setattr(bench_validator.bench_grading, "repository_url", lambda _: str(repos.bench))
+    task = by_ref(repos)
+    grading = {"remote": str(repos.grading), "image": IMAGE}
+    key = bench_validator.fixtures.validation_key("acme/sandbox", task, grading)
+    run = {"key": key, "repository": "acme/sandbox", "task": task, "grading": grading}
+    report = bench_validator.work(run, {}, forget)
+    if given:
+        assert report["result"]["ok"] is True and ran and not any(ran)
+    else:
+        assert report == {"error": "runner_failed"} and ran == []
+
+
+def test_a_microvms_validator_asks_root_for_gits_credential(monkeypatch):
+    from nimbus.worker.microvm import sandbox
+
+    seen: list[Any] = []
+
+    def work(run: Any, git: dict[str, str], forget: Any) -> dict[str, Any]:
+        seen.extend([Path(git["GIT_CONFIG_GLOBAL"]).read_text(), forget])
+        return {"result": run}
+
+    monkeypatch.setattr(bench_validator, "work", work)
+    assert bench_validator.given({"key": "k"}) == {"result": {"key": "k"}}
+    assert "nimbus.worker.microvm.sandbox credential; }; f" in seen[0]
+    assert seen[1] is sandbox.close_credential
+
+
 def test_the_token_answers_for_github_alone(tmp_path):
     env = bench_validator.git_access(TOKEN, tmp_path)
     assert stat.S_IMODE((tmp_path / "credential").stat().st_mode) == 0o600
@@ -884,8 +933,9 @@ def test_a_build_is_named_a_key_a_run_and_a_tenant_and_nothing_else():
 
     client = Client()
     starter = CodeBuildStarter("p", "us-east-1", client)
-    assert starter.start("k", "r", "acme") == "p:1"
+    assert starter.start("k", "r", "acme", "secret") == "p:1"
     (given,) = client.calls
+    assert "secret" not in json.dumps(given)  # a build's variables are there to read
     assert given["projectName"] == "p" and given["idempotencyToken"] == "r"
     assert {v["name"]: v["value"] for v in given["environmentVariablesOverride"]} == {
         "NIMBUS_VALIDATION_KEY": "k",
@@ -906,7 +956,7 @@ def test_the_starter_is_there_when_the_stack_names_a_project():
     assert isinstance(found, CodeBuildStarter)
 
 
-def test_a_microvm_is_given_a_key_a_run_and_a_tenant_and_no_way_in():
+def test_a_microvm_is_given_its_run_its_token_and_no_way_in():
     class Client:
         state: Any = "RUNNING"
         calls: list[dict[str, Any]] = []
@@ -924,9 +974,10 @@ def test_a_microvm_is_given_a_key_a_run_and_a_tenant_and_no_way_in():
     image = "arn:aws:lambda:us-east-1:123456789012:microvm-image:nimbus-bench-validator"
     role = "arn:aws:iam::123456789012:role/validator"
     starter = MicrovmStarter(image, role, "logs", "us-east-1", client)
-    assert starter.start("k", "r", "acme") == "mvm-1"
+    assert starter.start("k", "r", "acme", "secret") == "mvm-1"
     (given,) = client.calls
-    assert json.loads(given["runHookPayload"]) == {"key": "k", "run_id": "r", "tenant": "acme"}
+    named = {"key": "k", "run_id": "r", "tenant": "acme", "token": "secret"}
+    assert json.loads(given["runHookPayload"]) == named
     assert given["imageIdentifier"] == image and given["executionRoleArn"] == role
     assert given["clientToken"] == "r"
     assert [c.rsplit(":", 1)[1] for c in given["ingressNetworkConnectors"]] == ["NO_INGRESS"]

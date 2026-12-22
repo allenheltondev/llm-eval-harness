@@ -22,6 +22,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -32,6 +33,7 @@ from nimbus.worker.microvm import images
 
 NOT_RUN = 125
 PULLS = "/run/nimbus/pull.sock"
+CREDENTIAL = "/run/nimbus/credential.sock"
 #: What every run is given, whatever its image.
 ISOLATION = [
     *("--unshare-user", "--unshare-pid", "--unshare-net", "--unshare-ipc", "--unshare-uts"),
@@ -115,7 +117,14 @@ def run(args: list[str]) -> int:
     reader, writer = os.pipe()
     line, name = bwrap(args, writer)
     pid_file = _state() / name
-    process = subprocess.Popen(line, pass_fds=(writer,), stdin=subprocess.DEVNULL)
+    # No environment: bwrap is the sandbox's first process, and the tests can read its own.
+    process = subprocess.Popen(
+        line,
+        executable=shutil.which(line[0]),
+        pass_fds=(writer,),
+        stdin=subprocess.DEVNULL,
+        env={},
+    )
     os.close(writer)
     pid_file.write_text(str(process.pid))
     try:
@@ -155,12 +164,29 @@ def info() -> int:
     return 1
 
 
+def _ask(path: str, question: str) -> str:
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.connect(path)
+        connection.sendall(f"{question}\n".encode())
+        return connection.makefile("r", encoding="utf-8").read()
+
+
+def credential() -> int:
+    """Print git's credential, as long as root still gives it (hooks.serve_credential)."""
+    answer = _ask(CREDENTIAL, "get")
+    print(answer, end="")
+    return 0 if answer else 1
+
+
+def close_credential() -> None:
+    """Have root forget the credential. Raises unless it says it has."""
+    if _ask(CREDENTIAL, "close") != "closed":
+        raise RefusedError("the credential could not be taken away")
+
+
 def pull(image: str) -> int:
     """Have root unpack the image (hooks.serve_pulls)."""
-    with socket.socket(socket.AF_UNIX) as connection:
-        connection.connect(PULLS)
-        connection.sendall(f"{image}\n".encode())
-        answer = connection.makefile("r", encoding="utf-8").read()
+    answer = _ask(PULLS, image)
     if answer == "ok":
         return 0
     print(f"sandbox: {answer or 'image_pull_failed'}", file=sys.stderr)
@@ -175,6 +201,8 @@ def main(args: list[str]) -> int:
             return 0 if (images.location(args[2]) / "config.json").is_file() else 1
         if args[:2] == ["pull", "--quiet"] and len(args) == 3:
             return pull(args[2])
+        if args == ["credential"]:
+            return credential()
         if args[:1] == ["run"]:
             return run(args[1:])
         if args[:1] == ["kill"] and len(args) == 2:

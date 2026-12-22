@@ -12,6 +12,7 @@ import hashlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -26,7 +27,7 @@ from unittest import mock
 
 import pytest
 
-from nimbus.worker.microvm import hooks, images, sandbox
+from nimbus.worker.microvm import hooks, images, sandbox, validator
 
 IMAGE = "registry.example/name@sha256:" + "a" * 64
 
@@ -172,28 +173,17 @@ class Hooks(unittest.TestCase):
         def body(payload: object) -> bytes:
             return json.dumps({"microvmId": "m", "runHookPayload": json.dumps(payload)}).encode()
 
-        self.assertEqual(
-            hooks.asked(body({"key": "k", "run_id": "r", "tenant": "t"})), ("k", "r", "t", "m")
-        )
-        for bad in (b"", b"{}", body({}), body([]), body({"key": "k", "run_id": 1})):
-            self.assertIsNone(hooks.asked(bad))
-
-    def test_the_microvm_ends_whatever_becomes_of_the_validator(self) -> None:
-        ended = mock.Mock()
-        with (
-            mock.patch.object(hooks, "serve_pulls", side_effect=OSError("no")),
-            mock.patch.object(hooks, "terminate", ended),
+        ref = {"tenant": "t", "key": "k", "run_id": "r", "token": "s"}
+        self.assertEqual(hooks.asked(body({**ref, "more": 1})), ref)
+        for bad in (
+            b"",
+            b"{}",
+            body({}),
+            body([]),
+            body({**ref, "run_id": 1}),
+            body({**ref, "token": ""}),
         ):
-            hooks.run("k", "r", "t", "m")
-        ended.assert_called_once_with("m")
-
-    def test_the_validator_is_given_its_run_and_nothing_else_of_the_machine(self) -> None:
-        given = {name: "x" for name in hooks.PASSED_ON} | {"AWS_SECRET_ACCESS_KEY": "s"}
-        env = hooks.validator_env("k", "r", "t", "m", given)
-        self.assertNotIn("AWS_SECRET_ACCESS_KEY", env)
-        self.assertEqual(env["NIMBUS_VALIDATION_KEY"], "k")
-        self.assertEqual(env["NIMBUS_VALIDATION_TENANT"], "t")
-        self.assertEqual(env["PATH"].split(":")[0], "/opt/nimbus/bin")
+            self.assertIsNone(hooks.asked(bad))
 
 
 # --------------------------------------------------------------------------- #
@@ -374,9 +364,12 @@ def test_a_pulled_image_is_a_root_filesystem(registry):
 BWRAP = f"""#!{sys.executable}
 import json, os, subprocess, sys
 args = sys.argv[1:]
-with open(os.environ["BWRAP_LOG"], "w") as log:
+beside = os.path.dirname(os.path.dirname(os.path.abspath(sys.argv[0])))
+with open(os.path.join(beside, "log"), "w") as log:
     json.dump(args, log)
-if os.environ.get("BWRAP_REFUSES"):
+with open(os.path.join(beside, "env"), "w") as log:
+    json.dump(dict(os.environ), log)
+if os.path.exists(os.path.join(beside, "refuses")):
     sys.exit(1)
 status = int(args[args.index("--json-status-fd") + 1])
 code = subprocess.run(args[args.index("--") + 1 :]).returncode
@@ -394,7 +387,7 @@ def bwrap(tmp_path, monkeypatch) -> Path:
     binary.write_text(BWRAP)
     binary.chmod(0o755)
     monkeypatch.setenv("PATH", str(binary.parent), prepend=":")
-    monkeypatch.setenv("BWRAP_LOG", str(tmp_path / "log"))
+    monkeypatch.setenv("CALLERS", "own")
     monkeypatch.setattr(images, "STORE", tmp_path / "store")
     state = tmp_path / "state"
     state.mkdir()
@@ -422,14 +415,16 @@ def test_a_run_is_isolated_and_answers_the_commands_own_exit(bwrap):
     assert args[args.index("--bind") + 1 :][:2] == ["/tmp/checkout", "/work"]
     assert args[args.index("--chdir") + 1] == "/work"
     # The caller's environment stays out; the image's is overridden by what was given.
+    # Nor does bwrap hold it: it is the sandbox's first process, and /proc shows its own.
+    assert "CALLERS" not in json.loads((bwrap.parent / "env").read_text())
     given = args[args.index("--clearenv") :]
     pairs = {given[i + 1]: given[i + 2] for i, a in enumerate(given) if a == "--setenv"}
-    assert (pairs["A"], pairs["B"]) == ("given", "image") and "BWRAP_LOG" not in pairs
+    assert (pairs["A"], pairs["B"]) == ("given", "image") and "CALLERS" not in pairs
     assert args[args.index("--") + 1 :] == ["/usr/bin/env", "sh", "-c", "exit 7"]
 
 
 def test_a_sandbox_that_was_never_made_is_not_a_test_that_failed(bwrap, monkeypatch):
-    monkeypatch.setenv("BWRAP_REFUSES", "1")
+    (bwrap.parent / "refuses").touch()
     assert sandbox.main(docker_run("true")) == sandbox.NOT_RUN
 
 
@@ -507,7 +502,8 @@ def test_the_hooks_start_one_run_and_no_more(monkeypatch):
         except urllib.error.HTTPError as exc:
             return exc.code
 
-    payload = json.dumps({"key": "k", "run_id": "r", "tenant": "t"})
+    ref = {"tenant": "t", "key": "k", "run_id": "r", "token": "s"}
+    payload = json.dumps(ref)
     body = json.dumps({"microvmId": "m", "runHookPayload": payload}).encode()
     try:
         assert post(hooks.PREFIX + "ready") == 200
@@ -518,22 +514,165 @@ def test_the_hooks_start_one_run_and_no_more(monkeypatch):
     finally:
         server.shutdown()
         server.server_close()
-    assert runs == [("k", "r", "t", "m")]
+    assert runs == [(ref,)]
 
 
-def test_the_validator_runs_as_an_ordinary_user_and_then_the_microvm_ends(monkeypatch, capsys):
-    started = mock.Mock(return_value=mock.Mock(returncode=0))
-    client = mock.Mock()
-    client.terminate_microvm.side_effect = [None, RuntimeError("denied")]
+REF = {"tenant": "t", "key": "k", "run_id": "r", "token": "one-time"}
+
+
+class Lambda:
+    """The broker function, answering each action with what is left of its answers."""
+
+    def __init__(self, **answers: list[object]) -> None:
+        self.answers = answers
+        self.asked: list[dict] = []
+
+    def invoke(self, FunctionName: str, Payload: bytes) -> dict:  # noqa: N803
+        assert FunctionName == "broker"
+        request = json.loads(Payload)
+        self.asked.append(request)
+        answer = self.answers.get(request["action"], [{"ok": True}])
+        given = answer.pop(0) if len(answer) > 1 else answer[0]
+        if isinstance(given, Exception):
+            raise given
+        failed = {"FunctionError": "Unhandled"} if given == "failed" else {}
+        return {"Payload": io.BytesIO(json.dumps(given).encode()), **failed}
+
+    def said(self) -> list[tuple[str, object]]:
+        return [(r["action"], r.get("report")) for r in self.asked]
+
+
+@pytest.fixture
+def root(monkeypatch):
+    monkeypatch.setenv("NIMBUS_VALIDATION_BROKER", "broker")
+    monkeypatch.setattr(hooks, "WAITS", (0.0, 0.0))
     monkeypatch.setattr(hooks, "serve_pulls", lambda: None)
-    monkeypatch.setattr(hooks.subprocess, "run", started)
-    monkeypatch.setattr("boto3.client", lambda *_, **__: client)
-    for name in hooks.PASSED_ON:
-        monkeypatch.setenv(name, "x")
-    hooks.run("k", "r", "t", "m")
-    (argv,), given = started.call_args
-    assert argv[-1] == "nimbus.worker.bench_validator"
-    assert (given["user"], given["group"], given["extra_groups"]) == (1000, 1000, [])
-    client.terminate_microvm.assert_called_once_with(microvmIdentifier="m")
-    hooks.run("k", "r", "t", "m")  # one it may not end is left to its maximum duration
-    assert "could not terminate: RuntimeError" in capsys.readouterr().out
+    monkeypatch.setattr(hooks, "serve_credential", lambda token: None)
+
+
+STARTED = {"ok": True, "run": {"key": "k"}, "credential": "github"}
+
+
+def test_root_takes_the_run_reports_it_and_has_the_microvm_ended(root, monkeypatch):
+    given: list[object] = []
+    monkeypatch.setattr(hooks, "serve_credential", given.append)
+    monkeypatch.setattr(hooks, "validate", lambda run: given.append(run) or {"result": 1})
+    client = Lambda(start=[dict(STARTED)])
+    hooks.run(REF, client)
+    assert given == ["github", {"key": "k"}]
+    assert client.said() == [("start", None), ("finish", {"result": 1}), ("terminate", None)]
+    assert all({k: r[k] for k in REF} == REF for r in client.asked)
+
+
+def test_a_run_that_is_refused_runs_nothing(root, monkeypatch):
+    monkeypatch.setattr(hooks, "validate", lambda _: pytest.fail("ran"))
+    client = Lambda(start=[{"ok": False, "error": "refused"}])
+    hooks.run(REF, client)
+    assert client.said() == [("start", None), ("terminate", None)]
+
+
+@pytest.mark.parametrize("lost", [OSError("timed out"), "failed", None])
+def test_a_start_whose_answer_was_lost_is_not_asked_for_again(root, monkeypatch, lost):
+    monkeypatch.setattr(hooks, "validate", lambda _: pytest.fail("ran"))
+    client = Lambda(start=[lost])
+    hooks.run(REF, client)
+    unreachable = {"error": "broker_unreachable"}
+    assert client.said() == [("start", None), ("finish", unreachable), ("terminate", None)]
+
+
+def test_a_validator_that_cannot_be_run_is_still_answered_for(root, monkeypatch):
+    def broken(_: object) -> None:
+        raise OSError("no such file")
+
+    monkeypatch.setattr(hooks, "validate", broken)
+    client = Lambda(start=[dict(STARTED)])
+    hooks.run(REF, client)
+    assert client.said()[1:] == [("finish", {"error": "runner_failed"}), ("terminate", None)]
+
+
+def test_an_end_is_asked_for_until_it_is_had_or_refused(root, monkeypatch, capsys):
+    monkeypatch.setattr(hooks, "validate", lambda _: {})
+    early = {"ok": False, "error": "unavailable"}
+    client = Lambda(start=[dict(STARTED)], terminate=[early, OSError("reset"), {"ok": True}])
+    hooks.run(REF, client)
+    assert [action for action, _ in client.said()].count("terminate") == 3
+    assert "terminate" not in capsys.readouterr().out
+    client = Lambda(start=[dict(STARTED)], terminate=[early])
+    hooks.run(REF, client)
+    assert [action for action, _ in client.said()].count("terminate") == 3
+    said = capsys.readouterr().out
+    assert "broker: terminate: BrokerError: unavailable" in said
+    assert "one-time" not in said and "github" not in said
+
+
+def test_the_brokers_client_never_repeats_a_request_by_itself(monkeypatch):
+    monkeypatch.setenv("NIMBUS_AWS_REGION", "us-east-1")
+    monkeypatch.setenv("NIMBUS_VALIDATION_BROKER", "broker")
+    made: list[dict] = []
+    monkeypatch.setattr("boto3.client", lambda name, **given: made.append(given) or Lambda())
+    assert hooks.BrokerClient(REF).ask("finish", report={}) == {"ok": True}
+    assert made[0]["config"].retries == {"total_max_attempts": 1}
+
+
+@pytest.mark.parametrize(
+    ("script", "report"),
+    [
+        ("import os,sys; os.write(int(sys.argv[1]), sys.stdin.buffer.read())", {"key": "k"}),
+        ("raise SystemExit(3)", {"error": "runner_failed"}),
+        ("import os,sys; os.write(int(sys.argv[1]), b'[1]')", {"error": "runner_failed"}),
+        (
+            "import os,sys\nwhile True: os.write(int(sys.argv[1]), b' ' * 60000)",
+            {"error": "runner_failed"},
+        ),
+    ],
+)
+def test_the_validator_is_an_ordinary_user_with_no_token_and_no_aws(monkeypatch, script, report):
+    seen: dict[str, object] = {}
+    popen = subprocess.Popen
+
+    def started(argv: list[str], **given: object) -> object:
+        seen.update(given, argv=argv)
+        for name in ("user", "group", "extra_groups"):
+            given.pop(name)
+        return popen([argv[0], "-c", script, argv[-1]], **given)
+
+    monkeypatch.setattr(hooks.subprocess, "Popen", started)
+    monkeypatch.setattr(hooks, "MAX_REPORT_BYTES", 200_000)
+    monkeypatch.setenv("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://169.254.170.23/x")
+    assert hooks.validate({"key": "k"}) == report
+    assert (seen["user"], seen["group"], seen["extra_groups"]) == (1000, 1000, [])
+    assert seen["argv"][3] == "nimbus.worker.microvm.validator"
+    assert not [name for name in seen["env"] if name.startswith(("AWS", "NIMBUS"))]
+
+
+def test_git_has_the_credential_until_the_first_test_and_never_again(tmp_path, monkeypatch, capsys):
+    path = Path(tempfile.mkdtemp()) / "nimbus" / "credential.sock"
+    monkeypatch.setattr(sandbox, "CREDENTIAL", str(path))
+    monkeypatch.setattr(hooks.os, "chown", lambda *_: None)
+    hooks.serve_credential("github", path)
+    assert path.stat().st_mode & 0o777 == 0o660
+    assert sandbox._ask(str(path), "other") == ""
+    assert sandbox.main(["credential"]) == 0
+    assert capsys.readouterr().out == "username=x-access-token\npassword=github\n"
+    sandbox.close_credential()
+    assert sandbox.main(["credential"]) == 1 and capsys.readouterr().out == ""
+    monkeypatch.setattr(sandbox, "_ask", lambda *_: "")
+    with pytest.raises(sandbox.RefusedError):
+        sandbox.close_credential()
+
+
+def test_the_validators_process_reports_on_its_descriptor_alone(monkeypatch):
+    reader, writer = os.pipe()
+    os.set_inheritable(writer, True)
+    monkeypatch.setattr(validator.sys, "stdin", io.StringIO('{"key": "k"}'))
+    inheritable: list[bool] = []
+
+    def given(run: dict) -> dict:
+        inheritable.append(os.get_inheritable(writer))
+        return {"result": run}
+
+    monkeypatch.setattr(validator.bench_validator, "given", given)
+    assert validator.main(writer) == 0
+    with os.fdopen(reader) as reports:
+        assert json.load(reports) == {"result": {"key": "k"}}
+    assert inheritable == [False]

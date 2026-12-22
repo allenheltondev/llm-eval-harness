@@ -658,26 +658,77 @@ Resources:
                   - s3:GetBucketAcl
                   - s3:GetBucketLocation
                 Resource: !GetAtt ArtifactBucket.Arn
-              - Effect: Allow
-                Action: secretsmanager:GetSecretValue
-                Resource: !Ref GradingCredentialSecret
-              # Validation runs and their evidence, and no other item.
-              - Effect: Allow
-                Action:
-                  - dynamodb:GetItem
-                  - dynamodb:PutItem
-                Resource: !GetAtt EvalTable.Arn
-                Condition:
-                  ForAllValues:StringLike:
-                    dynamodb:LeadingKeys:
-                      - VALIDATION#*
-              # A microVM ends itself when its run is over; at worst, another run's.
+              # A microVM's role is every user's, so it reaches nobody's data: it can
+              # call the broker, which answers only to a run's own token.
               - !If
                 - DeployBenchValidatorMicrovm
                 - Effect: Allow
-                  Action: lambda:TerminateMicrovm
-                  Resource: !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:microvm-image:${AWS::StackName}-bench-validator
+                  Action: lambda:InvokeFunction
+                  Resource: !GetAtt BenchValidatorBroker.Arn
                 - !Ref AWS::NoValue
+              # A CodeBuild machine has no broker, and reaches both itself.
+              - !If
+                - DeployBenchValidatorProject
+                - Effect: Allow
+                  Action: secretsmanager:GetSecretValue
+                  Resource: !Ref GradingCredentialSecret
+                - !Ref AWS::NoValue
+              # Validation runs and their evidence, and no other item.
+              - !If
+                - DeployBenchValidatorProject
+                - Effect: Allow
+                  Action:
+                    - dynamodb:GetItem
+                    - dynamodb:PutItem
+                  Resource: !GetAtt EvalTable.Arn
+                  Condition:
+                    ForAllValues:StringLike:
+                      dynamodb:LeadingKeys:
+                        - VALIDATION#*
+                - !Ref AWS::NoValue
+  # What stands between a microVM and everything else (nimbus.agentjobs.
+  # validation_broker): a run's fixture and the grading credential for its one-time
+  # token, once; its result, recorded for the run's own user; an end to its microVM.
+  BenchValidatorBroker:
+    Type: AWS::Serverless::Function
+    Condition: DeployBenchValidatorMicrovm
+    Metadata:
+      SkipBuild: true
+    Properties:
+      # The image's own artifact, so the two always speak the same version.
+      CodeUri:
+        Bucket: !Ref ArtifactBucket
+        Key: !Ref BenchValidatorArtifactKey
+      Handler: nimbus.agentjobs.validation_broker.handler
+      Runtime: python3.12
+      Architectures:
+        - x86_64
+      MemorySize: 512
+      Timeout: 30
+      Environment:
+        Variables:
+          NIMBUS_AWS_REGION: !Ref AWS::Region
+          NIMBUS_EVAL_TABLE: !Ref EvalTable
+          # The secret's ARN; the broker reads its value itself.
+          NIMBUS_GRADING_CREDENTIAL_SECRET: !Ref GradingCredentialSecret
+      Policies:
+        - Version: 2012-10-17
+          Statement:
+            - Effect: Allow
+              Action: secretsmanager:GetSecretValue
+              Resource: !Ref GradingCredentialSecret
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+              Resource: !GetAtt EvalTable.Arn
+              Condition:
+                ForAllValues:StringLike:
+                  dynamodb:LeadingKeys:
+                    - VALIDATION#*
+            - Effect: Allow
+              Action: lambda:TerminateMicrovm
+              Resource: !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:microvm-image:${AWS::StackName}-bench-validator
   # The MicroVM host. Lambda builds the artifact's own Dockerfile
   # (server/nimbus/worker/microvm) and snapshots it; a deploy waits for that.
   BenchValidatorImage:
@@ -722,11 +773,8 @@ Resources:
       EnvironmentVariables:
         - Key: NIMBUS_AWS_REGION
           Value: !Ref AWS::Region
-        - Key: NIMBUS_EVAL_TABLE
-          Value: !Ref EvalTable
-        # The secret's ARN; the validator reads its value itself.
-        - Key: NIMBUS_GRADING_CREDENTIAL_SECRET
-          Value: !Ref GradingCredentialSecret
+        - Key: NIMBUS_VALIDATION_BROKER
+          Value: !Ref BenchValidatorBroker
       Logging:
         CloudWatch:
           LogGroup: !Ref BenchValidatorLogGroup

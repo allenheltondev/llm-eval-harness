@@ -388,6 +388,19 @@ TESTS_MISSING = "tests_missing"
 TESTS_DIFFER = "tests_differ"
 TESTS_ERRORED = "tests_errored"
 UNSAFE_REPORT = "unsafe_report_path"
+UNREADABLE_REPORT = "unreadable_report"
+#: Every ``reason`` a run may give.
+REASONS = frozenset(
+    {
+        NO_REPORT,
+        EXIT_NONZERO,
+        TESTS_MISSING,
+        TESTS_DIFFER,
+        TESTS_ERRORED,
+        UNSAFE_REPORT,
+        UNREADABLE_REPORT,
+    }
+)
 
 
 def outcome(
@@ -421,7 +434,7 @@ def outcome(
     if timed_out or code is None or code in NOT_RUN_CODES or code < 0:
         return {"status": "error"}
     if report == UNREADABLE:
-        return {"status": "error", "reason": "unreadable_report"}
+        return {"status": "error", "reason": UNREADABLE_REPORT}
     if report is None:
         return {"status": "failed", "reason": NO_REPORT}
     assert isinstance(report, Report)

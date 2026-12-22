@@ -5,9 +5,9 @@ must not run a fixture's code. So it *queues* the validation: one run per valida
 identity, on a machine made for it (the template's ``BenchValidatorProject``, a CodeBuild
 project with docker, or ``BenchValidatorImage``, a MicroVM). That machine
 (:mod:`nimbus.worker.bench_validator`) runs the very gates
-``nimbus bench validate`` runs (:func:`nimbus.cli.bench_grading.validate_task`) and records an
-``ok`` through :func:`nimbus.agentjobs.evidence.record_validation`, as
-``record_bench_validation`` does. Nothing else validates a task: a run that fails records no
+``nimbus bench validate`` runs (:func:`nimbus.cli.bench_grading.validate_task`), and an ``ok``
+is held to :func:`nimbus.agentjobs.evidence.checked_evidence` and recorded, as
+``record_bench_validation``'s is. Nothing else validates a task: a run that fails records no
 evidence, only its own outcome here.
 
 One item per identity, beside its evidence::
@@ -93,14 +93,15 @@ class Starter(Protocol):
     #: What kind of machine: only a starter of the same kind can be asked about one.
     host: str
 
-    def start(self, key: str, run_id: str, tenant: str) -> str: ...
+    def start(self, key: str, run_id: str, tenant: str, token: str) -> str: ...
 
     def ended(self, build_id: str) -> bool: ...
 
 
 class CodeBuildStarter:
     """One build of the stack's validator project per run. A build is given three names (the
-    identity's key, the run's id and the tenant); it reads the rest from the table."""
+    identity's key, the run's id and the tenant); it reads the rest from the table, with a role
+    of its own, so it has no use for the run's token."""
 
     host = CODEBUILD
 
@@ -117,7 +118,7 @@ class CodeBuildStarter:
             self._client = boto3.client("codebuild", region_name=self._region)
         return self._client
 
-    def start(self, key: str, run_id: str, tenant: str) -> str:
+    def start(self, key: str, run_id: str, tenant: str, token: str) -> str:
         build = self.client.start_build(
             projectName=self._project,
             idempotencyToken=run_id,
@@ -136,7 +137,8 @@ class CodeBuildStarter:
 
 class MicrovmStarter:
     """One MicroVM of the stack's validator image per run (:mod:`nimbus.worker.microvm`). It
-    is given the same three names as a build, and terminates itself when the run is over."""
+    is given the same three names as a build and the run's one-time token, which is all it can
+    do anything with: its role reaches only the broker (:mod:`.validation_broker`)."""
 
     host = MICROVM
     #: Three repeats on two trees and up to 20 faults, at 10 minutes a run: as the build's.
@@ -159,7 +161,7 @@ class MicrovmStarter:
             self._client = boto3.client("lambda-microvms", region_name=self._region)
         return self._client
 
-    def start(self, key: str, run_id: str, tenant: str) -> str:
+    def start(self, key: str, run_id: str, tenant: str, token: str) -> str:
         partition = self._image.split(":")[1]
         connector = (
             f"arn:{partition}:lambda:{self._region}:aws:network-connector:aws-network-connector"
@@ -178,7 +180,9 @@ class MicrovmStarter:
                 "autoResumeEnabled": False,
             },
             logging={"cloudWatch": {"logGroup": self._log_group, "logStream": f"run/{run_id}"}},
-            runHookPayload=json.dumps({"key": key, "run_id": run_id, "tenant": tenant}),
+            runHookPayload=json.dumps(
+                {"key": key, "run_id": run_id, "tenant": tenant, "token": token}
+            ),
             clientToken=run_id,
         )
         return str(started["microvmId"])
@@ -249,10 +253,12 @@ class RunStore:
 
     def advance(self, key: str, run_id: str, **fields: Any) -> dict[str, Any] | None:
         """Change fields of run ``run_id``; ``None`` when it is no longer the identity's
-        run or has finished: nothing it says counts then."""
+        run, has finished or has had a report accepted: nothing else said of it counts."""
 
         def decide(run: dict[str, Any] | None) -> dict[str, Any] | None:
             if run is None or run["run_id"] != run_id or run["state"] == FINISHED:
+                return None
+            if run.get("accepted"):
                 return None
             if fields.get("state") == RUNNING and run["state"] != QUEUED:
                 return None
@@ -260,6 +266,28 @@ class RunStore:
 
         run, written = self.change(key, decide)
         return run if written else None
+
+    def complete(self, run: Mapping[str, Any]) -> dict[str, Any] | None:
+        """Finish a run whose ``ok`` report was accepted: record the evidence kept with it,
+        then its outcome. Whoever finds such a run may do it, and more than once: it is the
+        same evidence each time, so the same record. Returns the identity's run now."""
+        accepted = run["accepted"]
+        ValidationStore(self._table, tenant=self.tenant).record(
+            fixtures.ValidationEvidence.model_validate(accepted["evidence"]),
+            recorded_by=run["requested_by"],
+            recorded_for={"benchmark_id": run["benchmark_id"], "task_id": run["task"]["id"]},
+        )
+
+        def decide(current: dict[str, Any] | None) -> dict[str, Any] | None:
+            if current is None or current["run_id"] != run["run_id"]:
+                return None
+            if current["state"] == FINISHED:
+                return None
+            rest = {name: value for name, value in current.items() if name != "accepted"}
+            settled = {name: accepted[name] for name in ("finished_at", "outcome")}
+            return {**rest, "state": FINISHED, **settled}
+
+        return self.change(run["key"], decide)[0]
 
 
 # --------------------------------------------------------------------------- #
@@ -377,9 +405,12 @@ def _new_run(
     requested_by: str,
     now: datetime,
     host: str,
+    token: str,
 ) -> dict[str, Any]:
     return {
         "run_id": secrets.token_hex(12),
+        # What the machine proves the run is its own with. Only its hash is kept.
+        "token_sha256": hashlib.sha256(token.encode()).hexdigest(),
         "key": key,
         "state": QUEUED,
         "requested_at": now.isoformat(),
@@ -412,9 +443,15 @@ def _settled(
 ) -> dict[str, Any] | None:
     """The run, finished with an error if its machine is gone without a word, or is on a host
     this stack has left: then after a while, or at once when a rerun is asked for. Should that
-    machine still be at work, an ``ok`` it records counts as ever, and nothing else it says."""
+    machine still be at work, nothing it says counts any more. A run whose report was accepted
+    and whose machine got no further is finished from there."""
     if run is None or run["state"] not in ACTIVE:
         return run
+    if run.get("accepted"):
+        try:
+            return runs.complete(run)
+        except ConflictError:
+            return run
     if not run.get("build_id"):
         error = "runner_never_started" if _abandoned(run, now) else None
     elif starter is None or run.get("host", CODEBUILD) != starter.host:
@@ -542,10 +579,11 @@ def request_validations(
             continue
         # Past the bound, the failed run is marked instead: the retry asked for here is
         # owed, and the next call starts it whether or not that call says rerun.
+        token = secrets.token_urlsafe(32)
         mine = (
             {**run, RETRY: True}
             if full and run
-            else _new_run(bench, task, key, requested_by, now, starter.host)
+            else _new_run(bench, task, key, requested_by, now, starter.host, token)
         )
 
         def claim(
@@ -563,7 +601,7 @@ def request_validations(
             continue
         if claimed:
             started += 1
-            stored = _start(mine, runs, starter, now)
+            stored = _start(mine, runs, starter, now, token)
         assert stored is not None
         # Read again: another call's run may have started and finished, and its evidence been
         # recorded, since this call looked.
@@ -583,11 +621,11 @@ def request_validations(
 
 
 def _start(
-    run: dict[str, Any], runs: RunStore, starter: Starter, now: datetime
+    run: dict[str, Any], runs: RunStore, starter: Starter, now: datetime, token: str
 ) -> dict[str, Any] | None:
     """Hand a claimed run to a machine."""
     try:
-        build_id = starter.start(run["key"], run["run_id"], runs.tenant)
+        build_id = starter.start(run["key"], run["run_id"], runs.tenant, token)
     except (ClientError, BotoCoreError) as exc:
         code = (
             exc.response.get("Error", {}).get("Code")
@@ -595,14 +633,22 @@ def _start(
             else type(exc).__name__
         )
         logger.warning("A validation run could not be started: %s", code)
-        fields: dict[str, Any] = {
-            "state": FINISHED,
-            "finished_at": now.isoformat(),
-            "outcome": failed_outcome(RUNNER, "runner_not_started"),
-        }
-    else:
-        fields = {"build_id": build_id}
-    return runs.advance(run["key"], run["run_id"], **fields) or runs.get(run["key"])
+        failed = runs.advance(
+            run["key"],
+            run["run_id"],
+            state=FINISHED,
+            finished_at=now.isoformat(),
+            outcome=failed_outcome(RUNNER, "runner_not_started"),
+        )
+        return failed or runs.get(run["key"])
+
+    def started(current: dict[str, Any] | None) -> dict[str, Any] | None:
+        # Even on a run that is already over: its machine is ended by this name.
+        if current is None or current["run_id"] != run["run_id"]:
+            return None
+        return {**current, "build_id": build_id}
+
+    return runs.change(run["key"], started)[0]
 
 
 def latest_failure(run: Mapping[str, Any] | None) -> dict[str, Any] | None:

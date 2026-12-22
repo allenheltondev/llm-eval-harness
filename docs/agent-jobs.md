@@ -382,11 +382,21 @@ off until you set them up, once per stack:
    it. Unlike under docker, the image's own files are read-only: tests may write to the checkout,
    `/tmp`, `/var/tmp` and `/run`. An image with zstd layers cannot be unpacked
    (`image_pull_failed`; the log names the reason). If you applied the policy of step 1 before
-   this existed, apply it again first.
+   this existed, or before the broker below did, apply it again first.
+
+   Every user's hidden tests run under the microVM's one role, so that role reaches nobody's
+   data: it can write logs, read the validator's own package and call one function, the broker
+   (`BenchValidatorBroker`, `server/nimbus/agentjobs/validation_broker.py`). The broker answers
+   only to a run's one-time token. It hands out that run's fixture and the grading token once,
+   checks and records its result for the run's own user, and ends its microVM. A result that says
+   anything but counts, hashes and names the broker knows is refused whole (`report_invalid`),
+   and only the first one a run accepts counts. In the microVM
+   the tokens stay with root: git asks root for the grading one, and root forgets it before the
+   first test runs. CodeBuild has no broker: its role reads the secret and every validation item.
 3. Create a fine-grained GitHub token with read-only *Contents* on two repositories, the
    grading one and the benchmark one, and store it with `make set-grading-credential` (from
    stdin) or in the secret `/nimbus/<stack>/grading-credential` as `{"token": "..."}`. Only
-   the validator's role can read it. The server cannot, Updraft's GitHub App is not involved,
+   the validator can read it (its role in CodeBuild, its broker for a MicroVM). The server cannot, Updraft's GitHub App is not involved,
    and no container is given it. SSH remotes of github.com are fetched over HTTPS with it.
 
 The token reads the benchmark repository, so the isolation gate asks for the hidden commits

@@ -514,7 +514,7 @@ def files_problems(files: Any, *, complete: bool) -> list[str]:
                 f"identity.files: {path!r} is not {HIDDEN_DIR}/**, {REFERENCE_PATCH} or "
                 f"{FAULTS_DIR}/*.patch"
             )
-        if not isinstance(digest, str) or not VALIDATION_KEY.match(digest):
+        if not isinstance(digest, str) or not VALIDATION_KEY.fullmatch(digest):
             problems.append(f"identity.files[{path}]: expected a SHA-256")
     if complete and REFERENCE_PATCH not in files:
         problems.append(f"identity.files: ok needs the hash of {REFERENCE_PATCH}")
