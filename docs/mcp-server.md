@@ -125,7 +125,7 @@ unknown-tool error. A tool whose dependency this stack lacks (the deployed table
 Updraft) is not registered either.
 
 **`bench:write` is the only scope that reaches anything Updraft charges for**
-(`dispatch_bench`) **or that writes grading evidence** (`validate_bench`, `record_bench_validation`,
+(`dispatch_bench`) **or that writes grading evidence** (`validate_bench`, `grade_bench`, `record_bench_validation`,
 `record_bench_grades`), and a test holds both there. So `all:read` plus `evals:write` is an
 assistant that can read everything and start evaluations, and can never dispatch a
 benchmark or record what its ranking rests on.
@@ -159,6 +159,7 @@ benchmark or record what its ranking rests on.
 | `dispatch_bench` | `bench:write` | Send the cells not yet dispatched as ordinary Updraft jobs tagged with the benchmark, task, team and trial. Spends on Updraft. Refuses, per cell with reasons, the cells of a team Updraft would not run and those a gated bench's preflight blocks. See [Dispatching](#dispatching). |
 | `launch_bench_suite` | `bench:write` | A new benchmark of a stored suite version's tasks (fixtures and the version's grading with them) on the given teams. Dispatches nothing. |
 | `validate_bench` | `bench:write` | Validate a bench's hidden tests (or one task's) on this stack: the gates of `nimbus bench validate`, in the task's pinned image with no network, on a machine started for it. Answers at once; call again to follow it. See [Validating on the stack](#validating-on-the-stack). |
+| `grade_bench` | `bench:write` | Grade a bench's finished jobs (or one task's) by their hidden tests on this stack, on a MicroVM per job. Answers at once; call again to follow it and to record the grades that are ready. Never replaces a grade. See [Grading finished jobs on the stack](agent-jobs.md#grading-finished-jobs-on-the-stack). |
 | `record_bench_validation` | `bench:write` | Record the evidence `nimbus bench validate` produced for one graded task of a bench or suite version, held to the task's frozen fixture. Runs nothing. See [Grading evidence](#grading-evidence). |
 | `record_bench_grades` | `bench:write` | Record jobs' hidden-test grades `nimbus bench grade` produced, each held to its job and its task's current validated fixture; idempotent, regrades need a justification. Runs nothing. |
 | `list_bench_suites` / `get_bench_suite` | `suites:read` | Stored benchmark suites; one suite's revisions, or one version whole. |
@@ -223,8 +224,8 @@ under refs like `refs/nimbus/hidden/<task>-v1`), and `nimbus bench validate` and
 in the fixture's container image ([cli.md](cli.md#hidden-tests-nimbus-bench-validate-and-nimbus-bench-grade)).
 The server cannot fetch the grading remote and must not execute entrant code, so the
 `record_*` tools **record and enforce the evidence**; they never produce it. The one part the
-stack can do itself is validation, on a separate machine
-([Validating on the stack](#validating-on-the-stack)); grading stays with the CLI. No tool accepts test
+stack can do itself is validate a fixture and grade finished jobs, each on a separate machine
+([Validating on the stack](#validating-on-the-stack), `grade_bench`). No tool accepts test
 content, a reference patch or a grading-remote credential: refs, SHAs, counts and digests
 only.
 

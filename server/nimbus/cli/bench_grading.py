@@ -1267,11 +1267,15 @@ def grade_head(
     sandbox: dict[str, str] | None,
     tests_digest: str | None = None,
     files: dict[str, str] | None = None,
+    *,
+    before_tests: Callable[[], None] | None = None,
+    stored: fixture_store.Files | None = None,
 ) -> dict[str, Any]:
     """One job's hidden tests over its pull request head, in a workspace of its own; what was
     fetched to make it is removed before the entrant's code runs. A pass must hold the test
     cases the validation's reference ran (``tests_digest``). ``files`` are the hashes a freeze
-    commit's case was validated with: it must still have them."""
+    commit's case was validated with: it must still have them. ``before_tests``
+    and ``stored`` are as for :func:`validate_task`. An ``error`` has its ``code`` too."""
     scratch = Path(tempfile.mkdtemp(prefix="nimbus-bench-grade-"))
     workspace: Path | None = None
     try:
@@ -1282,14 +1286,23 @@ def grade_head(
         except _StepError:
             if not pull_request:
                 raise
-            _fetch(scratch, url, f"+refs/pull/{pull_request}/head:{_HEAD}")
+            try:
+                _fetch(scratch, url, f"+refs/pull/{pull_request}/head:{_HEAD}")
+            except _StepError as exc:
+                raise _StepError(str(exc), "head_not_fetchable") from None
         if _commit(scratch, _HEAD) != head_sha:
-            raise _StepError("the pull request moved after the job finished")
-        if _fetch_tests(scratch, suite, task, task.get("fixture_source")) != files:
-            raise _StepError("the case's files are not the ones validated (their hashes differ)")
+            raise _StepError("the pull request moved after the job finished", "head_moved")
+        source = _case_source(scratch, task, stored)
+        if _fetch_tests(scratch, suite, task, source) != files:
+            raise _StepError(
+                "the case's files are not the ones validated (their hashes differ)",
+                "case_files_changed",
+            )
         workspace = _workspace(scratch, _HEAD)
         # With --host nothing else keeps the entrant's code from reading it.
         shutil.rmtree(scratch)
+        if before_tests is not None:
+            before_tests()
         run = run_command(
             task["hidden_tests"],
             workspace,
@@ -1299,9 +1312,10 @@ def grade_head(
         )
         if run["status"] == "error":
             run["error"] = _why_error(run, "the job's head", timeout_seconds)
+            run["code"] = _run_code(run)
         return run
     except _StepError as exc:
-        return {"status": "error", "error": str(exc), "output_tail": ""}
+        return {"status": "error", "error": str(exc), "code": exc.code, "output_tail": ""}
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
         if workspace is not None:

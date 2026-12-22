@@ -34,11 +34,13 @@ from nimbus.agentjobs.benches import (
 )
 from nimbus.agentjobs.evidence import (
     GradesBody,
+    grading_definitions,
     record_grades,
     record_validation,
     recorder,
     task_statuses,
 )
+from nimbus.agentjobs.grade_runs import request_grades
 from nimbus.agentjobs.grades import GradeStore
 from nimbus.agentjobs.preflight import (
     HISTORY_DAYS,
@@ -62,7 +64,11 @@ from nimbus.agentjobs.validations import ValidationStore, is_ok
 from nimbus.config import Settings, get_settings
 from nimbus.errors import AppError, BadRequestError
 from nimbus.evals.ddb_reader import build_table
-from nimbus.routers.agent_jobs import AgentJobsUnavailableError, get_agent_job_store
+from nimbus.routers.agent_jobs import (
+    MAX_WINDOW_DAYS,
+    AgentJobsUnavailableError,
+    get_agent_job_store,
+)
 from nimbus.tenants import Tenant, get_tenant
 
 router = APIRouter(tags=["benches"])
@@ -400,6 +406,67 @@ def validate_bench(
         starter=starter,
         requested_by=recorder(getattr(request.state, "user", None)),
     )
+
+
+@router.post("/benches/{benchmark_id}/grade")
+def grade_bench(
+    benchmark_id: str,
+    request: Request,
+    body: ValidateBody | None = Body(None),
+    store: BenchStore = Depends(get_bench_store),
+    validations: ValidationStore = Depends(get_validation_store),
+    runs: RunStore = Depends(get_run_store),
+    starter: Starter | None = Depends(get_validation_starter),
+    jobs: AgentJobStore | None = Depends(get_agent_job_store),
+) -> dict[str, Any]:
+    """Grade the bench's finished jobs (or ``task_id``'s) by their hidden tests on this stack:
+    what ``nimbus bench grade`` does, on a MicroVM started for each job with no grade of its
+    head under its task's current validation. Answers at once with where each job stands, and
+    records the grades that are ready; ask again to follow it. Replaces no grade. Calls no
+    model."""
+    body = body or ValidateBody()
+    if jobs is None:
+        raise BenchesUnavailableError(
+            "Jobs are stored in the deployed table; this server has none configured"
+        )
+    bench = store.require(benchmark_id)
+    grades = GradeStore(jobs.table, tenant=store.tenant)
+    by = recorder(getattr(request.state, "user", None))
+
+    def record(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        results: list[dict[str, Any]] = []
+        for at in range(0, len(entries), fixtures.MAX_GRADES_PER_REQUEST):
+            batch = entries[at : at + fixtures.MAX_GRADES_PER_REQUEST]
+            results += record_grades(
+                benchmark_id=benchmark_id,
+                bench=bench,
+                body=GradesBody.model_validate({"grades": batch}),
+                jobs=jobs,
+                grades=grades,
+                validations=validations,
+                recorded_by=by,
+                by_stack=True,
+            )["results"]
+        return results
+
+    until = datetime.now(UTC)
+    # As the report reads them: from the bench's creation, with a day of slack.
+    created = datetime.fromisoformat(bench["created_at"]) - timedelta(days=1)
+    finished, truncated = jobs.between(max(created, until - timedelta(days=MAX_WINDOW_DAYS)), until)
+    answer = request_grades(
+        bench,
+        task_id=body.task_id,
+        rerun=body.rerun,
+        jobs=finished,
+        grades=grades.of(benchmark_id),
+        definitions=grading_definitions(benchmark_id, bench, grades, validations),
+        validations=validations,
+        runs=runs,
+        starter=starter,
+        record=record,
+        requested_by=by,
+    )
+    return {**answer, "truncated": truncated}
 
 
 @router.post("/benches/{benchmark_id}/grades")

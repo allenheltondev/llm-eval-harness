@@ -231,6 +231,7 @@ def record_grades(
     grades: GradeStore,
     validations: ValidationStore,
     recorded_by: str,
+    by_stack: bool = False,
 ) -> dict[str, Any]:
     """The one way a grade is written, whichever route it came by (``record_bench_grades``
     or ``nimbus bench grade``): check every grade of a batch against its job and the
@@ -238,10 +239,12 @@ def record_grades(
     (:meth:`GradeStore.record`: idempotent, a different grade of the same head and
     validation only as a justified regrade, history kept, errors kept aside). A batch with
     any grade that does not hold together is refused whole, each problem named by job and
-    field."""
+    field. ``by_stack``: they come from the stack's own runs (``grade_bench``), the only ones
+    that read a stored fixture; anyone else's grade by one is refused."""
     if body.regrade and not (body.justification or "").strip():
         raise BadRequestError("regrade needs a written justification, stored with the grade")
     definitions = grading_definitions(benchmark_id, bench, grades, validations)
+    stored = {task["id"] for task in (bench or {}).get("tasks", []) if task.get("stored_fixture")}
     problems: list[str] = []
     seen: set[str] = set()
     for entry in body.grades:
@@ -275,6 +278,11 @@ def record_grades(
             problems.append(
                 f"{where}: task {task_id!r} has no grading fixture on this bench and no "
                 "grading definition on record (nimbus bench grade records one first)"
+            )
+            continue
+        if task_id in stored and not by_stack:
+            problems.append(
+                f"{where}: task {task_id} has a stored fixture, which only grade_bench grades by"
             )
             continue
         if not definition["validated"]:

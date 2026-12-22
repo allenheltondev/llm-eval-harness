@@ -110,12 +110,17 @@ def ensure_image(image: str) -> None:
     raise RunnerError("image_pull_failed")
 
 
+#: What is said of a graded job: nothing of its output.
+GRADE = ("status", "reason", "passed", "failed", "errored", "total", "duration_ms")
+
+
 def _validate(run: Mapping[str, Any], forget: Callable[[], None]) -> dict[str, Any]:
-    """Run the gates over the run's fixture. Returns the report."""
+    """Run the gates over the run's fixture, or grade its job by it. Returns the report."""
     task = dict(run["task"])
     grading = run["grading"]
     repository = run["repository"]
-    if fixtures.validation_key(repository, task, grading) != run["key"]:
+    grades = run.get("kind") == "grade"
+    if fixtures.validation_key(repository, task, grading) != run["validation" if grades else "key"]:
         raise RunnerError("identity_mismatch")
     sandbox = fixtures.sandbox_of(grading)
     problem = sandbox_problem(sandbox)
@@ -132,6 +137,23 @@ def _validate(run: Mapping[str, Any], forget: Callable[[], None]) -> dict[str, A
         tasks=[task],
         grading=dict(grading),
     )
+    if grades:
+        found = bench_grading.grade_head(
+            suite,
+            task,
+            run["head_sha"],
+            run["pull_request"],
+            bench.DEFAULT_GRADING_TIMEOUT_SECONDS,
+            sandbox,
+            run["tests_digest"],
+            run["files"],
+            before_tests=forget,
+            stored=run.get("fixture"),
+        )
+        if found["status"] == "error":
+            logger.warning("The job could not be graded: %s", found["error"])
+            return {"error": found["code"]}
+        return {"grade": {name: found.get(name) for name in GRADE}}
     failure: dict[str, str] = {}
     result = bench_grading.validate_task(
         suite,

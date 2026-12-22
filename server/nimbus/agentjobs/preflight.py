@@ -353,8 +353,6 @@ def _check_catalog(
 #: Why a gated bench's cell may not be dispatched now (any bench's: ``TEAM_UNKNOWN`` and
 #: ``TEAM_DISABLED``).
 NOT_VALIDATED = "hidden_tests_not_validated"
-#: Its hidden tests are kept in Nimbus, and nothing here grades by those yet (#150).
-NOT_GRADABLE = "stored_fixture_not_gradable"
 BASE_INVALID = "base_invalid"
 BASE_UNAVAILABLE = "base_unavailable"
 NOT_LABELED = "issue_not_labeled"
@@ -474,15 +472,6 @@ def _task_blocks(
                     + (f" (the current one is {status})" if status else "")
                     + ": call validate_bench, or run nimbus bench validate and "
                     "record_bench_validation" + last,
-                }
-            )
-        if task.get("stored_fixture"):
-            reasons.append(
-                {
-                    "code": NOT_GRADABLE,
-                    "message": f"{task['id']}: its fixture is stored in Nimbus, which can "
-                    "validate it but not yet grade a job by it, so running it would be spent "
-                    "on jobs with no grade",
                 }
             )
         base = task.get("base")

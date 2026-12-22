@@ -1,0 +1,308 @@
+"""``grade_bench``: a bench's finished jobs graded by the stack, over the real routes, tool,
+broker and grader. Only S3, docker and the microVM are not real."""
+
+# ruff: noqa: F811 - the fixtures are imported, then named as parameters
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import pytest
+
+from nimbus.agentjobs import grade_runs, validation_broker, validation_runs
+from nimbus.agentjobs.grade_runs import GRADED_BY
+from nimbus.agentjobs.grades import GRADE_PREFIX, GradeStore
+from nimbus.agentjobs.store import AgentJobStore
+from nimbus.agentjobs.validation_runs import RunStore
+from nimbus.worker import bench_validator
+from tests.test_cli_bench_grading import HIDDEN_REF, Repos, freeze, git, repos  # noqa: F401
+from tests.test_grading_evidence import put_job
+from tests.test_mcpserver_bench_dispatch import call, refused
+from tests.test_stored_fixtures import (  # noqa: F401
+    CHECK,
+    TOKEN,
+    bucket,
+    docker,
+    make,
+    s3,
+    server,
+    table,
+    validated,
+)
+from tests.test_stored_fixtures import machines as machines
+from tests.test_validate_bench import by_ref, sourced
+from tests.test_validate_bench import make as make_from_remote
+
+FIXED, HALF = "first\nsecond\n", "first\n"
+
+
+def job(table, repos: Repos | None, app: str | None, trial: int = 1, **files: Any) -> str:
+    """A finished job of the bench whose pull request leaves ``app``, or that left none."""
+    head = repos.head(app, 34, files or None) if app is not None else None
+    return put_job(table, "flash", trial=trial, head=head, benchmark="b1", task="t1")
+
+
+async def grade(server, **given: Any) -> dict[str, Any]:
+    return await call(server, "grade_bench", {"benchmark_id": "b1", **given})
+
+
+async def graded(server, machines) -> dict[str, dict[str, Any]]:
+    """Ask, run every machine started for it, ask again."""
+    before = len(machines.started)
+    await grade(server)
+    for index in range(before, len(machines.started)):
+        machines.run(index)
+    return {found["job"]: found for found in (await grade(server))["jobs"]}
+
+
+@pytest.fixture
+async def ready(server, repos, table, s3, machines):
+    """The bench, its stored fixture validated."""
+    await make(server, repos, table, s3)
+    assert (await validated(server, machines))["state"] == "validated"
+    return machines
+
+
+async def test_finished_jobs_are_graded_and_the_report_ranks_by_them(
+    server, repos, table, ready, docker
+):
+    good, bad, none = (job(table, repos, app, n) for n, app in enumerate((FIXED, HALF, None), 1))
+    asked = await grade(server)
+    states = {found["job"]: found["state"] for found in asked["jobs"]}
+    # Nothing to run for a job that left no pull request.
+    assert states == {good: "queued", bad: "queued", none: "graded"}
+    assert "again in a minute" in asked["next"]
+    # Asked again before they end: nothing more starts.
+    count = len(ready.started)
+    await grade(server)
+    assert len(ready.started) == count == 3
+
+    docker.write_text("")
+    ready.run(1), ready.run(2)
+    done = await grade(server)
+    assert done["all_graded"] is True and "get_bench_report" in done["next"]
+    found = {each["job"]: each["grade"] for each in done["jobs"]}
+    assert (found[good]["status"], found[good]["passed"], found[good]["total"]) == ("passed", 2, 2)
+    assert (found[bad]["status"], found[bad]["failed"]) == ("failed", 1)
+    assert found[none]["status"] == "not-run"
+    assert all(each["graded_by"] == GRADED_BY for each in found.values())
+    assert "hidden/hidden" not in json.dumps(done)
+
+    stored = GradeStore(table).of("b1")
+    assert {name: each["hidden_tests"] for name, each in stored.items()} == found
+    runs = [line for line in docker.read_text().splitlines() if line.startswith("run ")]
+    assert len(runs) == 2 and all("--network none" in line for line in runs)
+    # On record: asked again, nothing runs and nothing is written.
+    items = json.dumps(table.items)
+    assert (await grade(server, rerun=True))["all_graded"] is True
+    assert json.dumps(table.items) == items and len(ready.started) == 3
+
+
+@pytest.mark.parametrize("kind", ["ref", "freeze"])
+async def test_a_fixture_in_a_grading_remote_grades_too(server, repos, table, machines, kind):
+    task = by_ref(repos) if kind == "ref" else sourced(repos, freeze(repos))
+    await make_from_remote(server, repos, task)
+    assert (await validated(server, machines))["state"] == "validated"
+    good = job(table, repos, FIXED)
+    assert (await graded(server, machines))[good]["grade"]["status"] == "passed"
+    assert machines.given["credential"] == TOKEN
+    assert machines.given["run"]["head_sha"] and "job" not in machines.given["run"]
+
+
+async def test_an_unvalidated_tasks_jobs_wait_for_validate_bench(
+    server, repos, table, s3, machines
+):
+    await make(server, repos, table, s3)
+    job(table, repos, FIXED)
+    asked = await grade(server)
+    assert [each["state"] for each in asked["jobs"]] == ["not_validated"]
+    assert "validate_bench" in asked["next"] and machines.started == []
+
+
+async def test_a_job_whose_final_commit_is_unknown_is_not_graded(
+    server, repos, table, ready, monkeypatch
+):
+    job(table, repos, FIXED)
+    original = AgentJobStore.between
+
+    def between(self, since, until):
+        jobs, truncated = original(self, since, until)
+        return [{**each, "pr": {"number": 34}} for each in jobs], truncated
+
+    monkeypatch.setattr(AgentJobStore, "between", between)
+    (found,) = (await grade(server))["jobs"]
+    assert (found["state"], found["error"]) == ("failed", "head_unknown")
+    assert GradeStore(table).of("b1") == {}
+
+
+async def test_a_failed_grading_is_no_grade_and_starts_over_only_when_asked(
+    server, repos, table, s3, ready
+):
+    good = job(table, repos, FIXED)
+    kept = dict(s3.objects)
+    s3.objects.clear()
+    found = (await graded(server, ready))[good]
+    assert (found["state"], found["error"]) == ("failed", "stored_fixture_missing")
+    assert GradeStore(table).of("b1") == {}
+
+    s3.objects.update(kept)
+    count = len(ready.started)
+    assert "rerun" in (await grade(server))["next"] and len(ready.started) == count
+    assert (await grade(server, rerun=True))["jobs"][0]["state"] == "queued"
+    ready.run()
+    assert (await grade(server))["jobs"][0]["grade"]["status"] == "passed"
+
+
+async def test_a_head_that_cannot_be_fetched_is_an_error_by_name(server, repos, table, ready):
+    missing = put_job(table, "flash", head="9" * 40, benchmark="b1", task="t1")
+    found = (await graded(server, ready))[missing]
+    assert (found["state"], found["error"]) == ("failed", "head_not_fetchable")
+    repos.head(HALF, 34)
+    again = await grade(server, rerun=True)
+    assert again["jobs"][0]["state"] == "queued"
+    ready.run()
+    assert (await grade(server))["jobs"][0]["error"] == "head_moved"
+
+
+async def test_an_entrants_own_tests_and_report_do_not_count(server, repos, table, ready):
+    """The hidden file is laid over the entrant's, and the report is of this run."""
+    forged = {"hidden/check.sh": "exit 0\n", "report.xml": "<testsuite/>"}
+    cheat = job(table, repos, HALF, **forged)
+    assert (await graded(server, ready))[cheat]["grade"]["status"] == "failed"
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        {"status": "passed", "passed": 3, "failed": 0, "errored": 0, "total": 3},
+        {"status": "passed", "passed": 1, "failed": 1, "errored": 0, "total": 2},
+        {"status": "passed"},
+        {"status": "not-run"},
+        {"status": "error"},
+        {"status": "failed", "reason": "the hidden test's name"},
+        {"status": "failed", "passed": 0, "failed": 10**9, "errored": 0, "total": 10**9},
+        {"status": "failed"},
+        {},
+        {"status": "passed", "passed": 2, "total": 2, "failed": 0, "duration_ms": 10**12},
+    ],
+)
+async def test_a_grade_that_does_not_hold_together_is_refused(
+    server, repos, table, ready, monkeypatch, said
+):
+    job(table, repos, FIXED)
+    monkeypatch.setattr(bench_validator, "work", lambda *_: {"grade": said})
+    await grade(server)
+    ready.run()
+    (found,) = (await grade(server))["jobs"]
+    assert (found["state"], found["error"]) == ("failed", "report_invalid")
+    assert GradeStore(table).of("b1") == {}
+
+
+async def test_what_a_machine_names_of_the_grade_itself_is_not_taken(
+    server, repos, table, ready, monkeypatch
+):
+    good = job(table, repos, FIXED)
+    said = {"status": "passed", "passed": 2, "failed": 0, "errored": 0, "total": 2}
+    lies = {"graded_by": "someone", "sha": "0" * 40, "head_sha": "0" * 40, "output_tail": "x"}
+    monkeypatch.setattr(bench_validator, "work", lambda *_: {"grade": {**said, **lies}})
+    await grade(server)
+    ready.run()
+    found = (await grade(server))["jobs"][0]["grade"]
+    assert found["graded_by"] == GRADED_BY and "0" * 40 not in json.dumps(found)
+    assert "output_tail" not in found and GradeStore(table).of("b1")[good]
+
+
+async def test_neither_kind_of_run_may_report_the_other(server, repos, table, ready, monkeypatch):
+    job(table, repos, FIXED)
+    await grade(server)
+    monkeypatch.setattr(bench_validator, "work", lambda *_: {"result": {"status": "ok"}})
+    ready.run()
+    assert (await grade(server))["jobs"][0]["error"] == "runner_failed"
+    validation = {"kind": None, "task": {"id": "t1"}}
+    outcome, evidence = validation_broker._outcome(
+        validation, {"grade": {"status": "passed"}}, datetime.now(UTC).isoformat(), None
+    )
+    assert outcome["error"] == "runner_failed" and evidence is None
+
+
+async def test_only_so_many_start_in_one_call_and_the_rest_in_the_next(
+    server, repos, table, ready, monkeypatch
+):
+    monkeypatch.setattr(grade_runs, "MAX_STARTS", 2)
+    for trial in (1, 2, 3):
+        job(table, repos, FIXED, trial)
+    first = await grade(server)
+    assert first["counts"] == {"queued": 2, "not_started": 1}
+    assert (await grade(server))["counts"] == {"queued": 3}
+
+
+async def test_two_calls_at_once_start_one_machine(server, repos, table, ready, monkeypatch):
+    job(table, repos, FIXED)
+    original = RunStore.change
+    raced = []
+
+    def change(self, key, decide):
+        if not raced:
+            raced.append(True)
+            other = {"run_id": "other", "key": key, "state": "running", "build_id": "vm"}
+            original(self, key, lambda _: {**other, "host": validation_runs.MICROVM})
+        return original(self, key, decide)
+
+    monkeypatch.setattr(RunStore, "change", change)
+    count = len(ready.started)
+    assert (await grade(server))["jobs"][0]["run_id"] == "other"
+    assert len(ready.started) == count
+
+
+async def test_a_machine_that_died_is_an_error_not_a_grade(server, repos, table, ready):
+    job(table, repos, FIXED)
+    await grade(server)
+    ready.gone.add(f"validator:{ready.started[-1][1]}")
+    assert (await grade(server))["jobs"][0]["error"] == "runner_stopped"
+
+
+async def test_a_grade_by_a_stored_fixture_is_never_recorded_by_hand(server, repos, table, ready):
+    good = job(table, repos, FIXED)
+    await graded(server, ready)
+    recorded = GradeStore(table).of("b1")[good]["hidden_tests"]
+    table.items[:] = [i for i in table.items if not i["sk"].startswith(GRADE_PREFIX)]
+    entry = {"job": good, "hidden_tests": recorded}
+    given = {"benchmark_id": "b1", "grades": [entry]}
+    assert "only grade_bench" in await refused(server, "record_bench_grades", given)
+    assert good not in GradeStore(table).of("b1")
+
+
+async def test_a_build_never_runs_an_entrants_code(server, repos, table, ready):
+    job(table, repos, FIXED)
+    ready.host = validation_runs.CODEBUILD
+    try:
+        assert "BENCH_VALIDATION=microvm" in await refused(
+            server, "grade_bench", {"benchmark_id": "b1"}
+        )
+    finally:
+        ready.host = validation_runs.MICROVM
+
+
+async def test_a_task_that_is_not_there_or_has_no_tests_is_refused(server, table, ready):
+    asked = {"benchmark_id": "b1", "task_id": "nope"}
+    assert "No task" in await refused(server, "grade_bench", asked)
+    extra = {"benchmark_id": "b1", "tasks": [{"id": "plain", "issue": 18}]}
+    await call(server, "add_bench_tasks", extra)
+    asked["task_id"] = "plain"
+    assert "nothing to grade by" in await refused(server, "grade_bench", asked)
+    assert "No job" in (await grade(server))["next"]
+
+
+async def test_a_grade_waits_for_the_next_call_however_long(server, repos, table, ready):
+    good = job(table, repos, FIXED)
+    await grade(server)
+    ready.run()
+    assert GradeStore(table).of("b1") == {}
+    key = ready.started[-1][0]
+    run = RunStore(table).get(key)
+    assert run["outcome"]["ok"] and "token_sha256" in run
+    later = datetime.now(UTC) + timedelta(days=20)
+    assert validation_runs.settled(run, RunStore(table), None, later, False) is not None
+    assert (await grade(server))["jobs"][0]["job"] == good
+    assert GradeStore(table).of("b1")[good]["hidden_tests"]["status"] == "passed"

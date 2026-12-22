@@ -131,12 +131,14 @@ def test_every_tool_is_bench_write_but_the_preflight():
         "dispatch_bench",
         "launch_bench_suite",
         "validate_bench",
+        "grade_bench",
         "record_bench_validation",
         "record_bench_grades",
     }
     assert bench_dispatch.SPENDING_TOOLS == ("dispatch_bench",)
     assert bench_dispatch.EVIDENCE_TOOLS == (
         "validate_bench",
+        "grade_bench",
         "record_bench_validation",
         "record_bench_grades",
     )

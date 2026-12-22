@@ -768,7 +768,9 @@ def test_until_full_waits_out_an_outage_before_and_after_the_base_is_known(lost)
     assert len(run_bench(b, store, updraft.client(), pass_id="p", until_full=True)["sent"]) == 1
     down = True
     known = run_bench(b, store, updraft.client(), pass_id="p", until_full=True)
-    assert known["refused"] == [] and known["remaining"] == 7
+    # A task whose base the second pass never heard is held behind its replay; whether it did
+    # is up to which task's request came first.
+    assert known["refused"] == [] and known["remaining"] + known["held"] == 7
     down, updraft.room = False, None
     last = run_bench(b, store, updraft.client(), pass_id="p", until_full=True)
     assert len(last["sent"]) == 7 and (last["remaining"], last["held"]) == (0, 0)
