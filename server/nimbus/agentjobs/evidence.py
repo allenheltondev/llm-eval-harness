@@ -1,10 +1,9 @@
-"""Recording grading evidence on the stack: what the ``record_bench_validation`` and
-``record_bench_grades`` routes do, between the request and the stores.
+"""Checking grading evidence between the stack's own runs and its stores.
 
-Nothing here runs a test, fetches a repository or reads a test file. A validation or grade
-arrives as evidence the grader (``nimbus bench validate`` / ``bench grade``, wherever it ran)
-produced; it is held to the task's frozen fixture (:mod:`nimbus.agentjobs.fixtures`) and to
-itself, and stored only if it holds together. Any mismatch is refused naming the field.
+A validation or grade is what a run of ``validate_bench`` or ``grade_bench`` found. It is held
+to the task's frozen fixture (:mod:`nimbus.agentjobs.fixtures`) and to itself, and stored only
+if it holds together. Any mismatch is refused naming the field. Nobody records one by hand:
+only the run that read a stored fixture's files can say what they did.
 """
 
 from __future__ import annotations
@@ -21,7 +20,7 @@ from nimbus.agentjobs.store import AgentJobStore
 from nimbus.agentjobs.validations import ValidationStore, is_ok, parse_time, status_of
 from nimbus.errors import BadRequestError, NotFoundError
 
-#: The most grades one ``record_bench_grades`` request carries: each is a job read.
+#: The most grades recorded at once: each is a job read.
 MAX_GRADES_PER_REQUEST = fixtures.MAX_GRADES_PER_REQUEST
 MAX_JUSTIFICATION = 2000
 #: Why a grade the stack made is not recorded: its task was validated anew meanwhile.
@@ -72,7 +71,7 @@ def checked_evidence(
         )
     raw = body.get("evidence")
     if not isinstance(raw, Mapping):
-        raise BadRequestError("evidence must be one task's `nimbus bench validate --json` entry")
+        raise BadRequestError("evidence must be one task's validation record")
     try:
         evidence = fixtures.ValidationEvidence.model_validate(raw)
     except ValidationError as exc:
@@ -92,44 +91,6 @@ def checked_evidence(
             "The evidence does not match the task's fixture or itself", problems, task_id=task_id
         )
     return evidence
-
-
-def record_validation(
-    store: ValidationStore,
-    *,
-    repository: str,
-    default_grading: Mapping[str, Any] | None,
-    tasks: list[Mapping[str, Any]],
-    body: Mapping[str, Any],
-    recorded_by: str,
-    recorded_for: Mapping[str, Any],
-) -> dict[str, Any]:
-    """Check one task's validation evidence against its fixture and store it.
-
-    Never a stored fixture's: evidence is held to the files in the bucket, which only the
-    broker of the run that read them can do (``validate_bench``)."""
-    if _task(tasks, body.get("task_id")).get("stored_fixture"):
-        raise BadRequestError(
-            f"Task {body.get('task_id')} has a stored fixture, which only validate_bench "
-            "validates: its evidence cannot be recorded by hand",
-            detail={"task_id": body.get("task_id")},
-        )
-    evidence = checked_evidence(
-        repository=repository, default_grading=default_grading, tasks=tasks, body=body
-    )
-    task_id = body.get("task_id")
-    stored = store.record(
-        evidence,
-        recorded_by=recorded_by,
-        recorded_for={**recorded_for, "task_id": task_id},
-    )
-    return {
-        **recorded_for,
-        "task_id": task_id,
-        "outcome": stored["outcome"],
-        "validation": status_of(stored["current"], evidence.key),
-        "record": stored["record"],
-    }
 
 
 def task_statuses(
@@ -162,7 +123,7 @@ class Cell(BaseModel):
 
 
 class GradeEntry(JobGrade):
-    """One job's grade in ``nimbus bench grade``'s shape, optionally naming its cell."""
+    """One job's grade, optionally naming its cell."""
 
     cell: Cell | None = None
 
@@ -187,8 +148,8 @@ def grading_definitions(
     A stored bench's graded task is held to its frozen fixture, and is gradable only with an
     ``ok`` validation of it on record here (``source`` ``fixture``). Any other task -- of a
     benchmark run by ``nimbus bench run`` from a suite file -- is held to the definition the
-    CLI recorded for it (``PUT .../grading``, ``source`` ``recorded``): the stack has no
-    fixture of it, and its validation evidence stays with the grader.
+    CLI recorded for it when it could grade (``source`` ``recorded``): the stack has no
+    fixture of it, and nothing grades it now.
 
     ``tests_digest`` is the test cases the validation saw pass on the reference (the
     current ok record's, or the one the CLI recorded): a passing grade must have run
@@ -233,24 +194,20 @@ def record_grades(
     grades: GradeStore,
     validations: ValidationStore,
     recorded_by: str,
-    by_stack: bool = False,
     replaces: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """The one way a grade is written, whichever route it came by (``record_bench_grades``
-    or ``nimbus bench grade``): check every grade of a batch against its job and the
+    """The one way a grade is written: check every grade of a batch against its job and the
     definition its task is held to (:func:`grading_definitions`), then record them
     (:meth:`GradeStore.record`: idempotent, a different grade of the same head and
     validation only as a justified regrade, history kept, errors kept aside). A batch with
     any grade that does not hold together is refused whole, each problem named by job and
-    field. ``by_stack``: they come from the stack's own runs (``grade_bench``), the only ones
-    that read a stored fixture; anyone else's grade by one is refused. A run is of
-    one validation and its test cases, so a grade of any status is ``refused`` alone, without
-    the rest of the batch, once another has taken its place. ``replaces`` is the grade each
-    job's regrade was chosen for, the only one it replaces."""
+    field. The run that made a grade is of one validation and its test cases, so a grade of
+    any status is ``refused`` alone, without the rest of the batch, once another has taken
+    their place. ``replaces`` is the grade each job's regrade was chosen for, the only one it
+    replaces."""
     if body.regrade and not (body.justification or "").strip():
         raise BadRequestError("regrade needs a written justification, stored with the grade")
     definitions = grading_definitions(benchmark_id, bench, grades, validations)
-    stored = {task["id"] for task in (bench or {}).get("tasks", []) if task.get("stored_fixture")}
     problems: list[str] = []
     seen: set[str] = set()
     superseded: set[str] = set()
@@ -282,28 +239,15 @@ def record_grades(
                     problems.append(f"{where}.cell.{field}: {given!r}; the job's is {actual!r}")
         definition = definitions.get(str(task_id))
         if definition is None:
-            problems.append(
-                f"{where}: task {task_id!r} has no grading fixture on this bench and no "
-                "grading definition on record (nimbus bench grade records one first)"
-            )
+            problems.append(f"{where}: task {task_id!r} has no grading fixture on this bench")
             continue
-        if task_id in stored and not by_stack:
-            problems.append(
-                f"{where}: task {task_id} has a stored fixture, which only grade_bench grades by"
-            )
-            continue
-        if by_stack and not (
+        if not (
             definition["validated"]
             and entry.hidden_tests.validation == definition["validation"]
             and entry.hidden_tests.tests_digest == definition.get("tests_digest")
         ):
             superseded.add(entry.job)
             continue
-        if not definition["validated"]:
-            problems.append(
-                f"{where}.hidden_tests.validation: task {task_id} has no ok validation of its "
-                "current fixture on record; record_bench_validation first"
-            )
         grade = entry.hidden_tests.model_dump(exclude_none=True)
         if not grade.get("graded_by"):
             problems.append(f"{where}.hidden_tests.graded_by: name who ran the grader")

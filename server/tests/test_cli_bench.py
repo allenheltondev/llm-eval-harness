@@ -157,8 +157,6 @@ class World:
     def __init__(self) -> None:
         self.dispatched: list[tuple[dict[str, Any], httpx.Headers]] = []
         self.harness: list[httpx.Request] = []
-        #: What the stack answers a batch of grades with, when not just a bare 200.
-        self.grades_answer: dict[str, Any] | None = None
         #: taskId -> (status, body) answers to a whole request, in turn; default 200. A
         #: ``None`` status takes the request and loses its answer.
         self.refuse: dict[str, list[tuple[int, dict[str, Any]]]] = {}
@@ -180,7 +178,6 @@ class World:
         self.lose = 0
         #: Successive answers to the report route: a dict, or 404.
         self.reports: list[dict[str, Any] | int] = []
-        self.refuse_records = False
         self.runs_page: dict[str, Any] = {"items": []}
         #: Updraft's catalog (``None``: 404) and the stack's cost history (``None``: 404),
         #: read by the preflight (#97).
@@ -257,13 +254,6 @@ class World:
             )
         self.harness.append(request)
         path = request.url.path
-        if request.method == "PUT":
-            # What the CLI records on the stack: grades, and which tasks are graded.
-            if self.refuse_records:
-                return httpx.Response(400, json={"error": {"message": "no table configured"}})
-            if path.endswith("/grades") and self.grades_answer is not None:
-                return httpx.Response(200, json=self.grades_answer)
-            return httpx.Response(200, json={"benchmark_id": path.split("/")[-2]})
         if path == "/api/v1/agent-jobs/benchmarks":
             return httpx.Response(200, json=self.runs_page)
         if path.startswith("/api/v1/agent-jobs/benchmarks/"):

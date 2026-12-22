@@ -20,6 +20,10 @@
 #   server at the shared Ready, Set, Cloud pool, where anyone can sign up; if
 #   that configuration landed on code that ignores the group, every account in
 #   the pool could use the stack until the new code did.
+# * the deploy role's own policy (infra/deploy-role-policy.yaml) must be applied
+#   to the account, as it is now: the bench validator's role is created under
+#   the boundary it makes, and an administrator applies it by hand. It also
+#   grants the read this check makes, so a version from before that is refused.
 #
 # Fails closed: anything it cannot read (a permission, a throttle) stops the
 # deploy with the reason, rather than being taken as "fine". A stack or worker
@@ -112,5 +116,29 @@ check_server_enforces_group() {
   echo "check-deploy-prerequisites: server on '${STACK}' enforces an access group; ok"
 }
 
+check_deploy_role_policy() {
+  local account arn partition out
+  if ! arn="$(aws sts get-caller-identity --query Arn --output text \
+        ${REGION_ARGS[@]+"${REGION_ARGS[@]}"} 2>&1)"; then
+    fail "could not tell which account this deploys to: ${arn}"
+  fi
+  partition="$(printf '%s' "${arn}" | cut -d: -f2)"
+  account="$(printf '%s' "${arn}" | cut -d: -f5)"
+  if ! out="$(aws iam get-policy \
+        --policy-arn "arn:${partition}:iam::${account}:policy/${STACK}-bench-validator-boundary" \
+        ${REGION_ARGS[@]+"${REGION_ARGS[@]}"} 2>&1)"; then
+    case "${out}" in
+      *NoSuchEntity* | *AccessDenied*)
+        fail "this account does not have the current deploy role policy, which the bench validator needs. An administrator runs 'make deploy-role-policy DEPLOY_ROLE=<the deploy role> STACK_NAME=${STACK}' once (README.md), then retry. (${out})"
+        ;;
+      *)
+        fail "could not read the deploy role policy's boundary: ${out}"
+        ;;
+    esac
+  fi
+  echo "check-deploy-prerequisites: the deploy role policy is applied; ok"
+}
+
 check_worker_handler
 check_server_enforces_group
+check_deploy_role_policy

@@ -5,11 +5,6 @@
 #   nimbus bench run --suite bench.yaml --no-wait   # dispatch, print the benchmark id, return
 #   nimbus bench report <benchmark-id>              # the report, any time later
 #
-# With hidden tests (below), qualify them first and grade the jobs afterwards:
-#
-#   nimbus bench validate --suite bench.yaml        # dispatches nothing
-#   nimbus bench grade <benchmark-id> --suite bench.yaml
-#
 # Each job is an ordinary Updraft job (normal review, revisions and CI) tagged with the
 # benchmark, task, team and trial. All the jobs of a task start from the same commit.
 #
@@ -47,45 +42,8 @@ tasks:
     issue: 15
     tags: [domain-catalog]
 
-# Optional. Hidden tests: the objective grade, kept and run by Nimbus. Updraft never
-# sees them. They live in a private grading remote that is NOT the benchmark
-# repository, and run in a container image on the machine that holds this file.
-# grading:
-#   remote: git@github.com:owner/benchmark-grading.git
-#   image: node:22
-#
-# A task with hidden tests then names the commit every team starts from, the frozen
-# hidden tests, a known-good solution and (optionally) broken ones they must fail:
-#
-#   - id: add-retry-backoff
-#     issue: 14
-#     base: <full commit SHA in the benchmark repository>
-#     reference: refs/nimbus/reference/add-retry-backoff-v1
-#     faults: [refs/nimbus/fault/add-retry-backoff-no-jitter]
-#     hidden_tests:
-#       ref: refs/nimbus/hidden/add-retry-backoff-v1
-#       sha: <full commit SHA the ref is frozen at>
-#       paths: [tests/hidden/]
-#       command: npx vitest run tests/hidden --reporter=junit --outputFile=hidden-report.xml
-#       report: hidden-report.xml
-#       expected_total: 4
-#
-# With many tasks, freeze them all in one commit of the grading repository instead of
-# pushing a ref for each part. This replaces `reference`, `faults` and hidden_tests' `ref`,
-# `sha` and `paths` (the directory holds hidden/, reference.patch and faults/*.patch):
-#
-#     fixture_source:
-#       repo: git@github.com:owner/benchmark-grading.git
-#       commit: <full SHA of the freeze commit>
-#       case_path: cases/add-retry-backoff
-#
-# A job passes only by its JUnit report: exactly expected_total test cases, all passed,
-# and the same ones the reference ran. What the command prints or how it exits is never
-# trusted, because the submitted code runs in the same checkout. For the same reason,
-# call the test runner directly, or list the file the command starts from among `paths`
-# (package.json for `npm test`, run-tests.sh for `sh run-tests.sh`): otherwise the
-# submission chooses what "the tests" are. On base the hidden tests must fail by
-# assertion, not error while being collected (import what base lacks inside the test).
+# Hidden tests, the objective grade, are not named here: they run on the stack, for a bench
+# built there. See `nimbus bench fixture`, and docs/agent-jobs.md.
 
 # Optional. How long `bench run` waits for every job to finish. Default 180.
 timeout_minutes: 180

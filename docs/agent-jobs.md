@@ -110,8 +110,6 @@ answers `400 agent_jobs_unavailable`.
 | `GET /agent-jobs/compare` | A comparison of jobs grouped by model (below). |
 | `GET /agent-jobs/benchmarks` | Benchmarks seen in a window (see [Benchmarks](#benchmarks)). |
 | `GET /agent-jobs/benchmarks/{benchmarkId}` | One benchmark, compared task by task. |
-| `PUT /agent-jobs/benchmarks/{benchmarkId}/grades` | Record the hidden-test grade of the benchmark's jobs (see [Hidden tests](#hidden-tests)). |
-| `PUT /agent-jobs/benchmarks/{benchmarkId}/grading` | Record which tasks hidden tests grade and the validation each is held to. With `/grades`, the only writes under `/agent-jobs`. |
 | `GET /agent-jobs/benchmark-comparison?benchmark=A&benchmark=B` | Whether benchmarks are comparable. |
 | `GET /agent-jobs/benchmarks/{benchmarkId}/production` | The benchmark's tier routes beside production outcomes (see [Benchmark vs production](#benchmark-vs-production)). |
 
@@ -263,7 +261,7 @@ Updraft job.
    tasks, each task ran on the same base and issue text in both, and one reviewer (the review
    steps' agent and model) reviewed every decided job.
 5. **Grading.** Two grades, kept apart:
-   - **Hidden tests, Nimbus's own.** `nimbus bench grade` runs each task's hidden tests on
+   - **Hidden tests, Nimbus's own.** `grade_bench` runs each task's hidden tests on
      every finished job's pull request head and records the result
      (see [Hidden tests](#hidden-tests)). A trial's `hidden_tests_passed` is `true` or `false`
      for a grade of the job's own head made under the task's validation, `false` for a job
@@ -331,14 +329,11 @@ A task's hidden tests are a test suite no entrant sees. They are Nimbus's, start
 
 | Step | Where | What |
 |---|---|---|
-| Keep | The suite's **grading remote** (`grading.remote`): a private git repository that is not the benchmark repository | The hidden tests at a frozen commit (`hidden_tests.ref` and `sha`), a known-good `reference` solution, and optional `faults` (deliberately broken solutions). Or one freeze commit holding all of them for every case, as files and patches ([`fixture_source`](cli.md#two-fixture-sources-refs-or-a-freeze-commit)). |
-| Qualify | `nimbus bench validate`, on the machine that holds the suite | Isolation, the base gate, the reference gate, repeats and fault sensitivity. An `ok` task is recorded for exactly what was checked. |
-| Qualify (stored benches) | `validate_bench` (MCP), `POST /benches/{id}/validate` | The same gates by the same code, on a machine the stack starts (CodeBuild, or a MicroVM). See [below](#validating-hidden-tests-on-the-stack). |
-| Dispatch | `nimbus bench run` | Refuses a task whose hidden tests have no `ok` record. Records on the stack which tasks are graded and under which validation (`PUT /agent-jobs/benchmarks/{id}/grading`: task ids, validation keys and the hidden commit, nothing of the tests), and dispatches nothing if that fails. Sends Updraft the issue and the `base` commit, nothing else. |
-| Grade | `nimbus bench grade`, after the jobs finish | Each job's pull request head, the hidden paths over it, the command, in the suite's container image. The run is read from its JUnit report and held to the test cases the reference ran. |
-| Grade (stored benches) | `grade_bench` (MCP), `POST /benches/{id}/grade` | The same grading by the same code, on a MicroVM per job. See [below](#grading-finished-jobs-on-the-stack). |
-| Record | `PUT /agent-jobs/benchmarks/{id}/grades` | One grade per job: `{status, reason, passed, failed, total, sha, head_sha, validation, tests_digest, duration_ms, graded_at, graded_by}`, stored beside the bench (`BENCHMARK#{id}` / `GRADE#{stack}#{jobId}`), up to 200 a request. Held to the same rules as `record_bench_grades`, by the same code: each to its job and the task's recorded definition; the same grade again changes nothing; a different one is refused per job unless the body has `regrade: true` and a `justification`, kept with the superseding grade in the job's history; a grader `error` is kept as an attempt, never a grade. The commands' output stays on the grading machine. |
-| Record (stored benches) | `POST /benches/{id}/validations`, `POST /suites/{id}/revisions/{rev}/validations`, `POST /benches/{id}/grades` | The same evidence recorded for a bench or suite built on the stack (the `record_bench_validation` and `record_bench_grades` MCP tools): held to the task's frozen grading fixture, idempotent, history kept, nothing run. See [Grading evidence](mcp-server.md#grading-evidence). |
+| Keep | Nimbus: a [stored fixture](#stored-fixtures), one task's | The hidden tests, a known-good `reference.patch`, and optional `faults/*.patch` (deliberately broken solutions). A bench's or suite's task names it by id, with the `base` commit, how the tests are run (`hidden_tests`) and the image they run in (`grading`). |
+| Qualify | `validate_bench` (MCP), `POST /benches/{id}/validate`, `nimbus bench validate` | Isolation, the base gate, the reference gate, repeats and fault sensitivity, on a MicroVM the stack starts. An `ok` is recorded for exactly what was checked. See [below](#validating-hidden-tests-on-the-stack). |
+| Dispatch | `dispatch_bench` (MCP), `POST /benches/{id}/dispatch` | Refuses a task whose hidden tests have no `ok` record. Sends Updraft the issue and the `base` commit, nothing of the tests. |
+| Grade | `grade_bench` (MCP), `POST /benches/{id}/grade`, `nimbus bench grade` | Each finished job's pull request head, the hidden files over it, the command in the pinned image, on a MicroVM per job. The run is read from its JUnit report and held to the test cases the reference ran. See [below](#grading-finished-jobs-on-the-stack). |
+| Record | The same call, once a grade is ready | One grade per job: `{status, reason, passed, failed, total, sha, head_sha, validation, tests_digest, duration_ms, graded_at, graded_by}`, stored beside the bench (`BENCHMARK#{id}` / `GRADE#{stack}#{jobId}`). A grader `error` is kept as an attempt, never a grade. No route or tool takes a validation or a grade from a caller. |
 | Report | `GET /agent-jobs/benchmarks/{id}` | `hidden_tests`, `hidden_tests_passed` and `head_sha` on every trial; `hidden_test_pass_rate` per arm, tag, tier and input size; the `hidden_tests` pair; for a graded benchmark, `grading.ungraded_jobs` and `grading.stale_jobs`. For a stored bench, each graded task is held to the validation of its fixture and each pinned task to its `base`; a task whose fixture's current validation is not `ok` counts no grade and is in `grading.invalidated_tasks`. |
 
 A grade's `status` is `passed`, `failed`, `error` (the grader could not run or timed out, its
@@ -349,17 +344,16 @@ validated ones. A redelivered `Job Finished` event rewrites the job's item and l
 grade alone.
 
 A grade counts only for the head it ran on, and only if it was made under its task's
-**validation**: the one grading definition (hidden commit, paths, command, report, count,
-image, base and reference) every arm and trial of the task is held to. The stack keeps each
-task's (`BENCHMARK#{id}` / `GRADING`); a benchmark that recorded none uses the validation its
-grades share. A task whose jobs were graded under different validations (a regrade that
+**validation**: the one grading definition (fixture, command, report, count, image and
+base) every arm and trial of the task is held to. A benchmark `nimbus bench run` once graded
+from a suite file has each task's as it was recorded then (`BENCHMARK#{id}` / `GRADING#{task}`). A task whose jobs were graded under different validations (a regrade that
 reached only some teams, a changed command) is listed in the report's `grading.mixed_tasks`
 or named in `grading_issues`, and no ranking rests on it until all are graded again.
 
 #### Stored fixtures
 
-A task's hidden tests, reference and faults can be kept in Nimbus instead of a grading remote.
-A stored fixture is a directory laid out as a freeze commit's case is:
+A task's hidden tests, reference and faults are kept in Nimbus. A stored fixture is a
+directory laid out so:
 
 ```
 hidden/            files at repository-relative paths, laid over the checkout
@@ -377,12 +371,11 @@ them sees the hidden tests, so use one that takes no part in the benchmark.
   the table has the id, label, counts and sizes. The bucket outlives the stack.
 - **Who reads it.** The user who stored it, signed in themselves
   (`GET /fixtures/{id}/content`, `nimbus bench fixture pull`); each read is logged. An MCP key
-  may list and (with `bench:write`) upload, but never read content back. Another user's fixture is "not found".
-- **Validating.** `validate_bench` runs the same gates, in a MicroVM only
-  (`BENCH_VALIDATION=microvm`): the broker hands the run its files. On CodeBuild the task is
-  refused with `stored_fixture_needs_microvm`. That is the only way: evidence recorded by hand
-  (`record_bench_validation`, and the bench and suite `validations` routes) is refused, since
-  only the broker compares it with the files stored.
+  may list and (with `bench:write`) upload, but never read content back. Another user's
+  fixture is "not found".
+- **Validating.** `validate_bench` runs the gates, and the broker hands the run its files. That
+  is the only way a validation is recorded: the broker compares what the run reports with the
+  files stored.
 - **Isolation.** There is no commit to look for, so the gate looks for the files: none of
   their contents may be in the history of any branch, tag or pull request of the benchmark
   repository. A file `base` already has at the same path is a support file and may be; blank
@@ -390,17 +383,18 @@ them sees the hidden tests, so use one that takes no part in the benchmark.
   hidden file is in `base` fails as `nothing_hidden`. So does one whose tests all pass on the
   reference without the files that are not in `base`: another file beside a public test hides
   nothing, whether the fixture holds that test or the command finds it in the repository.
-- **Grading.** By `grade_bench` only ([below](#grading-finished-jobs-on-the-stack)): the CLI
-  does not read stored fixtures, and a grade recorded by hand is refused.
+- **Fixtures in a git repository.** Earlier versions named fixtures by refs or by a freeze
+  commit of a private grading repository. Nothing new can, and a task stored with one is
+  **retired**: its evidence, grades and reports read as before, and it is never validated,
+  dispatched or graded again (`fixture_retired`). To go on with it, store its files and name
+  the id in a new bench.
 
 ### Grading finished jobs on the stack
 
-`grade_bench` (`POST /benches/{id}/grade`) grades a stored bench's finished jobs with no CLI:
+`grade_bench` (`POST /benches/{id}/grade`) grades a stored bench's finished jobs:
 each job whose task is validated, and which has no grade of its head under that validation,
 gets a MicroVM of its own. It fetches the job's pull request head, lays the hidden files over
-it and runs the command in the task's pinned image with no network, as `nimbus bench grade`
-does. It works for every kind of fixture. It needs `BENCH_VALIDATION=microvm`: a CodeBuild
-machine's role reaches more than one run, and this runs entrants' code.
+it and runs the command in the task's pinned image with no network.
 
 The call answers at once with each job as `graded`, `queued`, `running`, `failed` (with an
 `error`), `not_started` or `not_validated`. **A grade that is ready is recorded by the next
@@ -423,81 +417,76 @@ validated test count; the head, validation and test digest in the grade are the 
 
 ### Validating hidden tests on the stack
 
-`validate_bench` needs a machine that runs containers and read access to the grading remote. Both are
-off until you set them up, once per stack:
+Every deployed stack can: `make deploy-backend` always deploys what `validate_bench` and
+`grade_bench` run on, a Lambda MicroVM image, its role, its broker and a log group. There is no
+switch. Two things are set up by hand, once:
 
-1. Let the deploy role create it: with administrator credentials, once per account,
-   `make deploy-role-policy DEPLOY_ROLE=<AWS_DEPLOY_ROLE_ARN> DEPLOY_REGION=us-east-1`. It
-   attaches one policy (`infra/deploy-role-policy.yaml`) to the existing role, scoped to this
-   stack's validator resources, and changes nothing else about it. Do this before deploying
-   this version at all: the credential's (empty) secret is created even with the flag off.
+1. **Before the first deploy of this version**, let the deploy role create it. With administrator
+   credentials, once per account: `make deploy-role-policy DEPLOY_ROLE=<AWS_DEPLOY_ROLE_ARN>
+   DEPLOY_REGION=us-east-1`. It attaches one policy (`infra/deploy-role-policy.yaml`) to the
+   existing role, scoped to this stack's validator resources, and changes nothing else about it.
+   Apply it again if you applied an earlier version: a deploy checks for the current one before it
+   starts, and stops with this command if it is missing.
+
+   Coming from a version that ran the validator on CodeBuild (`BENCH_VALIDATION=true`): apply
+   the policy, then deploy. It keeps what the deploy needs to remove the old project, or to put
+   it back if the deploy rolls back. From the moment it is applied until that deploy succeeds,
+   validations on CodeBuild fail and record nothing: the boundary no longer allows them the
+   GitHub token or the table.
+
    It also creates the validator role's permissions boundary, the most that role can ever do,
    without which the role cannot be created. The boundary limits this policy's grants only:
-   a deploy role whose other policies allow `iam:*Role*` broadly can still go around it, and
-   whoever can change the project can have a build read the grading token.
-2. Deploy with `make deploy-backend BENCH_VALIDATION=true`. In CI, set the GitHub
-   environment's `BENCH_VALIDATION` variable to `true`. This adds a CodeBuild project, its role
-   and a log group. A later deploy without the flag removes them; the credential stays.
+   a deploy role whose other policies allow `iam:*Role*` broadly can still go around it.
+2. If the benchmark repository is private, create a fine-grained GitHub token with read-only
+   *Contents* on it alone, and store it with `make set-grading-credential` (from stdin) or in
+   the secret `/nimbus/<stack>/grading-credential` as `{"token": "..."}`. Only the broker can
+   read it. The server cannot, Updraft's GitHub App is not involved, and no container is given
+   it. There is one for the whole stack. A public repository needs none.
 
-   **Or in a Lambda MicroVM (experimental):** `BENCH_VALIDATION=microvm` instead of `true`, for
-   `make` and the variable alike. The tool, the gates, the credential and the evidence are the
-   same; the project is replaced by a MicroVM image, which the deploy waits for Lambda to build.
-   A microVM has no docker daemon, so the pinned image is unpacked and the command runs in it
-   under a sandbox (bubblewrap, `server/nimbus/worker/microvm`), again with no network. Where the
-   sandbox cannot be made the run fails `container_runtime_unavailable`; it never runs outside
-   it. Unlike under docker, the image's own files are read-only: tests may write to the checkout,
-   `/tmp`, `/var/tmp` and `/run`. An image with zstd layers cannot be unpacked
-   (`image_pull_failed`; the log names the reason). If you applied the policy of step 1 before
-   this existed, or before the broker below did, apply it again first.
+**The machine.** A deploy waits for Lambda to build the image. A microVM has no docker daemon, so
+the pinned image is unpacked and the command runs in it under a sandbox (bubblewrap,
+`server/nimbus/worker/microvm`), with no network. Where the sandbox cannot be made the run fails
+`container_runtime_unavailable`; it never runs outside it. Unlike under docker, the image's own
+files are read-only: tests may write to the checkout, `/tmp`, `/var/tmp` and `/run`. An image with
+zstd layers cannot be unpacked (`image_pull_failed`; the log names the reason).
 
-   Every user's hidden tests run under the microVM's one role, so that role reaches nobody's
-   data: it can write logs, read the validator's own package and call one function, the broker
-   (`BenchValidatorBroker`, `server/nimbus/agentjobs/validation_broker.py`). The broker answers
-   only to a run's one-time token. It hands out that run's fixture and the grading token once,
-   checks and records its result for the run's own user, and ends its microVM. A result that says
-   anything but counts, hashes and names the broker knows is refused whole (`report_invalid`),
-   and only the first one a run accepts counts. In the microVM
-   the tokens stay with root: git asks root for the grading one, and root forgets it before the
-   first test runs. CodeBuild has no broker: its role reads the secret and every validation item.
-3. Create a fine-grained GitHub token with read-only *Contents* on two repositories, the
-   grading one and the benchmark one, and store it with `make set-grading-credential` (from
-   stdin) or in the secret `/nimbus/<stack>/grading-credential` as `{"token": "..."}`. Only
-   the validator can read it (its role in CodeBuild, its broker for a MicroVM). The server cannot, Updraft's GitHub App is not involved,
-   and no container is given it. SSH remotes of github.com are fetched over HTTPS with it.
+**What it can reach.** Every user's hidden tests run under the microVM's one role, so that role
+reaches nobody's data: it can write logs, read the validator's own package and call one function,
+the broker (`BenchValidatorBroker`, `server/nimbus/agentjobs/validation_broker.py`). The broker
+answers only to a run's one-time token. It hands out that run's fixture and the GitHub token
+once, checks and records its result for the run's own user, and ends its microVM. A result that
+says anything but counts, hashes and names the broker knows is refused whole (`report_invalid`),
+and only the first one a run accepts counts. In the microVM the tokens stay with root: git asks
+root for the GitHub one, and root forgets it before the first test runs.
 
-The token reads the benchmark repository, so the isolation gate asks for the hidden commits
-with at least an entrant's access there, as the CLI's does. A build log (CloudWatch, 30 days)
+The isolation gate looks through the benchmark repository with that token, so with at least an
+entrant's access. A machine's log (CloudWatch, 30 days)
 carries a failure's full message, which may name a file of the case, never a command's output.
 Images are pulled without registry credentials, on x86_64: a private image, or one pinned to an
-arm64-only digest, needs the CLI. How it behaves:
+arm64-only digest, cannot be used. How it behaves:
 [Validating on the stack](mcp-server.md#validating-on-the-stack).
 
 What this does not do:
-- **Isolation is checked with the grader's own git credentials.** `validate` proves the hidden
-  ref, the reference and the faults (or the freeze commit) cannot be fetched from the
-  benchmark repository by name or by commit. It does not check who can read the grading
-  repository itself: keep it private. It cannot see Updraft's agent sandbox, so keep the grading remote outside the
-  installation Updraft's GitHub App can reach.
+- **Isolation is checked in the benchmark repository only.** `validate` proves that no hidden
+  file is in the history of its branches, tags and pull requests. It cannot see Updraft's agent
+  sandbox, nor any other copy of the files you keep: keep those where agents cannot read them.
 - **Grading is not adversarial.** The submitted code runs in the same checkout, and usually
   the same process, as the tests. A pass needs the validated test cases in the report, and
-  the command may only start from files the hidden commit supplies, so a submission cannot
+  the command may only start from files the fixture supplies, so a submission cannot
   pass by skipping the suite, printing a summary, exiting zero or swapping the script the
   command runs. One written to find the overlaid test files at run time and write a matching
   report itself still could: nothing the grader reads is out of its reach. The grade is
   objective for agents that do not know a grader exists, which is what a benchmark run is;
   it is not proof against a submission built to defeat it, and the container protects the
   host, not the result.
-- **The command sees one case, not the grading repository.** Each run gets a new repository
-  holding only the tree under test and this task's hidden files. The reference, the faults and
-  other cases are fetched elsewhere, never mounted, and removed before entrant code runs. With
-  `--host` that code still runs as you, with your files and git credentials: use an image for
-  code you do not trust.
+- **The command sees the tree under test and the hidden files, nothing else.** The reference
+  and the faults are kept elsewhere, never mounted, and removed before entrant code runs.
 - **The paths the hidden tests occupy are overwritten, nothing else.** Runner configuration
-  the hidden commit does not supply (a `vitest.config`, a `conftest.py`, the lockfile) is the
-  submission's, and the runner loads it. List it among `paths` to grade every head with the
-  hidden commit's configuration.
-- **Benches built in the app or by the MCP tools carry no hidden tests.** They are graded by
-  `nimbus bench grade --suite` with a suite file naming the same task ids.
+  the fixture does not supply (a `vitest.config`, a `conftest.py`, the lockfile) is the
+  submission's, and the runner loads it. Put it among the hidden files to grade every head
+  with the same configuration.
+- **A suite file's benchmark carries no hidden tests.** Build the bench on the stack to have
+  them.
 
 ### Calibrating the judge
 

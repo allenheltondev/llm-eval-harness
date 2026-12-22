@@ -17,8 +17,10 @@ configured:
 from __future__ import annotations
 
 import importlib
+import json
 import os
 import pathlib
+import re
 import subprocess
 
 import pytest
@@ -577,23 +579,22 @@ def test_updraft_is_reached_by_url_with_a_key_kept_in_a_secret(
 # --------------------------------------------------------------------------- #
 
 
-def test_the_bench_validator_is_off_unless_its_artifact_is_given(
-    resources: dict, template: dict
-) -> None:
-    assert template["Parameters"]["BenchValidatorArtifactKey"]["Default"] == ""
-    for logical_id in ("BenchValidatorRole", "BenchValidatorLogGroup"):
-        assert resources[logical_id]["Condition"] == "DeployBenchValidator"
-    # One host or the other, never both; CodeBuild unless asked.
-    assert template["Parameters"]["BenchValidatorHost"]["Default"] == "codebuild"
-    for logical_id in ("BenchValidatorProject", "BenchValidatorImage"):
-        host = resources[logical_id]["Condition"]
-        assert host == "DeployBenchValidator" + logical_id.replace("BenchValidator", "").replace(
-            "Image", "Microvm"
-        )
-        assert {"Fn::Condition": "DeployBenchValidator"} in template["Conditions"][host]["Fn::And"]
-    project = _env(resources, "ServerFunction")["NIMBUS_BENCH_VALIDATOR_PROJECT"]["Fn::If"]
-    assert project[0] == "DeployBenchValidatorProject"
-    assert project[1] == {"Fn::Ref": "BenchValidatorProject"}
+def test_the_bench_validator_is_deployed_with_the_server(resources: dict, template: dict) -> None:
+    for logical_id in (
+        "BenchValidatorRole",
+        "BenchValidatorLogGroup",
+        "BenchValidatorBroker",
+        "BenchValidatorImage",
+    ):
+        assert resources[logical_id]["Condition"] == "DeployServer"
+    env = _env(resources, "ServerFunction")
+    given = {name for name in env if name.startswith("NIMBUS_BENCH_VALIDATOR_")}
+    assert len(given) == 3
+    assert not [name for name in given if "Fn::If" in env[name]]
+    # No switch: every deploy packages it and names its artifact.
+    makefile = (TEMPLATE.parents[1] / "Makefile").read_text()
+    recipe = makefile.split("\ndeploy-backend:\n", 1)[1].split("\n\n", 1)[0]
+    assert '"BenchValidatorArtifactKey=$$VALIDATOR_KEY"' in recipe
 
 
 def _all_statements(document: dict) -> list[dict]:
@@ -605,8 +606,8 @@ def test_the_validators_microvm_image_is_built_from_the_packaged_artifact(
     resources: dict,
 ) -> None:
     props = resources["BenchValidatorImage"]["Properties"]
-    key = resources["BenchValidatorProject"]["Properties"]["Source"]["Location"]["Fn::Sub"]
-    assert props["CodeArtifact"]["Uri"]["Fn::Sub"] == f"s3://{key}"
+    key = "s3://${ArtifactBucket}/${BenchValidatorArtifactKey}"
+    assert props["CodeArtifact"]["Uri"]["Fn::Sub"] == key
     assert props["CpuConfigurations"] == [{"Architecture": "X86_64"}]
     dockerfile = "server/nimbus/worker/microvm/Dockerfile"
     root = TEMPLATE.parents[1]
@@ -628,48 +629,27 @@ def test_the_validators_microvm_image_is_built_from_the_packaged_artifact(
     assert by_action["iam:PassRole"] == {"Fn::GetAtt": "BenchValidatorRole.Arn"}
 
 
-def test_only_the_validator_reads_the_grading_credential_and_it_reads_nothing_else(
-    resources: dict,
-) -> None:
-    secret = {"Fn::Ref": "GradingCredentialSecret"}
+def test_only_the_broker_reads_the_grading_credential(resources: dict) -> None:
     assert "SecretString" not in resources["GradingCredentialSecret"]["Properties"]
-    assert "GradingCredentialSecret" not in str(resources["ServerFunction"])
-    assert "GradingCredentialSecret" not in str(resources["EvalWorkerFunction"])
-    (policy,) = resources["BenchValidatorRole"]["Properties"]["Policies"]
-    statements = _all_statements(policy["PolicyDocument"])
-    granted = [s for s in statements if s["Resource"] == secret]
-    assert [s["Action"] for s in granted] == ["secretsmanager:GetSecretValue"]
-    # A validation can spend no model money, and touches validation items alone.
-    assert "bedrock" not in str(statements)
-    (table,) = [s for s in statements if "dynamodb" in str(s["Action"])]
-    assert table["Action"] == ["dynamodb:GetItem", "dynamodb:PutItem"]
-    leading = table["Condition"]["ForAllValues:StringLike"]["dynamodb:LeadingKeys"]
-    assert leading == ["VALIDATION#*"]
+    readers = {name for name, r in resources.items() if "GradingCredentialSecret" in str(r)}
+    assert readers == {"BenchValidatorBroker"}
 
 
 def test_a_microvms_role_reaches_the_broker_and_nobodys_data(resources: dict) -> None:
     """Every user's hidden tests run under it."""
     (policy,) = resources["BenchValidatorRole"]["Properties"]["Policies"]
-    on_codebuild = []
-    on_microvm = []
-    for statement in policy["PolicyDocument"]["Statement"]:
-        host, given, _ = statement.get("Fn::If", (None, statement, None))
-        if host != "DeployBenchValidatorProject":
-            on_microvm.append(given)
-        if host != "DeployBenchValidatorMicrovm":
-            on_codebuild.append(given)
-    microvm = [
-        a for s in on_microvm for a in ([s["Action"]] if type(s["Action"]) is str else s["Action"])
+    given = _all_statements(policy["PolicyDocument"])
+    allowed = [
+        a for s in given for a in ([s["Action"]] if type(s["Action"]) is str else s["Action"])
     ]
-    assert [a for a in microvm if not a.startswith(("logs:", "s3:Get"))] == [
+    # No model either: a validation can spend no model money.
+    assert [a for a in allowed if not a.startswith(("logs:", "s3:Get"))] == [
         "lambda:InvokeFunction"
     ]
-    (invoke,) = [s for s in on_microvm if s["Action"] == "lambda:InvokeFunction"]
+    (invoke,) = [s for s in given if s["Action"] == "lambda:InvokeFunction"]
     assert invoke["Resource"] == {"Fn::GetAtt": "BenchValidatorBroker.Arn"}
-    assert "lambda:" not in str(on_codebuild)
 
     broker = resources["BenchValidatorBroker"]
-    assert broker["Condition"] == "DeployBenchValidatorMicrovm"
     props = broker["Properties"]
     module, name = props["Handler"].rsplit(".", 1)
     assert callable(getattr(importlib.import_module(module), name))
@@ -699,20 +679,6 @@ def test_stored_fixtures_are_private_and_outlive_the_stack(resources: dict) -> N
     assert readers - {"FixtureBucket"} == {"ServerFunction", "BenchValidatorBroker"}
 
 
-def test_the_validators_build_runs_the_packaged_script(resources: dict) -> None:
-    props = resources["BenchValidatorProject"]["Properties"]
-    assert props["Environment"]["PrivilegedMode"] is True
-    build = yaml.safe_load(props["Source"]["BuildSpec"])
-    (command,) = build["phases"]["build"]["commands"]
-    script = "nimbus/worker/bench_validator.sh"
-    assert script in command and (TEMPLATE.parents[1] / "server" / script).is_file()
-    # The secret is named to the build, never put in its environment.
-    env = {v["Name"]: v for v in props["Environment"]["EnvironmentVariables"]}
-    secret = env["NIMBUS_GRADING_CREDENTIAL_SECRET"]["Value"]
-    assert secret == {"Fn::Ref": "GradingCredentialSecret"}
-    assert all(v.get("Type", "PLAINTEXT") == "PLAINTEXT" for v in env.values())
-
-
 def test_the_deploy_role_policy_covers_the_validators_resources_and_no_others(
     resources: dict,
 ) -> None:
@@ -720,16 +686,11 @@ def test_the_deploy_role_policy_covers_the_validators_resources_and_no_others(
     policy = yaml.load(text, Loader=_CfnLoader)["Resources"]["BenchValidatorDeployPolicy"]
     statements = {s["Sid"]: s for s in policy["Properties"]["PolicyDocument"]["Statement"]}
     # The names template.yaml gives (or CloudFormation makes of its logical ids).
-    name = resources["BenchValidatorProject"]["Properties"]["Name"]["Fn::Sub"]
-    assert statements["Project"]["Resource"]["Fn::Sub"].endswith(
-        "project/" + name.replace("AWS::StackName", "AppStackName")
-    )
     assert {"BenchValidatorRole", "BenchValidatorLogGroup"} <= set(resources)
-    assert "-BenchValidatorRole-*" in statements["ProjectRole"]["Resource"]["Fn::Sub"]
-    assert "-BenchValidatorLogGroup-*" in statements["BuildLogs"]["Resource"]["Fn::Sub"]
-    condition = statements["HandTheRoleToItsHostsOnly"]["Condition"]
-    hosts = ["codebuild.amazonaws.com", "lambda.amazonaws.com"]
-    assert condition == {"StringEquals": {"iam:PassedToService": hosts}}
+    assert "-BenchValidatorRole-*" in statements["ValidatorRole"]["Resource"]["Fn::Sub"]
+    assert "-BenchValidatorLogGroup-*" in statements["ValidatorLogs"]["Resource"]["Fn::Sub"]
+    condition = statements["HandTheRoleToLambdaOnly"]["Condition"]
+    assert condition == {"StringEquals": {"iam:PassedToService": "lambda.amazonaws.com"}}
     image = resources["BenchValidatorImage"]["Properties"]
     assert statements["Image"]["Resource"]["Fn::Sub"].endswith(
         "microvm-image:" + image["Name"]["Fn::Sub"].replace("AWS::StackName", "AppStackName")
@@ -737,26 +698,52 @@ def test_the_deploy_role_policy_covers_the_validators_resources_and_no_others(
     # These cannot be scoped to a resource; everything else is. Creating an image is
     # limited by the tag the template gives it.
     unscoped = {sid for sid, s in statements.items() if s["Resource"] == "*"}
-    assert unscoped == {"FindBuildLogs", "CreateImage", "ImageNetwork"}
+    assert unscoped == {"FindValidatorLogs", "CreateImage", "ImageNetwork"}
     tag = {"aws:RequestTag/nimbus:stack": {"Fn::Ref": "AppStackName"}}
     assert statements["CreateImage"]["Condition"] == {"StringEquals": tag}
     assert image["Tags"] == [{"Key": "nimbus:stack", "Value": {"Fn::Ref": "AWS::StackName"}}]
     assert not [a for s in statements.values() for a in s["Action"] if a.endswith(":*")]
     assert "secretsmanager:GetSecretValue" not in str(statements)
+    # What the pre-deploy check reads (scripts/check-deploy-prerequisites.sh).
+    boundary = {"Fn::Ref": "BenchValidatorBoundary"}
+    assert statements["SeeTheBoundary"]["Action"] == "iam:GetPolicy"
+    assert statements["SeeTheBoundary"]["Resource"] == boundary
     # Nothing here writes on the validator's role unless it carries the boundary.
-    bounded = statements["ProjectRoleUnderItsBoundary"]
+    bounded = statements["ValidatorRoleUnderItsBoundary"]
     assert bounded["Condition"] == {
         "StringEquals": {"iam:PermissionsBoundary": {"Fn::Ref": "BenchValidatorBoundary"}}
     }
     writes = {"iam:CreateRole", "iam:PutRolePolicy", "iam:PutRolePermissionsBoundary"}
     assert set(bounded["Action"]) == writes
-    others = str([s for sid, s in statements.items() if sid != "ProjectRoleUnderItsBoundary"])
+    others = str([s for sid, s in statements.items() if sid != "ValidatorRoleUnderItsBoundary"])
     for action in (*writes, "iam:AttachRolePolicy", "iam:DeleteRolePermissionsBoundary"):
         assert action not in others
     assert "iam:CreatePolicyVersion" not in str(statements)
     # The deploy role never deploys its own grant.
     for workflow in ("deploy.yaml", "pull-request.yaml"):
         assert "deploy-role-policy" not in _workflow(workflow)
+
+
+def test_the_deploy_role_can_still_retire_the_codebuild_project(resources: dict) -> None:
+    """The policy is applied first; the deploy after it deletes the project, or restores it."""
+    text = (TEMPLATE.parent / "deploy-role-policy.yaml").read_text()
+    policy = yaml.load(text, Loader=_CfnLoader)["Resources"]["BenchValidatorDeployPolicy"]
+    document = policy["Properties"]["PolicyDocument"]
+    statements = {s["Sid"]: s for s in document["Statement"]}
+    assert not [r for r in resources.values() if r["Type"].startswith("AWS::CodeBuild::")]
+    assert set(statements["RetiredProject"]["Action"]) == {
+        f"codebuild:{action}Project{end}"
+        for action, end in (("BatchGet", "s"), ("Create", ""), ("Update", ""), ("Delete", ""))
+    }
+    project = statements["RetiredProject"]["Resource"]["Fn::Sub"]
+    assert project.endswith(":project/${AppStackName}-bench-validator")
+    handed = statements["RetiredProjectRole"]
+    assert "-BenchValidatorRole-*" in handed["Resource"]["Fn::Sub"]
+    assert handed["Condition"] == {
+        "StringEquals": {"iam:PassedToService": "codebuild.amazonaws.com"}
+    }
+    # IAM's limit on a managed policy, without white space; the names filled in are longer.
+    assert len(re.sub(r"\s", "", json.dumps(document, default=str))) < 5600
 
 
 def test_the_validators_boundary_allows_what_its_role_needs_and_nothing_more(
@@ -780,9 +767,8 @@ def test_the_validators_boundary_allows_what_its_role_needs_and_nothing_more(
     ceiling = boundary["Properties"]["PolicyDocument"]
     assert actions(ceiling) == actions(role["Policies"][0]["PolicyDocument"])
     assert all(s["Resource"] != "*" for s in ceiling["Statement"])
-    assert [s["Condition"] for s in ceiling["Statement"] if "Condition" in s] == [
-        {"ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["VALIDATION#*"]}}
-    ]
+    # And no user's data: neither the table nor any secret.
+    assert not [a for a in actions(ceiling) if a.startswith(("dynamodb:", "secretsmanager:"))]
     # Its name patterns hold only while CloudFormation generates these names.
     assert "TableName" not in resources["EvalTable"]["Properties"]
     assert "BucketName" not in resources["ArtifactBucket"]["Properties"]

@@ -23,8 +23,8 @@ from nimbus.errors import ConflictError
 from nimbus.worker import bench_validator
 from nimbus.worker.microvm import hooks
 from tests.fake_table import FakeTable
-from tests.test_grading_evidence import evidence, graded_task, sourced_evidence, sourced_task
-from tests.test_validate_bench import NOW, TOKEN, Machines, Secrets, graded
+from tests.test_grading_evidence import evidence
+from tests.test_validate_bench import BUCKET, NOW, TOKEN, Machines, Secrets, graded
 
 ADA, BOB = "ada-sub", "b0b-1111-2222"
 
@@ -41,7 +41,6 @@ class Stack:
     def __init__(self, secret: Any = None) -> None:
         self.table = FakeTable()
         self.machines = Machines(self.table)
-        self.machines.host = validation_runs.MICROVM
         self.microvms = Microvms()
         self.broker = Broker(
             self.table,
@@ -49,6 +48,8 @@ class Stack:
             region="us-east-1",
             secrets=secret or Secrets({"token": TOKEN}),
             microvms=self.microvms,
+            bucket=BUCKET,
+            s3=self.machines.s3,
         )
 
     def request(
@@ -105,7 +106,7 @@ def test_a_token_buys_its_runs_fixture_and_the_credential_once(stack):
     ref = stack.start()
     given = stack.ask(ref, "start")
     assert given["credential"] == TOKEN
-    assert set(given["run"]) == {"run_id", "key", "repository", "task", "grading"}
+    assert set(given["run"]) == {"run_id", "key", "repository", "task", "grading", "fixture"}
     assert stack.run(ref)["state"] == "running"
     # What escapes a sandbox later, token and all, is served nothing.
     assert stack.ask(ref, "start") == REFUSED
@@ -232,28 +233,24 @@ NESTED: list[tuple[tuple[Any, ...], Any]] = [
     (("base_runs", 0, "exit_code"), -(10**60)),
     (("base_runs", 0, "duration_ms"), 10**60),
 ]
-SOURCED: list[tuple[tuple[Any, ...], Any]] = [
+FILED: list[tuple[tuple[Any, ...], Any]] = [
     (("identity", "files", "faults/race.patch"), SENTINEL),
     (("identity", "files", "faults/race.patch"), "3" * 64 + "\n"),
     (("identity", "files", SENTINEL), "3" * 64),
     (("identity", "files", "hidden/" + SENTINEL * 20_000), "3" * 64),
     (("faults", 0, "fault_semantics"), None),
-    # Only the freeze commit is looked for: no other hash is this fixture's.
+    # Only this fixture's own id and hashes are looked for.
     (("isolation", "checked"), ["f" * 40]),
 ]
 
 
 @pytest.mark.parametrize("status", ["ok", "error", "patch_failed", "exposed", "misses_fault"])
-@pytest.mark.parametrize(
-    ("task", "path", "value"),
-    [(graded_task, *case) for case in NESTED]
-    + [(sourced_task, *case) for case in NESTED + SOURCED],
-)
-def test_no_nested_field_carries_a_machines_own_words(task, path, value, status):
+@pytest.mark.parametrize(("path", "value"), NESTED + FILED)
+def test_no_nested_field_carries_a_machines_own_words(path, value, status):
     stack = Stack()
-    ref = stack.start(bench=graded(task()))
+    ref = stack.start()
     stack.ask(ref, "start")
-    report = ok_report(ref, sourced_evidence() if task is sourced_task else evidence())
+    report = ok_report(ref)
     result = report["result"]
     result |= {"status": status, "ok": status == "ok"}
     if status == "exposed":
@@ -269,14 +266,13 @@ def test_no_nested_field_carries_a_machines_own_words(task, path, value, status)
     assert SENTINEL not in json.dumps(stack.table.items)
 
 
-@pytest.mark.parametrize("task", [graded_task, sourced_task])
 @pytest.mark.parametrize("status", ["ok", "error", "exposed", "misses_fault"])
-def test_what_the_gates_do_say_is_accepted(task, status):
+def test_what_the_gates_do_say_is_accepted(status):
     """The reports the test above breaks, whole."""
     stack = Stack()
-    ref = stack.start(bench=graded(task()))
+    ref = stack.start()
     stack.ask(ref, "start")
-    report = ok_report(ref, sourced_evidence() if task is sourced_task else evidence())
+    report = ok_report(ref)
     result = report["result"]
     result |= {"status": status, "ok": status == "ok"}
     if status == "exposed":
@@ -416,10 +412,14 @@ def test_a_run_that_reached_no_gate_says_only_a_name(stack, said, stored):
 
 
 def test_a_credential_that_cannot_be_read_ends_the_run():
-    stack = Stack(Secrets(None, "ResourceNotFoundException"))
+    stack = Stack(Secrets(None, "AccessDeniedException"))
     ref = stack.start()
     assert stack.ask(ref, "start") == REFUSED
-    assert stack.run(ref)["outcome"]["error"] == "grading_credential_missing"
+    assert stack.run(ref)["outcome"]["error"] == "grading_credential_unreadable"
+    # None at all is no failure: a public benchmark repository needs none.
+    bare = Stack(Secrets(None, "ResourceNotFoundException"))
+    given = bare.ask(bare.start(), "start")
+    assert given["ok"] is True and given["credential"] is None
 
 
 def test_a_machine_can_end_itself_and_no_other_in_any_state(stack):
@@ -470,7 +470,9 @@ def test_the_function_reads_its_settings_and_logs_no_token(stack, monkeypatch, c
         return stack.table
 
     monkeypatch.setattr("nimbus.evals.ddb_reader.build_table", build_table)
-    monkeypatch.setattr("boto3.client", lambda name, **_: Secrets({"token": TOKEN}))
+    clients = {"secretsmanager": Secrets({"token": TOKEN}), "s3": stack.machines.s3}
+    monkeypatch.setattr("boto3.client", lambda name, **_: clients[name])
+    monkeypatch.setenv("NIMBUS_FIXTURE_BUCKET", BUCKET)
     monkeypatch.setenv("NIMBUS_AWS_REGION", "us-east-1")
     monkeypatch.setenv("NIMBUS_EVAL_TABLE", "t")
     monkeypatch.setenv("NIMBUS_GRADING_CREDENTIAL_SECRET", "grading")

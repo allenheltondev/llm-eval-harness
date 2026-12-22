@@ -3,8 +3,7 @@
 Each finished job of a stored bench whose task has a validated grading fixture is graded on a
 MicroVM of its own, as a validation is run (:mod:`.validation_runs`): the same run item, the
 same broker, the same sandbox, with :func:`nimbus.cli.bench_grading.grade_head` in it, which is
-what ``nimbus bench grade`` runs. A build is not used: a job's code is an entrant's, and a
-build's role reaches more than that one run.
+what the gates run.
 
 A run is of one job's head under one validation, so its key is a digest of those, and the same
 job is never graded twice at once. What its machine found waits in the run's outcome until a
@@ -32,7 +31,6 @@ from nimbus.agentjobs.hidden_tests import HiddenTestsGrade
 from nimbus.agentjobs.validation_runs import (
     ACTIVE,
     MAX_STARTS,
-    MICROVM,
     RUNNER,
     RunStore,
     Starter,
@@ -154,6 +152,10 @@ def request_grades(
             left += place >= start
             continue
         looked, last = looked + 1, ref
+        # Before anything that could record a grade: what it has is kept, and nothing is added.
+        if fixtures.retired(tasks[name]):
+            view.update(state="failed", error=fixtures.FIXTURE_RETIRED)
+            continue
         if not definition["validated"]:
             view["state"] = "not_validated"
             continue
@@ -197,10 +199,10 @@ def request_grades(
         if refused:
             view.update(state="failed", error=refused)
             continue
-        if starter is None or starter.host != MICROVM:
+        if starter is None:
             raise ValidatorUnavailableError(
-                "This stack grades jobs in a MicroVM only, and has none: deploy with "
-                "BENCH_VALIDATION=microvm, or run nimbus bench grade"
+                "This server has no machine to grade jobs on. A stack deployed with make "
+                "deploy-backend has one"
             )
         if started == MAX_STARTS:
             view["state"] = "not_started"

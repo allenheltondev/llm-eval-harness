@@ -11,17 +11,19 @@ from typing import Any
 import pytest
 
 from nimbus.agentjobs import evidence, grade_runs, validation_broker, validation_runs
+from nimbus.agentjobs.benches import BenchStore
 from nimbus.agentjobs.grade_runs import GRADED_BY
 from nimbus.agentjobs.grades import GRADE_PREFIX, GradeStore
 from nimbus.agentjobs.store import AgentJobStore
 from nimbus.agentjobs.validation_runs import RunStore
+from nimbus.agentjobs.validations import ValidationStore
 from nimbus.worker import bench_validator
-from tests.test_cli_bench_grading import HIDDEN_REF, Repos, freeze, git, repos  # noqa: F401
-from tests.test_grading_evidence import put_job
+from tests.test_cli_bench_grading import Repos, repos  # noqa: F401
+from tests.test_grading_evidence import OLD_KEYS, OLD_KINDS, old_bench, put_job, record
+from tests.test_grading_evidence import evidence as evidence_of
 from tests.test_mcpserver_bench_dispatch import call, refused
 from tests.test_stored_fixtures import (  # noqa: F401
     CHECK,
-    TOKEN,
     bucket,
     docker,
     make,
@@ -31,8 +33,7 @@ from tests.test_stored_fixtures import (  # noqa: F401
     validated,
 )
 from tests.test_stored_fixtures import machines as machines
-from tests.test_validate_bench import by_ref, sourced
-from tests.test_validate_bench import make as make_from_remote
+from tests.test_validate_bench import TOKEN
 
 FIXED, HALF = "first\nsecond\n", "first\n"
 
@@ -99,15 +100,50 @@ async def test_finished_jobs_are_graded_and_the_report_ranks_by_them(
     assert json.dumps(table.items) == items and len(ready.started) == 3
 
 
-@pytest.mark.parametrize("kind", ["ref", "freeze"])
-async def test_a_fixture_in_a_grading_remote_grades_too(server, repos, table, machines, kind):
-    task = by_ref(repos) if kind == "ref" else sourced(repos, freeze(repos))
-    await make_from_remote(server, repos, task)
-    assert (await validated(server, machines))["state"] == "validated"
+async def test_a_machine_is_given_the_head_and_the_repositorys_credential(
+    server, repos, table, ready
+):
     good = job(table, repos, FIXED)
-    assert (await graded(server, machines))[good]["grade"]["status"] == "passed"
-    assert machines.given["credential"] == TOKEN
-    assert machines.given["run"]["head_sha"] and "job" not in machines.given["run"]
+    assert (await graded(server, ready))[good]["grade"]["status"] == "passed"
+    assert ready.given["credential"] == TOKEN
+    assert ready.given["run"]["head_sha"] and "job" not in ready.given["run"]
+
+
+@pytest.mark.parametrize("kind", OLD_KINDS)
+async def test_a_bench_whose_fixture_was_in_a_git_repository_is_not_graded(
+    server, table, machines, kind
+):
+    BenchStore(table).create(old_bench(kind))
+    put_job(table, "flash")
+    asked = await call(server, "validate_bench", {"benchmark_id": "gb", "rerun": True})
+    (found,) = asked["tasks"]
+    assert (found["state"], found["result"]["error"]) == ("failed", "fixture_retired")
+    assert "stored_fixture" in asked["next"]
+    # Validated while it could be: grading it would start a machine, if anything did.
+    sha = "d" * 40 if kind == "ref" else "7" * 40
+    record(ValidationStore(table), evidence_of(key=OLD_KEYS[kind], sha=sha))
+    asked = await call(server, "grade_bench", {"benchmark_id": "gb"})
+    (found,) = asked["jobs"]
+    assert (found["state"], found["error"]) == ("failed", "fixture_retired")
+    assert "stored_fixture" in asked["next"]
+    assert machines.started == [] and GradeStore(table).of("gb") == {}
+
+
+@pytest.mark.parametrize("kind", OLD_KINDS)
+async def test_a_retired_tasks_job_with_no_pull_request_gets_no_new_grade(
+    server, table, machines, kind
+):
+    BenchStore(table).create(old_bench(kind))
+    sha = "d" * 40 if kind == "ref" else "7" * 40
+    record(ValidationStore(table), evidence_of(key=OLD_KEYS[kind], sha=sha))
+    put_job(table, "flash", head=None)
+    before = json.dumps(table.items)
+    for more in ({}, {"rerun": True}, {"regrade_reason": "again"}):
+        asked = await call(server, "grade_bench", {"benchmark_id": "gb", **more})
+        (found,) = asked["jobs"]
+        assert (found["state"], found["error"]) == ("failed", "fixture_retired")
+        assert "grade" not in found and asked["all_graded"] is False
+    assert machines.started == [] and json.dumps(table.items) == before
 
 
 async def test_an_unvalidated_tasks_jobs_wait_for_validate_bench(
@@ -279,11 +315,10 @@ async def test_a_call_says_what_it_did_not_look_into_and_goes_on_from_there(
 
 
 async def test_a_pass_of_other_test_cases_is_stale_until_graded_again_for_a_reason(
-    server, repos, table, machines
+    server, repos, table, ready
 ):
     """A newer validation of the same fixture, with the same key, names other test cases."""
-    await make_from_remote(server, repos, by_ref(repos))
-    assert (await validated(server, machines))["state"] == "validated"
+    machines = ready
     good, bad = job(table, repos, FIXED, 1), job(table, repos, HALF, 2)
     done = await graded(server, machines)
     assert {done[good]["state"], done[bad]["state"]} == {"graded"}
@@ -449,28 +484,6 @@ async def test_a_machine_that_died_is_an_error_not_a_grade(server, repos, table,
     await grade(server)
     ready.gone.add(f"validator:{ready.started[-1][1]}")
     assert (await grade(server))["jobs"][0]["error"] == "runner_stopped"
-
-
-async def test_a_grade_by_a_stored_fixture_is_never_recorded_by_hand(server, repos, table, ready):
-    good = job(table, repos, FIXED)
-    await graded(server, ready)
-    recorded = GradeStore(table).of("b1")[good]["hidden_tests"]
-    table.items[:] = [i for i in table.items if not i["sk"].startswith(GRADE_PREFIX)]
-    entry = {"job": good, "hidden_tests": recorded}
-    given = {"benchmark_id": "b1", "grades": [entry]}
-    assert "only grade_bench" in await refused(server, "record_bench_grades", given)
-    assert good not in GradeStore(table).of("b1")
-
-
-async def test_a_build_never_runs_an_entrants_code(server, repos, table, ready):
-    job(table, repos, FIXED)
-    ready.host = validation_runs.CODEBUILD
-    try:
-        assert "BENCH_VALIDATION=microvm" in await refused(
-            server, "grade_bench", {"benchmark_id": "b1"}
-        )
-    finally:
-        ready.host = validation_runs.MICROVM
 
 
 async def test_a_task_that_is_not_there_or_has_no_tests_is_refused(server, table, ready):

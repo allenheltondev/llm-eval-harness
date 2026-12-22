@@ -6,17 +6,14 @@ is redelivered, so a grade is never kept on it. Each grade is its own item::
     pk  BENCHMARK#{benchmark_id}   sk  GRADE#{stack}#{jobId}
 
 One query reads a benchmark's grades; :func:`attach` puts each on its job (``grade``) for
-the report to read. They are written one way only, :meth:`GradeStore.record`, whichever
-route a grade came by (``nimbus bench grade``'s ``PUT /agent-jobs/benchmarks/{id}/grades``
-or ``record_bench_grades``' ``POST /benches/{id}/grades``), behind the same checks
-(:func:`nimbus.agentjobs.evidence.record_grades`).
+the report to read. They are written one way only, :meth:`GradeStore.record`, by
+``grade_bench`` (:mod:`nimbus.agentjobs.grade_runs`), behind the checks of
+:func:`nimbus.agentjobs.evidence.record_grades`.
 
-A grade is only comparable with another made under the same grading definition. So the
-benchmark also records, per task, that its jobs need a hidden-test grade and the
-validation they are all held to (``sk GRADING#{task_id}``, one item a task; ``PUT
-.../grading``, written when the benchmark is dispatched and whenever it is graded). The
-report reads it to make the hidden tests the metric from the first job on, and to leave
-out a grade made under any other definition. It holds no part of the hidden tests.
+A grade is only comparable with another made under the same grading definition. A
+stored bench's is its task's fixture. A benchmark the CLI once ran from a suite file with
+hidden tests recorded its own, per task (``sk GRADING#{task_id}``): nothing writes those
+any more, and the report still reads them.
 
 A grade of the same head under the same validation is recorded once (sending it again
 returns it); a *different* grade of them is refused unless it is a regrade with a written
@@ -62,28 +59,6 @@ class JobGrade(BaseModel):
 
     job: str = Field(min_length=3, max_length=512, pattern=r"^[^#]+#.+$")
     hidden_tests: HiddenTestsGrade
-
-
-class TaskGrading(BaseModel):
-    """One task's grading: the validation every job of it is held to."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    task_id: str = Field(pattern=TASK_ID)
-    validation: str = Field(pattern=r"^[0-9a-f]{64}$")
-    #: The hidden tests' frozen commit, for the record.
-    sha: str = Field(pattern=r"^[0-9a-f]{40}$")
-    #: How many test cases a pass holds: what a grade's counts are checked against.
-    expected_total: int | None = Field(default=None, ge=1)
-    #: The test cases the validation saw pass on the reference: a pass must run exactly
-    #: these, not merely as many.
-    tests_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
-
-
-class GradingRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    tasks: list[TaskGrading] = Field(min_length=1, max_length=MAX_GRADED_TASKS)
 
 
 def stale_pass(grade: Mapping[str, Any], digest: str | None) -> bool:
@@ -232,30 +207,6 @@ class GradeStore:
                 if not start:
                     break
         return sorted(found, key=lambda e: str(e.get("recorded_at")))
-
-    def expect(self, benchmark_id: str, tasks: Iterable[TaskGrading]) -> dict[str, dict[str, Any]]:
-        """Record each named task's grading, replacing an earlier one of that task: its
-        grades made under another validation then count as stale. Returns every task's.
-
-        One item per task, so two gradings of different tasks at once (``bench grade
-        --task a`` beside ``--task b``) cannot overwrite each other."""
-        for task in tasks:
-            self._table.put_item(
-                Item={
-                    "pk": bench_key(benchmark_id, self.tenant),
-                    "sk": GRADING_PREFIX + task.task_id,
-                    "grading": ddb_items.dump_json(
-                        {
-                            "validation": task.validation,
-                            "sha": task.sha,
-                            **task.model_dump(
-                                include={"expected_total", "tests_digest"}, exclude_none=True
-                            ),
-                        }
-                    ),
-                }
-            )
-        return self.expected(benchmark_id)
 
     def expected(self, benchmark_id: str) -> dict[str, dict[str, Any]]:
         """Each graded task's ``{validation, sha}``, by task id; empty for a benchmark

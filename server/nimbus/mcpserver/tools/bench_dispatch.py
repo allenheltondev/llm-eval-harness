@@ -19,12 +19,10 @@ The one tool that makes Updraft spend is ``bench:write``: it is the only scope t
 reaches it (:data:`SPENDING_TOOLS`). The Updraft key is the stack's configuration, read
 by the route; no tool takes it.
 
-Grading evidence is recorded by ``bench:write`` tools too (:data:`EVIDENCE_TOOLS`):
-``record_bench_validation`` and ``record_bench_grades`` store what ``nimbus bench
-validate`` / ``bench grade`` produced wherever they ran. They take refs, SHAs, counts and
-digests -- never test content, a patch or a grading-remote credential -- and run nothing.
-``validate_bench`` has the stack run the validation itself, on a machine of its own, and is
-answered in counts, hashes and error names (:mod:`nimbus.agentjobs.validation_runs`).
+Grading evidence is written by two ``bench:write`` tools (:data:`EVIDENCE_TOOLS`):
+``validate_bench`` and ``grade_bench`` have the stack run the hidden tests itself, on machines
+of its own, and answer in counts, hashes and error names, never test content
+(:mod:`nimbus.agentjobs.validation_runs`, :mod:`nimbus.agentjobs.grade_runs`).
 """
 
 from __future__ import annotations
@@ -42,7 +40,6 @@ from pydantic import BaseModel, ConfigDict, Field
 from nimbus.agentjobs import updraft as contract
 from nimbus.agentjobs.benches import DISPATCH_BUDGET_SECONDS
 from nimbus.agentjobs.benchmark import MAX_TRIALS
-from nimbus.agentjobs.evidence import MAX_GRADES_PER_REQUEST, MAX_JUSTIFICATION, GradeEntry
 from nimbus.agentjobs.fixture_store import hashes
 from nimbus.mcpserver.shared import (
     READ,
@@ -63,12 +60,7 @@ API = "/api/v1"
 #: Only ``bench:write`` reaches them.
 SPENDING_TOOLS: tuple[str, ...] = ("dispatch_bench",)
 #: The tools that write grading evidence a ranking rests on. Only ``bench:write`` too.
-EVIDENCE_TOOLS: tuple[str, ...] = (
-    "validate_bench",
-    "grade_bench",
-    "record_bench_validation",
-    "record_bench_grades",
-)
+EVIDENCE_TOOLS: tuple[str, ...] = ("validate_bench", "grade_bench")
 
 #: How long one MCP request may take in all: the Lambda behind CloudFront and API Gateway
 #: is cut off at about 30 seconds; this leaves room for the MCP exchange around the tool.
@@ -131,16 +123,10 @@ Trials = Annotated[
 
 
 class GradingSpec(BaseModel):
-    """Where a task's hidden tests live and run. Never a credential."""
+    """What a task's hidden tests run in."""
 
     model_config = ConfigDict(extra="forbid")
 
-    remote: str | None = Field(
-        default=None,
-        description="The private grading repository's git URL (not the benchmark repository; "
-        "no credentials in it): where the hidden tests, reference and faults live. Required "
-        "unless every graded task has a stored_fixture.",
-    )
     image: str = Field(
         description="The container image grading runs in, pinned by digest (name@sha256:<64 hex>)."
     )
@@ -148,37 +134,11 @@ class GradingSpec(BaseModel):
     network: str | None = Field(default=None, description="The container network (none).")
 
 
-class FixtureSource(BaseModel):
-    """One case of a freeze commit: where it is, never what it holds."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    repo: str = Field(
-        description="The private grading repository's git URL (not the benchmark repository; "
-        "no credentials in it)."
-    )
-    commit: str = Field(description="The freeze commit's full 40-character SHA.")
-    case_path: str = Field(
-        description="The case's directory in that commit: hidden/ (files at repository-relative "
-        "paths), reference.patch and faults/*.patch."
-    )
-
-
 class HiddenTestsSpec(BaseModel):
-    """A task's hidden tests by ref and commit: never their content. With a fixture_source
-    or a stored_fixture, only command, report and expected_total."""
+    """How a task's hidden tests are run: never their content."""
 
     model_config = ConfigDict(extra="forbid")
 
-    ref: str | None = Field(
-        default=None,
-        description="The ref in the grading remote, e.g. refs/nimbus/hidden/x-v1. Required, "
-        "with sha and paths, unless the task has a fixture_source or a stored_fixture.",
-    )
-    sha: str | None = Field(default=None, description="The full commit SHA the ref is frozen at.")
-    paths: list[str] | None = Field(
-        default=None, description="The paths overlaid from that commit."
-    )
     command: str = Field(
         description="The command that runs them; it starts from hidden files or calls the "
         "test runner directly."
@@ -189,7 +149,7 @@ class HiddenTestsSpec(BaseModel):
 
 class BenchTask(BaseModel):
     """One task: an issue in the benchmark repository every team is given, optionally with
-    its grading fixture (refs and SHAs only)."""
+    its grading fixture (named by id only)."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -206,25 +166,12 @@ class BenchTask(BaseModel):
     )
     hidden_tests: HiddenTestsSpec | None = Field(
         default=None,
-        description="Optional grading fixture: with it, base and one of reference, "
-        "fixture_source and stored_fixture are required.",
-    )
-    fixture_source: FixtureSource | None = Field(
-        default=None,
-        description="Instead of hidden_tests' ref, sha and paths, reference and faults: the "
-        "freeze commit and case directory holding all of them.",
+        description="Optional grading fixture: with it, base and stored_fixture are required.",
     )
     stored_fixture: str | None = Field(
         default=None,
-        description="Instead of fixture_source: the id of a fixture kept in Nimbus "
-        "(list_bench_fixtures).",
-    )
-    reference: str | None = Field(
-        default=None, description="A ref in the grading remote holding a known-good solution."
-    )
-    faults: list[str] | None = Field(
-        default=None,
-        description="Refs in the grading remote holding broken solutions the tests must fail.",
+        description="The id of the task's fixture kept in Nimbus: its hidden tests, reference "
+        "and faults (list_bench_fixtures).",
     )
 
 
@@ -301,7 +248,7 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             GradingSpec | None,
             Field(
                 default=None,
-                description="Optional: the grading remote and digest-pinned image graded "
+                description="Optional: the digest-pinned image graded "
                 "tasks share (a task may name its own).",
             ),
         ] = None,
@@ -390,11 +337,10 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             "Add tasks (an issue, optionally tags) to a bench, in order; every team runs each "
             "on the next dispatch. Sending a task that is already there only updates its "
             "tags. A task may pin its base commit and carry a grading fixture (base, "
-            "hidden_tests by ref and SHA, reference, faults, grading; or a fixture_source, one "
-            "case directory of a freeze commit, or a stored_fixture, in place of the refs): refs, "
-            "SHAs, ids and paths only, never test content; a partial fixture is refused naming "
-            "what is missing, and a fixture never changes once added. A graded task is dispatched "
-            "only once validate_bench (or record_bench_validation) has an ok validation of "
+            "stored_fixture, hidden_tests, grading): ids, SHAs and commands only, never test "
+            "content; a partial fixture is refused naming what is missing, and a fixture never "
+            "changes once added. A graded task is dispatched "
+            "only once validate_bench has an ok validation of "
             "exactly its fixture. If one is "
             "refused, the ones before it are kept and the error says which. Dispatches nothing."
         ),
@@ -726,7 +672,9 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
         elif counts.get("failed"):
             answer["next"] = (
                 "Each failed task names its failing_gate and error. A fixture never changes: "
-                "one that is wrong needs a new freeze commit under a new task or bench. When "
+                "one that is wrong is corrected, uploaded with upload_bench_fixture and named "
+                "as stored_fixture by a new task or bench (fixture_retired: the fixture was in "
+                "a git repository, which is no longer supported, and is uploaded too). When "
                 "the cause was not the fixture (a credential, an image pull, a runner that "
                 "stopped), fix it and call this tool again with rerun true."
             )
@@ -741,12 +689,12 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
         description=(
             "Qualify a bench's hidden tests on this stack, with no CLI, docker or credential "
             "of your own: for each graded task, on a machine started for it and in the task's "
-            "pinned image with no network, the gates of `nimbus bench validate`: the fixture "
+            "pinned image with no network: the fixture "
             "is not retrievable from the benchmark repository, a hidden test fails by "
             "assertion on base, the reference passes exactly expected_total, both the same on "
             "every repeat, and every fault is caught. Answers at once: each task is validated, "
             "queued, running, failed (with failing_gate and error) or not_started; call again "
-            "to follow it. An ok is recorded as record_bench_validation records one, and "
+            "to follow it. An ok is recorded as evidence, and "
             "preflight_bench stops blocking the task; a failure records no evidence. A task "
             "already validated for exactly its fixture runs nothing, and concurrent calls "
             "start one run. Results are counts, hashes and error names, never test content. "
@@ -824,7 +772,9 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             answer["next"] = (
                 "Each failed job names its error and has no grade. When its cause is fixed (a "
                 "credential, an image pull, a runner that stopped), call this again with rerun "
-                "true."
+                "true. fixture_retired has no such cause: the task's fixture was in a git "
+                "repository, which is no longer supported. A new bench with it uploaded, as "
+                "stored_fixture, can be graded."
             )
         elif counts.get("stale"):
             answer["next"] = (
@@ -848,7 +798,7 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
         title="Grade a bench's finished jobs",
         description=(
             "Run each finished job's code against its task's hidden tests on this stack, with "
-            "no CLI, docker or credential of your own: what `nimbus bench grade` does, on a "
+            "no CLI, docker or credential of your own, on a "
             "MicroVM per job, in the task's pinned image with no network. Answers at once: each "
             "job is graded (with its grade), queued, running, failed (with error), not_started, "
             "not_validated, or stale (it passed other test cases than the validation now names); "
@@ -856,124 +806,6 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             "A job that left no pull request is graded not-run. A grade on record is replaced "
             "only when stale and a regrade_reason is given. The answer holds statuses and "
             "counts, never test content. Calls no model and dispatches nothing."
-        ),
-        annotations=WRITE,
-        requires=_requires_bench_stack,
-    )
-
-    async def record_bench_validation(
-        task_id: Annotated[str, Field(min_length=1, max_length=64, description="The task.")],
-        evidence: Annotated[
-            dict[str, Any],
-            Field(
-                description="The task's entry of `nimbus bench validate --json` (its "
-                "`tasks[]` item: status, ok, key, identity, ref, sha, base_sha, reference, "
-                "reference_sha, expected_total, tests_digest, image, isolation, base_runs, "
-                "reference_runs, faults, error), plus validated_at (ISO 8601) and "
-                "validated_by (who ran it). Refs, SHAs, counts and digests only."
-            ),
-        ],
-        benchmark_id: Annotated[
-            str | None,
-            Field(default=None, max_length=64, description="The bench the task is in."),
-        ] = None,
-        suite_id: Annotated[
-            str | None,
-            Field(default=None, max_length=64, description="Or the suite the task is in."),
-        ] = None,
-        revision: Annotated[
-            int | Literal["latest"] | None,
-            Field(default=None, description="With suite_id: the version (latest)."),
-        ] = None,
-    ) -> Any:
-        if (benchmark_id is None) == (suite_id is None):
-            raise ToolError("Name exactly one of benchmark_id or suite_id.")
-        if revision is not None and suite_id is None:
-            raise ToolError("revision goes with suite_id.")
-        body = {"task_id": task_id, "evidence": evidence}
-        if benchmark_id is not None:
-            return await backend.request(
-                "POST", _path("benches", benchmark_id, "validations"), json=body
-            )
-        assert suite_id is not None
-        return await backend.request(
-            "POST",
-            _path("suites", suite_id, "revisions", str(revision or "latest"), "validations"),
-            json=body,
-        )
-
-    registrar.register(
-        "record_bench_validation",
-        record_bench_validation,
-        title="Record a hidden-test validation",
-        description=(
-            "Record the evidence `nimbus bench validate` produced elsewhere for one graded "
-            "task (this tool runs nothing and fetches nothing; validate_bench has the stack "
-            "run it instead). The "
-            "evidence's identity must match the task's frozen fixture exactly, and an ok "
-            "must hold together: isolated, a hidden test failing by assertion on base every "
-            "repeat, the reference passing exactly expected_total with none skipped, every "
-            "fault caught; a mismatch is refused naming the field. Recording the same "
-            "evidence again changes nothing; a newer validation supersedes, history kept. "
-            "A task is validated (and can be dispatched) only when an ok record matches its "
-            "current fixture."
-        ),
-        annotations=WRITE,
-        requires=_requires_bench_stack,
-    )
-
-    async def record_bench_grades(
-        benchmark_id: BenchmarkId,
-        grades: Annotated[
-            list[GradeEntry],
-            Field(
-                min_length=1,
-                max_length=MAX_GRADES_PER_REQUEST,
-                description="Per job, `nimbus bench grade`'s record: job ({stack}#{jobId}), "
-                "optional cell {task_id, team, trial}, and hidden_tests {status: passed | "
-                "failed | not-run | error, reason, passed, failed, errored, total, sha, "
-                "head_sha, validation, tests_digest, graded_at, graded_by, duration_ms}.",
-            ),
-        ],
-        regrade: Annotated[
-            bool,
-            Field(
-                description="Replace a different grade already on record for the same "
-                "head and validation. Needs justification."
-            ),
-        ] = False,
-        justification: Annotated[
-            str | None,
-            Field(
-                default=None,
-                max_length=MAX_JUSTIFICATION,
-                description="Why the regrade: stored with the grade it supersedes.",
-            ),
-        ] = None,
-    ) -> Any:
-        body: dict[str, Any] = {
-            "grades": [entry.model_dump(exclude_none=True) for entry in grades],
-            "regrade": regrade,
-        }
-        if justification is not None:
-            body["justification"] = justification
-        return await backend.request("POST", _path("benches", benchmark_id, "grades"), json=body)
-
-    registrar.register(
-        "record_bench_grades",
-        record_bench_grades,
-        title="Record hidden-test grades",
-        description=(
-            "Record jobs' hidden-test grades `nimbus bench grade` produced (it runs outside "
-            "the stack: this tool runs nothing). Each grade must be of a job of this "
-            "benchmark, of that job's own head, under its task's current validated "
-            "fixture, with counts that fit its outcome (passed = every expected test case "
-            "passed, none skipped); one that does not is refused, naming job and field, and "
-            "nothing in the batch is recorded. The same grade again returns the one on "
-            "record; a different grade of the same head and validation is refused unless "
-            "regrade is true with a justification (history kept). An error is kept as an "
-            "attempt, not a grade: the job stays ungraded. get_bench_report ranks only once "
-            "every decided job of a graded task has a grade under its one current validation."
         ),
         annotations=WRITE,
         requires=_requires_bench_stack,

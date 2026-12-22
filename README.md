@@ -507,17 +507,19 @@ the Lambda worker failed.
 The third is only used by the workflows' "Diagnose failed deploy" step; without it that step
 still runs but prints an `AccessDenied` instead of the change-set detail.
 
-A fourth covers `validate_bench`'s CodeBuild project or MicroVM image and its credential secret, and is in code:
-`make deploy-role-policy DEPLOY_ROLE=<role ARN>` attaches `infra/deploy-role-policy.yaml` to the
-role. An administrator runs it once per account, before the first deploy that has the secret
-(every server deploy creates it, whether or not `BENCH_VALIDATION` is set)
+A fourth covers the MicroVM image `validate_bench` and `grade_bench` run in, and its credential
+secret, and is in code: `make deploy-role-policy DEPLOY_ROLE=<role ARN>` attaches
+`infra/deploy-role-policy.yaml` to the role. **Every deploy needs it**: an administrator runs it
+once per account before the first, and again when that file changes. A deploy checks for it and
+stops before changing anything if it is missing
 ([docs/agent-jobs.md](docs/agent-jobs.md#validating-hidden-tests-on-the-stack)).
 
 The resource patterns assume the default `STACK_NAME`; widen them if you deploy under another.
 
-One sharp edge: `ServerArtifactKey` and `EvalWorkerArtifactKey` are CloudFormation parameters with
-empty defaults, and an empty value deletes the corresponding resource. `make deploy-backend`
-always passes both, so use it rather than a bare `sam deploy` once anything is deployed.
+One sharp edge: `ServerArtifactKey`, `EvalWorkerArtifactKey` and `BenchValidatorArtifactKey` are
+CloudFormation parameters with empty defaults. An empty one of the first two deletes the
+corresponding resource, and the server does not deploy without the third. `make deploy-backend`
+always passes all three, so use it rather than a bare `sam deploy` once anything is deployed.
 
 Details — the adapter layer, packaging and artifact size, the CloudFront origin/behaviour setup,
 exact IAM, and the list of things only a real deploy can prove — are in

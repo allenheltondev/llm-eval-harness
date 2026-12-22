@@ -1,6 +1,6 @@
 """Grading fixtures kept in Nimbus: the hidden tests, reference and faults of one task (#150).
 
-A **stored fixture** is the files of one case, laid out as a freeze commit's case directory
+A **stored fixture** is the files of one case, laid out as one case directory
 is (:data:`nimbus.agentjobs.fixtures.HIDDEN_DIR`): ``hidden/`` (files at repository-relative
 paths), ``reference.patch`` and ``faults/*.patch``. Its id is the SHA-256 of its manifest,
 every file's path, content hash and executable bit, so it never changes: other files are

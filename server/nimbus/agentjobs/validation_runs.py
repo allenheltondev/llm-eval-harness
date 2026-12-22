@@ -1,14 +1,12 @@
 """Validations the stack runs itself: ``validate_bench``, without a CLI or docker of one's own.
 
-The server is a Lambda: it has no container runtime, no git and no grading credential, and
-must not run a fixture's code. So it *queues* the validation: one run per validation
-identity, on a machine made for it (the template's ``BenchValidatorProject``, a CodeBuild
-project with docker, or ``BenchValidatorImage``, a MicroVM). That machine
-(:mod:`nimbus.worker.bench_validator`) runs the very gates
-``nimbus bench validate`` runs (:func:`nimbus.cli.bench_grading.validate_task`), and an ``ok``
-is held to :func:`nimbus.agentjobs.evidence.checked_evidence` and recorded, as
-``record_bench_validation``'s is. Nothing else validates a task: a run that fails records no
-evidence, only its own outcome here.
+The server is a Lambda: it has no container runtime, no git and no grading credential, and must
+not run a fixture's code. So it *queues* the validation: one run per validation identity, on a
+MicroVM made for it (the template's ``BenchValidatorImage``). That machine
+(:mod:`nimbus.worker.bench_validator`) runs the gates
+(:func:`nimbus.cli.bench_grading.validate_task`), and an ``ok`` is held to
+:func:`nimbus.agentjobs.evidence.checked_evidence` and recorded. Nothing else validates a task:
+a run that fails records no evidence, only its own outcome here.
 
 One item per identity, beside its evidence::
 
@@ -46,7 +44,7 @@ logger = logging.getLogger(__name__)
 RUN_SK = "RUN"
 QUEUED, RUNNING, FINISHED = "queued", "running", "finished"
 ACTIVE = (QUEUED, RUNNING)
-#: The gates in the order they run. ``patches`` is a freeze commit's alone.
+#: The gates in the order they run. ``patches``: the fixture's patches apply.
 GATES = ("fetch", "isolation", "patches", "base", "reference", "repeats", "faults")
 #: Where a run that never reached the gates failed.
 RUNNER = "runner"
@@ -67,11 +65,9 @@ MAX_STARTS = 20
 RETRY = "retry_requested"
 #: A run claimed this long ago and never handed to a machine was abandoned by its request.
 START_GRACE = timedelta(minutes=2)
-#: How long a run on a host this stack no longer uses is waited for: nothing here can ask
-#: whether its machine is still there, and most runs take minutes.
+#: How long a run on another kind of machine, from before this stack's, is waited for: nothing
+#: here can ask whether that machine is still there, and most runs take minutes.
 OTHER_HOST_GRACE = timedelta(hours=1)
-#: The host of the runs stored before there was a choice.
-CODEBUILD = "codebuild"
 MICROVM = "microvm"
 ATTEMPTS = 6
 
@@ -98,50 +94,14 @@ class Starter(Protocol):
     def ended(self, build_id: str) -> bool: ...
 
 
-class CodeBuildStarter:
-    """One build of the stack's validator project per run. A build is given three names (the
-    identity's key, the run's id and the tenant); it reads the rest from the table, with a role
-    of its own, so it has no use for the run's token."""
-
-    host = CODEBUILD
-
-    def __init__(self, project: str, region: str, client: Any | None = None) -> None:
-        self._project = project
-        self._region = region
-        self._client = client
-
-    @property
-    def client(self) -> Any:
-        if self._client is None:
-            import boto3
-
-            self._client = boto3.client("codebuild", region_name=self._region)
-        return self._client
-
-    def start(self, key: str, run_id: str, tenant: str, token: str) -> str:
-        build = self.client.start_build(
-            projectName=self._project,
-            idempotencyToken=run_id,
-            environmentVariablesOverride=[
-                {"name": "NIMBUS_VALIDATION_KEY", "value": key, "type": "PLAINTEXT"},
-                {"name": "NIMBUS_VALIDATION_RUN", "value": run_id, "type": "PLAINTEXT"},
-                {"name": "NIMBUS_VALIDATION_TENANT", "value": tenant, "type": "PLAINTEXT"},
-            ],
-        )
-        return str(build["build"]["id"])
-
-    def ended(self, build_id: str) -> bool:
-        builds = self.client.batch_get_builds(ids=[build_id]).get("builds") or []
-        return not builds or builds[0].get("buildStatus") != "IN_PROGRESS"
-
-
 class MicrovmStarter:
     """One MicroVM of the stack's validator image per run (:mod:`nimbus.worker.microvm`). It
-    is given the same three names as a build and the run's one-time token, which is all it can
+    is given three names (the identity's key, the run's id and the tenant) and the run's
+    one-time token, which is all it can
     do anything with: its role reaches only the broker (:mod:`.validation_broker`)."""
 
     host = MICROVM
-    #: Three repeats on two trees and up to 20 faults, at 10 minutes a run: as the build's.
+    #: Three repeats on two trees and up to 20 faults, at 10 minutes a run.
     MAX_SECONDS = 5 * 60 * 60
 
     def __init__(
@@ -170,7 +130,7 @@ class MicrovmStarter:
             imageIdentifier=self._image,
             executionRoleArn=self._role,
             ingressNetworkConnectors=[f"{connector}:NO_INGRESS"],
-            # For the grading remote and the image's registry; the tests' sandbox has none.
+            # For the benchmark repository and the image's registry; the tests' sandbox has none.
             egressNetworkConnectors=[f"{connector}:INTERNET_EGRESS"],
             maximumDurationInSeconds=self.MAX_SECONDS,
             # Idle means no inbound traffic, and there never is any.
@@ -345,7 +305,7 @@ def outcome_of(
         faults.append(
             {
                 "fault": index,
-                # A ref is the bench's own argument; a patch's name is the case's to keep.
+                # A patch's name is the case's to keep. (An old fixture's was a ref.)
                 **({"patch_sha256": files.get(name)} if sourced else {"ref": name}),
                 "sha": fault["sha"],
                 **({"semantics": fault["fault_semantics"]} if fault.get("fault_semantics") else {}),
@@ -386,14 +346,6 @@ def outcome_of(
 # --------------------------------------------------------------------------- #
 # Asking for one
 # --------------------------------------------------------------------------- #
-
-
-def host_problem(task: Mapping[str, Any], host: str) -> str | None:
-    """Why this kind of machine cannot validate the task. A build has no broker, and reads no
-    one's stored fixtures."""
-    if task.get("stored_fixture") and host != MICROVM:
-        return "stored_fixture_needs_microvm"
-    return None
 
 
 def sandbox_problem(sandbox: Mapping[str, Any] | None) -> str | None:
@@ -449,8 +401,8 @@ def settled(
     now: datetime,
     rerun: bool,
 ) -> dict[str, Any] | None:
-    """The run, finished with an error if its machine is gone without a word, or is on a host
-    this stack has left: then after a while, or at once when a rerun is asked for. Should that
+    """The run, finished with an error if its machine is gone without a word, or is of
+    a kind not started here: then after a while, or at once when a rerun is asked for. Should that
     machine still be at work, nothing it says counts any more. A run whose report was accepted
     and whose machine got no further is finished from there."""
     if run is None or run["state"] not in ACTIVE:
@@ -462,7 +414,7 @@ def settled(
             return run
     if not run.get("build_id"):
         error = "runner_never_started" if _abandoned(run, now) else None
-    elif starter is None or run.get("host", CODEBUILD) != starter.host:
+    elif starter is None or run.get("host") != starter.host:
         at = parse_time(run.get("started_at") or run.get("requested_at"))
         waited = at is None or now - at > OTHER_HOST_GRACE
         error = "runner_host_changed" if waited or (rerun and starter is not None) else None
@@ -565,11 +517,15 @@ def request_validations(
         if is_ok(record) or (run is not None and (run["state"] in ACTIVE or not again)):
             views[name] = _standing(name, key, run, record)
             continue
+        if fixtures.retired(task):
+            views[name] = {
+                **_view(name, key, "failed", None),
+                "result": failed_outcome(RUNNER, fixtures.FIXTURE_RETIRED),
+            }
+            continue
         refused = sandbox_problem(
             fixtures.sandbox_of(fixtures.effective_grading(task, bench.get("grading")))
         )
-        if refused is None and starter is not None:
-            refused = host_problem(task, starter.host)
         if refused:
             views[name] = {
                 **_view(name, key, "failed", None),
@@ -578,9 +534,8 @@ def request_validations(
             continue
         if starter is None:
             raise ValidatorUnavailableError(
-                "This stack has no bench validator: the server cannot run containers, and no "
-                "machine that can is deployed. Deploy with BENCH_VALIDATION=true and set the "
-                "grading credential, or run nimbus bench validate and record_bench_validation"
+                "This server has no bench validator: it cannot run containers, and no machine "
+                "that can is deployed with it. A stack deployed with make deploy-backend has one"
             )
         seen = run["run_id"] if run else None
         full = started == MAX_STARTS

@@ -158,9 +158,6 @@ smoke-agent-jobs:
 #   HISTORY_RETENTION_DAYS=365 make deploy-backend  # expire history after a year (default: keep forever)
 #   make deploy-backend ACCESS_GROUP_NAME=nimbus-team  # access group on the shared pool (default: the stack name)
 #   make deploy-backend INGEST_AGENT_JOBS=true  # store Updraft Job Finished events (the intended stack only; docs/agent-jobs.md)
-#   make deploy-backend BENCH_VALIDATION=true  # let validate_bench run hidden tests (CodeBuild; docs/agent-jobs.md);
-#       # BENCH_VALIDATION=microvm runs them in a Lambda MicroVM instead;
-#       # a deploy without it takes the validator away. Then `make set-grading-credential` (reads the token from stdin)
 #   make deploy-backend UPDRAFT_URL=https://updraft.example.com  # only for another Updraft than the well-known
 #       # https://updraft.readysetcloud.io, which every stack reaches by default (docs/agent-jobs.md);
 #       # either way, set your API key on the app's Settings screen
@@ -175,7 +172,7 @@ smoke-agent-jobs:
 package-eval-worker:
 	EVAL_WORKER_BUILD_DIR=$(EVAL_WORKER_BUILD_DIR) ./scripts/package-eval-worker.sh
 
-# The same package for the machine that runs validate_bench (CodeBuild or a MicroVM): x86_64, so
+# The same package for the machine that runs validate_bench (a Lambda MicroVM): x86_64, so
 # that it pulls the platform most grading images are pinned for.
 package-bench-validator:
 	EVAL_WORKER_BUILD_DIR=$(BENCH_VALIDATOR_BUILD_DIR) \
@@ -192,7 +189,7 @@ package-server:
 domain_override = $(if $(filter undefined,$(origin $(2))),,$(if $($(2)),"$(1)=$($(2))",'$(1)=""'))
 
 deploy-backend:
-	@$(if $(filter-out true false microvm,$(BENCH_VALIDATION)),$(error BENCH_VALIDATION must be true (CodeBuild), microvm or false))set -e; \
+	@set -e; \
 	DEPLOY_REGION=$(DEPLOY_REGION) ./scripts/check-deploy-prerequisites.sh $(STACK_NAME); \
 	resolve_output() { \
 		aws cloudformation describe-stacks --stack-name $(STACK_NAME) \
@@ -217,20 +214,15 @@ deploy-backend:
 	echo "deploy-backend: uploading $$SERVER_KEY and $$WORKER_KEY to s3://$$BUCKET"; \
 	aws s3 cp "$$SERVER_ZIP" "s3://$$BUCKET/$$SERVER_KEY" $(if $(DEPLOY_REGION),--region $(DEPLOY_REGION),); \
 	aws s3 cp "$$WORKER_ZIP" "s3://$$BUCKET/$$WORKER_KEY" $(if $(DEPLOY_REGION),--region $(DEPLOY_REGION),); \
-	VALIDATOR_KEY=""; VALIDATOR_HOST=codebuild; \
-	if [ "$(BENCH_VALIDATION)" = "microvm" ]; then VALIDATOR_HOST=microvm; fi; \
-	if [ "$(BENCH_VALIDATION)" = "true" ] || [ "$$VALIDATOR_HOST" = "microvm" ]; then \
-		EVAL_WORKER_BUILD_DIR=$(BENCH_VALIDATOR_BUILD_DIR) \
-			EVAL_WORKER_PYTHON_PLATFORM=$(BENCH_VALIDATOR_PLATFORM) \
-			EVAL_WORKER_DOCKERFILE=$(CURDIR)/server/nimbus/worker/microvm/Dockerfile ./scripts/package-eval-worker.sh; \
-		. $(BENCH_VALIDATOR_BUILD_DIR)/artifact.env; VALIDATOR_KEY="$$ARTIFACT_KEY"; \
-		aws s3 cp "$$ARTIFACT_ZIP" "s3://$$BUCKET/$$VALIDATOR_KEY" $(if $(DEPLOY_REGION),--region $(DEPLOY_REGION),); \
-	fi; \
+	EVAL_WORKER_BUILD_DIR=$(BENCH_VALIDATOR_BUILD_DIR) \
+		EVAL_WORKER_PYTHON_PLATFORM=$(BENCH_VALIDATOR_PLATFORM) \
+		EVAL_WORKER_DOCKERFILE=$(CURDIR)/server/nimbus/worker/microvm/Dockerfile ./scripts/package-eval-worker.sh; \
+	. $(BENCH_VALIDATOR_BUILD_DIR)/artifact.env; VALIDATOR_KEY="$$ARTIFACT_KEY"; \
+	aws s3 cp "$$ARTIFACT_ZIP" "s3://$$BUCKET/$$VALIDATOR_KEY" $(if $(DEPLOY_REGION),--region $(DEPLOY_REGION),); \
 	( cd infra && sam build && sam deploy $(SAM_DEPLOY_ARGS) --parameter-overrides \
 		"ServerArtifactKey=$$SERVER_KEY" \
 		"EvalWorkerArtifactKey=$$WORKER_KEY" \
-		"BenchValidatorArtifactKey=\"$$VALIDATOR_KEY\"" \
-		"BenchValidatorHost=$$VALIDATOR_HOST" \
+		"BenchValidatorArtifactKey=$$VALIDATOR_KEY" \
 		$${SERVER_MEMORY:+"ServerMemorySize=$$SERVER_MEMORY"} \
 		$${HISTORY_RETENTION_DAYS:+"HistoryRetentionDays=$$HISTORY_RETENTION_DAYS"} \
 		$${SPEND_LIMIT_USD:+"SpendLimitUsd=$$SPEND_LIMIT_USD"} \
@@ -246,7 +238,7 @@ deploy-backend:
 	echo "  NIMBUS_EVAL_FUNCTION_NAME=$$(resolve_output EvalWorkerFunctionName)"; \
 	echo "  NIMBUS_EVAL_TABLE=$$(resolve_output TableName)"
 
-# Set or rotate the token the bench validator reads the grading remote with, from stdin:
+# Set or rotate the token the bench validator reads a private benchmark repo with, from stdin:
 # never a make variable or argument, so it is in no command line.
 set-grading-credential:
 	@DEPLOY_REGION=$(DEPLOY_REGION) ./scripts/set-grading-credential.sh $(STACK_NAME)

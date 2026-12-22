@@ -16,15 +16,12 @@ from typing import Any
 
 import httpx
 import pytest
-from botocore.exceptions import ClientError
 from fastapi import Depends, FastAPI, Request
 from mcp.shared.memory import create_connected_server_and_client_session
 
 from nimbus.agentjobs import fixture_store, fixtures, validation_runs
 from nimbus.agentjobs.benches import BenchStore
-from nimbus.agentjobs.fixture_store import FixtureFiles, FixtureStore, checked_files, fixture_id
-from nimbus.agentjobs.validation_broker import Broker
-from nimbus.agentjobs.validations import ValidationStore
+from nimbus.agentjobs.fixture_store import FixtureFiles, checked_files, fixture_id
 from nimbus.auth import MCP_GRANT_SCOPE_KEY
 from nimbus.cli import bench_fixture, bench_grading, remote
 from nimbus.config import Settings, get_settings
@@ -36,64 +33,34 @@ from nimbus.mcpserver.server import ServerDeps, build_server
 from nimbus.mcpserver.tools import bench_dispatch, bench_reports
 from nimbus.routers import benches
 from nimbus.routers import fixtures as fixtures_router
-from nimbus.routers.benches import get_validation_store
 from nimbus.worker import bench_validator
 from tests.fake_table import FakeTable
 from tests.test_benches import FakeUpdraft
 from tests.test_cli_bench_grading import (
     CHECK,
     INCREMENTAL,
-    REFERENCE_PATCH,
-    WHOLE,
     Repos,
+    case,
     commit,
+    file,
     git,
     repos,  # noqa: F401
 )
 from tests.test_mcpserver_bench_dispatch import call, refused
 from tests.test_suites import make_app
 from tests.test_validate_bench import (
+    BUCKET,
     IMAGE,
-    TOKEN,
+    S3,
     Machines,
     Secrets,
     docker,  # noqa: F401
     evidence_items,
+    store,
+    stored_task,
 )
 
-BUCKET = "fixture-bucket"
 ADA, BOB = "ada-sub", "b0b-1111-2222"
-
-
-class S3:
-    def __init__(self) -> None:
-        self.objects: dict[str, bytes] = {}
-
-    def put_object(self, Bucket: str, Key: str, Body: bytes, ContentType: str) -> None:  # noqa: N803
-        assert Bucket == BUCKET
-        self.objects[Key] = Body
-
-    def get_object(self, Bucket: str, Key: str) -> dict[str, Any]:  # noqa: N803
-        assert Bucket == BUCKET
-        if Key not in self.objects:
-            raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
-        return {"Body": io.BytesIO(self.objects[Key])}
-
-
-def file(text: str | bytes, executable: bool = False) -> dict[str, Any]:
-    data = text.encode() if isinstance(text, str) else text
-    return {"content": base64.b64encode(data).decode(), "executable": executable}
-
-
-def case(**changes: Any) -> dict[str, Any]:
-    files = {
-        "hidden/hidden/check.sh": file(CHECK),
-        "reference.patch": file(REFERENCE_PATCH),
-        "faults/incremental.patch": file(INCREMENTAL),
-        "faults/whole.patch": file(WHOLE),
-        **changes,
-    }
-    return {path: found for path, found in files.items() if found is not None}
 
 
 @pytest.fixture
@@ -104,10 +71,6 @@ def s3() -> S3:
 @pytest.fixture
 def table() -> FakeTable:
     return FakeTable()
-
-
-def store(table: FakeTable, s3: S3, tenant: str = "default") -> FixtureStore:
-    return FixtureStore(table, FixtureFiles(BUCKET, "us-east-1", tenant=tenant, client=s3))
 
 
 # --------------------------------------------------------------------------- #
@@ -342,38 +305,20 @@ def test_a_directory_with_a_link_or_none_at_all_is_refused(tmp_path):
 # --------------------------------------------------------------------------- #
 
 
-def stored_task(base: str, found: str, **changes: Any) -> dict[str, Any]:
-    return {
-        "id": "t1",
-        "issue": 17,
-        "base": base,
-        "stored_fixture": found,
-        "hidden_tests": {
-            "command": "sh hidden/check.sh",
-            "report": "report.xml",
-            "expected_total": 2,
-        },
-        **changes,
-    }
-
-
-def test_a_stored_fixtures_task_needs_an_image_and_no_remote():
+def test_a_stored_fixtures_task_needs_an_image():
     task = fixtures.task_fixture(stored_task("a" * 40, "b" * 64), "t")
     assert not fixtures.missing_grading(task, {"image": IMAGE})
-    assert fixtures.missing_grading(task, {"remote": "https://example.com/g"})
+    assert fixtures.missing_grading(task, None)
     key = fixtures.validation_key("o/r", task, {"image": IMAGE})
     other = fixtures.task_fixture(stored_task("a" * 40, "c" * 64), "t")
     assert key and key != fixtures.validation_key("o/r", other, {"image": IMAGE})
-    # A remote it does not use changes nothing.
-    both = {"image": IMAGE, "remote": "https://example.com/g"}
-    assert fixtures.validation_key("o/r", task, both) == key
 
 
 @pytest.mark.parametrize(
     ("changes", "said"),
     [
         ({"stored_fixture": "b" * 63}, "stored fixture's id"),
-        ({"reference": "refs/x/y"}, "not with stored_fixture"),
+        ({"reference": "refs/x/y"}, "reference: no longer supported"),
         (
             {
                 "fixture_source": {
@@ -382,7 +327,7 @@ def test_a_stored_fixtures_task_needs_an_image_and_no_remote():
                     "case_path": "cases/a",
                 }
             },
-            "not both",
+            "fixture_source: no longer supported",
         ),
     ],
 )
@@ -396,45 +341,9 @@ def test_a_stored_fixture_stands_alone(changes, said):
 # --------------------------------------------------------------------------- #
 
 
-class Vms(Machines):
-    """MicroVMs: each run is what its broker gives, worked, and reported to it."""
-
-    host = validation_runs.MICROVM
-
-    def __init__(self, table: FakeTable, s3: S3, secret: Any = None) -> None:
-        super().__init__(table)
-        self.broker = Broker(
-            table,
-            secret_id="grading",
-            region="us-east-1",
-            secrets=secret or Secrets({"token": TOKEN}),
-            bucket=BUCKET,
-            s3=s3,
-        )
-        self.given: dict[str, Any] = {}
-
-    def run(self, index: int = -1, **changes: Any) -> dict[str, Any] | None:
-        key, run_id = self.started[index]
-        ref = {
-            "tenant": self.tenants[index],
-            "key": key,
-            "run_id": run_id,
-            "token": self.tokens[index],
-        }
-        self.given = self.broker.handle({**ref, "action": "start"})
-        if not self.given["ok"]:
-            return None
-        # As it is on the wire.
-        run = json.loads(json.dumps(self.given["run"]))
-        self.report = bench_validator.work(run, {}, lambda: None)
-        if changes:
-            self.report["result"].update(changes)
-        return self.broker.handle({**ref, "action": "finish", "report": self.report})
-
-
 @pytest.fixture
-def machines(table, s3, docker) -> Vms:
-    return Vms(table, s3)
+def machines(table, s3, docker) -> Machines:
+    return Machines(table, s3=s3)
 
 
 @pytest.fixture
@@ -453,7 +362,7 @@ def server(table, machines, monkeypatch):
 async def make(
     server, repos: Repos, table: FakeTable, s3: S3, command: str | None = None, **files: Any
 ) -> str:
-    """A bench whose one task has a stored fixture, no grading remote anywhere."""
+    """A bench whose one task has a stored fixture."""
     kept, _ = store(table, s3).add(case(**files), label=None, added_by="allen")
     spec = {"benchmark_id": "b1", "workflow": "build", "grading": {"image": IMAGE}}
     await call(server, "create_bench", spec)
@@ -465,9 +374,9 @@ async def make(
     return kept["id"]
 
 
-async def validated(server, machines: Vms, **changes: Any) -> dict[str, Any]:
+async def validated(server, machines: Machines, **changes: Any) -> dict[str, Any]:
     await call(server, "validate_bench", {"benchmark_id": "b1"})
-    machines.run(**changes)
+    machines.report(**changes)
     done = await call(server, "validate_bench", {"benchmark_id": "b1"})
     return done["tasks"][0]
 
@@ -720,50 +629,6 @@ async def test_a_public_runner_of_private_tests_is_validated(server, repos, tabl
     assert (await validated(server, machines))["state"] == "validated"
 
 
-@pytest.mark.parametrize("route", ["bench", "tool", "suite"])
-@pytest.mark.parametrize("files", ["other", "missing"])
-async def test_evidence_of_a_stored_fixture_is_never_recorded_by_hand(
-    server, repos, table, s3, machines, route, files
-):
-    """It holds together, but nobody compared its files with the bucket's."""
-    await make(server, repos, table, s3)
-    assert (await validated(server, machines))["state"] == "validated"
-    (record,) = [json.loads(i["record"]) for i in evidence_items(table) if "record" in i][:1]
-    evidence = {
-        key: value
-        for key, value in record.items()
-        if key not in ("digest", "recorded_at", "recorded_by", "recorded_for")
-    }
-    # As if it had never been validated here.
-    table.items[:] = [i for i in table.items if not i["pk"].startswith("VALIDATION#")]
-    if files == "missing":
-        s3.objects.clear()
-    else:
-        evidence["identity"]["files"] = {path: "0" * 64 for path in evidence["identity"]["files"]}
-    given = {"task_id": "t1", "evidence": evidence}
-
-    if route == "tool":
-        said = await refused(server, "record_bench_validation", {"benchmark_id": "b1", **given})
-    else:
-        application = make_app(table, None)
-        application.dependency_overrides[get_validation_store] = lambda: ValidationStore(table)
-        transport = httpx.ASGITransport(app=application)
-        async with httpx.AsyncClient(transport=transport, base_url="http://t/api/v1") as client:
-            url = "/benches/b1/validations"
-            if route == "suite":
-                saved = await client.post("/suites", json={"suite_id": "core", "bench": "b1"})
-                assert saved.status_code == 201, saved.text
-                url = "/suites/core/revisions/latest/validations"
-            answer = await client.post(url, json=given)
-        assert answer.status_code == 400
-        said = answer.text
-    assert "only validate_bench" in said
-    assert evidence_items(table) == []
-    count = len(machines.started)
-    asked = await call(server, "validate_bench", {"benchmark_id": "b1"})
-    assert asked["tasks"][0]["state"] == "queued" and len(machines.started) == count + 1
-
-
 async def test_a_report_on_other_files_than_the_stored_ones_is_refused(
     server, repos, table, s3, machines
 ):
@@ -784,16 +649,6 @@ async def test_a_report_on_other_files_than_the_stored_ones_is_refused(
     assert evidence_items(table) == []
 
 
-async def test_a_build_machine_is_refused_a_stored_fixture(server, repos, table, s3, machines):
-    await make(server, repos, table, s3)
-    machines.host = validation_runs.CODEBUILD
-    try:
-        answer = json.dumps(await call(server, "validate_bench", {"benchmark_id": "b1"}))
-    finally:
-        machines.host = validation_runs.MICROVM
-    assert "stored_fixture_needs_microvm" in answer and machines.started == []
-
-
 async def test_a_bad_id_is_refused_by_the_tool(server, repos, table, s3):
     spec = {"benchmark_id": "b1", "workflow": "build", "grading": {"image": IMAGE}}
     await call(server, "create_bench", spec)
@@ -807,5 +662,5 @@ def test_the_validator_checks_the_files_are_the_ones_named(tmp_path):
     files = checked_files(case())
     for given in (None, {**files, "hidden/more": file("x")}):
         with pytest.raises(bench_grading._StepError) as caught:
-            bench_grading._case_source(tmp_path, {"stored_fixture": fixture_id(files)}, given)
+            bench_grading._commit_case(tmp_path, {"stored_fixture": fixture_id(files)}, given)
         assert caught.value.code == "stored_fixture_invalid"

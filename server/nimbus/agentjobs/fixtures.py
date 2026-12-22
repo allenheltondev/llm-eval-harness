@@ -1,33 +1,22 @@
 """Grading fixtures on stored benches and suite versions, and the evidence recorded of them.
 
 A benchmark task graded by hidden tests carries a **grading fixture**: the commit every team
-starts from (``base``), where its hidden tests, reference and faults live (``grading.remote``,
-a repository Updraft's GitHub App cannot reach), the image they run in (``grading.image``,
-pinned by digest), and the hidden tests themselves *by ref and commit only*
-(``hidden_tests``: ``ref``, ``sha``, ``paths``, ``command``, ``report``,
-``expected_total``), with the known-good ``reference`` and the deliberately broken
-``faults``. No test content, patch or credential is ever part of one: the stack cannot fetch
-the grading remote and never runs entrant code.
+starts from (``base``), the image its hidden tests run in (``grading.image``, pinned by
+digest), a **stored fixture** (``stored_fixture``: the hidden tests, the known-good reference
+and the deliberately broken faults, kept in Nimbus and named by the digest of their files,
+:mod:`nimbus.agentjobs.fixture_store`), and how the tests are run (``hidden_tests``:
+``command``, ``report``, ``expected_total``). No test content is ever part of a task.
 
-A task may name one **freeze commit** instead of a ref per hidden test, reference and fault:
-``fixture_source`` (``repo``, ``commit``, ``case_path``), a directory of that commit holding
-``hidden/`` (files at repository-relative paths), ``reference.patch`` and ``faults/*.patch``.
-Its ``hidden_tests`` then holds only ``command``, ``report`` and ``expected_total``. The stack
-stores and compares those three names; the files are read, hashed and applied by the CLI.
-
-Or it names a **stored fixture** (``stored_fixture``): the same case, kept in Nimbus and named
-by the digest of its files (:mod:`nimbus.agentjobs.fixture_store`). It needs no grading
-remote, so its ``grading`` is an image alone.
+Fixtures used to live in a private git repository, named by ref or by freeze commit
+(``fixture_source``). A task stored with one is **retired** (:func:`retired`): its identity,
+evidence and grades are read as before, but no new task may name one, and none is validated,
+dispatched or graded by one again.
 
 Everything a fixture names is one **validation identity** (:func:`identity`,
-:func:`validation_key`): the same record ``nimbus bench validate`` keys its evidence by, so a
-validation made by the CLI and one recorded over MCP are the same validation. Change any
-field and it is another, unvalidated, identity.
+:func:`validation_key`). Change any field and it is another, unvalidated, identity.
 
-Running ``bench validate`` and ``bench grade`` stays outside the stack (the CLI, wherever it
-runs). The stack only *records* their evidence and holds it to the fixture:
-:func:`validation_problems` checks a validation's internal consistency, :func:`grade_problems`
-a job grade's. Both name the field at fault; nothing is coerced.
+:func:`validation_problems` checks a validation's internal consistency,
+:func:`grade_problems` a job grade's. Both name the field at fault; nothing is coerced.
 
 This module is pure: it reads and writes nothing.
 """
@@ -44,7 +33,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from nimbus.agentjobs import hidden_tests
 
-#: The most job grades one request records (``nimbus bench grade`` sends more in batches).
+#: The most job grades one request records.
 MAX_GRADES_PER_REQUEST = 200
 
 #: The fields of a task that make up its fixture (``base`` may stand alone: a pinned task).
@@ -59,19 +48,16 @@ FIXTURE_KEYS = (
 )
 #: The fields whose presence makes a task graded; with any of them, all of
 #: :data:`REQUIRED_GRADED` must be there too.
-GRADED_KEYS = (
-    "grading",
-    "fixture_source",
-    "stored_fixture",
-    "hidden_tests",
-    "reference",
-    "faults",
+GRADED_KEYS = ("grading", "stored_fixture", "hidden_tests")
+REQUIRED_GRADED = ("base", "hidden_tests", "stored_fixture")
+#: What a task named its fixture by when that lived in a git repository of its own.
+RETIRED_KEYS = ("fixture_source", "reference", "faults")
+#: Why a task that still does is not validated, dispatched or graded.
+FIXTURE_RETIRED = "fixture_retired"
+USE_STORED = (
+    "fixtures are kept in Nimbus: upload the case with `nimbus bench fixture push` and name "
+    "its id as stored_fixture"
 )
-REQUIRED_GRADED = ("base", "hidden_tests", "reference")
-#: The same for a task whose fixture is a freeze commit's or a stored one: its reference and
-#: faults are the patches in the case.
-REQUIRED_SOURCED = ("base", "hidden_tests")
-SOURCE_KEYS = ("repo", "commit", "case_path")
 #: What a case directory holds.
 HIDDEN_DIR = "hidden"
 REFERENCE_PATCH = "reference.patch"
@@ -80,23 +66,17 @@ FAULTS_DIR = "faults"
 FULL_FAULT = "base+fault"
 INCREMENTAL_FAULT = "reference+fault"
 FAULT_SEMANTICS = (FULL_FAULT, INCREMENTAL_FAULT)
-MAX_CASE_PATH = 200
 #: The most files one case may hold: their hashes are stored with its validation.
 MAX_CASE_FILES = 1000
-GRADING_KEYS = {"remote", "image", "runtime", "network"}
+GRADING_KEYS = {"image", "runtime", "network"}
 RUNTIMES = ("docker", "podman")
 DEFAULT_RUNTIME = "docker"
 DEFAULT_NETWORK = "none"
 MAX_FAULTS = 20
 #: A container image pinned by digest: ``name[:tag]@sha256:<64 hex>``.
 IMAGE_DIGEST = re.compile(r"^[a-z0-9][a-z0-9._/:-]{0,300}@sha256:[0-9a-f]{64}$")
-_WORD = re.compile(r"^[^\s\x00-\x1f\x7f]{1,500}$")
 _NETWORK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
-#: A URL carrying user info with a secret in it (``https://user:token@host``), or any user
-#: info on http(s), which is where a token would sit.
-_CREDENTIAL = re.compile(r"^(?:[a-z+]+://[^/@]*:[^/@]*@|https?://[^/@]+@)", re.IGNORECASE)
 VALIDATION_KEY = re.compile(r"^[0-9a-f]{64}$")
-_OWNER_NAME = re.compile(r"^[\w-][\w.-]*/[\w-][\w.-]*$")
 
 #: ``nimbus bench validate``'s statuses. Only ``ok`` validates a task.
 VALIDATION_STATUSES = (
@@ -122,59 +102,22 @@ class FixtureError(ValueError):
 
 
 # --------------------------------------------------------------------------- #
-# Remotes
-# --------------------------------------------------------------------------- #
-
-
-def same_remote(a: str, b: str) -> bool:
-    """Whether two git URLs name the same repository (scheme, user, ``.git`` aside)."""
-
-    def identity_of(url: str) -> str:
-        url = re.sub(r"^(?:https?://|ssh://|git://)(?:[^@/]+@)?|^[^@/]+@", "", url.strip())
-        return re.sub(r"(?:\.git)?/*$", "", url.replace(":", "/", 1)).lower()
-
-    return identity_of(a) == identity_of(b)
-
-
-def repository_url(repository: str) -> str:
-    """Where the benchmark repository itself is fetched from."""
-    return f"https://github.com/{repository}"
-
-
-# --------------------------------------------------------------------------- #
 # Checking a fixture
 # --------------------------------------------------------------------------- #
 
 
-def commit_or_ref(value: Any) -> bool:
-    return isinstance(value, str) and bool(
-        hidden_tests.SHA.match(value) or hidden_tests.ref_ok(value)
-    )
-
-
 def grading_problems(raw: Any, where: str) -> tuple[dict[str, Any], list[str]]:
-    """A ``grading`` mapping, checked: a digest-pinned ``image`` and, unless every fixture run
-    under it is a stored one (:func:`missing_grading`), a ``remote``, with an optional
-    ``runtime`` and ``network``."""
+    """A ``grading`` mapping, checked: a digest-pinned ``image``, with an optional ``runtime``
+    and ``network``."""
     if not isinstance(raw, Mapping):
-        return {}, [f"{where}: expected an object of remote and image (runtime, network)"]
+        return {}, [f"{where}: expected an object of image (runtime, network)"]
     problems = [
         f"{where}: unknown key {key!r} (expected: {', '.join(sorted(GRADING_KEYS))})"
-        for key in sorted(set(raw) - GRADING_KEYS, key=str)
+        for key in sorted(set(raw) - GRADING_KEYS - {"remote"}, key=str)
     ]
+    if raw.get("remote") is not None:
+        problems.append(f"{where}.remote: no longer supported; {USE_STORED}")
     found: dict[str, Any] = {}
-    remote = raw.get("remote")
-    if remote is None:
-        pass
-    elif not isinstance(remote, str) or not _WORD.match(remote) or remote.startswith("-"):
-        problems.append(f"{where}.remote: expected the private grading repository's git URL")
-    elif _CREDENTIAL.match(remote):
-        problems.append(
-            f"{where}.remote: must not carry credentials; the grading remote is fetched with "
-            "the grader's own git credentials, never the stack's"
-        )
-    else:
-        found["remote"] = remote
     image = raw.get("image")
     if not isinstance(image, str) or not IMAGE_DIGEST.match(image):
         problems.append(
@@ -198,63 +141,12 @@ def grading_problems(raw: Any, where: str) -> tuple[dict[str, Any], list[str]]:
     return found, problems
 
 
-def source_problems(raw: Any, where: str) -> tuple[dict[str, str], list[str]]:
-    """A ``fixture_source`` mapping, checked: the grading repository, the freeze commit and
-    the case's directory in it."""
-    if not isinstance(raw, Mapping):
-        return {}, [f"{where}: expected a mapping of {', '.join(SOURCE_KEYS)}"]
-    problems = [
-        f"{where}: unknown key {key!r} (expected: {', '.join(SOURCE_KEYS)})"
-        for key in sorted(set(raw) - set(SOURCE_KEYS), key=str)
-    ]
-    repo, commit, case_path = (raw.get(key) for key in SOURCE_KEYS)
-    if (
-        not isinstance(repo, str)
-        or not _WORD.match(repo)
-        or repo.startswith("-")
-        or _OWNER_NAME.match(repo)
-    ):
-        problems.append(
-            f"{where}.repo: expected the private grading repository's git URL, "
-            "e.g. git@github.com:owner/benchmark-grading.git"
-        )
-    elif _CREDENTIAL.match(repo):
-        problems.append(
-            f"{where}.repo: must not carry credentials; it is fetched with the grader's own "
-            "git credentials, never the stack's"
-        )
-    if not isinstance(commit, str) or not hidden_tests.SHA.match(commit):
-        problems.append(f"{where}.commit: expected the freeze commit's full 40-character SHA")
-    if not hidden_tests.path_ok(case_path) or len(str(case_path)) > MAX_CASE_PATH:
-        problems.append(
-            f"{where}.case_path: expected the case's directory in the freeze commit, a "
-            f"relative path of at most {MAX_CASE_PATH} characters"
-        )
-    if problems:
-        return {}, problems
-    # One directory, one spelling: the identity is compared as text.
-    return {"repo": repo, "commit": commit, "case_path": str(case_path).rstrip("/")}, []
-
-
-def source_conflicts(
-    raw: Mapping[str, Any], where: str, named: str = "fixture_source"
-) -> list[str]:
-    """The per-ref fields of a task that also names a ``fixture_source`` (or ``named``)."""
-    return [
-        f"{where}.{key}: not with {named}, whose case directory holds "
-        + (REFERENCE_PATCH if key == "reference" else f"{FAULTS_DIR}/*.patch")
-        for key in ("reference", "faults")
-        if raw.get(key) is not None
-    ]
-
-
 def task_fixture(raw: Mapping[str, Any], where: str) -> dict[str, Any]:
     """A task's fixture fields, checked and normalized; ``{}`` for an ungraded task.
 
-    ``base`` alone pins the task's starting commit. Any of ``grading``, ``hidden_tests``,
-    ``reference`` or ``faults`` makes the task graded, and a graded task names every one of
-    :data:`REQUIRED_GRADED` (its ``grading`` may come from the bench or suite instead), or of
-    :data:`REQUIRED_SOURCED` with a ``fixture_source``.
+    ``base`` alone pins the task's starting commit. Any of :data:`GRADED_KEYS` makes the task
+    graded, and a graded task names every one of :data:`REQUIRED_GRADED` (its ``grading`` may
+    come from the bench or suite instead).
 
     Raises:
         FixtureError: listing every problem, the missing fields by name.
@@ -271,56 +163,25 @@ def task_fixture(raw: Mapping[str, Any], where: str) -> dict[str, Any]:
         grading, issues = grading_problems(raw["grading"], f"{where}.grading")
         problems += issues
         found["grading"] = grading
-    sourced = raw.get("fixture_source") is not None
-    if sourced:
-        source, issues = source_problems(raw["fixture_source"], f"{where}.fixture_source")
-        problems += issues + source_conflicts(raw, where)
-        found["fixture_source"] = source
+    old = [key for key in RETIRED_KEYS if raw.get(key) is not None]
+    problems += [f"{where}.{key}: no longer supported; {USE_STORED}" for key in old]
     stored = raw.get("stored_fixture")
     if stored is not None:
-        if sourced:
-            problems.append(f"{where}: one of fixture_source and stored_fixture, not both")
         if isinstance(stored, str) and VALIDATION_KEY.fullmatch(stored):
             found["stored_fixture"] = stored
         else:
             problems.append(f"{where}.stored_fixture: expected a stored fixture's id (64 hex)")
-        problems += source_conflicts(raw, where, "stored_fixture")
-        sourced = True
     hidden = raw.get("hidden_tests")
     if hidden is not None:
-        issues = hidden_tests.spec_problems(hidden, f"{where}.hidden_tests", sourced=sourced)
+        issues = hidden_tests.spec_problems(hidden, f"{where}.hidden_tests")
         problems += issues
         if not issues:
             found["hidden_tests"] = hidden_tests.normalized(hidden)
-    reference = raw.get("reference")
-    if reference is not None:
-        if commit_or_ref(reference):
-            found["reference"] = reference
-        else:
-            problems.append(
-                f"{where}.reference: expected a ref (or commit) in the grading remote holding "
-                "a known-good solution, outside refs/heads, refs/tags and refs/pull"
-            )
-    faults = raw.get("faults")
-    if faults is not None:
-        if (
-            isinstance(faults, list)
-            and 1 <= len(faults) <= MAX_FAULTS
-            and all(commit_or_ref(fault) for fault in faults)
-            and len(set(faults)) == len(faults)
-        ):
-            found["faults"] = list(faults)
-        else:
-            problems.append(
-                f"{where}.faults: expected 1-{MAX_FAULTS} distinct refs (or commits) in the "
-                "grading remote, each a deliberately broken solution"
-            )
     if any(raw.get(key) is not None for key in GRADED_KEYS):
-        required = REQUIRED_SOURCED if sourced else REQUIRED_GRADED
-        missing = [key for key in required if raw.get(key) is None]
+        missing = [key for key in REQUIRED_GRADED if raw.get(key) is None]
         if missing:
             problems.append(
-                f"{where}: a task with a grading fixture needs {', '.join(required)}; "
+                f"{where}: a task with a grading fixture needs {', '.join(REQUIRED_GRADED)}; "
                 f"missing: {', '.join(missing)}"
             )
     if problems:
@@ -330,6 +191,11 @@ def task_fixture(raw: Mapping[str, Any], where: str) -> dict[str, Any]:
 
 def graded(task: Mapping[str, Any]) -> bool:
     return task.get("hidden_tests") is not None
+
+
+def retired(task: Mapping[str, Any]) -> bool:
+    """Whether a graded task's fixture is in a git repository Nimbus no longer reads."""
+    return graded(task) and not task.get("stored_fixture")
 
 
 def cased(named: Mapping[str, Any]) -> bool:
@@ -370,11 +236,8 @@ def effective_grading(
 
 
 def missing_grading(task: Mapping[str, Any], default: Mapping[str, Any] | None) -> bool:
-    """Whether a graded task has no grading image from anywhere, or no remote where its
-    fixture is in one."""
-    grading = effective_grading(task, default) or {}
-    remote = task.get("stored_fixture") or grading.get("remote")
-    return graded(task) and not (remote and grading.get("image"))
+    """Whether a graded task has no grading image from anywhere."""
+    return graded(task) and not (effective_grading(task, default) or {}).get("image")
 
 
 def sandbox_of(grading: Mapping[str, Any] | None) -> dict[str, str] | None:
@@ -400,15 +263,13 @@ def covered(
     source: Mapping[str, Any] | None = None,
     stored: str | None = None,
 ) -> dict[str, Any]:
-    """What one validation covers: the repository, the grading remote, the hidden tests (ref,
-    commit, paths, command, report, expected count), the base, reference and faults they ran
-    on, and the image they ran in.
+    """What one validation covers: the repository, the stored fixture (``stored``), how its
+    hidden tests are run, the base and the image. ``files`` is the SHA-256 of each of the
+    fixture's files, filled in by the machine that ran them and left empty here.
 
-    With a ``fixture_source`` (``source``), that stands for the remote, the hidden ref,
-    commit and paths, the reference and the faults; ``files`` is then the SHA-256 of each
-    file the case supplied, by its path in the case directory, filled in by the CLI once it
-    has read them (the stack, which cannot, leaves it empty). A stored fixture's id (``stored``)
-    stands for the same."""
+    The other two forms are retired fixtures', in a git repository by one commit (``source``)
+    or by a ref for each: their keys must stay what they were for what is on record under
+    them to be read."""
     if source is not None or stored is not None:
         return {
             "repository": repository,
@@ -430,9 +291,9 @@ def covered(
 
 
 def key_of(identity_: Mapping[str, Any]) -> str:
-    """The validation key: the digest of what it covers (``nimbus bench validate``'s).
+    """The validation key: the digest of what it covers .
 
-    ``files`` is left out: the freeze commit (or the stored fixture's id) already fixes every
+    ``files`` is left out: the fixture's id (or its freeze commit) already fixes every
     file's content, and the stack must reach the same key without reading them."""
     named = {key: value for key, value in identity_.items() if key != "files"}
     return hashlib.sha256(json.dumps(named, sort_keys=True).encode()).hexdigest()
@@ -554,7 +415,7 @@ def _run_dict(run: BaseModel) -> dict[str, Any]:
 
 
 def files_problems(files: Any, *, complete: bool) -> list[str]:
-    """What is wrong with the ``files`` of a freeze-commit identity: each a path in the case
+    """What is wrong with the ``files`` of an identity: each a path in the case
     directory the grader reads, with its SHA-256. ``complete`` (an ``ok``): at least one
     hidden file and the reference patch."""
     if not isinstance(files, Mapping):
@@ -609,7 +470,7 @@ def validation_problems(
     problems: list[str] = []
     found = evidence.identity
     named = expected if expected is not None else found
-    source, stored = named.get("fixture_source"), named.get("stored_fixture")
+    stored = named.get("stored_fixture")
     shape = set(
         covered(
             repository="",
@@ -619,8 +480,7 @@ def validation_problems(
             reference=None,
             faults=None,
             sandbox=None,
-            source=source if isinstance(source, Mapping) else None,
-            stored=stored if isinstance(stored, str) else None,
+            stored=stored if isinstance(stored, str) else "",
         )
     )
     if set(found) != shape:
@@ -631,12 +491,10 @@ def validation_problems(
         )
         return problems
     if expected is not None:
-        # The stack cannot read the freeze commit's files: their hashes are checked below.
+        # The identity does not hold the files' hashes: those are checked below.
         for field in sorted(shape - {"files"}):
             if found.get(field) != expected.get(field):
-                if field in ("hidden_tests", "fixture_source") and isinstance(
-                    found.get(field), Mapping
-                ):
+                if field == "hidden_tests" and isinstance(found.get(field), Mapping):
                     wanted = expected.get(field) or {}
                     for sub in sorted(set(wanted) | set(found[field])):
                         if found[field].get(sub) != wanted.get(sub):
@@ -654,26 +512,17 @@ def validation_problems(
         problems.append("key: not the digest of identity (the evidence was changed after it ran)")
     hidden = found.get("hidden_tests") if isinstance(found.get("hidden_tests"), Mapping) else {}
     sandbox = found.get("sandbox") if isinstance(found.get("sandbox"), Mapping) else None
-    ref, sha, reference = hidden.get("ref"), hidden.get("sha"), found.get("reference")
-    if "fixture_source" in found:
-        source, issues = source_problems(found["fixture_source"], "identity.fixture_source")
-        issues += files_problems(found["files"], complete=evidence.status == "ok")
-        if issues:
-            return problems + issues
-        ref, sha, reference = hidden_name(found), source["commit"], REFERENCE_PATCH
-    elif "stored_fixture" in found:
-        issues = files_problems(found["files"], complete=evidence.status == "ok")
-        if not VALIDATION_KEY.fullmatch(str(found["stored_fixture"])):
-            issues.append("identity.stored_fixture: expected a stored fixture's id (64 hex)")
-        if issues:
-            return problems + issues
-        ref, sha, reference = hidden_name(found), hidden_sha(found), REFERENCE_PATCH
+    issues = files_problems(found["files"], complete=evidence.status == "ok")
+    if not VALIDATION_KEY.fullmatch(str(found["stored_fixture"])):
+        issues.append("identity.stored_fixture: expected a stored fixture's id (64 hex)")
+    if issues:
+        return problems + issues
     for field, value, wanted in (
-        ("ref", evidence.ref, ref),
-        ("sha", evidence.sha, sha),
+        ("ref", evidence.ref, hidden_name(found)),
+        ("sha", evidence.sha, hidden_sha(found)),
         ("expected_total", evidence.expected_total, hidden.get("expected_total")),
         ("base_sha", evidence.base_sha, found.get("base")),
-        ("reference", evidence.reference, reference),
+        ("reference", evidence.reference, REFERENCE_PATCH),
         ("image", evidence.image, (sandbox or {}).get("image")),
     ):
         if value != wanted:
@@ -694,8 +543,6 @@ def _status_problems(evidence: ValidationEvidence, found: Mapping[str, Any]) -> 
     if status == "error":
         return [] if evidence.error else ["error: an error validation names what went wrong"]
     if status == "patch_failed":
-        if not cased(found):
-            return ["status: patch_failed, yet identity names no fixture_source"]
         return [] if evidence.error else ["error: patch_failed names the patch that failed"]
     if status == "not_isolated":
         if isolation is not None and isolation.separate_remote:
@@ -710,10 +557,6 @@ def _status_problems(evidence: ValidationEvidence, found: Mapping[str, Any]) -> 
             return [
                 "base_runs: the last run on base did not pass, yet the status is passes_on_base"
             ]
-        return []
-    if status == "no_reference":
-        if found.get("reference") is not None:
-            return ["status: no_reference, yet identity names a reference"]
         return []
     if status == "fails_on_reference":
         if not reference or not hidden_tests.failed_a_test(reference[-1]):
@@ -740,25 +583,13 @@ def _ok_problems(
     isolation = evidence.isolation
     if isolation is None or not isolation.separate_remote:
         problems.append(
-            "isolation.separate_remote: ok needs a grading remote apart from the "
+            "isolation.separate_remote: ok needs the fixture kept apart from the "
             "benchmark repository"
         )
     elif isolation.exposed:
         problems.append(f"isolation.exposed: ok with {', '.join(isolation.exposed)} exposed")
-    source = found.get("fixture_source")
-    remote = source["repo"] if source else found.get("remote")
-    repository = found.get("repository")
-    if (
-        isinstance(remote, str)
-        and isinstance(repository, str)
-        and same_remote(remote, repository_url(repository))
-    ):
-        field = "fixture_source.repo" if source else "remote"
-        problems.append(f"identity.{field}: the grading remote is the benchmark repository")
     if evidence.error:
         problems.append("error: ok with an error")
-    if not cased(found) and found.get("reference") is None:
-        problems.append("identity.reference: ok needs a reference")
     if evidence.reference_sha is None:
         problems.append("reference_sha: ok needs the commit the reference resolved to")
     if not base:

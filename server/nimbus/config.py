@@ -171,12 +171,10 @@ class Settings(BaseSettings):
     #: Secrets Manager (nimbus.tenants). The template injects it.
     tenant_secret_prefix: str | None = None
 
-    #: The CodeBuild project that runs a bench's hidden-test validations
-    #: (nimbus.agentjobs.validation_runs): the server itself can run no container. Unset:
-    #: ``validate_bench`` can start none.
-    bench_validator_project: str | None = None
-    #: Or the MicroVM image they run in, the role it runs with, and the log group it writes
-    #: to. All three or none; they win over the project.
+    #: The MicroVM image a bench's hidden-test validations run in
+    #: (nimbus.agentjobs.validation_runs), the role it runs with, and the log group it writes
+    #: to: the server itself can run no container. Without all three, ``validate_bench`` can
+    #: start none.
     bench_validator_microvm_image: str | None = None
     bench_validator_microvm_role: str | None = None
     bench_validator_microvm_log_group: str | None = None
@@ -274,7 +272,6 @@ class Settings(BaseSettings):
         "updraft_api_key",
         "updraft_api_key_secret",
         "tenant_secret_prefix",
-        "bench_validator_project",
         "bench_validator_microvm_image",
         "bench_validator_microvm_role",
         "bench_validator_microvm_log_group",

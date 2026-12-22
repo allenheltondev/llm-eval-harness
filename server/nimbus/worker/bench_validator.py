@@ -1,22 +1,20 @@
 """The machine behind ``validate_bench``: one validation run, in the grading image.
 
-Runs in the stack's CodeBuild project (``BenchValidatorProject``), or in a MicroVM
-(``BenchValidatorImage``, :mod:`nimbus.worker.microvm`), started by the server for one run
-(:mod:`nimbus.agentjobs.validation_runs`). :func:`work` is the same on both. It
+Runs in a MicroVM (``BenchValidatorImage``, :mod:`nimbus.worker.microvm`), started by the
+server for one run (:mod:`nimbus.agentjobs.validation_runs`). It
 
 1. checks that the fixture stored with the run still has the run's key, that its sandbox is
    docker, a digest-pinned image and no network, and that the image can be had. There is no
    fallback to running on this host;
-2. runs the CLI's own gates (:func:`nimbus.cli.bench_grading.validate_task`), with the CLI's
-   own repeats and time limit. git has the stack's grading credential, for github.com only,
-   until everything is fetched; it is gone before any of the fixture's code runs;
+2. runs the gates (:func:`nimbus.cli.bench_grading.validate_task`). git has the stack's GitHub
+   credential, for a private benchmark repository, until everything is fetched; it is gone
+   before any of the fixture's code runs;
 3. answers what it found, and touches no store.
 
-What differs is who takes the run and records the answer
-(:mod:`nimbus.agentjobs.validation_broker`): in CodeBuild this process (:func:`execute`); in a
-MicroVM the broker, asked by root, and this process (:func:`given`) has no AWS access at all.
+Root takes the run and records the answer, both by asking the broker
+(:mod:`nimbus.agentjobs.validation_broker`): this process has no AWS access at all.
 
-The commands' output is never kept. The build log (this account's) gets a failure's full
+The commands' output is never kept. The machine's log (this account's) gets a failure's full
 message, which may name a file of the case; the stored outcome gets its name only.
 
 No model is called: nothing here runs an agent or loads a provider's client, and no role
@@ -37,28 +35,16 @@ from pathlib import Path
 from typing import Any
 
 from nimbus.agentjobs import fixtures
-from nimbus.agentjobs.validation_broker import RunnerError, begin, finish, grading_token
-from nimbus.agentjobs.validation_runs import RunStore, sandbox_problem
+from nimbus.agentjobs.validation_broker import RunnerError
+from nimbus.agentjobs.validation_runs import sandbox_problem
 from nimbus.cli import bench, bench_grading
 from nimbus.errors import AppError
-from nimbus.tenants import DEFAULT_TENANT
 
 logger = logging.getLogger("nimbus.bench_validator")
 
-CREDENTIAL = "credential"
 PULL_TIMEOUT_SECONDS = 1200
 #: Waits between tries of a pull: a public registry limits how often one address asks.
 PULL_WAITS = (15.0, 45.0, 120.0)
-
-
-def git_access(token: str, directory: Path) -> dict[str, str]:
-    """The environment that gives git the token for ``https://github.com`` alone, SSH
-    remotes of github.com included. It is in a file only this user reads, in no process's
-    arguments or environment, and no container mounts it."""
-    secret = directory / CREDENTIAL
-    secret.touch(mode=0o600)
-    secret.write_text(answer(token), encoding="utf-8")
-    return git_config(directory, f"cat '{secret}'")
 
 
 def answer(token: str) -> str:
@@ -72,10 +58,7 @@ def git_config(directory: Path, command: str) -> dict[str, str]:
     # A helper that only ever answers: git's own store forgets a credential once refused.
     config.write_text(
         '[credential "https://github.com"]\n'
-        f'\thelper = "!f() {{ test \\"$1\\" = get && {command}; }}; f"\n'
-        '[url "https://github.com/"]\n'
-        "\tinsteadOf = git@github.com:\n"
-        "\tinsteadOf = ssh://git@github.com/\n",
+        f'\thelper = "!f() {{ test \\"$1\\" = get && {command}; }}; f"\n',
         encoding="utf-8",
     )
     return {"GIT_CONFIG_GLOBAL": str(config), "GIT_CONFIG_NOSYSTEM": "1"}
@@ -195,44 +178,6 @@ def work(
         os.environ.update(before)
 
 
-def execute(
-    table: Any,
-    key: str,
-    run_id: str,
-    *,
-    tenant: str = DEFAULT_TENANT,
-    secret_id: str | None,
-    region: str,
-    build_id: str | None = None,
-    secrets_client: Any | None = None,
-) -> dict[str, Any] | None:
-    """One run in a machine whose role reaches the table and the credential (CodeBuild); its
-    outcome, or ``None`` when it was not this machine's to do."""
-    run = begin(RunStore(table, tenant=tenant), key, run_id, build_id)
-    if run is None:
-        logger.info("Run %s of %s is not queued: nothing to do", run_id, key)
-        return None
-    private = Path(tempfile.mkdtemp(prefix="nimbus-grading-credential-"))
-    try:
-        git = git_access(grading_token(secret_id, region, secrets_client), private)
-        report = work(run, git, (private / CREDENTIAL).unlink)
-    except RunnerError as exc:
-        report = {"error": str(exc)}
-    finally:
-        shutil.rmtree(private, ignore_errors=True)
-    outcome = finish(table, tenant, run, report)
-    if outcome is None:
-        logger.info("Run %s was superseded: nothing it found counts", run_id)
-        return None
-    logger.info(
-        "%s: %s%s",
-        run["task"]["id"],
-        outcome["status"],
-        "" if outcome["ok"] else f" at {outcome['failing_gate']} ({outcome['error']})",
-    )
-    return outcome
-
-
 def given(run: Mapping[str, Any]) -> dict[str, Any]:
     """One run in a MicroVM, which root took and will report. git's credential is root's too:
     asked for over a socket (:mod:`nimbus.worker.microvm.hooks`) that stops answering when
@@ -245,25 +190,3 @@ def given(run: Mapping[str, Any]) -> dict[str, Any]:
         return work(run, git_config(private, ask), sandbox.close_credential)
     finally:
         shutil.rmtree(private, ignore_errors=True)
-
-
-def main() -> int:
-    logging.basicConfig(level=logging.INFO, stream=sys.stdout, format="%(message)s")
-    from nimbus.evals.ddb_reader import build_table
-
-    region = os.environ["NIMBUS_AWS_REGION"]
-    execute(
-        build_table(os.environ["NIMBUS_EVAL_TABLE"], region),
-        os.environ["NIMBUS_VALIDATION_KEY"],
-        os.environ["NIMBUS_VALIDATION_RUN"],
-        tenant=os.environ["NIMBUS_VALIDATION_TENANT"],
-        secret_id=os.environ.get("NIMBUS_GRADING_CREDENTIAL_SECRET"),
-        region=region,
-        build_id=os.environ.get("CODEBUILD_BUILD_ID"),
-    )
-    # A fixture that fails is the run's answer, not a broken build.
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

@@ -16,6 +16,7 @@ from fastapi import FastAPI
 from mcp.server.fastmcp.exceptions import ToolError as SdkToolError
 
 from nimbus.agentjobs import benches as benches_mod
+from nimbus.agentjobs.validations import ValidationStore
 from nimbus.config import Settings
 from nimbus.mcpserver import server as server_module
 from nimbus.mcpserver.backend import InProcessBackend, error_message
@@ -133,15 +134,11 @@ def test_every_tool_is_bench_write_but_the_preflight():
         "launch_bench_suite",
         "validate_bench",
         "grade_bench",
-        "record_bench_validation",
-        "record_bench_grades",
     }
     assert bench_dispatch.SPENDING_TOOLS == ("dispatch_bench",)
     assert bench_dispatch.EVIDENCE_TOOLS == (
         "validate_bench",
         "grade_bench",
-        "record_bench_validation",
-        "record_bench_grades",
     )
     assert tools.pop("preflight_bench").annotations == READ
     assert all(tool.annotations == WRITE for tool in tools.values())
@@ -412,9 +409,9 @@ async def test_a_refused_task_keeps_the_ones_before_it(server):
     assert "Nothing was added; " in first
 
 
-async def test_a_task_carries_refs_and_shas_never_test_content(server):
+async def test_a_task_carries_a_fixtures_id_never_test_content(server):
     await call(server, "create_bench", {"benchmark_id": "b1", "workflow": "build"})
-    # Hidden tests are named by ref and commit; a mapping of anything else is refused.
+    # Hidden tests are named by the stored fixture's id; a mapping of anything else is refused.
     with pytest.raises(SdkToolError, match="hidden_tests"):
         await server.call_tool(
             "add_bench_tasks",
@@ -442,34 +439,26 @@ async def test_a_partial_fixture_is_refused_naming_what_is_missing(server):
         "create_bench",
         {"benchmark_id": "b1", "workflow": "build", "grading": evidence_mod.GRADING},
     )
-    task = evidence_mod.graded_task(reference=None)
+    task = evidence_mod.graded_task(stored_fixture=None)
     text = await refused(server, "add_bench_tasks", {"benchmark_id": "b1", "tasks": [task]})
-    assert "missing: reference" in text and "Nothing was added" in text
+    assert "missing: stored_fixture" in text and "Nothing was added" in text
+
+
+@pytest.mark.parametrize("kind", evidence_mod.OLD_KINDS)
+async def test_a_fixture_in_a_git_repository_is_no_argument_of_the_tools(server, kind):
+    spec = {"benchmark_id": "b1", "workflow": "build"}
+    remote = {**evidence_mod.GRADING, "remote": evidence_mod.REMOTE}
+    with pytest.raises(SdkToolError, match="grading.remote"):
+        await server.call_tool("create_bench", {**spec, "grading": remote})
+    await call(server, "create_bench", {**spec, "grading": evidence_mod.GRADING})
+    task = {**evidence_mod.graded_task(stored_fixture=None), **evidence_mod.OLD_KINDS[kind]}
+    with pytest.raises(SdkToolError, match="Extra inputs are not permitted"):
+        await server.call_tool("add_bench_tasks", {"benchmark_id": "b1", "tasks": [task]})
 
 
 # --------------------------------------------------------------------------- #
 # Grading evidence
 # --------------------------------------------------------------------------- #
-
-
-async def test_a_freeze_commit_task_is_added_validated_and_invalidated_by_its_commit(server):
-    """The whole recording path of a ``fixture_source`` task, over the tools alone."""
-    spec = {"workflow": "build", "grading": evidence_mod.GRADING}
-    record = {"task_id": "retry", "evidence": evidence_mod.sourced_evidence()}
-    await call(server, "create_bench", {"benchmark_id": "b1", **spec})
-    await call(
-        server, "add_bench_tasks", {"benchmark_id": "b1", "tasks": [evidence_mod.sourced_task()]}
-    )
-    recorded = await call(server, "record_bench_validation", {"benchmark_id": "b1", **record})
-    assert recorded["validation"]["validated"] is True
-
-    # The same case at another freeze commit has no validation, and takes none of the old one.
-    moved = evidence_mod.sourced_task(fixture_source={**evidence_mod.SOURCE, "commit": "8" * 40})
-    await call(server, "create_bench", {"benchmark_id": "b2", **spec})
-    added = await call(server, "add_bench_tasks", {"benchmark_id": "b2", "tasks": [moved]})
-    assert added["bench"]["tasks"][0]["validation"]["validated"] is False
-    text = await refused(server, "record_bench_validation", {"benchmark_id": "b2", **record})
-    assert "identity.fixture_source.commit" in text
 
 
 async def build_graded(server) -> None:
@@ -486,7 +475,9 @@ async def build_graded(server) -> None:
     )
 
 
-async def test_an_unvalidated_task_is_blocked_until_its_validation_is_recorded(server, updraft):
+async def test_an_unvalidated_task_is_blocked_until_its_validation_is_recorded(
+    server, updraft, table
+):
     await build_graded(server)
     checked = await call(server, "preflight_bench", {"benchmark_id": "b1"})
     assert "hidden_tests_not_validated" in {b["code"] for b in checked["blockers"]}
@@ -495,65 +486,12 @@ async def test_an_unvalidated_task_is_blocked_until_its_validation_is_recorded(s
     assert [c["task_id"] for c in ran["blocked"]] == ["retry"]
     assert cells_sent(updraft) == [("d", "flash")]
 
-    recorded = await call(
-        server,
-        "record_bench_validation",
-        {"benchmark_id": "b1", "task_id": "retry", "evidence": evidence_mod.evidence()},
-    )
-    assert recorded["outcome"] == "recorded" and recorded["validation"]["validated"] is True
-    again = await call(
-        server,
-        "record_bench_validation",
-        {"benchmark_id": "b1", "task_id": "retry", "evidence": evidence_mod.evidence()},
-    )
-    assert again["outcome"] == "unchanged"
+    evidence_mod.record(ValidationStore(table), evidence_mod.evidence())
     ran = await call(server, "dispatch_bench", {"benchmark_id": "b1"})
     assert ran["done"] is True and "blocked" not in ran
     assert [b["baseSha"] for b in runs_sent(updraft) if b["tags"]["taskId"] == "retry"] == [
         evidence_mod.BASE
     ]
-
-
-async def test_mismatched_evidence_is_refused_naming_the_field(server):
-    await build_graded(server)
-    body = evidence_mod.evidence(expected_total=5)
-    text = await refused(
-        server,
-        "record_bench_validation",
-        {"benchmark_id": "b1", "task_id": "retry", "evidence": body},
-    )
-    assert "expected_total" in text
-    text = await refused(
-        server,
-        "record_bench_validation",
-        {"task_id": "retry", "evidence": evidence_mod.evidence()},
-    )
-    assert "exactly one of benchmark_id or suite_id" in text
-
-
-async def test_grades_are_recorded_through_the_tool(server, table):
-    await build_graded(server)
-    await call(
-        server,
-        "record_bench_validation",
-        {"benchmark_id": "b1", "task_id": "retry", "evidence": evidence_mod.evidence()},
-    )
-    job = evidence_mod.put_job(table, "flash", benchmark="b1")
-    grade = evidence_mod.grade_of(job, "flash")
-    done = await call(server, "record_bench_grades", {"benchmark_id": "b1", "grades": [grade]})
-    assert done["counts"] == {"recorded": 1}
-    again = await call(server, "record_bench_grades", {"benchmark_id": "b1", "grades": [grade]})
-    assert again["counts"] == {"unchanged": 1}
-    text = await refused(
-        server,
-        "record_bench_grades",
-        {
-            "benchmark_id": "b1",
-            "grades": [evidence_mod.grade_of(job, "flash", "failed")],
-            "regrade": True,
-        },
-    )
-    assert "justification" in text
 
 
 # --------------------------------------------------------------------------- #

@@ -454,7 +454,16 @@ def _task_blocks(
     for task in bench["tasks"]:
         reasons = task_reasons.setdefault(task["id"], [])
         validation = validations.get(task["id"])
-        if fixtures.graded(task) and not (validation or {}).get("validated"):
+        if fixtures.retired(task):
+            # Validated or not: a job of it could never be graded.
+            reasons.append(
+                {
+                    "code": fixtures.FIXTURE_RETIRED,
+                    "message": f"{task['id']}: its hidden tests are in a git repository Nimbus "
+                    f"no longer reads; {fixtures.USE_STORED}, in a new benchmark",
+                }
+            )
+        elif fixtures.graded(task) and not (validation or {}).get("validated"):
             status = (validation or {}).get("status")
             here = (validation or {}).get("validate_bench") or {}
             if here.get("state") == "failed":
@@ -470,8 +479,8 @@ def _task_blocks(
                     "message": f"{task['id']}: its hidden tests have no ok validation of "
                     "exactly this fixture"
                     + (f" (the current one is {status})" if status else "")
-                    + ": call validate_bench, or run nimbus bench validate and "
-                    "record_bench_validation" + last,
+                    + ": call validate_bench"
+                    + last,
                 }
             )
         base = task.get("base")

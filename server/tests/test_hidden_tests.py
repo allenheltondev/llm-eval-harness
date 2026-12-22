@@ -8,9 +8,6 @@ from nimbus.agentjobs import hidden_tests as hidden
 
 SHA = "a" * 40
 SPEC = {
-    "ref": "refs/nimbus/hidden/ogf-507-v1",
-    "sha": SHA,
-    "paths": ["tests/hidden/"],
     "command": "npx vitest run tests/hidden --reporter=junit --outputFile=hidden-report.xml",
     "report": "hidden-report.xml",
     "expected_total": 4,
@@ -25,24 +22,10 @@ def test_a_complete_spec_has_no_problems_and_keeps_only_its_own_keys():
 @pytest.mark.parametrize(
     ("change", "problem"),
     [
-        ({"ref": "refs/heads/hidden"}, "t.ref"),
-        ({"ref": "refs/tags/hidden"}, "t.ref"),
-        ({"ref": "refs/pull/3/head"}, "t.ref"),
-        ({"ref": "refs/nimbus/../heads/x"}, "t.ref"),
-        ({"ref": "refs/nimbus/.hidden"}, "t.ref"),
-        ({"ref": "refs/nimbus/x.lock"}, "t.ref"),
-        ({"ref": "hidden"}, "t.ref"),
-        ({"ref": 3}, "t.ref"),
-        ({"sha": "abc123"}, "t.sha"),
-        ({"sha": None}, "t.sha"),
-        ({"paths": []}, "t.paths"),
-        ({"paths": "tests"}, "t.paths"),
-        ({"paths": ["../etc"]}, "t.paths"),
-        ({"paths": ["a/.git/config"]}, "t.paths"),
-        ({"paths": ["-rf"]}, "t.paths"),
-        ({"paths": [""]}, "t.paths"),
-        ({"paths": [7]}, "t.paths"),
-        ({"paths": ["a b"]}, "t.paths"),
+        # The fixture's files are the stored fixture's.
+        ({"ref": "refs/nimbus/hidden/x"}, "t.ref: no longer supported"),
+        ({"sha": SHA}, "t.sha: no longer supported"),
+        ({"paths": ["tests/"]}, "t.paths: no longer supported"),
         ({"command": ""}, "t.command"),
         ({"command": "a\nb"}, "t.command"),
         ({"command": "x" * 1001}, "t.command"),
@@ -64,7 +47,7 @@ def test_spec_problems_are_named(change, problem):
 
 def test_a_spec_that_is_not_a_mapping_is_one_problem():
     assert hidden.spec_problems(["x"], "t") == [
-        "t: expected a mapping of ref, sha, paths, command, report, expected_total"
+        "t: expected a mapping of command, report, expected_total"
     ]
 
 
@@ -107,9 +90,9 @@ def test_a_command_that_starts_from_the_checkouts_own_file_needs_that_file_overl
 ):
     """`npm test` runs whatever the pull request's package.json says it is, and that is
     the package.json of the directory the command is in by then."""
-    problems = hidden.spec_problems({**SPEC, "command": command, "paths": paths}, "t")
+    problems = hidden.command_problems(command, paths, "t")
     assert len(problems) == 1 and "which the checkout under test defines" in problems[0]
-    assert f"add {missing} to paths" in problems[0], problems
+    assert f"add {missing} to the hidden files" in problems[0], problems
 
 
 @pytest.mark.parametrize(
@@ -124,7 +107,7 @@ def test_a_command_that_starts_from_the_checkouts_own_file_needs_that_file_overl
     ],
 )
 def test_a_command_whose_directory_cannot_be_told_is_refused(command):
-    problems = hidden.spec_problems({**SPEC, "command": command, "paths": ["tests/"]}, "t")
+    problems = hidden.spec_problems({**SPEC, "command": command}, "t")
     assert len(problems) == 1 and "cannot be told from the command" in problems[0]
 
 
@@ -154,8 +137,8 @@ def test_a_command_whose_directory_cannot_be_told_is_refused(command):
         ("pytest 'unbalanced", ["tests/"]),
     ],
 )
-def test_a_command_run_from_the_hidden_commits_own_files_is_fine(command, paths):
-    assert hidden.spec_problems({**SPEC, "command": command, "paths": paths}, "t") == []
+def test_a_command_run_from_the_fixtures_own_files_is_fine(command, paths):
+    assert hidden.command_problems(command, paths, "t") == []
 
 
 def junit(*cases: tuple[str, str], root: str = "testsuites") -> str:

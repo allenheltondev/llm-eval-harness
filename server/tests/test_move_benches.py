@@ -14,7 +14,7 @@ from botocore.exceptions import ClientError
 
 from nimbus.agentjobs import updraft as contract
 from nimbus.agentjobs.benches import BenchStore
-from nimbus.agentjobs.grades import GradeStore, TaskGrading
+from nimbus.agentjobs.grades import GRADING_PREFIX, GradeStore
 from nimbus.agentjobs.store import AgentJobStore
 from nimbus.agentjobs.suites import SUITE_PARTITION, SuiteStore, suite_key
 from nimbus.agentjobs.validation_runs import RUN_SK, RunStore
@@ -60,8 +60,8 @@ class Table(FakeTable):
 def table() -> Table:
     table = Table()
     BenchStore(table).create(full(benchmark_id="pilot"))
-    graded = TaskGrading.model_validate({"task_id": "t0", "validation": "a" * 64, "sha": "b" * 40})
-    GradeStore(table).expect("pilot", [graded])
+    graded = json.dumps({"validation": "a" * 64, "sha": "b" * 40})
+    table.put_item(Item={"pk": "BENCHMARK#pilot", "sk": f"{GRADING_PREFIX}t0", "grading": graded})
     table.add(
         {"pk": suite_key("core"), "sk": "REV#1", "GSI1PK": SUITE_PARTITION, "suite": "{}"},
         {
