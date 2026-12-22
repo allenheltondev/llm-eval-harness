@@ -156,5 +156,5 @@ class Hooks(BaseHTTPRequestHandler):
         pass
 
 
-if __name__ == "__main__":
+if __name__ == "__main__":  # pragma: no cover
     ThreadingHTTPServer(("0.0.0.0", PORT), Hooks).serve_forever()

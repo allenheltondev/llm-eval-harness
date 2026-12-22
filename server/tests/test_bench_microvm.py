@@ -7,13 +7,21 @@ where the suite has none.
 from __future__ import annotations
 
 import contextlib
+import gzip
+import hashlib
 import io
 import json
 import os
+import sys
 import tarfile
 import tempfile
+import threading
 import unittest
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 import pytest
@@ -166,3 +174,346 @@ class Hooks(unittest.TestCase):
         self.assertNotIn("AWS_SECRET_ACCESS_KEY", env)
         self.assertEqual(env["NIMBUS_VALIDATION_KEY"], "k")
         self.assertEqual(env["PATH"].split(":")[0], "/opt/nimbus/bin")
+
+
+# --------------------------------------------------------------------------- #
+# Pulling, against a registry that is all here
+# --------------------------------------------------------------------------- #
+
+
+def digest_of(data: bytes) -> str:
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+class FakeRegistry:
+    """What the opener answers: a token endpoint, manifests and blobs by digest."""
+
+    def __init__(self, architecture: str = "amd64", media_type: str = "tar+gzip") -> None:
+        tarred = io.BytesIO()
+        with tarfile.open(fileobj=tarred, mode="w") as tar:
+            info = tarfile.TarInfo("etc/motd")
+            info.size = 2
+            tar.addfile(info, io.BytesIO(b"hi"))
+        self.content: dict[str, bytes] = {}
+        layer = self.add(gzip.compress(tarred.getvalue()))
+        config = {"architecture": architecture, "config": {"Env": ["A=1"]}}
+        manifest = {
+            "config": {"digest": self.add(json.dumps(config).encode())},
+            "layers": [{"digest": layer, "mediaType": media_type, "size": 1}],
+        }
+        entry = {"digest": self.add(json.dumps(manifest).encode())}
+        entry["platform"] = {"os": "linux", "architecture": architecture}
+        self.index = self.add(json.dumps({"manifests": [entry]}).encode())
+        self.image = f"registry.example/team/name:1@{self.index}"
+        self.status: int | None = None
+        self.challenge = 'Bearer realm="https://auth.example/token",service="registry"'
+        self.asked: list[str] = []
+
+    def add(self, data: bytes) -> str:
+        self.content[digest_of(data)] = data
+        return digest_of(data)
+
+    def open(self, request: Any, timeout: float) -> io.BytesIO:
+        url = request if isinstance(request, str) else request.full_url
+        self.asked.append(url)
+        if url.startswith("https://auth.example/"):
+            return io.BytesIO(b'{"token": "t"}')
+        code = self.status
+        if code is None and request.get_header("Authorization") != "Bearer t":
+            code = 401
+        if code is not None:
+            raise urllib.error.HTTPError(url, code, "", {"WWW-Authenticate": self.challenge}, None)
+        return io.BytesIO(self.content[url.rsplit("/", 1)[1]])
+
+
+@pytest.fixture
+def registry(tmp_path, monkeypatch):
+    def given(**how: Any) -> FakeRegistry:
+        found = FakeRegistry(**how)
+        monkeypatch.setattr(images.urllib.request, "build_opener", lambda *_: found)
+        return found
+
+    monkeypatch.setattr(images, "STORE", tmp_path / "store")
+    monkeypatch.setattr(images.platform, "machine", lambda: "x86_64")
+    return given
+
+
+@pytest.fixture
+def unpacked(monkeypatch) -> list[bytes]:
+    """The layers handed to be unpacked, instead of root's unpacking."""
+    found: list[bytes] = []
+    monkeypatch.setattr(images, "_unpack", lambda blob, *_: found.append(blob.read_bytes()))
+    monkeypatch.setattr(images, "_finish", lambda root: None)
+    return found
+
+
+def test_a_pull_authenticates_checks_and_keeps_the_images_config(registry, unpacked):
+    remote = registry()
+    images.pull(remote.image)
+    assert unpacked == [remote.content[digest_of(unpacked[0])]]
+    found = images.location(remote.image)
+    assert json.loads((found / "config.json").read_text()) == {"Env": ["A=1"]}
+    assert (found / "root").is_dir() and not list(found.parent.glob("*.partial"))
+    (token,) = [url for url in remote.asked if "auth.example" in url]
+    assert "scope=repository%3Ateam%2Fname%3Apull" in token and "service=registry" in token
+    # What is there is not fetched again.
+    remote.asked.clear()
+    images.pull(remote.image)
+    assert remote.asked == []
+
+
+@pytest.mark.parametrize(
+    ("status", "error"),
+    [(429, "image_rate_limited"), (404, "image_http_404"), (401, "image_http_401")],
+)
+def test_a_registry_that_refuses_is_named(registry, unpacked, status, error):
+    remote = registry()
+    remote.status = status
+    with pytest.raises(images.ImageError, match=error):
+        images.pull(remote.image)
+    assert unpacked == [] and not images.location(remote.image).exists()
+
+
+def test_an_image_that_cannot_run_here_is_not_unpacked(registry, unpacked):
+    with pytest.raises(images.ImageError, match="image_wrong_architecture"):
+        images.pull(registry(architecture="arm64").image)
+    # Nor one pinned to its platform's own manifest, which has no index to say so.
+    remote = registry(architecture="arm64")
+    (entry,) = json.loads(remote.content[remote.index])["manifests"]
+    with pytest.raises(images.ImageError, match="image_wrong_architecture"):
+        images.pull(f"registry.example/team/name@{entry['digest']}")
+    assert unpacked == []
+
+
+def test_a_challenge_without_https_is_not_answered(registry, unpacked):
+    remote = registry()
+    remote.challenge = 'Bearer realm="http://auth.example/token"'
+    with pytest.raises(images.ImageError, match="image_unauthorized"):
+        images.pull(remote.image)
+    assert not [url for url in remote.asked if "auth.example" in url]
+
+
+def test_a_registry_or_its_token_service_that_is_down_is_named(registry, monkeypatch):
+    remote = registry()
+    answer = remote.open
+
+    def down(at: str) -> Any:
+        def open_(request: Any, timeout: float) -> Any:
+            url = request if isinstance(request, str) else request.full_url
+            if at in url:
+                raise urllib.error.URLError("down")
+            return answer(request, timeout)
+
+        return open_
+
+    monkeypatch.setattr(remote, "open", down("auth.example"))
+    with pytest.raises(images.ImageError, match="image_unauthorized"):
+        images.pull(remote.image)
+    monkeypatch.setattr(remote, "open", down("registry.example"))
+    with pytest.raises(images.ImageError, match="image_unreachable:URLError"):
+        images.pull(remote.image)
+
+
+def test_a_zstd_layer_is_refused_by_name(registry):
+    with pytest.raises(images.ImageError, match="image_layer_zstd"):
+        images.pull(registry(media_type="tar+zstd").image)
+
+
+@pytest.mark.parametrize("step", ["_unpack", "_finish"])
+def test_a_child_that_fails_fails_the_pull(tmp_path, monkeypatch, step):
+    monkeypatch.setattr(images.os, "fork", lambda: 1)
+    monkeypatch.setattr(images.os, "waitpid", lambda pid, _: (pid, 256))
+    blob = tmp_path / "blob"
+    blob.write_bytes(b"")
+    given = (blob, "", tmp_path) if step == "_unpack" else (tmp_path,)
+    with pytest.raises(images.ImageError, match="image_layer_unreadable"):
+        getattr(images, step)(*given)
+
+
+def test_storage_is_not_sent_the_registrys_token():
+    request = urllib.request.Request("https://r.example/b", headers={"Authorization": "Bearer t"})
+    handler = images._NoAuthOnRedirect()
+    new = handler.redirect_request(request, None, 307, "", {}, "https://storage.example/b")
+    assert new.full_url == "https://storage.example/b" and not new.has_header("Authorization")
+
+
+@pytest.mark.skipif(os.getuid() != 0, reason="needs root")
+def test_a_pulled_image_is_a_root_filesystem(registry):
+    remote = registry()
+    images.pull(remote.image)
+    root = images.location(remote.image) / "root"
+    assert (root / "etc/motd").read_text() == "hi"
+    assert "localhost" in (root / "etc/hosts").read_text()
+    assert (root / "work").is_dir() and (root / "proc").is_dir()
+
+
+# --------------------------------------------------------------------------- #
+# Running, with a bubblewrap that only runs the command
+# --------------------------------------------------------------------------- #
+
+BWRAP = f"""#!{sys.executable}
+import json, os, subprocess, sys
+args = sys.argv[1:]
+with open(os.environ["BWRAP_LOG"], "w") as log:
+    json.dump(args, log)
+if os.environ.get("BWRAP_REFUSES"):
+    sys.exit(1)
+status = int(args[args.index("--json-status-fd") + 1])
+code = subprocess.run(args[args.index("--") + 1 :]).returncode
+os.write(status, json.dumps({{"child-pid": 1}}).encode() + b"\\n")
+os.write(status, json.dumps({{"exit-code": code}}).encode() + b"\\n")
+sys.exit(code)
+"""
+
+
+@pytest.fixture
+def bwrap(tmp_path, monkeypatch) -> Path:
+    """An unpacked image, a caller that is not root, and the log of the fake's arguments."""
+    binary = tmp_path / "bin" / "bwrap"
+    binary.parent.mkdir()
+    binary.write_text(BWRAP)
+    binary.chmod(0o755)
+    monkeypatch.setenv("PATH", str(binary.parent), prepend=":")
+    monkeypatch.setenv("BWRAP_LOG", str(tmp_path / "log"))
+    monkeypatch.setattr(images, "STORE", tmp_path / "store")
+    state = tmp_path / "state"
+    state.mkdir()
+    monkeypatch.setattr(sandbox, "_state", lambda: state)
+    monkeypatch.setattr(sandbox.os, "getuid", lambda: 1000)
+    image = images.location(IMAGE)
+    image.mkdir(parents=True)
+    config = {"Env": ["A=image", "B=image"], "Entrypoint": ["/usr/bin/env"], "WorkingDir": "/src"}
+    (image / "config.json").write_text(json.dumps(config))
+    return tmp_path / "log"
+
+
+def docker_run(*command: str, volume: str = "/tmp/checkout:/work") -> list[str]:
+    options = ["--rm", "--name", "nimbus-1", "--network", "none"]
+    options += ["--user", f"1000:{os.getgid()}", "--env", "A=given"]
+    return ["run", *options, "--volume", volume, "--workdir", "/work", IMAGE, *command]
+
+
+def test_a_run_is_isolated_and_answers_the_commands_own_exit(bwrap):
+    assert sandbox.main(docker_run("sh", "-c", "exit 7")) == 7
+    args = json.loads(bwrap.read_text())
+    assert args[: len(sandbox.ISOLATION)] == sandbox.ISOLATION and "--unshare-net" in args
+    root = str(images.location(IMAGE) / "root")
+    assert args[args.index("--ro-bind") + 1 :][:2] == [root, "/"]
+    assert args[args.index("--bind") + 1 :][:2] == ["/tmp/checkout", "/work"]
+    assert args[args.index("--chdir") + 1] == "/work"
+    # The caller's environment stays out; the image's is overridden by what was given.
+    given = args[args.index("--clearenv") :]
+    pairs = {given[i + 1]: given[i + 2] for i, a in enumerate(given) if a == "--setenv"}
+    assert (pairs["A"], pairs["B"]) == ("given", "image") and "BWRAP_LOG" not in pairs
+    assert args[args.index("--") + 1 :] == ["/usr/bin/env", "sh", "-c", "exit 7"]
+
+
+def test_a_sandbox_that_was_never_made_is_not_a_test_that_failed(bwrap, monkeypatch):
+    monkeypatch.setenv("BWRAP_REFUSES", "1")
+    assert sandbox.main(docker_run("true")) == sandbox.NOT_RUN
+
+
+def test_only_the_checkout_is_mounted(bwrap):
+    for volume in ("/etc:/etc", "relative:/work"):
+        assert sandbox.main(docker_run("true", volume=volume)) == sandbox.NOT_RUN
+    assert not bwrap.exists()
+
+
+def test_a_kill_ends_the_named_run_alone(bwrap):
+    codes: list[int] = []
+    run = threading.Thread(target=lambda: codes.append(sandbox.main(docker_run("sleep", "30"))))
+    run.start()
+    assert sandbox.main(["kill", "nimbus-2"]) == 1
+    while not bwrap.exists():
+        run.join(0.05)
+    while sandbox.main(["kill", "nimbus-1"]) != 0:
+        run.join(0.05)
+    run.join(35)
+    assert codes == [128 + 9]
+
+
+def test_the_state_directory_must_be_the_callers_alone(tmp_path, monkeypatch):
+    monkeypatch.setattr(sandbox, "Path", lambda _: tmp_path / "state")
+    assert sandbox._state().stat().st_mode & 0o777 == 0o700
+    (tmp_path / "state").chmod(0o755)
+    with pytest.raises(sandbox.RefusedError):
+        sandbox._state()
+
+
+def test_a_pull_is_done_by_root_and_its_answer_is_dockers(tmp_path, monkeypatch, bwrap, capsys):
+    # Short: a socket's path has a limit.
+    path = Path(tempfile.mkdtemp()) / "nimbus" / "pull.sock"
+    monkeypatch.setattr(sandbox, "PULLS", str(path))
+    monkeypatch.setattr(hooks.os, "chown", lambda *_: None)
+    asked: list[str] = []
+
+    def pull(image: str) -> None:
+        asked.append(image)
+        if image == "limited":
+            raise images.ImageError("image_rate_limited")
+        if image == "broken":
+            raise RuntimeError("detail")
+
+    monkeypatch.setattr(hooks.images, "pull", pull)
+    hooks.serve_pulls(path)
+    assert path.stat().st_mode & 0o777 == 0o660
+    assert sandbox.main(["pull", "--quiet", IMAGE]) == 0
+    assert sandbox.main(["pull", "--quiet", "limited"]) == 1
+    assert "image_rate_limited" in capsys.readouterr().err
+    assert sandbox.main(["pull", "--quiet", "broken"]) == 1
+    assert "image_pull_failed" in capsys.readouterr().err
+    assert asked == [IMAGE, "limited", "broken"]
+    assert sandbox.main(["image", "inspect", IMAGE]) == 0
+    assert sandbox.main(["image", "inspect", IMAGE.replace("a" * 64, "b" * 64)]) == 1
+
+
+# --------------------------------------------------------------------------- #
+# The hooks
+# --------------------------------------------------------------------------- #
+
+
+def test_the_hooks_start_one_run_and_no_more(monkeypatch):
+    runs: list[tuple[str, ...]] = []
+    monkeypatch.setattr(hooks, "run", lambda *given: runs.append(given))
+    monkeypatch.setattr(hooks, "_started", False)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), hooks.Hooks)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def post(path: str, body: bytes = b"") -> int:
+        url = f"http://127.0.0.1:{server.server_port}{path}"
+        try:
+            return opener.open(urllib.request.Request(url, data=body, method="POST")).status
+        except urllib.error.HTTPError as exc:
+            return exc.code
+
+    payload = json.dumps({"key": "k", "run_id": "r"})
+    body = json.dumps({"microvmId": "m", "runHookPayload": payload}).encode()
+    try:
+        assert post(hooks.PREFIX + "ready") == 200
+        assert post("/elsewhere") == 404
+        assert post(hooks.PREFIX + "run", b"{}") == 400 and runs == []
+        assert post(hooks.PREFIX + "run", body) == 200
+        assert post(hooks.PREFIX + "run", body) == 200
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert runs == [("k", "r", "m")]
+
+
+def test_the_validator_runs_as_an_ordinary_user_and_then_the_microvm_ends(monkeypatch, capsys):
+    started = mock.Mock(return_value=mock.Mock(returncode=0))
+    client = mock.Mock()
+    client.terminate_microvm.side_effect = [None, RuntimeError("denied")]
+    monkeypatch.setattr(hooks, "serve_pulls", lambda: None)
+    monkeypatch.setattr(hooks.subprocess, "run", started)
+    monkeypatch.setattr("boto3.client", lambda *_, **__: client)
+    for name in hooks.PASSED_ON:
+        monkeypatch.setenv(name, "x")
+    hooks.run("k", "r", "m")
+    (argv,), given = started.call_args
+    assert argv[-1] == "nimbus.worker.bench_validator"
+    assert (given["user"], given["group"], given["extra_groups"]) == (1000, 1000, [])
+    client.terminate_microvm.assert_called_once_with(microvmIdentifier="m")
+    hooks.run("k", "r", "m")  # one it may not end is left to its maximum duration
+    assert "could not terminate: RuntimeError" in capsys.readouterr().out

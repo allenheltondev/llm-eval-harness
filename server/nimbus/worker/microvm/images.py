@@ -138,14 +138,15 @@ def _download(registry: Registry, digest: str, to: Path) -> None:
         raise ImageError("image_digest_mismatch")
 
 
-def _remove(path: str) -> None:
+# Coverage cannot follow the forked child these run in.
+def _remove(path: str) -> None:  # pragma: no cover
     if os.path.isdir(path) and not os.path.islink(path):
         shutil.rmtree(path)
     elif os.path.lexists(path):
         os.unlink(path)
 
 
-def _apply(layer: tarfile.TarFile) -> None:
+def _apply(layer: tarfile.TarFile) -> None:  # pragma: no cover
     """One layer over the current root ("/", after the chroot): whiteouts, then files."""
     added: set[str] = set()
     directories: list[tuple[str, tarfile.TarInfo]] = []
@@ -200,7 +201,7 @@ def _unpack(blob: Path, media_type: str, root: Path) -> None:
     # Opened here, read in the child: the file is outside the root it is unpacked into.
     with blob.open("rb") as raw:
         pid = os.fork()
-        if pid == 0:
+        if pid == 0:  # pragma: no cover
             code = 1
             try:
                 os.chroot(root)
@@ -228,7 +229,7 @@ def _is_gzip(raw: Any) -> bool:
 def _finish(root: Path) -> None:
     """What docker adds to a container's root: mount points and the files it generates."""
     pid = os.fork()
-    if pid == 0:
+    if pid == 0:  # pragma: no cover
         code = 1
         try:
             os.chroot(root)
