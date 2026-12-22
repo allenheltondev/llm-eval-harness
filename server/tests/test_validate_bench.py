@@ -24,6 +24,7 @@ from nimbus.agentjobs import fixtures, validation_runs
 from nimbus.agentjobs.benches import BenchStore, add_task, add_team, new_bench
 from nimbus.agentjobs.validation_runs import (
     CodeBuildStarter,
+    MicrovmStarter,
     RunStore,
     ValidatorUnavailableError,
     outcome_of,
@@ -846,6 +847,53 @@ def test_the_starter_is_there_when_the_stack_names_a_project():
     assert benches.get_validation_starter(Settings(bench_validator_project=" ")) is None
     found = benches.get_validation_starter(Settings(bench_validator_project="p"))
     assert isinstance(found, CodeBuildStarter)
+
+
+def test_a_microvm_is_given_a_key_and_a_run_and_no_way_in():
+    class Client:
+        state: Any = "RUNNING"
+        calls: list[dict[str, Any]] = []
+
+        def run_microvm(self, **given: Any) -> dict[str, Any]:
+            self.calls.append(given)
+            return {"microvmId": "mvm-1"}
+
+        def get_microvm(self, microvmIdentifier: str) -> dict[str, Any]:  # noqa: N803
+            if isinstance(self.state, Exception):
+                raise self.state
+            return {"state": self.state}
+
+    client = Client()
+    image = "arn:aws:lambda:us-east-1:123456789012:microvm-image:nimbus-bench-validator"
+    role = "arn:aws:iam::123456789012:role/validator"
+    starter = MicrovmStarter(image, role, "logs", "us-east-1", client)
+    assert starter.start("k", "r") == "mvm-1"
+    (given,) = client.calls
+    assert json.loads(given["runHookPayload"]) == {"key": "k", "run_id": "r"}
+    assert given["imageIdentifier"] == image and given["executionRoleArn"] == role
+    assert given["clientToken"] == "r"
+    assert [c.rsplit(":", 1)[1] for c in given["ingressNetworkConnectors"]] == ["NO_INGRESS"]
+    # The request is one the service's own model accepts.
+    from botocore.validate import validate_parameters
+
+    real = MicrovmStarter(image, role, "logs", "us-east-1").client
+    validate_parameters(given, real.meta.service_model.operation_model("RunMicrovm").input_shape)
+
+    assert starter.ended("mvm-1") is False
+    client.state = "TERMINATED"
+    assert starter.ended("mvm-1") is True
+    client.state = ClientError({"Error": {"Code": "ResourceNotFoundException"}}, "GetMicrovm")
+    assert starter.ended("mvm-1") is True
+    client.state = ClientError({"Error": {"Code": "ThrottlingException"}}, "GetMicrovm")
+    with pytest.raises(ClientError):
+        starter.ended("mvm-1")
+
+
+def test_the_starter_is_a_microvm_when_the_stack_names_an_image():
+    given = {"bench_validator_microvm_image": "arn:aws:x", "bench_validator_microvm_role": "r"}
+    assert benches.get_validation_starter(Settings(**given)) is None  # not all of it
+    given["bench_validator_microvm_log_group"] = "g"
+    assert isinstance(benches.get_validation_starter(Settings(**given)), MicrovmStarter)
 
 
 def test_a_build_whose_state_cannot_be_read_is_left_alone(table, machines, monkeypatch):

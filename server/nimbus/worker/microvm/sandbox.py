@@ -1,20 +1,20 @@
-"""``docker``, as far as Nimbus's gate code uses it, over bubblewrap.
+"""``docker``, as far as the bench validator uses it, over bubblewrap.
 
+    info | image inspect IMAGE | pull --quiet IMAGE | kill NAME
     run --rm --name N --network none --user UID:GID --env K=V --volume D:/work
         --workdir /work IMAGE@sha256:... COMMAND...
-    kill NAME
 
-The image is one images.py unpacked; there is no daemon. The gate code
-(nimbus.cli.bench_grading) runs unchanged with this as its container runtime.
+There is no daemon: root unpacks the image (:mod:`.hooks`, :mod:`.images`), and ``run`` makes
+it the root filesystem of new namespaces with no network. The gates
+(:mod:`nimbus.cli.bench_grading`) run unchanged with this as their container runtime.
 
 Fails closed: an option it does not know, any network but ``none``, an image that is not
 unpacked, or a user other than its caller is exit 125, docker's "the container never ran".
 The command then has not been run, here or anywhere.
 
-Not the same as docker, on purpose or not yet:
-- the root filesystem is read-only, with a fresh /tmp, /var/tmp and /run (docker's is
-  writable, by whoever the image lets write);
-- there is no seccomp filter; the microVM is the boundary behind this one.
+Unlike docker's: the root filesystem is read-only, with a fresh /tmp, /var/tmp and /run
+(docker's is writable, wherever the image lets the user write). And there is no seccomp
+filter; the microVM is the boundary behind this one.
 """
 
 from __future__ import annotations
@@ -23,14 +23,21 @@ import contextlib
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import images  # noqa: E402
+from nimbus.worker.microvm import images
 
 NOT_RUN = 125
+PULLS = "/run/nimbus/pull.sock"
+#: What every run is given, whatever its image.
+ISOLATION = [
+    *("--unshare-user", "--unshare-pid", "--unshare-net", "--unshare-ipc", "--unshare-uts"),
+    "--unshare-cgroup-try",
+    *("--hostname", "sandbox", "--die-with-parent", "--new-session", "--cap-drop", "ALL"),
+]
 DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 VALUED = {"--name", "--network", "--user", "--env", "--volume", "--workdir"}
 
@@ -86,9 +93,7 @@ def bwrap(args: list[str], status: int) -> tuple[list[str], str]:
         env[key] = value
     line = [
         "bwrap",
-        *("--unshare-user", "--unshare-pid", "--unshare-net", "--unshare-ipc", "--unshare-uts"),
-        "--unshare-cgroup-try",
-        *("--hostname", "sandbox", "--die-with-parent", "--new-session", "--cap-drop", "ALL"),
+        *ISOLATION,
         *("--json-status-fd", str(status)),
         *("--ro-bind", str(unpacked / "root"), "/"),
         *("--proc", "/proc", "--dev", "/dev"),
@@ -137,8 +142,39 @@ def kill(name: str) -> int:
     return 0
 
 
+def info() -> int:
+    """Whether a sandbox can be made here at all, and has no network but its own loopback."""
+    line = ["bwrap", *ISOLATION, "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev"]
+    done = subprocess.run(
+        [*line, "--", "/bin/cat", "/proc/net/dev"], capture_output=True, text=True, check=False
+    )
+    found = [row.split(":")[0].strip() for row in done.stdout.splitlines() if ":" in row]
+    if done.returncode == 0 and found == ["lo"]:
+        return 0
+    print(f"sandbox: cannot be made here: {done.stderr.strip() or found}", file=sys.stderr)
+    return 1
+
+
+def pull(image: str) -> int:
+    """Have root unpack the image (hooks.serve_pulls)."""
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.connect(PULLS)
+        connection.sendall(f"{image}\n".encode())
+        answer = connection.makefile("r", encoding="utf-8").read()
+    if answer == "ok":
+        return 0
+    print(f"sandbox: {answer or 'image_pull_failed'}", file=sys.stderr)
+    return 1
+
+
 def main(args: list[str]) -> int:
     try:
+        if args == ["info"]:
+            return info()
+        if args[:2] == ["image", "inspect"] and len(args) == 3:
+            return 0 if (images.location(args[2]) / "config.json").is_file() else 1
+        if args[:2] == ["pull", "--quiet"] and len(args) == 3:
+            return pull(args[2])
         if args[:1] == ["run"]:
             return run(args[1:])
         if args[:1] == ["kill"] and len(args) == 2:

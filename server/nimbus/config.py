@@ -172,6 +172,11 @@ class Settings(BaseSettings):
     #: (nimbus.agentjobs.validation_runs): the server itself can run no container. Unset:
     #: ``validate_bench`` can start none.
     bench_validator_project: str | None = None
+    #: Or the MicroVM image they run in, the role it runs with, and the log group it writes
+    #: to. All three or none; they win over the project.
+    bench_validator_microvm_image: str | None = None
+    bench_validator_microvm_role: str | None = None
+    bench_validator_microvm_log_group: str | None = None
 
     # -- saved MCP servers (nimbus.mcp) ------------------------------------- #
     #: DynamoDB table holding saved MCP server definitions. Unset: they live in
@@ -264,6 +269,9 @@ class Settings(BaseSettings):
         "updraft_api_key",
         "updraft_api_key_secret",
         "bench_validator_project",
+        "bench_validator_microvm_image",
+        "bench_validator_microvm_role",
+        "bench_validator_microvm_log_group",
     )
     @classmethod
     def _blank_key_is_unset(cls, value: str | None) -> str | None:

@@ -298,12 +298,13 @@ checked. `failing_gate` is `runner` when the gates were never reached (`image_pu
 
 **Where it runs.** The server is a Lambda, with no container runtime, git or grading
 credential. It starts one build of the stack's CodeBuild project per fixture
-(`BenchValidatorProject`), passing a validation key and a run id. The build runs the CLI's own
+(`BenchValidatorProject`), or one MicroVM of its image (`BenchValidatorImage`), passing a
+validation key and a run id. That machine runs the CLI's own
 gate function (`nimbus.cli.bench_grading.validate_task`, 3 repeats, 10 minutes a run) and the
 hidden tests' command runs in the task's image with `--network none`, as an ordinary user, with
 only the workspace mounted. There is no fallback to running on the host: with no docker or no
 image the run fails. A fixture whose `grading` names another `network` or `podman` is refused
-(`network_not_none`, `runtime_not_docker`); validate that one with the CLI. Setting it up:
+(`network_not_none`, `runtime_not_docker`); validate that one with the CLI. Setting it up, and how a MicroVM differs:
 [agent-jobs.md](agent-jobs.md#validating-hidden-tests-on-the-stack).
 
 **What it records.** An `ok` goes through the function behind `record_bench_validation`, under
@@ -315,8 +316,8 @@ a stored bench. A failure records **no evidence**. It is kept only as the fixtur
 the `hidden_tests_not_validated` blocker.
 
 **One run per fixture.** The run is claimed with a conditional write on the validation key, so
-concurrent calls, and benches that share a fixture, start one. A build that dies without
-reporting is noticed on the next call (`runner_stopped`). No model is called, and the build's
+concurrent calls, and benches that share a fixture, start one. A machine that dies without
+reporting is noticed on the next call (`runner_stopped`). No model is called, and its
 role cannot call one.
 
 ### Recording grades and reading them

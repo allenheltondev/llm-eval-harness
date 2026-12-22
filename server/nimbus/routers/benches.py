@@ -52,6 +52,7 @@ from nimbus.agentjobs.teams import require_runnable
 from nimbus.agentjobs.updraft_key import current_key
 from nimbus.agentjobs.validation_runs import (
     CodeBuildStarter,
+    MicrovmStarter,
     RunStore,
     Starter,
     latest_failure,
@@ -107,6 +108,11 @@ def get_run_store(store: BenchStore = Depends(get_bench_store)) -> RunStore:
 
 def get_validation_starter(settings: Settings = Depends(get_settings)) -> Starter | None:
     """What starts a validation, when this stack has a machine for it."""
+    image = settings.bench_validator_microvm_image
+    role = settings.bench_validator_microvm_role
+    log_group = settings.bench_validator_microvm_log_group
+    if image and role and log_group:
+        return MicrovmStarter(image, role, log_group, settings.aws_region)
     if not settings.bench_validator_project:
         return None
     return CodeBuildStarter(settings.bench_validator_project, settings.aws_region)

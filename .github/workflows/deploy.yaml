@@ -165,8 +165,8 @@ jobs:
             exit 1
           fi
           # BENCH_VALIDATION: the environment's variable of that name set to true lets
-          # validate_bench run hidden tests in CodeBuild. The deploy role must be able
-          # to create a CodeBuild project, a role and a log group first.
+          # validate_bench run hidden tests in CodeBuild, and set to microvm in a Lambda
+          # MicroVM. The deploy role needs its extra policy first (docs/agent-jobs.md).
           # INGEST_AGENT_JOBS: this is the account's intended consumer of Updraft's
           # Job Finished events (docs/agent-jobs.md); other stacks default to off.
           make deploy-backend STACK_NAME=llm-eval-harness DEPLOY_REGION=us-east-1 \

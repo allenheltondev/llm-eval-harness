@@ -256,16 +256,18 @@ def location(image: str) -> Path:
     return STORE / parse(image)[2].removeprefix("sha256:")
 
 
-def pull(image: str) -> dict[str, Any]:
-    """Have ``image`` unpacked in the store. Returns its size and layer count."""
+def pull(image: str) -> None:
+    """Have ``image`` unpacked in the store."""
     host, repository, digest = parse(image)
+    final = location(image)
+    if (final / "config.json").is_file():
+        return
     registry = Registry(host, repository)
     manifest = _manifest(registry, digest)
     with registry.get(f"blobs/{manifest['config']['digest']}") as answer:
         config = json.loads(_verified(answer.read(), manifest["config"]["digest"]))
     if config.get("architecture") != ARCHITECTURES.get(platform.machine()):
         raise ImageError("image_wrong_architecture")
-    final = location(image)
     partial = final.with_suffix(".partial")
     shutil.rmtree(partial, ignore_errors=True)
     root = partial / "root"
@@ -279,7 +281,3 @@ def pull(image: str) -> dict[str, Any]:
     (partial / "config.json").write_text(json.dumps(config.get("config") or {}))
     shutil.rmtree(final, ignore_errors=True)
     partial.rename(final)
-    return {
-        "layers": len(manifest["layers"]),
-        "compressed_mb": round(sum(x["size"] for x in manifest["layers"]) / 1e6, 1),
-    }

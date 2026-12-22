@@ -3,7 +3,8 @@
 The server is a Lambda: it has no container runtime, no git and no grading credential, and
 must not run a fixture's code. So it *queues* the validation: one run per validation
 identity, on a machine made for it (the template's ``BenchValidatorProject``, a CodeBuild
-project with docker). That machine (:mod:`nimbus.worker.bench_validator`) runs the very gates
+project with docker, or ``BenchValidatorImage``, a MicroVM). That machine
+(:mod:`nimbus.worker.bench_validator`) runs the very gates
 ``nimbus bench validate`` runs (:func:`nimbus.cli.bench_grading.validate_task`) and records an
 ``ok`` through :func:`nimbus.agentjobs.evidence.record_validation`, as
 ``record_bench_validation`` does. Nothing else validates a task: a run that fails records no
@@ -118,6 +119,64 @@ class CodeBuildStarter:
     def ended(self, build_id: str) -> bool:
         builds = self.client.batch_get_builds(ids=[build_id]).get("builds") or []
         return not builds or builds[0].get("buildStatus") != "IN_PROGRESS"
+
+
+class MicrovmStarter:
+    """One MicroVM of the stack's validator image per run (:mod:`nimbus.worker.microvm`). It
+    is given the same two names as a build, and terminates itself when the run is over."""
+
+    #: Three repeats on two trees and up to 20 faults, at 10 minutes a run: as the build's.
+    MAX_SECONDS = 5 * 60 * 60
+
+    def __init__(
+        self, image: str, role: str, log_group: str, region: str, client: Any | None = None
+    ) -> None:
+        self._image = image
+        self._role = role
+        self._log_group = log_group
+        self._region = region
+        self._client = client
+
+    @property
+    def client(self) -> Any:
+        if self._client is None:
+            import boto3
+
+            self._client = boto3.client("lambda-microvms", region_name=self._region)
+        return self._client
+
+    def start(self, key: str, run_id: str) -> str:
+        partition = self._image.split(":")[1]
+        connector = (
+            f"arn:{partition}:lambda:{self._region}:aws:network-connector:aws-network-connector"
+        )
+        started = self.client.run_microvm(
+            imageIdentifier=self._image,
+            executionRoleArn=self._role,
+            ingressNetworkConnectors=[f"{connector}:NO_INGRESS"],
+            # For the grading remote and the image's registry; the tests' sandbox has none.
+            egressNetworkConnectors=[f"{connector}:INTERNET_EGRESS"],
+            maximumDurationInSeconds=self.MAX_SECONDS,
+            # Idle means no inbound traffic, and there never is any.
+            idlePolicy={
+                "maxIdleDurationSeconds": self.MAX_SECONDS,
+                "suspendedDurationSeconds": 0,
+                "autoResumeEnabled": False,
+            },
+            logging={"cloudWatch": {"logGroup": self._log_group, "logStream": f"run/{run_id}"}},
+            runHookPayload=json.dumps({"key": key, "run_id": run_id}),
+            clientToken=run_id,
+        )
+        return str(started["microvmId"])
+
+    def ended(self, build_id: str) -> bool:
+        try:
+            state = self.client.get_microvm(microvmIdentifier=build_id).get("state")
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") == "ResourceNotFoundException":
+                return True
+            raise
+        return state in ("TERMINATING", "TERMINATED")
 
 
 # --------------------------------------------------------------------------- #

@@ -1,24 +1,24 @@
-"""The parts of the spike that must fail closed. Needs root (chroot) and bubblewrap: run it
-in the spike's image, with nothing but the standard library (README.md, "Locally").
+"""The bench validator's MicroVM (nimbus.worker.microvm): what must fail closed.
+
+Unpacking a layer needs root, for its chroot and its owners, so those tests are skipped
+where the suite has none.
 """
 
 from __future__ import annotations
 
 import contextlib
 import io
+import json
 import os
-import subprocess
-import sys
 import tarfile
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-sys.path.insert(0, "/opt/spike")
-import images  # noqa: E402
-import run  # noqa: E402
-import sandbox  # noqa: E402
+import pytest
+
+from nimbus.worker.microvm import hooks, images, sandbox
 
 IMAGE = "registry.example/name@sha256:" + "a" * 64
 
@@ -47,6 +47,7 @@ def layer(directory: Path, *entries: tuple[str, str, str]) -> Path:
     return path
 
 
+@pytest.mark.skipif(os.getuid() != 0, reason="needs root")
 class Layers(unittest.TestCase):
     def setUp(self) -> None:
         self.directory = Path(tempfile.mkdtemp())
@@ -129,33 +130,39 @@ class Sandbox(unittest.TestCase):
         self.refused(*ok, "--network", "none", IMAGE, "true")  # not unpacked
 
     def test_a_refusal_is_dockers_never_ran(self) -> None:
-        done = subprocess.run(
-            ["/opt/spike/bin/docker", "run", "--network", "host", IMAGE, "touch", "/tmp/ran"],
-            capture_output=True,
-            check=False,
-        )
-        self.assertEqual(done.returncode, sandbox.NOT_RUN)
-        self.assertFalse(Path("/tmp/ran").exists())
+        with mock.patch.object(sandbox.subprocess, "Popen", side_effect=AssertionError("ran")):
+            for args in (["run", "--network", "host", IMAGE, "true"], ["build", "."], []):
+                self.assertEqual(sandbox.main(args), sandbox.NOT_RUN)
+
+    def test_info_fails_unless_the_sandbox_has_only_its_loopback(self) -> None:
+        head = "Inter-|   Receive\n face |bytes\n"
+        for code, out, expected in ((0, "lo: 0\n", 0), (0, "lo: 0\neth0: 1\n", 1), (1, "", 1)):
+            done = mock.Mock(returncode=code, stdout=head + out, stderr="")
+            with mock.patch.object(sandbox.subprocess, "run", return_value=done):
+                self.assertEqual(sandbox.main(["info"]), expected)
 
 
-class Leaks(unittest.TestCase):
-    def test_each_leak_is_named(self) -> None:
-        tight = {
-            "uid": 1000,
-            "capabilities": 0,
-            "no_new_privileges": True,
-            "interfaces": ["lo"],
-            "reaches": [],
-            "resolves_names": False,
-            "sees_secret": False,
-            "sees_nimbus": False,
-            "aws_environment": [],
-            "writable": ["/tmp", "/work"],
-        }
-        self.assertEqual(run.leaks(tight), [])
-        self.assertEqual(run.leaks({**tight, "reaches": ["internet"]}), ["reaches"])
-        self.assertEqual(run.leaks({}), sorted(tight))
+class Hooks(unittest.TestCase):
+    def test_only_a_run_request_names_a_run(self) -> None:
+        def body(payload: object) -> bytes:
+            return json.dumps({"microvmId": "m", "runHookPayload": json.dumps(payload)}).encode()
 
+        self.assertEqual(hooks.asked(body({"key": "k", "run_id": "r"})), ("k", "r", "m"))
+        for bad in (b"", b"{}", body({}), body([]), body({"key": "k", "run_id": 1})):
+            self.assertIsNone(hooks.asked(bad))
 
-if __name__ == "__main__":
-    unittest.main()
+    def test_the_microvm_ends_whatever_becomes_of_the_validator(self) -> None:
+        ended = mock.Mock()
+        with (
+            mock.patch.object(hooks, "serve_pulls", side_effect=OSError("no")),
+            mock.patch.object(hooks, "terminate", ended),
+        ):
+            hooks.run("k", "r", "m")
+        ended.assert_called_once_with("m")
+
+    def test_the_validator_is_given_its_run_and_nothing_else_of_the_machine(self) -> None:
+        given = {name: "x" for name in hooks.PASSED_ON} | {"AWS_SECRET_ACCESS_KEY": "s"}
+        env = hooks.validator_env("k", "r", "m", given)
+        self.assertNotIn("AWS_SECRET_ACCESS_KEY", env)
+        self.assertEqual(env["NIMBUS_VALIDATION_KEY"], "k")
+        self.assertEqual(env["PATH"].split(":")[0], "/opt/nimbus/bin")
