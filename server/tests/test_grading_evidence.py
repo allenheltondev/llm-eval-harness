@@ -453,7 +453,7 @@ def sourced_evidence(**overrides: Any) -> dict[str, Any]:
         "reference.patch": "2" * 64,
         "faults/race.patch": "3" * 64,
     }
-    fault = {"fault": "faults/race.patch", "sha": FAULT_SHA, "applies_to": ["base"]}
+    fault = {"fault": "faults/race.patch", "sha": FAULT_SHA, "fault_semantics": "base+fault"}
     return evidence(
         **{
             "key": key(task),
@@ -506,6 +506,7 @@ def test_evidence_of_another_freeze_commit_or_case_is_refused(field):
         (lambda e: e["identity"]["files"].update({"reference.patch": "x"}), "expected a SHA-256"),
         (lambda e: e["identity"]["files"].update({"faults/b.patch": "1" * 64}), "faults: ran"),
         (lambda e: e.update(sha=HIDDEN_SHA), "sha:"),
+        (lambda e: e["faults"][0].pop("fault_semantics"), "faults[0].fault_semantics"),
         (lambda e: e.update(status="patch_failed", ok=False), "patch_failed names the patch"),
     ],
 )

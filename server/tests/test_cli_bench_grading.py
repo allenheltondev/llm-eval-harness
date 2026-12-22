@@ -1377,7 +1377,7 @@ class TestEdges:
 # --------------------------------------------------------------------------- #
 
 #: The reference rewrites base's one line as two; the first fault is incremental (a diff of
-#: the reference), the second whole (a diff of base).
+#: the reference), the second full (a diff of base).
 REFERENCE_PATCH = """\
 diff --git a/app.txt b/app.txt
 --- a/app.txt
@@ -1467,9 +1467,9 @@ class TestFreezeCommit:
         assert task["status"] == "ok"
         assert task["base_runs"][0]["failed_known"] == 2
         assert task["reference_runs"][0]["passed"] == 2
-        assert [(f["fault"], f["status"], f["applies_to"]) for f in task["faults"]] == [
-            ("faults/incremental.patch", "failed", ["reference"]),
-            ("faults/whole.patch", "failed", ["base"]),
+        assert [(f["fault"], f["status"], f["fault_semantics"]) for f in task["faults"]] == [
+            ("faults/incremental.patch", "failed", "reference+fault"),
+            ("faults/whole.patch", "failed", "base+fault"),
         ]
         # Each fault is its own broken tree: one line of the two is missing, not both.
         assert [f["failed"] for f in task["faults"]] == [1, 1]
@@ -1508,14 +1508,23 @@ class TestFreezeCommit:
         )
         assert fixtures.validation_problems(evidence, expected) == []
 
-    def test_a_fault_that_applies_to_both_trees_runs_on_the_reference(self, repos, write):
-        """Over bare base it would fail for want of the fix and look caught."""
-        sha = freeze(repos, **{"faults/whole.patch": None, "faults/either.patch": EITHER})
-        result = check(write(sourced(repos, sha)))
+    def test_a_fault_that_applies_to_both_trees_is_refused_as_ambiguous(self, repos, write):
+        path = write(sourced(repos, freeze(repos, **{"faults/either.patch": EITHER})))
+        result = check(path)
         task = validated(result)
-        assert result.code == 1 and task["status"] == "misses_fault"
-        assert task["faults"][0]["applies_to"] == ["reference", "base"]
-        assert "faults/either.patch" in result.err
+        assert result.code == 1 and task["status"] == "patch_failed"
+        assert f"ambiguous fault patch: {CASE}/faults/either.patch" in task["error"]
+        assert task["faults"] == [] and "ambiguous" in result.err
+        assert bench_grading.unvalidated_tasks(bench.load_suite(Path(path))) == ["t1"]
+
+    def test_a_fault_that_applies_to_neither_tree_carries_both_apply_errors(self, repos, write):
+        bad = WHOLE.replace("-nothing", "-something else")
+        error = validated(
+            check(write(sourced(repos, freeze(repos, **{"faults/whole.patch": bad}))))
+        )["error"]
+        assert "does not apply to base: " in error
+        assert "does not apply to base with reference.patch: " in error
+        assert error.count("app.txt: patch does not apply") == 2
 
     @pytest.mark.parametrize(
         ("patch", "text"),

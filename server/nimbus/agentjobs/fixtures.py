@@ -57,6 +57,10 @@ SOURCE_KEYS = ("repo", "commit", "case_path")
 HIDDEN_DIR = "hidden"
 REFERENCE_PATCH = "reference.patch"
 FAULTS_DIR = "faults"
+#: What a fault patch is a diff of: ``base`` (full), or the reference (incremental).
+FULL_FAULT = "base+fault"
+INCREMENTAL_FAULT = "reference+fault"
+FAULT_SEMANTICS = (FULL_FAULT, INCREMENTAL_FAULT)
 MAX_CASE_PATH = 200
 #: The most files one case may hold: their hashes are stored with its validation.
 MAX_CASE_FILES = 1000
@@ -439,10 +443,8 @@ class EvidenceRun(BaseModel):
 class FaultRun(EvidenceRun):
     fault: str = Field(max_length=256)
     sha: str = Field(pattern=hidden_tests.SHA.pattern)
-    #: Of a freeze commit's fault: the trees its patch applies to. It ran on the first.
-    applies_to: list[Literal["reference", "base"]] | None = Field(
-        default=None, min_length=1, max_length=2
-    )
+    #: How a freeze commit's fault was built (:data:`FAULT_SEMANTICS`), found by applying it.
+    fault_semantics: Literal["base+fault", "reference+fault"] | None = None
 
 
 class Isolation(BaseModel):
@@ -736,6 +738,10 @@ def _ok_problems(
     if ran != wanted:
         problems.append(f"faults: ran {ran}; identity names {wanted}")
     for index, fault in enumerate(evidence.faults):
+        if source and fault.fault_semantics is None:
+            problems.append(
+                f"faults[{index}].fault_semantics: ok needs what {fault.fault} was applied to"
+            )
         if not hidden_tests.failed_a_test(_run_dict(fault)):
             problems.append(
                 f"faults[{index}]: ok needs {fault.fault} caught by a failing hidden test"

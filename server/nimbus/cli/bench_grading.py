@@ -14,7 +14,7 @@ repository, removed afterwards:
    instead: its case directory's ``hidden/`` is what is overlaid, its reference is ``base``
    with ``reference.patch`` applied, and each fault is one ``faults/*.patch`` applied to
    that or to ``base``, whichever it is a diff of (:func:`_apply_fault`). A patch that
-   does not apply is ``patch_failed``;
+   does not apply, or a fault's that applies to both, is ``patch_failed``;
 2. **isolation**: neither the hidden ref nor the reference, by name or by commit, may be
    retrievable from the benchmark repository; nor may a freeze commit;
 3. **base gate**: the hidden paths over ``base``, then ``command``: its report must show
@@ -138,7 +138,8 @@ class _StepError(Exception):
 
 
 class _PatchError(Exception):
-    """A freeze commit's patch does not apply: a verdict on the fixture, ``patch_failed``."""
+    """A freeze commit's patch does not apply, or a fault's is ambiguous: a verdict on the
+    fixture, ``patch_failed``."""
 
 
 def _git_env() -> dict[str, str]:
@@ -469,28 +470,31 @@ _NOT_THE_HIDDEN_TESTS = (
 )
 
 
-def _apply_fault(
-    scratch: Path, source: dict[str, str], patch: str, ref: str
-) -> tuple[str, list[str]]:
-    """Commit a fault as ``ref``; the commit, and the trees its patch applies to.
+def _apply_fault(scratch: Path, source: dict[str, str], patch: str, ref: str) -> tuple[str, str]:
+    """Commit a fault as ``ref``; the commit, and which shape its patch turned out to be
+    (:data:`nimbus.agentjobs.fixtures.FAULT_SEMANTICS`).
 
-    A fault patch is either incremental (reference to faulty) or whole (base to faulty), by
-    how its case was written, so each is tried on both. One that applies to both is taken as
-    incremental: a broken change over bare ``base`` fails the hidden tests for want of the
-    fix, which would pass for catching the fault. One that applies to neither is
-    :class:`_PatchError`."""
+    A fault patch is either full (base to faulty) or incremental (reference to faulty), by
+    how its case was written, so each is tried on both trees. One that applies to both is
+    never guessed at: the wrong tree may not be faulty in the way intended (a broken change
+    over bare ``base`` fails the hidden tests for want of the fix alone). That, or applying
+    to neither, is :class:`_PatchError`."""
     shas: dict[str, str] = {}
     failures: list[str] = []
-    for name, onto in (("reference", _REFERENCE), ("base", _BASE)):
+    for semantics, onto in ((fixtures.FULL_FAULT, _BASE), (fixtures.INCREMENTAL_FAULT, _REFERENCE)):
         try:
-            shas[name] = _apply_patch(scratch, source, patch, onto, ref)
+            shas[semantics] = _apply_patch(scratch, source, patch, onto, ref)
         except _PatchError as exc:
             failures.append(str(exc))
     if not shas:
         raise _PatchError("; ".join(failures))
-    applies_to = list(shas)
-    _git(scratch, "update-ref", ref, shas[applies_to[0]])
-    return shas[applies_to[0]], applies_to
+    if len(shas) > 1:
+        raise _PatchError(
+            f"ambiguous fault patch: {source['case_path']}/{patch} applies both to base and to "
+            "base with reference.patch, so which broken solution it means cannot be told"
+        )
+    ((semantics, sha),) = shas.items()
+    return sha, semantics
 
 
 def _fetch_tests(
@@ -651,7 +655,7 @@ def validate_task(
             _fetch(scratch, grading_remote(suite), f"+{reference}:{_REFERENCE}")
             result["reference_sha"] = _commit(scratch, _REFERENCE)
         fault_shas = []
-        applies_to: dict[str, list[str]] = {}
+        semantics: dict[str, str] = {}
         for index, fault in enumerate([] if source else fault_names):
             _fetch(scratch, grading_remote(suite), f"+{fault}:{_FAULT.format(index)}")
             fault_shas.append(_commit(scratch, _FAULT.format(index)))
@@ -679,9 +683,9 @@ def validate_task(
                 scratch, source, fixtures.REFERENCE_PATCH, _BASE, _REFERENCE
             )
             for index, fault in enumerate(fault_names):
-                sha, trees = _apply_fault(scratch, source, fault, _FAULT.format(index))
+                sha, shape = _apply_fault(scratch, source, fault, _FAULT.format(index))
                 fault_shas.append(sha)
-                applies_to[fault] = trees
+                semantics[fault] = shape
 
         known: frozenset[str] = frozenset()
         for _ in range(repeats):
@@ -737,8 +741,8 @@ def validate_task(
             run = _overlay_and_run(
                 scratch, _FAULT.format(index), hidden, timeout_seconds, sandbox, known=known
             )
-            trees = {"applies_to": applies_to[fault]} if fault in applies_to else {}
-            result["faults"].append({"fault": fault, "sha": sha, **trees, **run})
+            shape = {"fault_semantics": semantics[fault]} if fault in semantics else {}
+            result["faults"].append({"fault": fault, "sha": sha, **shape, **run})
             if run["status"] == "error":
                 raise _StepError(_why_error(run, f"fault {fault}", timeout_seconds))
             if run["status"] == "failed" and not hidden_tests.failed_a_test(run):
@@ -869,12 +873,10 @@ def _detail(result: dict[str, Any]) -> str:
         caught = f"catches {len(result['faults'])} of {len(result['faults'])} faults/*.patch"
         if not result["faults"]:
             caught = "no faults/*.patch in the case, so sensitivity was not checked"
-        on_base = [f["fault"] for f in result["faults"] if f["applies_to"] == ["base"]]
-        either = [f["fault"] for f in result["faults"] if len(f["applies_to"]) > 1]
-        if on_base:
-            caught += f"; whole diffs of base: {', '.join(on_base)}"
-        if either:
-            caught += f"; apply to base too, run on reference: {', '.join(either)}"
+        else:
+            shapes = [fault["fault_semantics"] for fault in result["faults"]]
+            counts = [f"{shapes.count(shape)} {shape}" for shape in fixtures.FAULT_SEMANTICS]
+            caught += f" ({', '.join(counts)})"
     return {
         OK: "isolated; a hidden test fails on base, all pass on reference, every time; " + caught,
         PASSES_ON_BASE: "the hidden tests pass before the fix",

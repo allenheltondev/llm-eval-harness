@@ -457,14 +457,13 @@ cases/ogf-507/
 - **Hidden tests**: every file under `hidden/`, at its path below it. The rule that a
   `command` starts only from hidden files is checked when the commit is read.
 - **Reference**: `base` with `reference.patch` applied.
-- **Faults**: each `faults/*.patch` may be incremental (a diff of the reference) or whole (a
-  diff of `base`). `validate` tries each patch on both trees and uses the one it applies to.
-  One that applies to both runs on the reference, because a broken change over bare `base`
-  would fail the hidden tests just for lacking the fix. The evidence's `applies_to` lists the
-  trees, the one it ran on first, and `validate` names every fault that is not plainly
-  incremental: check those if a case's shape is not what you expect.
+- **Faults**: each `faults/*.patch` may be incremental (a diff of the reference) or full (a
+  diff of `base`). `validate` tries each patch on both trees and uses the one it applies to,
+  recorded as the fault's `fault_semantics`: `base+fault` or `reference+fault`. One that
+  applies to both (say, it touches only files the reference does not) is ambiguous and is
+  refused, never guessed at: rewrite it so that it applies to one.
 - Patches are applied by `git apply`: whole, with exact context. One that does not apply
-  (`reference.patch` to `base`, or a fault to either tree) makes the task `patch_failed`,
+  (`reference.patch` to `base`, or a fault to either tree), and an ambiguous fault, makes the task `patch_failed`,
   naming the patch.
 - Any other file in the case directory is ignored, including one in `faults/` not named
   `*.patch`. The number of faults run is in `validate`'s output.
@@ -616,7 +615,7 @@ checkout mounted, as your user); with no image it runs here, and `validate` says
 | `no_reference` | fails on `base`, but the task names no `reference`: only half checked |
 | `flaky` | the outcome, the counts or the test cases changed between repeats |
 | `misses_fault` | the hidden tests pass a deliberately broken solution |
-| `patch_failed` | a `fixture_source`'s `reference.patch` or a `faults/*.patch` does not apply; the detail names it |
+| `patch_failed` | a `fixture_source`'s `reference.patch` or a `faults/*.patch` does not apply, or a fault patch applies to both trees (ambiguous); the detail names it |
 | `not_isolated` | no `grading.remote` or `fixture_source.repo`, or it is the benchmark repository itself |
 | `exposed` | the hidden ref, the reference, a fault or the freeze commit can be fetched from the benchmark repository |
 | `error` | a git step failed, the hidden ref is not at its pinned `sha`, the case directory is missing or has no `hidden/` files or `reference.patch`, the command could not run or timed out, its report could not be read, or a run on `base`, `reference` or a fault fell short without a hidden test failing (no report, another number of test cases, a non-zero exit with every case passed, test cases that errored instead of failing, a failure of a case the reference never ran) |
