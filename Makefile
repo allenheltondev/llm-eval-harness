@@ -1,6 +1,6 @@
 .PHONY: dev dev-server dev-app lint lint-app lint-server test test-app test-server \
 	install install-app install-server validate-template e2e smoke smoke-agent-jobs \
-	package-eval-worker package-bench-validator package-server deploy-backend deploy-frontend deploy deploy-role-policy set-updraft-key set-grading-credential create-user grant-access revoke-access \
+	package-eval-worker package-bench-validator package-server deploy-backend deploy-frontend deploy deploy-role-policy set-grading-credential create-user grant-access revoke-access \
 	destroy
 
 # CloudFormation stack the infra/ SAM template deploys into. Overriding this is
@@ -163,7 +163,7 @@ smoke-agent-jobs:
 #       # a deploy without it takes the validator away. Then `make set-grading-credential` (reads the token from stdin)
 #   make deploy-backend UPDRAFT_URL=https://updraft.example.com  # only for another Updraft than the well-known
 #       # https://updraft.readysetcloud.io, which every stack reaches by default (docs/agent-jobs.md);
-#       # either way, set its API key on the app's Settings screen, or `make set-updraft-key` (reads it from stdin)
+#       # either way, set your API key on the app's Settings screen
 #   make deploy-backend APP_DOMAIN_NAME=nimbus.example.com APP_HOSTED_ZONE_ID=Z123...
 #       # serve on a custom domain (production passes these). Left off, a deploy
 #       # keeps whatever the stack has -- sam deploy reuses the previous value of
@@ -246,13 +246,8 @@ deploy-backend:
 	echo "  NIMBUS_EVAL_FUNCTION_NAME=$$(resolve_output EvalWorkerFunctionName)"; \
 	echo "  NIMBUS_EVAL_TABLE=$$(resolve_output TableName)"
 
-# Set or rotate the stack's Updraft API key (#105), read from stdin -- never a
-# make variable or argument, so it is in no command line (docs/agent-jobs.md).
-set-updraft-key:
-	@DEPLOY_REGION=$(DEPLOY_REGION) ./scripts/set-updraft-key.sh $(STACK_NAME)
-
-# Set or rotate the token the bench validator reads the grading remote with, from
-# stdin, as above.
+# Set or rotate the token the bench validator reads the grading remote with, from stdin:
+# never a make variable or argument, so it is in no command line.
 set-grading-credential:
 	@DEPLOY_REGION=$(DEPLOY_REGION) ./scripts/set-grading-credential.sh $(STACK_NAME)
 

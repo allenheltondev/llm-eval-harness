@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 #
 # Sets (or rotates) the GitHub token a stack's bench validator reads the grading
-# remote with (validate_bench; docs/agent-jobs.md), the way set-updraft-key.sh sets
-# the Updraft key: from stdin, through a 0600 file, never on a command line.
+# remote with (validate_bench; docs/agent-jobs.md): from stdin, through a 0600 file, never on
+# a command line.
 #
 # Use a fine-grained token with read-only Contents on exactly two repositories: the
 # grading repository and the benchmark repository.

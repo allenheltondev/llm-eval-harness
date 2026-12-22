@@ -21,9 +21,11 @@ from fastapi import FastAPI
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
+from nimbus.agentjobs import updraft_key
 from nimbus.agentjobs.benches import BenchStore
 from nimbus.agentjobs.store import AgentJobStore
 from nimbus.agentjobs.suites import SuiteStore
+from nimbus.agentjobs.updraft_key import StoredKey
 from nimbus.evals import cloud as evals_cloud
 from nimbus.evals.ddb_reader import EvalTable
 from nimbus.main import MCP_PATH, create_app
@@ -32,10 +34,12 @@ from nimbus.mcpserver.grant import KeyUser
 from nimbus.mcpserver.key_store import MemoryKeyStore
 from nimbus.mcpserver.keys import StoreKeyVerifier, mint_key, revoke_key
 from nimbus.routers import agent_jobs, benches, suites
+from nimbus.tenants import InstallationClaims
 from tests.fake_table import FakeTable
 from tests.test_auth import CLIENT_ID, POOL_ID, REGION
 from tests.test_benches import FakeUpdraft
 from tests.test_suites import titled
+from tests.test_tenants import issued
 
 USER = KeyUser(sub="8c1f4e2a-0b7d-4e55-9a31-2f6d0c9b7e14", username="ada", email="ada@example.com")
 SPENDING = {"dispatch_bench"}
@@ -59,14 +63,20 @@ def stack(monkeypatch) -> dict[str, Any]:
     monkeypatch.setenv("NIMBUS_AUTH_CLIENT_ID", CLIENT_ID)
     monkeypatch.setenv("NIMBUS_EVAL_TABLE", "nimbus-table")
     monkeypatch.setenv("NIMBUS_UPDRAFT_URL", "https://updraft.example.com")
-    monkeypatch.setenv("NIMBUS_UPDRAFT_API_KEY", "upd_live_0123456789abcdef")
 
     keys, directory = MemoryKeyStore(), Directory()
     monkeypatch.setattr(providers, "get_key_verifier", lambda settings: StoreKeyVerifier(keys))
     monkeypatch.setattr(providers, "get_user_directory", lambda settings: directory)
 
     table, updraft = FakeTable(), FakeUpdraft()
+    # The user's own Updraft key, of an installation that is theirs.
+    InstallationClaims(table).claim("1", USER.sub)
+    own = StoredKey(issued("1"), "secret")
+    monkeypatch.setattr(
+        updraft_key, "current_key", lambda _, tenant: own if tenant == USER.sub else None
+    )
     updraft.catalog = titled()
+    monkeypatch.setattr("nimbus.evals.ddb_reader.build_table", lambda name, region: table)
     yield {"keys": keys, "directory": directory, "table": table, "updraft": updraft}
 
 

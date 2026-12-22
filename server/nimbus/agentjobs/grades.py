@@ -42,6 +42,7 @@ from nimbus.agentjobs.benches import bench_key
 from nimbus.agentjobs.fixtures import grade_signature
 from nimbus.agentjobs.hidden_tests import HiddenTestsGrade
 from nimbus.store import ddb_items
+from nimbus.tenants import DEFAULT_TENANT
 
 GRADE_PREFIX = "GRADE#"
 #: Every grade ``record`` wrote, and every grader error it was sent: never read as grades.
@@ -86,16 +87,18 @@ class GradingRequest(BaseModel):
 
 
 class GradeStore:
-    """A benchmark's grades on the shared table."""
+    """The grades of one tenant's benchmarks on the shared table."""
 
-    def __init__(self, table: Any) -> None:
+    def __init__(self, table: Any, *, tenant: str = DEFAULT_TENANT) -> None:
         self._table = table
+        self.tenant = tenant
 
     def current(self, benchmark_id: str, job: str) -> tuple[dict[str, Any] | None, str | None]:
         """A job's stored grade (its ``hidden_tests``) and the raw item value, for a
         conditional write."""
         item = self._table.get_item(
-            Key={"pk": bench_key(benchmark_id), "sk": GRADE_PREFIX + job}, ConsistentRead=True
+            Key={"pk": bench_key(benchmark_id, self.tenant), "sk": GRADE_PREFIX + job},
+            ConsistentRead=True,
         ).get("Item")
         if not item:
             return None, None
@@ -124,7 +127,7 @@ class GradeStore:
         if new["status"] == "error":
             self._table.put_item(
                 Item={
-                    "pk": bench_key(benchmark_id),
+                    "pk": bench_key(benchmark_id, self.tenant),
                     "sk": f"{ATTEMPT_PREFIX}{grade.job}#{at}#{signature}",
                     "attempt": ddb_items.dump_json(
                         {"hidden_tests": new, "recorded_at": at, "recorded_by": recorded_by}
@@ -163,7 +166,7 @@ class GradeStore:
         try:
             self._table.put_item(
                 Item={
-                    "pk": bench_key(benchmark_id),
+                    "pk": bench_key(benchmark_id, self.tenant),
                     "sk": GRADE_PREFIX + grade.job,
                     "grade": ddb_items.dump_json({"hidden_tests": new}),
                     "recorded": ddb_items.dump_json(entry),
@@ -181,7 +184,7 @@ class GradeStore:
             }
         self._table.put_item(
             Item={
-                "pk": bench_key(benchmark_id),
+                "pk": bench_key(benchmark_id, self.tenant),
                 "sk": f"{HISTORY_PREFIX}{grade.job}#{at}#{signature}",
                 "entry": ddb_items.dump_json(entry),
             }
@@ -199,7 +202,7 @@ class GradeStore:
             (HISTORY_PREFIX, "entry", "grade"),
             (ATTEMPT_PREFIX, "attempt", "attempt"),
         ):
-            condition = Key("pk").eq(bench_key(benchmark_id)) & Key("sk").begins_with(
+            condition = Key("pk").eq(bench_key(benchmark_id, self.tenant)) & Key("sk").begins_with(
                 f"{prefix}{job}#"
             )
             start: dict[str, Any] | None = None
@@ -226,7 +229,7 @@ class GradeStore:
         for task in tasks:
             self._table.put_item(
                 Item={
-                    "pk": bench_key(benchmark_id),
+                    "pk": bench_key(benchmark_id, self.tenant),
                     "sk": GRADING_PREFIX + task.task_id,
                     "grading": ddb_items.dump_json(
                         {
@@ -253,7 +256,9 @@ class GradeStore:
     def _read(self, benchmark_id: str, prefix: str, **options: Any) -> dict[str, dict[str, Any]]:
         """Every item of the benchmark under ``prefix``, by the rest of its sort key."""
         found: dict[str, dict[str, Any]] = {}
-        condition = Key("pk").eq(bench_key(benchmark_id)) & Key("sk").begins_with(prefix)
+        condition = Key("pk").eq(bench_key(benchmark_id, self.tenant)) & Key("sk").begins_with(
+            prefix
+        )
         start: dict[str, Any] | None = None
         while True:
             query: dict[str, Any] = {"KeyConditionExpression": condition, **options}

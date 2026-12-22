@@ -27,6 +27,7 @@ from nimbus.config import Settings
 from nimbus.errors import UpstreamError, register_exception_handlers
 from nimbus.routers import benches, suites
 from nimbus.routers import settings as settings_router
+from nimbus.tenants import Tenant
 
 KEY = "upd_live_0123456789abcdef"
 URL = "https://updraft.example.com"
@@ -223,7 +224,7 @@ def test_the_environments_key_wins_over_the_secret(monkeypatch):
     env = updraft_key.current_key(Settings(updraft_api_key=KEY, updraft_api_key_secret=SECRET))
     assert env == StoredKey(KEY, "environment")
     fake = FakeSecrets(json.dumps({"apiKey": "from-secret"}))
-    monkeypatch.setattr(updraft_key, "key_store", lambda settings: store(fake))
+    monkeypatch.setattr(updraft_key, "key_store", lambda settings, tenant: store(fake))
     assert updraft_key.current_key(Settings(updraft_api_key_secret=SECRET)).api_key == (
         "from-secret"
     )
@@ -333,28 +334,31 @@ def test_a_client_cannot_be_built_without_a_key():
 
 
 def test_the_key_is_the_only_way_in(monkeypatch):
-    client = benches.get_updraft(Settings(updraft_url=URL, updraft_api_key=KEY))
+    client = benches.get_updraft(Settings(updraft_url=URL, updraft_api_key=KEY), Tenant())
     assert isinstance(client, UpdraftClient)
     # The old SigV4 fallback's execute-api URL (#109) connects nothing any more.
     monkeypatch.setenv("NIMBUS_UPDRAFT_API_URL", "https://x/prod")
     with pytest.raises(UpdraftUnavailableError) as no_key:
-        benches.get_updraft(Settings(updraft_url=URL))
+        benches.get_updraft(Settings(updraft_url=URL), Tenant())
     assert no_key.value.detail == {"missing": "api_key"}
     with pytest.raises(UpdraftUnavailableError) as no_url:
-        benches.get_updraft(Settings(updraft_api_key=KEY))
+        benches.get_updraft(Settings(updraft_api_key=KEY), Tenant())
     assert no_url.value.detail == {"missing": "url"}
     assert "not connected to Updraft" in no_url.value.message
 
 
 def test_without_a_key_or_url_the_stack_is_not_connected():
     with pytest.raises(UpdraftUnavailableError) as no_key:
-        benches.get_updraft(Settings(updraft_url=URL))
+        benches.get_updraft(Settings(updraft_url=URL), Tenant())
     assert no_key.value.detail == {"missing": "api_key"} and "Settings" in no_key.value.message
     with pytest.raises(UpdraftUnavailableError) as no_url:
-        benches.get_updraft(Settings())
+        benches.get_updraft(Settings(), Tenant())
     assert no_url.value.detail == {"missing": "url"}
-    assert suites.get_optional_updraft(Settings(updraft_url=URL)) is None
-    assert suites.get_optional_updraft(Settings(updraft_url=URL, updraft_api_key=KEY)) is not None
+    assert suites.get_optional_updraft(Settings(updraft_url=URL), Tenant()) is None
+    assert (
+        suites.get_optional_updraft(Settings(updraft_url=URL, updraft_api_key=KEY), Tenant())
+        is not None
+    )
 
 
 async def test_the_api_says_a_refused_key_is_a_bad_gateway_never_a_401():
@@ -387,8 +391,8 @@ def secrets(monkeypatch) -> FakeSecrets:
     fake = FakeSecrets()
     real = updraft_key.key_store
 
-    def fake_store(settings: Settings) -> SecretsManagerKeyStore | None:
-        return store(fake) if real(settings) is not None else None
+    def fake_store(settings: Settings, tenant: str) -> SecretsManagerKeyStore | None:
+        return store(fake) if real(settings, tenant) is not None else None
 
     monkeypatch.setattr(updraft_key, "key_store", fake_store)
     monkeypatch.setattr(settings_router, "key_store", fake_store)
@@ -565,11 +569,13 @@ def test_an_invalid_key_is_never_handed_to_the_http_client():
 
 def test_every_key_source_is_checked_before_use(secrets):
     with pytest.raises(contract.UpdraftKeyInvalidError) as env:
-        benches.get_updraft(Settings(updraft_url=URL, updraft_api_key="kéy_0123456789abcdef"))
+        benches.get_updraft(
+            Settings(updraft_url=URL, updraft_api_key="kéy_0123456789abcdef"), Tenant()
+        )
     assert env.value.detail == {"source": "NIMBUS_UPDRAFT_API_KEY"}
     secrets.value = json.dumps({"apiKey": "tiny"})
     with pytest.raises(contract.UpdraftKeyInvalidError) as stored:
-        benches.get_updraft(Settings(updraft_url=URL, updraft_api_key_secret=SECRET))
+        benches.get_updraft(Settings(updraft_url=URL, updraft_api_key_secret=SECRET), Tenant())
     assert "Settings" in stored.value.detail["source"]
     with pytest.raises(contract.UpdraftKeyInvalidError):
         store(FakeSecrets()).put("tiny")

@@ -20,7 +20,7 @@ unknown, never absent.
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from datetime import UTC, datetime
 from typing import Any
 
@@ -153,10 +153,19 @@ class AgentJobStore:
     Args:
         table: A ``boto3`` DynamoDB *resource* ``Table``.
         retention_days: ``HistoryRetentionDays``; ``0`` keeps jobs forever.
+        sees: Which stored jobs a read may answer with (a tenant's own,
+            :meth:`nimbus.tenants.Tenant.sees_job`); every one when left out.
     """
 
-    def __init__(self, table: Any, *, retention_days: int = ddb_items.KEEP_FOREVER) -> None:
+    def __init__(
+        self,
+        table: Any,
+        *,
+        retention_days: int = ddb_items.KEEP_FOREVER,
+        sees: Callable[[Mapping[str, Any]], bool] = lambda job: True,
+    ) -> None:
         self._table = table
+        self._sees = sees
         self._retention_days = retention_days
 
     @property
@@ -174,12 +183,13 @@ class AgentJobStore:
         """One job by its ``{stack}#{jobId}`` id, or ``None``."""
         response = self._table.get_item(Key={"pk": f"{AGENTJOB_PARTITION}#{ref}", "sk": META_SK})
         item = response.get("Item")
-        return record_of(item) if item else None
+        return record_of(item) if item and self._sees(item) else None
 
     def page(
         self, *, limit: int, cursor: str | None = None
     ) -> tuple[list[dict[str, Any]], str | None]:
-        """One newest-first page of jobs, and the cursor of the next."""
+        """One newest-first page of jobs, and the cursor of the next. A page may be short
+        with another after it: jobs this reader may not see are left out."""
         query: dict[str, Any] = {
             "IndexName": GSI1_INDEX_NAME,
             "KeyConditionExpression": Key(GSI1_PK).eq(AGENTJOB_PARTITION),
@@ -188,10 +198,19 @@ class AgentJobStore:
         }
         if cursor:
             query["ExclusiveStartKey"] = ddb_items.decode_cursor(cursor, AGENTJOB_PARTITION)
-        response = self._table.query(**query)
-        last = response.get("LastEvaluatedKey")
-        next_cursor = ddb_items.encode_cursor(str(last[GSI1_SK]), str(last["pk"])) if last else None
-        return [record_of(item) for item in response.get("Items", [])], next_cursor
+        while True:
+            response = self._table.query(**query)
+            last = response.get("LastEvaluatedKey")
+            seen = [item for item in response.get("Items", []) if self._sees(item)]
+            # A page holding only jobs this reader may not see is not the end of its own.
+            if seen or not last:
+                break
+            query["ExclusiveStartKey"] = last
+        # From the last job answered with, never the last one read: a cursor spells out its
+        # job's id and time, and that one may be another reader's.
+        end = seen[-1] if seen and last else None
+        next_cursor = ddb_items.encode_cursor(str(end[GSI1_SK]), str(end["pk"])) if end else None
+        return [record_of(item) for item in seen], next_cursor
 
     def between(
         self, since: datetime, until: datetime, *, max_jobs: int = MAX_COMPARED_JOBS
@@ -223,7 +242,7 @@ class AgentJobStore:
             if start is not None:
                 query["ExclusiveStartKey"] = start
             response = self._table.query(**query)
-            yield from response.get("Items", [])
+            yield from (item for item in response.get("Items", []) if self._sees(item))
             start = response.get("LastEvaluatedKey")
             if not start:
                 return

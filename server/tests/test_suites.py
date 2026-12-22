@@ -28,6 +28,7 @@ from nimbus.agentjobs.suites import (
 )
 from nimbus.errors import BadRequestError, ConflictError, NotFoundError, register_exception_handlers
 from nimbus.routers import agent_jobs, benches, suites
+from nimbus.tenants import Tenant
 from tests.fake_table import FakeTable
 from tests.test_benches import FakeUpdraft, catalog
 
@@ -394,13 +395,14 @@ def test_without_a_table_or_updraft_the_routes_say_so():
     from nimbus.config import Settings
 
     with pytest.raises(benches.BenchesUnavailableError):
-        suites.get_suite_store(Settings(eval_table=None))
-    assert suites.get_optional_updraft(Settings(updraft_url=None)) is None
+        suites.get_suite_store(Settings(eval_table=None), Tenant())
+    assert suites.get_optional_updraft(Settings(updraft_url=None), Tenant()) is None
     connected = suites.get_optional_updraft(
-        Settings(updraft_url="https://u.example", updraft_api_key="upd_live_0123456789abcdef")
+        Settings(updraft_url="https://u.example", updraft_api_key="upd_live_0123456789abcdef"),
+        Tenant(),
     )
     assert connected is not None
-    store = suites.get_suite_store(Settings(eval_table="t", aws_region="us-east-1"))
+    store = suites.get_suite_store(Settings(eval_table="t", aws_region="us-east-1"), Tenant())
     assert isinstance(store, SuiteStore)
 
 

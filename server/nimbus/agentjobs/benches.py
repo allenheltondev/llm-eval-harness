@@ -80,6 +80,7 @@ from nimbus.agentjobs.teams import (
 from nimbus.errors import AppError, BadRequestError, ConflictError, NotFoundError
 from nimbus.store import ddb_items
 from nimbus.store.ddb_items import GSI1_PK, GSI1_SK, META_SK
+from nimbus.tenants import DEFAULT_TENANT, listing, scoped
 
 BENCH_PARTITION = "BENCHMARK"
 CELL_PREFIX = "CELL#"
@@ -131,8 +132,8 @@ class UpdraftRefusedError(AppError):
     code = "updraft_refused"
 
 
-def bench_key(benchmark_id: str) -> str:
-    return f"{BENCH_PARTITION}#{benchmark_id}"
+def bench_key(benchmark_id: str, tenant: str = DEFAULT_TENANT) -> str:
+    return scoped(BENCH_PARTITION, tenant, benchmark_id)
 
 
 def cell_key(task_id: str, team: str, trial: int) -> str:
@@ -620,10 +621,17 @@ class UpdraftClient:
 
 
 class BenchStore:
-    """Benches and their dispatched cells on the shared table."""
+    """One tenant's benches and their dispatched cells on the shared table."""
 
-    def __init__(self, table: Any, *, clock: Callable[[], float] = time.time) -> None:
+    def __init__(
+        self,
+        table: Any,
+        *,
+        tenant: str = DEFAULT_TENANT,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
         self._table = table
+        self.tenant = tenant
         self._clock = clock
 
     @property
@@ -631,9 +639,12 @@ class BenchStore:
         """The table the benches are on: where their validations and grades are kept too."""
         return self._table
 
+    def _pk(self, benchmark_id: str) -> str:
+        return bench_key(benchmark_id, self.tenant)
+
     def get(self, benchmark_id: str) -> dict[str, Any] | None:
         item = self._table.get_item(
-            Key={"pk": bench_key(benchmark_id), "sk": META_SK}, ConsistentRead=True
+            Key={"pk": self._pk(benchmark_id), "sk": META_SK}, ConsistentRead=True
         ).get("Item")
         return ddb_items.parse_json(item.get("bench"), default=None) if item else None
 
@@ -646,7 +657,7 @@ class BenchStore:
     def list(self) -> list[dict[str, Any]]:
         response = self._table.query(
             IndexName=ddb_items.GSI1_INDEX_NAME,
-            KeyConditionExpression=Key(GSI1_PK).eq(BENCH_PARTITION),
+            KeyConditionExpression=Key(GSI1_PK).eq(listing(BENCH_PARTITION, self.tenant)),
             ScanIndexForward=False,
             Limit=MAX_LISTED,
         )
@@ -689,9 +700,9 @@ class BenchStore:
 
     def _item(self, bench: Mapping[str, Any]) -> dict[str, Any]:
         return {
-            "pk": bench_key(bench["benchmark_id"]),
+            "pk": self._pk(bench["benchmark_id"]),
             "sk": META_SK,
-            GSI1_PK: BENCH_PARTITION,
+            GSI1_PK: listing(BENCH_PARTITION, self.tenant),
             GSI1_SK: bench["created_at"],
             "version": bench["version"],
             "bench": ddb_items.dump_json(dict(bench)),
@@ -715,7 +726,7 @@ class BenchStore:
         start: dict[str, Any] | None = None
         while True:
             kwargs: dict[str, Any] = {
-                "KeyConditionExpression": Key("pk").eq(bench_key(benchmark_id))
+                "KeyConditionExpression": Key("pk").eq(self._pk(benchmark_id))
                 & Key("sk").begins_with(prefix),
                 "ConsistentRead": True,
             }
@@ -784,7 +795,7 @@ class BenchStore:
         """Remove a run's record, unless another dispatch has taken the run since."""
         try:
             self._table.delete_item(
-                Key={"pk": bench_key(benchmark_id), "sk": key},
+                Key={"pk": self._pk(benchmark_id), "sk": key},
                 ConditionExpression=Attr("claim").eq(claimed["claim"]),
             )
         except ClientError as exc:
@@ -795,7 +806,7 @@ class BenchStore:
         self, benchmark_id: str, key: str, record: Mapping[str, Any], **condition: Any
     ) -> None:
         item = {
-            "pk": bench_key(benchmark_id),
+            "pk": self._pk(benchmark_id),
             "sk": key,
             "claim": record["claim"],
             "result": ddb_items.dump_json(
@@ -809,7 +820,7 @@ class BenchStore:
         whose job was dispatched keeps that result: a refusal another dispatch was given
         says nothing of it."""
         item = {
-            "pk": bench_key(benchmark_id),
+            "pk": self._pk(benchmark_id),
             "sk": key,
             "result": ddb_items.dump_json(
                 {**result, "transport": contract.TRANSPORT, "at": _now()}

@@ -172,7 +172,9 @@ class Hooks(unittest.TestCase):
         def body(payload: object) -> bytes:
             return json.dumps({"microvmId": "m", "runHookPayload": json.dumps(payload)}).encode()
 
-        self.assertEqual(hooks.asked(body({"key": "k", "run_id": "r"})), ("k", "r", "m"))
+        self.assertEqual(
+            hooks.asked(body({"key": "k", "run_id": "r", "tenant": "t"})), ("k", "r", "t", "m")
+        )
         for bad in (b"", b"{}", body({}), body([]), body({"key": "k", "run_id": 1})):
             self.assertIsNone(hooks.asked(bad))
 
@@ -182,14 +184,15 @@ class Hooks(unittest.TestCase):
             mock.patch.object(hooks, "serve_pulls", side_effect=OSError("no")),
             mock.patch.object(hooks, "terminate", ended),
         ):
-            hooks.run("k", "r", "m")
+            hooks.run("k", "r", "t", "m")
         ended.assert_called_once_with("m")
 
     def test_the_validator_is_given_its_run_and_nothing_else_of_the_machine(self) -> None:
         given = {name: "x" for name in hooks.PASSED_ON} | {"AWS_SECRET_ACCESS_KEY": "s"}
-        env = hooks.validator_env("k", "r", "m", given)
+        env = hooks.validator_env("k", "r", "t", "m", given)
         self.assertNotIn("AWS_SECRET_ACCESS_KEY", env)
         self.assertEqual(env["NIMBUS_VALIDATION_KEY"], "k")
+        self.assertEqual(env["NIMBUS_VALIDATION_TENANT"], "t")
         self.assertEqual(env["PATH"].split(":")[0], "/opt/nimbus/bin")
 
 
@@ -504,7 +507,7 @@ def test_the_hooks_start_one_run_and_no_more(monkeypatch):
         except urllib.error.HTTPError as exc:
             return exc.code
 
-    payload = json.dumps({"key": "k", "run_id": "r"})
+    payload = json.dumps({"key": "k", "run_id": "r", "tenant": "t"})
     body = json.dumps({"microvmId": "m", "runHookPayload": payload}).encode()
     try:
         assert post(hooks.PREFIX + "ready") == 200
@@ -515,7 +518,7 @@ def test_the_hooks_start_one_run_and_no_more(monkeypatch):
     finally:
         server.shutdown()
         server.server_close()
-    assert runs == [("k", "r", "m")]
+    assert runs == [("k", "r", "t", "m")]
 
 
 def test_the_validator_runs_as_an_ordinary_user_and_then_the_microvm_ends(monkeypatch, capsys):
@@ -527,10 +530,10 @@ def test_the_validator_runs_as_an_ordinary_user_and_then_the_microvm_ends(monkey
     monkeypatch.setattr("boto3.client", lambda *_, **__: client)
     for name in hooks.PASSED_ON:
         monkeypatch.setenv(name, "x")
-    hooks.run("k", "r", "m")
+    hooks.run("k", "r", "t", "m")
     (argv,), given = started.call_args
     assert argv[-1] == "nimbus.worker.bench_validator"
     assert (given["user"], given["group"], given["extra_groups"]) == (1000, 1000, [])
     client.terminate_microvm.assert_called_once_with(microvmIdentifier="m")
-    hooks.run("k", "r", "m")  # one it may not end is left to its maximum duration
+    hooks.run("k", "r", "t", "m")  # one it may not end is left to its maximum duration
     assert "could not terminate: RuntimeError" in capsys.readouterr().out

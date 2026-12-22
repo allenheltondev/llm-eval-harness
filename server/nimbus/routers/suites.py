@@ -23,6 +23,7 @@ from nimbus.agentjobs.suites import (
     runs_of,
     suite_id_ok,
 )
+from nimbus.agentjobs.updraft import UpdraftInstallationError
 from nimbus.agentjobs.validations import ValidationStore
 from nimbus.config import Settings, get_settings
 from nimbus.errors import BadRequestError
@@ -33,23 +34,28 @@ from nimbus.routers.benches import (
     get_updraft,
     get_validation_store,
 )
+from nimbus.tenants import Tenant, get_tenant
 
 router = APIRouter(tags=["suites"])
 
 
-def get_suite_store(settings: Settings = Depends(get_settings)) -> SuiteStore:
+def get_suite_store(
+    settings: Settings = Depends(get_settings), tenant: Tenant = Depends(get_tenant)
+) -> SuiteStore:
     if not settings.eval_table:
         raise BenchesUnavailableError(
             "Suites are stored in the deployed table; this server has none configured"
         )
-    return SuiteStore(build_table(settings.eval_table, settings.aws_region))
+    return SuiteStore(build_table(settings.eval_table, settings.aws_region), tenant=tenant.id)
 
 
-def get_optional_updraft(settings: Settings = Depends(get_settings)) -> UpdraftClient | None:
+def get_optional_updraft(
+    settings: Settings = Depends(get_settings), tenant: Tenant = Depends(get_tenant)
+) -> UpdraftClient | None:
     """Updraft, when this stack is connected to it: a snapshot reads issue titles there."""
     try:
-        return get_updraft(settings)
-    except UpdraftUnavailableError:
+        return get_updraft(settings, tenant)
+    except (UpdraftUnavailableError, UpdraftInstallationError):
         return None
 
 

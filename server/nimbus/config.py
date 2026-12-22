@@ -167,6 +167,9 @@ class Settings(BaseSettings):
     #: The Secrets Manager secret (name or ARN) holding the key, set and rotated from the
     #: app's Settings screen (nimbus.agentjobs.updraft_key). The template injects it.
     updraft_api_key_secret: str | None = None
+    #: Where each user's Updraft API keys are: ``{prefix}/{sub}/updraft-api-key`` in
+    #: Secrets Manager (nimbus.tenants). The template injects it.
+    tenant_secret_prefix: str | None = None
 
     #: The CodeBuild project that runs a bench's hidden-test validations
     #: (nimbus.agentjobs.validation_runs): the server itself can run no container. Unset:
@@ -268,6 +271,7 @@ class Settings(BaseSettings):
         "auth_required_group",
         "updraft_api_key",
         "updraft_api_key_secret",
+        "tenant_secret_prefix",
         "bench_validator_project",
         "bench_validator_microvm_image",
         "bench_validator_microvm_role",

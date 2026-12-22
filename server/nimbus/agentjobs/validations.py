@@ -31,6 +31,7 @@ from botocore.exceptions import ClientError
 from nimbus.agentjobs.fixtures import ValidationEvidence, evidence_digest
 from nimbus.errors import ConflictError
 from nimbus.store import ddb_items
+from nimbus.tenants import DEFAULT_TENANT, scoped
 
 PARTITION = "VALIDATION"
 CURRENT_SK = "CURRENT"
@@ -39,8 +40,8 @@ RECORD_PREFIX = "REC#"
 ATTEMPTS = 4
 
 
-def validation_pk(key: str) -> str:
-    return f"{PARTITION}#{key}"
+def validation_pk(key: str, tenant: str = DEFAULT_TENANT) -> str:
+    return scoped(PARTITION, tenant, key)
 
 
 def parse_time(value: Any) -> datetime | None:
@@ -59,14 +60,16 @@ def is_ok(record: Mapping[str, Any] | None) -> bool:
 
 
 class ValidationStore:
-    """Validation records on the shared table."""
+    """One tenant's validation records on the shared table. The same fixture in two tenants is
+    validated in each: neither is told of the other's evidence."""
 
-    def __init__(self, table: Any) -> None:
+    def __init__(self, table: Any, *, tenant: str = DEFAULT_TENANT) -> None:
         self._table = table
+        self.tenant = tenant
 
     def current(self, key: str) -> dict[str, Any] | None:
         item = self._table.get_item(
-            Key={"pk": validation_pk(key), "sk": CURRENT_SK}, ConsistentRead=True
+            Key={"pk": validation_pk(key, self.tenant), "sk": CURRENT_SK}, ConsistentRead=True
         ).get("Item")
         return ddb_items.parse_json(item.get("record"), default=None) if item else None
 
@@ -80,7 +83,7 @@ class ValidationStore:
         start: dict[str, Any] | None = None
         while True:
             query: dict[str, Any] = {
-                "KeyConditionExpression": Key("pk").eq(validation_pk(key))
+                "KeyConditionExpression": Key("pk").eq(validation_pk(key, self.tenant))
                 & Key("sk").begins_with(RECORD_PREFIX)
             }
             if start is not None:
@@ -97,7 +100,8 @@ class ValidationStore:
 
     def _record(self, key: str, digest: str) -> dict[str, Any] | None:
         item = self._table.get_item(
-            Key={"pk": validation_pk(key), "sk": RECORD_PREFIX + digest}, ConsistentRead=True
+            Key={"pk": validation_pk(key, self.tenant), "sk": RECORD_PREFIX + digest},
+            ConsistentRead=True,
         ).get("Item")
         return ddb_items.parse_json(item.get("record"), default=None) if item else None
 
@@ -129,7 +133,7 @@ class ValidationStore:
             try:
                 self._table.put_item(
                     Item={
-                        "pk": validation_pk(key),
+                        "pk": validation_pk(key, self.tenant),
                         "sk": RECORD_PREFIX + digest,
                         "record": ddb_items.dump_json(record),
                     },
@@ -158,7 +162,7 @@ class ValidationStore:
         ``historical`` (older than the current one)."""
         for _ in range(ATTEMPTS):
             item = self._table.get_item(
-                Key={"pk": validation_pk(key), "sk": CURRENT_SK}, ConsistentRead=True
+                Key={"pk": validation_pk(key, self.tenant), "sk": CURRENT_SK}, ConsistentRead=True
             ).get("Item")
             current = ddb_items.parse_json(item.get("record"), default=None) if item else None
             if item is not None and item.get("digest") == digest:
@@ -170,7 +174,7 @@ class ValidationStore:
             try:
                 self._table.put_item(
                     Item={
-                        "pk": validation_pk(key),
+                        "pk": validation_pk(key, self.tenant),
                         "sk": CURRENT_SK,
                         "digest": digest,
                         "record": ddb_items.dump_json(superseding),

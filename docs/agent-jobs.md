@@ -289,6 +289,42 @@ Updraft job.
    varies within a team, or trials were excluded. A ranking also needs 20 decided, paired
    tasks: trials of one task do not add to that.
 
+### Whose benchmarks
+
+Benches, suites, grades and validation evidence belong to a **user**, by their Cognito `sub`:
+that of the sign-in, or of the user an MCP key acts as. A request cannot name one. Another
+user's bench answers 404, two users may use the same ids, and the same fixture is validated
+for each.
+
+**Moving what was there before.** What a stack stored before this names no user, so nobody
+sees it until it is moved to one. After deploying, run this once per stack, with
+administrator credentials for its account (AWS CloudShell has all it needs):
+
+```bash
+python3 scripts/move_benches_to_user.py --stack llm-eval-harness --email you@example.com
+```
+
+It lists what it would do; add `--apply` to do it. It copies the benches, suites, grades and
+evidence, the ownership of the Updraft installations whose jobs are stored, and the stack's
+Updraft API key. It never overwrites what the user has: a bench or suite whose id they already
+used again, or changed before all of it was moved, is left where it is, and said. The old items stay, unseen, until it is run with
+`--apply --delete-old`, which removes only what was moved whole.
+
+| Whose | Key |
+|---|---|
+| a user's | `BENCHMARK#T#{sub}#{id}`, `BENCHSUITE#T#{sub}#{id}`, `VALIDATION#T#{sub}#{key}` |
+| from before, or a server nobody signs in to | `BENCHMARK#{id}`, `BENCHSUITE#{id}`, `VALIDATION#{key}` |
+
+**Updraft.** Each user saves their own API key under Settings, and cannot dispatch until they
+do. Nimbus asks Updraft whether it accepts the key, then makes the installation the key names
+theirs: they see its jobs, those already stored included. An installation is one user's, for
+good. A key of someone else's is refused, when it is set and at every dispatch, because its
+jobs would be reported to them. Jobs of an installation nobody has are stored, and seen by
+nobody until someone saves a key of it.
+
+Not separated: evaluations and runs outside benches, saved MCP servers and the list of MCP
+keys are the whole stack's.
+
 ### Hidden tests
 
 A task's hidden tests are a test suite no entrant sees. They are Nimbus's, start to finish:

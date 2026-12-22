@@ -535,15 +535,15 @@ def test_updraft_is_reached_by_url_with_a_key_kept_in_a_secret(
     secret = resources["UpdraftApiKeySecret"]
     assert secret["Type"] == "AWS::SecretsManager::Secret"
     assert secret["Condition"] == "DeployServer"
-    # Created empty, so no deploy writes or overwrites it: Settings (or
-    # `make set-updraft-key`, from stdin) sets it.
+    # From before each user had their own. A deploy that removed it would lose the key
+    # before scripts/move_benches_to_user.py could copy it.
     assert "SecretString" not in secret["Properties"]
     assert "GenerateSecretString" not in secret["Properties"]
     assert template["Outputs"]["UpdraftApiKeySecretArn"]["Value"] == {
         "Fn::Ref": "UpdraftApiKeySecret"
     }
     env = _env(resources, "ServerFunction")
-    assert env["NIMBUS_UPDRAFT_API_KEY_SECRET"] == {"Fn::Ref": "UpdraftApiKeySecret"}
+    assert "NIMBUS_UPDRAFT_API_KEY_SECRET" not in env
     assert env["NIMBUS_UPDRAFT_URL"]["Fn::If"][1] == {"Fn::Ref": "UpdraftUrl"}
     # Left empty, a stack reaches Updraft at its well-known URL: no deploy has to name
     # it, and a stack that stored an empty value before gets it too.
@@ -555,8 +555,12 @@ def test_updraft_is_reached_by_url_with_a_key_kept_in_a_secret(
         for s in policy["Statement"]
         if isinstance(s, dict) and "Action" in s
     ]
-    (grant,) = [s for s in statements if s["Resource"] == {"Fn::Ref": "UpdraftApiKeySecret"}]
+    # Each user's key is in a secret of their own, which the server makes. It reads no other.
+    (grant,) = [s for s in statements if "secretsmanager" in str(s["Action"])]
+    assert grant["Resource"]["Fn::Sub"].endswith(":secret:/nimbus/${AWS::StackName}/tenant/*")
+    assert env["NIMBUS_TENANT_SECRET_PREFIX"] == {"Fn::Sub": "/nimbus/${AWS::StackName}/tenant"}
     assert sorted(grant["Action"]) == [
+        "secretsmanager:CreateSecret",
         "secretsmanager:GetSecretValue",
         "secretsmanager:PutSecretValue",
     ]
