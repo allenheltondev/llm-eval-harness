@@ -268,3 +268,10 @@ def test_deploy_backend_sends_explicit_empties_to_remove_the_domain():
     overrides = _deploy_overrides("APP_DOMAIN_NAME=", "APP_HOSTED_ZONE_ID=")
     assert "'AppDomainName=\"\"'" in overrides
     assert "'AppHostedZoneId=\"\"'" in overrides
+
+
+def test_a_dry_run_of_the_deploy_never_runs_it():
+    """GNU make executes a recipe line that names $(MAKE) even under `make -n`."""
+    makefile = (SCRIPT.parent.parent / "Makefile").read_text()
+    recipe = makefile.split("\ndeploy-backend:\n", 1)[1].split("\n\n", 1)[0]
+    assert "$(MAKE)" not in recipe and "BenchValidatorArtifactKey" in recipe

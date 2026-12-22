@@ -142,12 +142,21 @@ def sandbox_of(suite: bench.Suite) -> dict[str, str] | None:
 
 
 class _StepError(Exception):
-    """A git step or the command could not be carried out: an ``error``."""
+    """A git step or the command could not be carried out: an ``error``. ``code`` names the
+    problem without quoting anything of the fixture (the message may name its files)."""
+
+    def __init__(self, message: str, code: str = "git_failed") -> None:
+        super().__init__(message)
+        self.code = code
 
 
 class _PatchError(Exception):
     """A freeze commit's patch does not apply, or a fault's is ambiguous: a verdict on the
-    fixture, ``patch_failed``."""
+    fixture, ``patch_failed``. ``code`` as for :class:`_StepError`."""
+
+    def __init__(self, message: str, code: str = "patch_does_not_apply") -> None:
+        super().__init__(message)
+        self.code = code
 
 
 def _git_env() -> dict[str, str]:
@@ -170,7 +179,9 @@ def _run_git(
     except FileNotFoundError:
         raise AppError("hidden tests need `git`") from None
     except subprocess.TimeoutExpired:
-        raise _StepError(f"git {args[0]} timed out after {GIT_TIMEOUT_SECONDS} s") from None
+        raise _StepError(
+            f"git {args[0]} timed out after {GIT_TIMEOUT_SECONDS} s", "git_timed_out"
+        ) from None
 
 
 def _git_bytes(directory: Path, *args: str, env: dict[str, str] | None = None) -> bytes:
@@ -492,6 +503,16 @@ def _why_no_evidence(run: dict[str, Any], where: str, hidden: dict[str, Any]) ->
     }.get(run.get("reason") or "", _NOT_THE_HIDDEN_TESTS.format(where=where))
 
 
+def _run_code(run: dict[str, Any]) -> str:
+    """The name of what went wrong in a run that is no evidence (:func:`_why_error`,
+    :func:`_why_no_evidence`)."""
+    if run["timed_out"]:
+        return "timed_out"
+    if run.get("reason"):
+        return str(run["reason"])
+    return "could_not_run" if run["status"] == "error" else "no_hidden_test_failed"
+
+
 #: A failure on base or a fault that is not of a test case the reference ran.
 _NOT_THE_HIDDEN_TESTS = (
     "no test case the reference ran failed on {where}: what failed there is not one of the "
@@ -516,19 +537,18 @@ def _apply_fault(scratch: Path, source: dict[str, str], patch: str, ref: str) ->
         except _PatchError as exc:
             failures.append(str(exc))
     if not shas:
-        raise _PatchError("; ".join(failures))
+        raise _PatchError("; ".join(failures), "fault_applies_to_neither_tree")
     if len(shas) > 1:
         raise _PatchError(
             f"ambiguous fault patch: {source['case_path']}/{patch} applies both to base and to "
-            "base with reference.patch, so which broken solution it means cannot be told"
+            "base with reference.patch, so which broken solution it means cannot be told",
+            "ambiguous_fault_patch",
         )
     ((semantics, sha),) = shas.items()
     return sha, semantics
 
 
-def _fetch_tests(
-    scratch: Path, suite: bench.Suite, task: dict[str, Any]
-) -> dict[str, str] | None:
+def _fetch_tests(scratch: Path, suite: bench.Suite, task: dict[str, Any]) -> dict[str, str] | None:
     """Fetch the task's hidden tests from the grading remote into the store, and commit what
     a workspace overlays, alone, as ``_HIDDEN``: the hidden ref's ``paths``, checked against
     its pinned commit; or everything under a freeze commit's ``hidden/``. Returns the hash of
@@ -540,19 +560,24 @@ def _fetch_tests(
         names = [path.split("/", 1)[1] for path in files if path.startswith("hidden/")]
         problems = hidden_tests.command_problems(hidden["command"], names, "hidden_tests.command")
         if problems:
-            raise _StepError("; ".join(problems))
+            raise _StepError("; ".join(problems), "command_not_from_hidden_files")
         # `hidden/` is itself a tree of the checkout's shape: its root goes over the root.
         _commit_hidden(scratch, f"{_TESTS}:{source['case_path']}/hidden")
         return files
     _fetch(scratch, grading_remote(suite), f"+{hidden['ref']}:{_TESTS}")
     at = _commit(scratch, _TESTS)
     if at != hidden["sha"]:
-        raise _StepError(f"{hidden['ref']} is at {at[:12]}, not the pinned {hidden['sha'][:12]}")
+        raise _StepError(
+            f"{hidden['ref']} is at {at[:12]}, not the pinned {hidden['sha'][:12]}",
+            "hidden_ref_moved",
+        )
     _git(scratch, "read-tree", "--empty")
     for path in hidden["paths"]:
         listed = _git_bytes(scratch, "ls-tree", "-r", "-z", hidden["sha"], "--", path)
         if not listed:
-            raise _StepError(f"hidden_tests.paths: {path} is not in {hidden['sha'][:12]}")
+            raise _StepError(
+                f"hidden_tests.paths: {path} is not in {hidden['sha'][:12]}", "hidden_path_missing"
+            )
         added = _run_git(scratch, "update-index", "-z", "--index-info", stdin=listed)
         if added.returncode != 0:
             raise _StepError(f"hidden_tests.paths: {path} could not be read")
@@ -574,15 +599,20 @@ def _fetch_case(scratch: Path, source: dict[str, str]) -> dict[str, str]:
     """Fetch the freeze commit; the SHA-256 of each input in the case directory, by path."""
     _fetch(scratch, source["repo"], f"+{source['commit']}:{_TESTS}")
     if _commit(scratch, _TESTS) != source["commit"]:
-        raise _StepError(f"fixture_source.commit {source['commit'][:12]} is not a commit")
+        raise _StepError(
+            f"fixture_source.commit {source['commit'][:12]} is not a commit",
+            "freeze_commit_invalid",
+        )
     case = f"{source['case_path']} at {source['commit'][:12]}"
     listed = _run_git(scratch, "ls-tree", "-r", "-z", f"{_TESTS}:{source['case_path']}")
     if listed.returncode != 0:
-        raise _StepError(f"the freeze commit has no directory {case}")
+        raise _StepError(f"the freeze commit has no directory {case}", "case_path_missing")
     try:
         entries = [entry for entry in listed.stdout.decode().split("\0") if entry]
     except UnicodeDecodeError:
-        raise _StepError(f"{case} holds a file name that is not UTF-8") from None
+        raise _StepError(
+            f"{case} holds a file name that is not UTF-8", "case_file_name_invalid"
+        ) from None
     files: dict[str, str] = {}
     for entry in entries:
         about, path = entry.split("\t", 1)
@@ -593,16 +623,20 @@ def _fetch_case(scratch: Path, source: dict[str, str]) -> dict[str, str]:
         if mode not in ("100644", "100755") and not (
             mode == "120000" and path.startswith("hidden/")
         ):
-            raise _StepError(f"{path} in {case} is not a regular file")
+            raise _StepError(f"{path} in {case} is not a regular file", "case_file_not_regular")
         files[path] = hashlib.sha256(_git_bytes(scratch, "cat-file", "blob", blob)).hexdigest()
     if len(files) > fixtures.MAX_CASE_FILES:
-        raise _StepError(f"{case} holds more than {fixtures.MAX_CASE_FILES} files")
+        raise _StepError(
+            f"{case} holds more than {fixtures.MAX_CASE_FILES} files", "too_many_case_files"
+        )
     if not any(path.startswith("hidden/") for path in files):
-        raise _StepError(f"{case} has no {fixtures.HIDDEN_DIR}/ files")
+        raise _StepError(f"{case} has no {fixtures.HIDDEN_DIR}/ files", "hidden_files_missing")
     if fixtures.REFERENCE_PATCH not in files:
-        raise _StepError(f"{case} has no {fixtures.REFERENCE_PATCH}")
+        raise _StepError(f"{case} has no {fixtures.REFERENCE_PATCH}", "reference_patch_missing")
     if len(fixtures.fault_files(files)) > fixtures.MAX_FAULTS:
-        raise _StepError(f"{case} holds more than {fixtures.MAX_FAULTS} fault patches")
+        raise _StepError(
+            f"{case} holds more than {fixtures.MAX_FAULTS} fault patches", "too_many_faults"
+        )
     return files
 
 
@@ -659,8 +693,17 @@ def validate_task(
     timeout_seconds: float,
     repeats: int,
     sandbox: dict[str, str] | None,
+    *,
+    failure: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Qualify one task's hidden tests (module docstring) in a scratch repository."""
+    """Qualify one task's hidden tests (module docstring) in a scratch repository.
+
+    The one implementation of the gates: the stack's validator
+    (:mod:`nimbus.worker.bench_validator`) calls it too. ``failure``, when given, is filled
+    for an ``error`` or a ``patch_failed`` with the ``gate`` it happened at
+    (:data:`nimbus.agentjobs.validation_runs.GATES`) and the ``error``'s name, neither of
+    which quotes the fixture."""
+    gate = "fetch"
     hidden = task["hidden_tests"]
     source = task.get("fixture_source")
     result: dict[str, Any] = {
@@ -688,7 +731,10 @@ def validate_task(
     scratch = Path(tempfile.mkdtemp(prefix="nimbus-bench-validate-"))
     try:
         _git(scratch, "init", "-q")
-        _fetch(scratch, repository_url(suite.repository), f"+{task['base']}:{_BASE}")
+        try:
+            _fetch(scratch, repository_url(suite.repository), f"+{task['base']}:{_BASE}")
+        except _StepError as exc:
+            raise _StepError(str(exc), "base_not_fetchable") from None
         files = _fetch_tests(scratch, suite, task)
         reference = result["reference"]
         fault_names = task.get("faults") or []
@@ -704,6 +750,7 @@ def validate_task(
             _fetch(scratch, grading_remote(suite), f"+{fault}:{_FAULT.format(index)}")
             fault_shas.append(_commit(scratch, _FAULT.format(index)))
 
+        gate = "isolation"
         if not isolated(suite, task):
             result["isolation"] = {"separate_remote": False, "checked": [], "exposed": []}
             result["status"] = NOT_ISOLATED
@@ -722,6 +769,7 @@ def validate_task(
             result["status"] = EXPOSED
             return result
 
+        gate = "patches"
         if source:
             result["reference_sha"] = _apply_patch(
                 scratch, source, fixtures.REFERENCE_PATCH, _BASE, _REFERENCE
@@ -733,21 +781,23 @@ def validate_task(
 
         known: frozenset[str] = frozenset()
         for _ in range(repeats):
+            gate = "base"
             base_cases: dict[str, frozenset[str]] = {}
             on_base = _overlay_and_run(
                 scratch, _BASE, hidden, timeout_seconds, sandbox, seen=base_cases
             )
             result["base_runs"].append(on_base)
             if on_base["status"] == "error":
-                raise _StepError(_why_error(on_base, "base", timeout_seconds))
+                raise _StepError(_why_error(on_base, "base", timeout_seconds), _run_code(on_base))
             if on_base["status"] == "passed":
                 result["status"] = PASSES_ON_BASE
                 return result
             if not hidden_tests.failed_a_test(on_base):
-                raise _StepError(_why_no_evidence(on_base, "base", hidden))
+                raise _StepError(_why_no_evidence(on_base, "base", hidden), _run_code(on_base))
             if not reference:
                 result["status"] = NO_REFERENCE
                 return result
+            gate = "reference"
             reference_cases: dict[str, frozenset[str]] = {}
             on_reference = _overlay_and_run(
                 scratch,
@@ -760,7 +810,9 @@ def validate_task(
             )
             result["reference_runs"].append(on_reference)
             if on_reference["status"] == "error":
-                raise _StepError(_why_error(on_reference, "reference", timeout_seconds))
+                raise _StepError(
+                    _why_error(on_reference, "reference", timeout_seconds), _run_code(on_reference)
+                )
             if on_reference["status"] != "passed":
                 if hidden_tests.failed_a_test(on_reference):
                     result["status"] = FAILS_ON_REFERENCE
@@ -768,19 +820,23 @@ def validate_task(
                 if on_reference.get("reason") == hidden_tests.TESTS_DIFFER:
                     result["status"] = FLAKY
                     return result
-                raise _StepError(_why_no_evidence(on_reference, "reference", hidden))
+                raise _StepError(
+                    _why_no_evidence(on_reference, "reference", hidden), _run_code(on_reference)
+                )
             result["tests_digest"] = on_reference["tests_digest"]
             known = reference_cases["names"]
             # What failed on base must be a test the reference then passed, not a case
             # only the broken run reported.
             on_base["failed_known"] = len(base_cases["failures"] & known)
             if not hidden_tests.failed_a_test(on_base):
-                raise _StepError(_NOT_THE_HIDDEN_TESTS.format(where="base"))
+                gate = "base"
+                raise _StepError(_NOT_THE_HIDDEN_TESTS.format(where="base"), _run_code(on_base))
         for runs in (result["base_runs"], result["reference_runs"]):
             if len({_signature(run) for run in runs}) > 1:
                 result["status"] = FLAKY
                 return result
 
+        gate = "faults"
         for index, (fault, sha) in enumerate(zip(fault_names, fault_shas, strict=True)):
             run = _overlay_and_run(
                 scratch, _FAULT.format(index), hidden, timeout_seconds, sandbox, known=known
@@ -788,9 +844,9 @@ def validate_task(
             shape = {"fault_semantics": semantics[fault]} if fault in semantics else {}
             result["faults"].append({"fault": fault, "sha": sha, **shape, **run})
             if run["status"] == "error":
-                raise _StepError(_why_error(run, f"fault {fault}", timeout_seconds))
+                raise _StepError(_why_error(run, f"fault {fault}", timeout_seconds), _run_code(run))
             if run["status"] == "failed" and not hidden_tests.failed_a_test(run):
-                raise _StepError(_why_no_evidence(run, f"fault {fault}", hidden))
+                raise _StepError(_why_no_evidence(run, f"fault {fault}", hidden), _run_code(run))
         if any(fault["status"] != "failed" for fault in result["faults"]):
             result["status"] = MISSES_FAULT
             return result
@@ -798,9 +854,13 @@ def validate_task(
         return result
     except _PatchError as exc:
         result["status"], result["error"] = PATCH_FAILED, str(exc)
+        if failure is not None:
+            failure.update(gate=gate, error=exc.code)
         return result
     except _StepError as exc:
         result["error"] = str(exc)
+        if failure is not None:
+            failure.update(gate=gate, error=exc.code)
         return result
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
@@ -886,9 +946,11 @@ def grading_expectations(suite: bench.Suite, tasks: list[dict[str, Any]]) -> dic
                 "expected_total": task["hidden_tests"]["expected_total"],
                 **(
                     {"tests_digest": digest}
-                    if (digest := (validated.get(validation_key(suite, task)) or {}).get(
-                        "tests_digest"
-                    ))
+                    if (
+                        digest := (validated.get(validation_key(suite, task)) or {}).get(
+                            "tests_digest"
+                        )
+                    )
                     else {}
                 ),
             }

@@ -130,11 +130,16 @@ def test_every_tool_is_bench_write_but_the_preflight():
         "preflight_bench",
         "dispatch_bench",
         "launch_bench_suite",
+        "validate_bench",
         "record_bench_validation",
         "record_bench_grades",
     }
     assert bench_dispatch.SPENDING_TOOLS == ("dispatch_bench",)
-    assert bench_dispatch.EVIDENCE_TOOLS == ("record_bench_validation", "record_bench_grades")
+    assert bench_dispatch.EVIDENCE_TOOLS == (
+        "validate_bench",
+        "record_bench_validation",
+        "record_bench_grades",
+    )
     assert tools.pop("preflight_bench").annotations == READ
     assert all(tool.annotations == WRITE for tool in tools.values())
     assert {catalog.areas[name] for name in tools} == {"bench"}

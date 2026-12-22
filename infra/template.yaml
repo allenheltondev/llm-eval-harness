@@ -52,6 +52,18 @@ Parameters:
       and DELETES the function, bucket and distribution. Use `make
       deploy-backend`.
 
+  BenchValidatorArtifactKey:
+    Type: String
+    Default: ''
+    Description: >
+      S3 key (within ArtifactBucket) of the bench validator's zip: the eval
+      worker's packaging, for x86_64. Empty (the default) means this stack
+      cannot run a bench's hidden-test validations itself: `validate_bench`
+      says so, and nimbus bench validate with record_bench_validation remain.
+      Set, it deploys the CodeBuild project they run in (docs/agent-jobs.md).
+      `make deploy-backend BENCH_VALIDATION=true` packages and passes it; the
+      same content-hash rule as the keys above.
+
   IngestAgentJobs:
     Type: String
     Default: 'false'
@@ -227,6 +239,10 @@ Conditions:
   IngestAgentJobsEnabled: !And
     - !Condition DeployEvalWorker
     - !Equals [!Ref IngestAgentJobs, 'true']
+  # The machine validate_bench runs hidden tests on: opt-in, for the server alone.
+  DeployBenchValidator: !And
+    - !Condition DeployServer
+    - !Not [!Equals [!Ref BenchValidatorArtifactKey, '']]
   # So is the server + SPA hosting, on exactly the same pattern.
   DeployServer: !Not [!Equals [!Ref ServerArtifactKey, '']]
   # Groups live in the shared pool, so their names are shared by every stack
@@ -557,6 +573,123 @@ Resources:
       Name: !Sub /nimbus/${AWS::StackName}/updraft-api-key
       Description: Nimbus -- this installation's Updraft API key (write-only from the app)
 
+  # ------------------------------------------------------------------------
+  # validate_bench: hidden tests qualified by the stack (docs/agent-jobs.md).
+  # The server's Lambda has no container runtime, no git and no grading
+  # credential, and gets none of them here. It may only start a build of this
+  # project, naming a validation key; the build reads the fixture's refs from
+  # the table, runs nimbus bench validate's gates in the task's own pinned
+  # image with no network, and records the evidence.
+  # ------------------------------------------------------------------------
+  # A GitHub token that can read the grading repository and the benchmark
+  # repository, as {"token": "..."}. Created empty, like the key above: `make
+  # set-grading-credential` writes it from stdin. Only the validator reads it --
+  # the server has no grant -- and Updraft never sees it. It exists wherever the
+  # server does, so turning the validator off and on does not lose it.
+  GradingCredentialSecret:
+    Type: AWS::SecretsManager::Secret
+    Condition: DeployServer
+    Properties:
+      Name: !Sub /nimbus/${AWS::StackName}/grading-credential
+      Description: Nimbus -- read-only GitHub token for the grading remote (bench validator only)
+  BenchValidatorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: DeployBenchValidator
+    Properties:
+      RetentionInDays: 30
+  BenchValidatorRole:
+    Type: AWS::IAM::Role
+    Condition: DeployBenchValidator
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: 2012-10-17
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codebuild.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: bench-validator
+          PolicyDocument:
+            Version: 2012-10-17
+            # No bedrock action, on purpose: a validation can spend no model money.
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt BenchValidatorLogGroup.Arn
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                Resource: !Sub ${ArtifactBucket.Arn}/${BenchValidatorArtifactKey}
+              - Effect: Allow
+                Action:
+                  - s3:GetBucketAcl
+                  - s3:GetBucketLocation
+                Resource: !GetAtt ArtifactBucket.Arn
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref GradingCredentialSecret
+              # Validation runs and their evidence, and no other item.
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                Resource: !GetAtt EvalTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys:
+                      - VALIDATION#*
+  BenchValidatorProject:
+    Type: AWS::CodeBuild::Project
+    Condition: DeployBenchValidator
+    Properties:
+      Description: Nimbus -- runs one bench task's hidden-test validation (validate_bench)
+      ServiceRole: !GetAtt BenchValidatorRole.Arn
+      Source:
+        Type: S3
+        Location: !Sub ${ArtifactBucket}/${BenchValidatorArtifactKey}
+        BuildSpec: |
+          version: 0.2
+          phases:
+            install:
+              runtime-versions:
+                python: 3.12
+            build:
+              commands:
+                - bash "$CODEBUILD_SRC_DIR/nimbus/worker/bench_validator.sh" "$CODEBUILD_SRC_DIR"
+      Artifacts:
+        Type: NO_ARTIFACTS
+      Environment:
+        # x86_64, unlike the Lambdas: a grading image pinned by a single-platform
+        # digest is most often linux/amd64, and what qualifies the tests should be
+        # the architecture they are graded on.
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_MEDIUM
+        Image: aws/codebuild/standard:7.0
+        # For the docker daemon the grading container runs under.
+        PrivilegedMode: true
+        EnvironmentVariables:
+          - Name: NIMBUS_AWS_REGION
+            Value: !Ref AWS::Region
+          - Name: NIMBUS_EVAL_TABLE
+            Value: !Ref EvalTable
+          # The secret's ARN; the validator reads its value itself.
+          - Name: NIMBUS_GRADING_CREDENTIAL_SECRET
+            Value: !Ref GradingCredentialSecret
+      LogsConfig:
+        CloudWatchLogs:
+          Status: ENABLED
+          GroupName: !Ref BenchValidatorLogGroup
+      # Three repeats on two trees and up to 20 faults, at 10 minutes a run.
+      TimeoutInMinutes: 300
+      QueuedTimeoutInMinutes: 480
+
   ServerFunction:
     Type: AWS::Serverless::Function
     Condition: DeployServer
@@ -615,6 +748,11 @@ Resources:
           # Updraft's well-known URL unless the stack names another (UpdraftUrl).
           NIMBUS_UPDRAFT_URL: !If [HasUpdraftUrl, !Ref UpdraftUrl, 'https://updraft.readysetcloud.io']
           NIMBUS_UPDRAFT_API_KEY_SECRET: !Ref UpdraftApiKeySecret
+          # Where validate_bench runs hidden tests; unset, it can start none.
+          NIMBUS_BENCH_VALIDATOR_PROJECT: !If
+            - DeployBenchValidator
+            - !Ref BenchValidatorProject
+            - !Ref AWS::NoValue
           # Per-user spend: counted in the shared table, capped when a limit is set.
           NIMBUS_SPEND_LIMIT_USD: !If [HasSpendLimit, !Ref SpendLimitUsd, !Ref 'AWS::NoValue']
           NIMBUS_SPEND_WINDOW: !Ref SpendWindow
@@ -715,6 +853,15 @@ Resources:
                 - secretsmanager:GetSecretValue
                 - secretsmanager:PutSecretValue
               Resource: !Ref UpdraftApiKeySecret
+            # Starting a hidden-test validation, and telling one whose machine died.
+            - !If
+              - DeployBenchValidator
+              - Effect: Allow
+                Action:
+                  - codebuild:StartBuild
+                  - codebuild:BatchGetBuilds
+                Resource: !GetAtt BenchValidatorProject.Arn
+              - !Ref AWS::NoValue
             # Dispatching an evaluation to the cloud lane.
             - !If
               - ServerHasEvalWorker
@@ -1079,6 +1226,16 @@ Outputs:
       The secret holding this installation's Updraft API key; `make
       set-updraft-key` writes it (the key read from stdin).
     Value: !Ref UpdraftApiKeySecret
+  GradingCredentialSecretArn:
+    Condition: DeployServer
+    Description: >
+      The secret holding the grading remote's read-only GitHub token; `make
+      set-grading-credential` writes it (the token read from stdin).
+    Value: !Ref GradingCredentialSecret
+  BenchValidatorProjectName:
+    Condition: DeployBenchValidator
+    Description: CodeBuild project validate_bench runs hidden tests in (NIMBUS_BENCH_VALIDATOR_PROJECT)
+    Value: !Ref BenchValidatorProject
   TableName:
     Description: DynamoDB table holding run/evaluation history and cloud-eval state (NIMBUS_EVAL_TABLE)
     Value: !Ref EvalTable

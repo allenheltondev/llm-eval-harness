@@ -565,3 +565,52 @@ def test_updraft_is_reached_by_url_with_a_key_kept_in_a_secret(
     assert "UpdraftApiId" not in parameters and "UpdraftApiStage" not in parameters
     assert "NIMBUS_UPDRAFT_API_URL" not in env
     assert "execute-api" not in str(resources["ServerFunction"])
+
+
+# --------------------------------------------------------------------------- #
+# The bench validator (validate_bench)
+# --------------------------------------------------------------------------- #
+
+
+def test_the_bench_validator_is_off_unless_its_artifact_is_given(
+    resources: dict, template: dict
+) -> None:
+    assert template["Parameters"]["BenchValidatorArtifactKey"]["Default"] == ""
+    for logical_id in ("BenchValidatorProject", "BenchValidatorRole", "BenchValidatorLogGroup"):
+        assert resources[logical_id]["Condition"] == "DeployBenchValidator"
+    project = _env(resources, "ServerFunction")["NIMBUS_BENCH_VALIDATOR_PROJECT"]["Fn::If"]
+    assert project[0] == "DeployBenchValidator"
+    assert project[1] == {"Fn::Ref": "BenchValidatorProject"}
+
+
+def test_only_the_validator_reads_the_grading_credential_and_it_reads_nothing_else(
+    resources: dict,
+) -> None:
+    secret = {"Fn::Ref": "GradingCredentialSecret"}
+    assert "SecretString" not in resources["GradingCredentialSecret"]["Properties"]
+    assert "GradingCredentialSecret" not in str(resources["ServerFunction"])
+    assert "GradingCredentialSecret" not in str(resources["EvalWorkerFunction"])
+    (policy,) = resources["BenchValidatorRole"]["Properties"]["Policies"]
+    statements = policy["PolicyDocument"]["Statement"]
+    granted = [s for s in statements if s["Resource"] == secret]
+    assert [s["Action"] for s in granted] == ["secretsmanager:GetSecretValue"]
+    # A validation can spend no model money, and touches validation items alone.
+    assert "bedrock" not in str(statements)
+    (table,) = [s for s in statements if "dynamodb" in str(s["Action"])]
+    assert table["Action"] == ["dynamodb:GetItem", "dynamodb:PutItem"]
+    leading = table["Condition"]["ForAllValues:StringLike"]["dynamodb:LeadingKeys"]
+    assert leading == ["VALIDATION#*"]
+
+
+def test_the_validators_build_runs_the_packaged_script(resources: dict) -> None:
+    props = resources["BenchValidatorProject"]["Properties"]
+    assert props["Environment"]["PrivilegedMode"] is True
+    build = yaml.safe_load(props["Source"]["BuildSpec"])
+    (command,) = build["phases"]["build"]["commands"]
+    script = "nimbus/worker/bench_validator.sh"
+    assert script in command and (TEMPLATE.parents[1] / "server" / script).is_file()
+    # The secret is named to the build, never put in its environment.
+    env = {v["Name"]: v for v in props["Environment"]["EnvironmentVariables"]}
+    secret = env["NIMBUS_GRADING_CREDENTIAL_SECRET"]["Value"]
+    assert secret == {"Fn::Ref": "GradingCredentialSecret"}
+    assert all(v.get("Type", "PLAINTEXT") == "PLAINTEXT" for v in env.values())

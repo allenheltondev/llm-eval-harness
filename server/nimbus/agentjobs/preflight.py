@@ -456,13 +456,22 @@ def _task_blocks(
         validation = validations.get(task["id"])
         if fixtures.graded(task) and not (validation or {}).get("validated"):
             status = (validation or {}).get("status")
+            here = (validation or {}).get("validate_bench") or {}
+            if here.get("state") == "failed":
+                last = (
+                    f". validate_bench last failed at the {here.get('failing_gate')} gate "
+                    f"({here.get('error')})"
+                )
+            else:
+                last = f". A validation of it is {here['state']}" if here else ""
             reasons.append(
                 {
                     "code": NOT_VALIDATED,
                     "message": f"{task['id']}: its hidden tests have no ok validation of "
                     "exactly this fixture"
                     + (f" (the current one is {status})" if status else "")
-                    + ": run nimbus bench validate and record_bench_validation",
+                    + ": call validate_bench, or run nimbus bench validate and "
+                    "record_bench_validation" + last,
                 }
             )
         base = task.get("base")

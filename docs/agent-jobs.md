@@ -297,6 +297,7 @@ A task's hidden tests are a test suite no entrant sees. They are Nimbus's, start
 |---|---|---|
 | Keep | The suite's **grading remote** (`grading.remote`): a private git repository that is not the benchmark repository | The hidden tests at a frozen commit (`hidden_tests.ref` and `sha`), a known-good `reference` solution, and optional `faults` (deliberately broken solutions). Or one freeze commit holding all of them for every case, as files and patches ([`fixture_source`](cli.md#two-fixture-sources-refs-or-a-freeze-commit)). |
 | Qualify | `nimbus bench validate`, on the machine that holds the suite | Isolation, the base gate, the reference gate, repeats and fault sensitivity. An `ok` task is recorded for exactly what was checked. |
+| Qualify (stored benches) | `validate_bench` (MCP), `POST /benches/{id}/validate` | The same gates by the same code, on a CodeBuild machine the stack starts. See [below](#validating-hidden-tests-on-the-stack). |
 | Dispatch | `nimbus bench run` | Refuses a task whose hidden tests have no `ok` record. Records on the stack which tasks are graded and under which validation (`PUT /agent-jobs/benchmarks/{id}/grading`: task ids, validation keys and the hidden commit, nothing of the tests), and dispatches nothing if that fails. Sends Updraft the issue and the `base` commit, nothing else. |
 | Grade | `nimbus bench grade`, after the jobs finish | Each job's pull request head, the hidden paths over it, the command, in the suite's container image. The run is read from its JUnit report and held to the test cases the reference ran. |
 | Record | `PUT /agent-jobs/benchmarks/{id}/grades` | One grade per job: `{status, reason, passed, failed, total, sha, head_sha, validation, tests_digest, duration_ms, graded_at, graded_by}`, stored beside the bench (`BENCHMARK#{id}` / `GRADE#{stack}#{jobId}`), up to 200 a request. Held to the same rules as `record_bench_grades`, by the same code: each to its job and the task's recorded definition; the same grade again changes nothing; a different one is refused per job unless the body has `regrade: true` and a `justification`, kept with the superseding grade in the job's history; a grader `error` is kept as an attempt, never a grade. The commands' output stays on the grading machine. |
@@ -317,6 +318,28 @@ task's (`BENCHMARK#{id}` / `GRADING`); a benchmark that recorded none uses the v
 grades share. A task whose jobs were graded under different validations (a regrade that
 reached only some teams, a changed command) is listed in the report's `grading.mixed_tasks`
 or named in `grading_issues`, and no ranking rests on it until all are graded again.
+
+#### Validating hidden tests on the stack
+
+`validate_bench` needs a machine with docker and read access to the grading remote. Both are
+off until you set them up, once per stack:
+
+1. Deploy with `make deploy-backend BENCH_VALIDATION=true`. In CI, set the GitHub
+   environment's `BENCH_VALIDATION` variable to `true`. This adds a CodeBuild project, its role
+   and a log group, so the deploy role must be allowed to create a CodeBuild project. A later
+   deploy without the flag removes them; the credential stays.
+2. Create a fine-grained GitHub token with read-only *Contents* on two repositories, the
+   grading one and the benchmark one, and store it with `make set-grading-credential` (from
+   stdin) or in the secret `/nimbus/<stack>/grading-credential` as `{"token": "..."}`. Only
+   the validator's role can read it. The server cannot, Updraft's GitHub App is not involved,
+   and no container is given it. SSH remotes of github.com are fetched over HTTPS with it.
+
+The token reads the benchmark repository, so the isolation gate asks for the hidden commits
+with at least an entrant's access there, as the CLI's does. A build log (CloudWatch, 30 days)
+carries a failure's full message, which may name a file of the case, never a command's output.
+Images are pulled without registry credentials, on x86_64: a private image, or one pinned to an
+arm64-only digest, needs the CLI. How it behaves:
+[Validating on the stack](mcp-server.md#validating-on-the-stack).
 
 What this does not do:
 - **Isolation is checked with the grader's own git credentials.** `validate` proves the hidden
