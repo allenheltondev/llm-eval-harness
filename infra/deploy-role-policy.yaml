@@ -1,0 +1,93 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Nimbus -- what the GitHub Actions deploy role needs, beyond the policy it already
+  has, to deploy the bench validator (validate_bench). Attached to the existing role;
+  the role itself, its trust policy and its other policies are not managed here.
+
+# A stack of its own, deployed once per account by an administrator (`make
+# deploy-role-policy`). It must never be part of template.yaml or run in CI: the
+# deploy role would then be granting permissions to itself.
+
+Parameters:
+  DeployRoleName:
+    Type: String
+    AllowedPattern: '^[\w+=,.@-]{1,64}$'
+    ConstraintDescription: The role's name, not its ARN or path
+    Description: Name of the IAM role in this account's AWS_DEPLOY_ROLE_ARN
+  AppStackName:
+    Type: String
+    Default: llm-eval-harness
+    Description: The Nimbus stack that role deploys; every grant is scoped to its resources
+
+Resources:
+  BenchValidatorDeployPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: Lets the deploy role manage the Nimbus bench validator
+      Roles:
+        - !Ref DeployRoleName
+      PolicyDocument:
+        Version: 2012-10-17
+        Statement:
+          - Sid: Project
+            Effect: Allow
+            Action:
+              - codebuild:CreateProject
+              - codebuild:UpdateProject
+              - codebuild:DeleteProject
+              - codebuild:BatchGetProjects
+            Resource: !Sub arn:${AWS::Partition}:codebuild:${AWS::Region}:${AWS::AccountId}:project/${AppStackName}-bench-validator
+          - Sid: ProjectRole
+            Effect: Allow
+            Action:
+              - iam:CreateRole
+              - iam:GetRole
+              - iam:UpdateRole
+              - iam:UpdateAssumeRolePolicy
+              - iam:DeleteRole
+              - iam:PutRolePolicy
+              - iam:GetRolePolicy
+              - iam:DeleteRolePolicy
+              - iam:ListRolePolicies
+              - iam:ListAttachedRolePolicies
+              - iam:TagRole
+              - iam:UntagRole
+            Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AppStackName}-BenchValidatorRole-*
+          - Sid: HandTheRoleToCodeBuildOnly
+            Effect: Allow
+            Action: iam:PassRole
+            Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AppStackName}-BenchValidatorRole-*
+            Condition:
+              StringEquals:
+                iam:PassedToService: codebuild.amazonaws.com
+          - Sid: BuildLogs
+            Effect: Allow
+            Action:
+              - logs:CreateLogGroup
+              - logs:DeleteLogGroup
+              - logs:PutRetentionPolicy
+              - logs:DeleteRetentionPolicy
+              - logs:TagResource
+              - logs:UntagResource
+              - logs:ListTagsForResource
+            Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${AppStackName}-BenchValidatorLogGroup-*
+          - Sid: FindBuildLogs
+            Effect: Allow
+            Action: logs:DescribeLogGroups
+            Resource: '*'
+          # The secret itself, not its value: only the validator reads that.
+          - Sid: GradingCredentialSecret
+            Effect: Allow
+            Action:
+              - secretsmanager:CreateSecret
+              - secretsmanager:DescribeSecret
+              - secretsmanager:UpdateSecret
+              - secretsmanager:DeleteSecret
+              - secretsmanager:TagResource
+              - secretsmanager:UntagResource
+            Resource: !Sub arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:/nimbus/${AppStackName}/grading-credential-*
+
+Outputs:
+  PolicyArn:
+    Description: The policy attached to the deploy role
+    Value: !Ref BenchValidatorDeployPolicy

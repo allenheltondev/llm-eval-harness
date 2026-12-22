@@ -687,7 +687,8 @@ the measurement.
   which the script opens) and who starts dockerd.
 - **Registry limits.** An anonymous pull from Docker Hub may be refused (429) from a shared
   address. Pulls are retried for about three minutes, then the run fails `image_pull_failed`.
-- **The deploy role** must be able to create a CodeBuild project; unverified, hence the flag.
+- **The deploy role's grant** (`infra/deploy-role-policy.yaml`) is reasoned from the resource
+  types, not yet observed in a deploy.
 
 **Streaming through CloudFront**
 

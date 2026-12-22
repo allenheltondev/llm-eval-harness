@@ -324,11 +324,15 @@ or named in `grading_issues`, and no ranking rests on it until all are graded ag
 `validate_bench` needs a machine with docker and read access to the grading remote. Both are
 off until you set them up, once per stack:
 
-1. Deploy with `make deploy-backend BENCH_VALIDATION=true`. In CI, set the GitHub
+1. Let the deploy role create it: with administrator credentials, once per account,
+   `make deploy-role-policy DEPLOY_ROLE=<AWS_DEPLOY_ROLE_ARN> DEPLOY_REGION=us-east-1`. It
+   attaches one policy (`infra/deploy-role-policy.yaml`) to the existing role, scoped to this
+   stack's validator resources, and changes nothing else about it. Do this before deploying
+   this version at all: the credential's (empty) secret is created even with the flag off.
+2. Deploy with `make deploy-backend BENCH_VALIDATION=true`. In CI, set the GitHub
    environment's `BENCH_VALIDATION` variable to `true`. This adds a CodeBuild project, its role
-   and a log group, so the deploy role must be allowed to create a CodeBuild project. A later
-   deploy without the flag removes them; the credential stays.
-2. Create a fine-grained GitHub token with read-only *Contents* on two repositories, the
+   and a log group. A later deploy without the flag removes them; the credential stays.
+3. Create a fine-grained GitHub token with read-only *Contents* on two repositories, the
    grading one and the benchmark one, and store it with `make set-grading-credential` (from
    stdin) or in the secret `/nimbus/<stack>/grading-credential` as `{"token": "..."}`. Only
    the validator's role can read it. The server cannot, Updraft's GitHub App is not involved,

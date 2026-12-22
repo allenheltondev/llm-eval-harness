@@ -614,3 +614,28 @@ def test_the_validators_build_runs_the_packaged_script(resources: dict) -> None:
     secret = env["NIMBUS_GRADING_CREDENTIAL_SECRET"]["Value"]
     assert secret == {"Fn::Ref": "GradingCredentialSecret"}
     assert all(v.get("Type", "PLAINTEXT") == "PLAINTEXT" for v in env.values())
+
+
+def test_the_deploy_role_policy_covers_the_validators_resources_and_no_others(
+    resources: dict,
+) -> None:
+    text = (TEMPLATE.parent / "deploy-role-policy.yaml").read_text()
+    policy = yaml.load(text, Loader=_CfnLoader)["Resources"]["BenchValidatorDeployPolicy"]
+    statements = {s["Sid"]: s for s in policy["Properties"]["PolicyDocument"]["Statement"]}
+    # The names template.yaml gives (or CloudFormation makes of its logical ids).
+    name = resources["BenchValidatorProject"]["Properties"]["Name"]["Fn::Sub"]
+    assert statements["Project"]["Resource"]["Fn::Sub"].endswith(
+        "project/" + name.replace("AWS::StackName", "AppStackName")
+    )
+    assert {"BenchValidatorRole", "BenchValidatorLogGroup"} <= set(resources)
+    assert "-BenchValidatorRole-*" in statements["ProjectRole"]["Resource"]["Fn::Sub"]
+    assert "-BenchValidatorLogGroup-*" in statements["BuildLogs"]["Resource"]["Fn::Sub"]
+    condition = statements["HandTheRoleToCodeBuildOnly"]["Condition"]
+    assert condition == {"StringEquals": {"iam:PassedToService": "codebuild.amazonaws.com"}}
+    # Listing log groups cannot be scoped; everything else is.
+    assert [sid for sid, s in statements.items() if s["Resource"] == "*"] == ["FindBuildLogs"]
+    assert not [a for s in statements.values() for a in s["Action"] if a.endswith(":*")]
+    assert "secretsmanager:GetSecretValue" not in str(statements)
+    # The deploy role never deploys its own grant.
+    for workflow in ("deploy.yaml", "pull-request.yaml"):
+        assert "deploy-role-policy" not in _workflow(workflow)

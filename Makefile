@@ -1,6 +1,6 @@
 .PHONY: dev dev-server dev-app lint lint-app lint-server test test-app test-server \
 	install install-app install-server validate-template e2e smoke smoke-agent-jobs \
-	package-eval-worker package-bench-validator package-server deploy-backend deploy-frontend deploy set-updraft-key set-grading-credential create-user grant-access revoke-access \
+	package-eval-worker package-bench-validator package-server deploy-backend deploy-frontend deploy deploy-role-policy set-updraft-key set-grading-credential create-user grant-access revoke-access \
 	destroy
 
 # CloudFormation stack the infra/ SAM template deploys into. Overriding this is
@@ -250,6 +250,21 @@ set-updraft-key:
 # stdin, as above.
 set-grading-credential:
 	@DEPLOY_REGION=$(DEPLOY_REGION) ./scripts/set-grading-credential.sh $(STACK_NAME)
+
+# Grant the CI deploy role what the bench validator needs (infra/deploy-role-policy.yaml).
+# Once per account, with an administrator's credentials -- never the deploy role's own,
+# which is why no workflow runs it. DEPLOY_ROLE is the name or ARN in AWS_DEPLOY_ROLE_ARN.
+#   make deploy-role-policy DEPLOY_ROLE=arn:aws:iam::123456789012:role/my-deploy-role
+deploy-role-policy:
+	@if [ -z "$(DEPLOY_ROLE)" ]; then \
+		echo "deploy-role-policy: DEPLOY_ROLE is required (the name or ARN in AWS_DEPLOY_ROLE_ARN)" >&2; \
+		exit 1; \
+	fi; \
+	aws cloudformation deploy --stack-name $(STACK_NAME)-deploy-role-policy \
+		$(if $(DEPLOY_REGION),--region $(DEPLOY_REGION),) \
+		--template-file infra/deploy-role-policy.yaml \
+		--capabilities CAPABILITY_IAM --no-fail-on-empty-changeset \
+		--parameter-overrides "DeployRoleName=$(notdir $(DEPLOY_ROLE))" "AppStackName=$(STACK_NAME)"
 
 deploy-frontend:
 	@set -e; \

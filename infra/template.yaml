@@ -649,6 +649,9 @@ Resources:
     Type: AWS::CodeBuild::Project
     Condition: DeployBenchValidator
     Properties:
+      # Named: a generated name would not carry the stack's, which the deploy role's
+      # grant (deploy-role-policy.yaml) is scoped by.
+      Name: !Sub ${AWS::StackName}-bench-validator
       Description: Nimbus -- runs one bench task's hidden-test validation (validate_bench)
       ServiceRole: !GetAtt BenchValidatorRole.Arn
       Source:
