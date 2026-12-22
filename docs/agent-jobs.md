@@ -108,6 +108,7 @@ answers `400 agent_jobs_unavailable`.
 | `GET /agent-jobs?limit=&cursor=` | Stored jobs, newest first. |
 | `GET /agent-jobs/{stack}%23{jobId}` | One job. |
 | `GET /agent-jobs/compare` | A comparison of jobs grouped by model (below). |
+| `GET /agent-jobs/trajectory-compare` | Two attempts side by side (below). |
 | `GET /agent-jobs/benchmarks` | Benchmarks seen in a window (see [Benchmarks](#benchmarks)). |
 | `GET /agent-jobs/benchmarks/{benchmarkId}` | One benchmark, compared task by task. |
 | `PUT /agent-jobs/benchmarks/{benchmarkId}/grades` | Record the hidden-test grade of the benchmark's jobs (see [Hidden tests](#hidden-tests)). |
@@ -154,6 +155,23 @@ first step that wrote code. A review job is credited to its first review step. T
 inside an implement job's loop judged the work and did not do it, so it never gets the credit.
 If a job reports no step of the kind it needs, for example an implement job whose only reported
 step is its reviewer, no step is credited and the job is grouped as `unknown`.
+
+### Comparing two attempts
+
+**Compare attempts** (in History, with two runs ticked, and on a benchmark's
+page) puts two attempts at the same task side by side. Each side is a native
+run, an Updraft job, or a benchmark attempt picked by case, arm and trial —
+repeated trials are distinct attempts and must be named. Native recorded
+calls and Updraft job steps are normalized separately, preserving ordering,
+source ids, the credited step and missing fields, and each side states its
+evidence level (detailed transcript, step summary, aggregate, or identity
+only), its starting revision where one was recorded, and its outcome.
+Mismatched or unverifiable inputs — different tasks, different or missing
+starting revisions, unresolved outcomes, mixed evidence — are flagged, and
+the response says what paired conclusion the pair supports (`detailed`,
+`outcome_only`, or `none`) rather than implying one. The same comparison is
+`GET /api/v1/agent-jobs/trajectory-compare` with `left_source`/`right_source`
+(`run`, `job` or `benchmark`) and each side's id or case/arm/trial.
 
 ## What this can and cannot tell you
 
@@ -213,42 +231,20 @@ Updraft job.
    A suite version is an immutable, hashed list of tasks that any number of benchmarks launch
    from. The catalog lists Updraft's teams and the repository's open issues labeled
    `updraft:team-run`, so the preflight names a team Updraft has no pool for and an issue
-   without the label before anything is sent. A team is runnable only with at least one enabled
-   agent, read from the catalog's `pools` (every pool, each agent with `enabled`), or from
-   `teams` (only what can run) when an older Updraft sends no `pools`. Adding a
-   team or launching a suite version refuses one that is not, and the preflight has a blocker:
-   `team_unknown` (no such pool) or `team_no_enabled_agent` (naming its disabled agents). A preflight shows the jobs left to send, what the catalog would
+   without the label before anything is sent. A preflight shows the jobs left to send, what the catalog would
    refuse and an estimated cost from each team's earlier jobs. It is information only and does
-   not gate a dispatch, except that the jobs of a team that is not runnable are not sent (they come back in
-   `blocked`): Updraft would answer `400 invalid_team` and refuse the request's other teams too.
-   The catalog is of the active config, and Updraft keeps each task and trial on the config its first
-   accepted request found. So a task and trial that may have started are never held back by it: their
-   jobs are sent, with a `team_config_pinned` warning, and Updraft decides. A team held back or refused
-   while the others start cannot join that task and trial later, whatever changes in Updraft: it needs a
-   new benchmark (`new_benchmark_needed`). When Updraft refuses one team (`invalid_team`, which also
-   covers a team its workflow cannot run, such as a builder who would be the only reviewer), that team's
-   jobs are refused with Updraft's `message` and the others are sent again under the same `runKey`.
-   Nimbus records each task and trial before its first request, with the config version its catalog
-   described, and names that `configVersion` in every request of it, so what was checked is what runs.
-   Only a plain refusal of the first request removes the record: after a lost answer or a crash the run
-   counts as possibly started. With `single_agent_teams`, the record also says which pools were one enabled
-   agent in that config; a team it does not show to be one is held back (`team_unverified`) and needs a
-   new benchmark, whatever the active config says.
+   not gate a dispatch.
 2. **Dispatch.** Each task and trial is one `POST {UpdraftUrl}/api/team-runs` with the
    installation's team run key: `{repository, issue, workflow, actor, teams, runKey, tags:
    {benchmarkId, taskId, trial}, baseSha?}`. The `runKey` is `benchmarkId:taskId:trial`; the
    tags are Nimbus's own and Updraft repeats them on each job without reading them. Updraft
-   starts one job per team, once per run key, so a resend starts only what has not started. Updraft does not queue a job it has no room for (`429`,
-   `throttled`): `nimbus bench run` and `nimbus bench suite launch`/`dispatch` keep sending it
-   until it starts ([cli.md](cli.md#more-jobs-than-updraft-runs-at-once)); the app sends it
-   again on the next Run. Later
+   starts one job per team, once per run key, so a resend starts only what has not started; throttled teams are resent. Later
    requests of a task (another trial, a team added afterwards) send the `baseSha` the first was
    answered with, so every job of a task starts from one commit. If a request gets no answer
    before the task's base is known, Updraft may have pinned that trial anyway, so the task's
    other trials are held (`held`) until a later pass replays it, with the same run key and no
    `baseSha`, and learns the pin. A refused replay (a 429 included) keeps the task held: only
-   an answer naming the base releases it. One dispatch at a time sends a task and trial: jobs another one
-   is sending are `held` too, for at most a minute if that one died. Jobs get the normal review,
+   an answer naming the base releases it. Jobs get the normal review,
    revisions and CI, and are never merged. The issue must carry `updraft:team-run`, applied by the actor. A task that names a `base`
    in its suite file sends it as `baseSha` with its first request.
 3. **Ingest.** Each `Job Finished` event is stored with its `tags` (`{benchmarkId, taskId, team,
@@ -299,9 +295,8 @@ A task's hidden tests are a test suite no entrant sees. They are Nimbus's, start
 | Qualify | `nimbus bench validate`, on the machine that holds the suite | Isolation, the base gate, the reference gate, repeats and fault sensitivity. An `ok` task is recorded for exactly what was checked. |
 | Dispatch | `nimbus bench run` | Refuses a task whose hidden tests have no `ok` record. Records on the stack which tasks are graded and under which validation (`PUT /agent-jobs/benchmarks/{id}/grading`: task ids, validation keys and the hidden commit, nothing of the tests), and dispatches nothing if that fails. Sends Updraft the issue and the `base` commit, nothing else. |
 | Grade | `nimbus bench grade`, after the jobs finish | Each job's pull request head, the hidden paths over it, the command, in the suite's container image. The run is read from its JUnit report and held to the test cases the reference ran. |
-| Record | `PUT /agent-jobs/benchmarks/{id}/grades` | One grade per job: `{status, reason, passed, failed, total, sha, head_sha, validation, tests_digest, duration_ms, graded_at, graded_by}`, stored beside the bench (`BENCHMARK#{id}` / `GRADE#{stack}#{jobId}`), up to 200 a request. Held to the same rules as `record_bench_grades`, by the same code: each to its job and the task's recorded definition; the same grade again changes nothing; a different one is refused per job unless the body has `regrade: true` and a `justification`, kept with the superseding grade in the job's history; a grader `error` is kept as an attempt, never a grade. The commands' output stays on the grading machine. |
-| Record (stored benches) | `POST /benches/{id}/validations`, `POST /suites/{id}/revisions/{rev}/validations`, `POST /benches/{id}/grades` | The same evidence recorded for a bench or suite built on the stack (the `record_bench_validation` and `record_bench_grades` MCP tools): held to the task's frozen grading fixture, idempotent, history kept, nothing run. See [Grading evidence](mcp-server.md#grading-evidence). |
-| Report | `GET /agent-jobs/benchmarks/{id}` | `hidden_tests`, `hidden_tests_passed` and `head_sha` on every trial; `hidden_test_pass_rate` per arm, tag, tier and input size; the `hidden_tests` pair; for a graded benchmark, `grading.ungraded_jobs` and `grading.stale_jobs`. For a stored bench, each graded task is held to the validation of its fixture and each pinned task to its `base`; a task whose fixture's current validation is not `ok` counts no grade and is in `grading.invalidated_tasks`. |
+| Record | `PUT /agent-jobs/benchmarks/{id}/grades` | One grade per job: `{status, reason, passed, failed, total, sha, head_sha, validation, duration_ms, graded_at}`, stored beside the bench (`BENCHMARK#{id}` / `GRADE#{stack}#{jobId}`). The commands' output stays on the grading machine. |
+| Report | `GET /agent-jobs/benchmarks/{id}` | `hidden_tests`, `hidden_tests_passed` and `head_sha` on every trial; `hidden_test_pass_rate` per arm, tag, tier and input size; the `hidden_tests` pair. |
 
 A grade's `status` is `passed`, `failed`, `error` (the grader could not run or timed out, its
 report could not be read, or the job's pull request has no recorded head: it says nothing of
@@ -428,3 +423,28 @@ false approvals and rejections, and IDs for adjudication. Kappa is null when
 both raters always give the same constant label. Repeat with a second judge
 or a second review of the same patches to measure consistency. Keep calibration
 samples separate from final evaluation cases.
+
+### Attaching a detailed trace (#123)
+
+A comparison side can carry a user-supplied JSON trace
+(`format: "nimbus.trajectory-trace"`, `version: 1`) attached in the browser
+for the current comparison only. The validator
+(`nimbus.agentjobs.trajectory_trace`) checks job, stack, case, trial and
+revision against the identifiers the selected attempt actually has, rejects
+mismatches, oversized files and malformed events, keeps only allowlisted
+display fields, omits raw arguments, outputs and secrets, and never executes
+content. Attached evidence is labelled user-supplied; replacing or removing
+it never changes the original job. `example_trace()` is the downloadable
+example.
+
+### Metric differences (#124)
+
+`nimbus.agentjobs.trajectory_metrics.compare_metrics` builds the
+side-by-side table: outcome, tokens, cost, elapsed time, tool calls and
+errors, and — where detailed evidence supports it — distinct files read and
+changed, repeated reads, failed commands, test invocations, recovered
+errors and time to first edit. Every row carries unit, delta, per-side
+source and coverage, and an explanation. Action mapping and path
+normalization are returned with the rows; attempts are separate from
+successful actions, test invocations from test counts, credited-step usage
+from whole-job usage, and unavailable values are explicit, never zero.

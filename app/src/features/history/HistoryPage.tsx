@@ -34,6 +34,7 @@ import {
   type HistoryFilters
 } from '../../stores'
 import CompareView from './CompareView'
+import TrajectoryComparePanel from '../../components/TrajectoryComparePanel'
 import RunDetailView from './RunDetailView'
 
 const STATUS_OPTIONS = ['completed', 'error', 'cancelled']
@@ -631,6 +632,13 @@ export default function HistoryPage({ runId = null, onSelectRun }: HistoryPagePr
       </section>
 
       {cloudRunsFilter && <CloudRunsPanel filters={filters} />}
+
+      {comparing && (
+        <TrajectoryComparePanel
+          initialLeft={{ source: 'run', id: compareIds[0] }}
+          initialRight={{ source: 'run', id: compareIds[1] }}
+        />
+      )}
 
       {comparing ? (
         <CompareView runIds={[compareIds[0], compareIds[1]]} onClose={() => setCompareIds([])} />
