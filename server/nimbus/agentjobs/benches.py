@@ -288,7 +288,8 @@ def checked_fixture(
         raise BadRequestError(str(exc), detail={"task": task_id, "problems": exc.problems}) from exc
     if fixtures.missing_grading(found, default):
         problem = (
-            f"{where}: a task with a grading fixture needs grading (remote and image), its own "
+            f"{where}: a task with a grading fixture needs grading (an image and, unless "
+            "its fixture is stored in Nimbus, a remote), its own "
             "or the benchmark's; missing: grading"
         )
         raise BadRequestError(problem, detail={"task": task_id, "problems": [problem]})

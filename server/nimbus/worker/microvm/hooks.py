@@ -147,11 +147,11 @@ def serve_pulls(path: Path = PULLS) -> None:
     _serve(path, answer)
 
 
-def serve_credential(token: str, path: Path = CREDENTIAL) -> None:
-    """git's credential, until ``close``: for good, whoever asks after that."""
+def serve_credential(token: str | None, path: Path = CREDENTIAL) -> None:
+    """git's credential, if there is one, until ``close``: for good, whoever asks after that."""
     from nimbus.worker import bench_validator
 
-    held = [bench_validator.answer(token)]
+    held = [bench_validator.answer(token)] if token else []
 
     def answer(asked: str) -> str:
         if asked == "close":

@@ -71,7 +71,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TextIO
 
-from nimbus.agentjobs import fixtures, hidden_tests
+from nimbus.agentjobs import fixture_store, fixtures, hidden_tests
 from nimbus.agentjobs.fixtures import MAX_GRADES_PER_REQUEST
 from nimbus.cli import bench, remote, render
 from nimbus.config import user_data_dir
@@ -90,6 +90,8 @@ EXPOSED = "exposed"
 ERROR = "error"
 
 GIT_TIMEOUT_SECONDS = 180
+#: For every ref of the benchmark repository, its commits and trees (:func:`published`).
+HISTORY_TIMEOUT_SECONDS = 900
 DEFAULT_REPEATS = 3
 MAX_REPEATS = 10
 #: How much of a command's output is kept as evidence, and shown when a task is not ok.
@@ -102,6 +104,8 @@ _BASE = "refs/nimbus-grading/base"
 _TESTS = "refs/nimbus-grading/tests"
 #: Only the files overlaid, as a commit of their own: all a workspace gets of the fixtures.
 _HIDDEN = "refs/nimbus-grading/hidden"
+#: Of a stored fixture's hidden files, those ``base`` has too.
+_SUPPORT = "refs/nimbus-grading/support"
 _REFERENCE = "refs/nimbus-grading/reference"
 _HEAD = "refs/nimbus-grading/head"
 _FAULT = "refs/nimbus-grading/fault-{}"
@@ -165,7 +169,11 @@ def _git_env() -> dict[str, str]:
 
 
 def _run_git(
-    directory: Path, *args: str, stdin: bytes = b"", env: dict[str, str] | None = None
+    directory: Path,
+    *args: str,
+    stdin: bytes = b"",
+    env: dict[str, str] | None = None,
+    timeout: int = GIT_TIMEOUT_SECONDS,
 ) -> subprocess.CompletedProcess[bytes]:
     """One git step in the scratch repository, whatever its exit code."""
     try:
@@ -173,30 +181,29 @@ def _run_git(
             ["git", "-C", str(directory), *args],
             input=stdin,
             capture_output=True,
-            timeout=GIT_TIMEOUT_SECONDS,
+            timeout=timeout,
             env={**_git_env(), **(env or {})},
             check=False,
         )
     except FileNotFoundError:
         raise AppError("hidden tests need `git`") from None
     except subprocess.TimeoutExpired:
-        raise _StepError(
-            f"git {args[0]} timed out after {GIT_TIMEOUT_SECONDS} s", "git_timed_out"
-        ) from None
+        raise _StepError(f"git {args[0]} timed out after {timeout} s", "git_timed_out") from None
 
 
-def _git_bytes(directory: Path, *args: str, env: dict[str, str] | None = None) -> bytes:
-    """One git step's stdout as it is, or :class:`_StepError`."""
-    done = _run_git(directory, *args, env=env)
+def _git_bytes(directory: Path, *args: str, **given: Any) -> bytes:
+    """One git step's stdout as it is, or :class:`_StepError`. ``given`` as for
+    :func:`_run_git`."""
+    done = _run_git(directory, *args, **given)
     if done.returncode != 0:
         last = (done.stderr.decode(errors="replace").strip().splitlines() or [""])[-1]
         raise _StepError(f"git {args[0]} failed (exit {done.returncode}): {last}")
     return done.stdout
 
 
-def _git(directory: Path, *args: str, env: dict[str, str] | None = None) -> str:
+def _git(directory: Path, *args: str, **given: Any) -> str:
     """One git step in the scratch repository; its stdout, or :class:`_StepError`."""
-    return _git_bytes(directory, *args, env=env).decode(errors="replace").strip()
+    return _git_bytes(directory, *args, **given).decode(errors="replace").strip()
 
 
 def _fetch(directory: Path, url: str, *refspecs: str) -> None:
@@ -232,6 +239,32 @@ def retrievable(url: str, names: list[str]) -> list[str]:
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     return found
+
+
+def published(url: str, blobs: set[str]) -> set[str]:
+    """Which of ``blobs`` (git's names for files' contents) are in the history of any ref of
+    ``url``, pull requests included: what an entrant can read there. Fetches commits and trees
+    alone; they name every blob there ever was."""
+    scratch = Path(tempfile.mkdtemp(prefix="nimbus-bench-history-"))
+    try:
+        _git(scratch, "init", "-q")
+        _git(
+            scratch,
+            *("fetch", "--no-tags", "--quiet", "--filter=blob:none", "--no-write-fetch-head"),
+            *("--", url, "+refs/*:refs/nimbus-history/*"),
+            timeout=HISTORY_TIMEOUT_SECONDS,
+        )
+        # A blob that was not fetched is listed as `?<name>`, one that was as `<name> <path>`.
+        listed = _git_bytes(
+            scratch,
+            *("rev-list", "--objects", "--all", "--missing=print"),
+            env={"GIT_NO_LAZY_FETCH": "1"},
+            timeout=HISTORY_TIMEOUT_SECONDS,
+        )
+        names = (line.lstrip(b"?").split(b" ", 1)[0].decode() for line in listed.splitlines())
+        return {name for name in names if name in blobs}
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
 
 
 # --------------------------------------------------------------------------- #
@@ -426,20 +459,22 @@ def run_command(
     }
 
 
-def _workspace(store: Path, ref: str) -> Path:
+def _workspace(store: Path, ref: str, *, overlay: str = _HIDDEN) -> Path:
     """A new repository, for one run, with ``ref`` of the store checked out and the hidden
     files over it. Only those two trees are copied, without their history: nothing else the
-    store fetched is in it, nor where the store is. The caller removes it."""
+    store fetched is in it, nor where the store is. ``overlay`` is what goes over ``ref``.
+    The caller removes it."""
     workspace = Path(tempfile.mkdtemp(prefix="nimbus-bench-workspace-"))
     try:
         _git(workspace, "init", "-q")
         _git(
             workspace,
             *("fetch", "--no-tags", "--depth=1", "--quiet", "--no-write-fetch-head"),
-            *(store.as_uri(), f"+{ref}:{_HEAD}", f"+{_HIDDEN}:{_HIDDEN}"),
+            *(store.as_uri(), f"+{ref}:{_HEAD}", f"+{overlay}:{overlay}"),
         )
         _git(workspace, "checkout", "-q", "-f", "--detach", _HEAD)
-        _git(workspace, "checkout", "-q", _HIDDEN, "--", ".")
+        if _git(workspace, "ls-tree", overlay):
+            _git(workspace, "checkout", "-q", overlay, "--", ".")
     except BaseException:
         shutil.rmtree(workspace, ignore_errors=True)
         raise
@@ -549,15 +584,114 @@ def _apply_fault(scratch: Path, source: dict[str, str], patch: str, ref: str) ->
     return sha, semantics
 
 
-def _fetch_tests(scratch: Path, suite: bench.Suite, task: dict[str, Any]) -> dict[str, str] | None:
+def _case_source(
+    scratch: Path, task: dict[str, Any], stored: fixture_store.Files | None
+) -> dict[str, str] | None:
+    """Where in the store the task's case is once fetched, as a ``fixture_source`` names it;
+    ``None`` for a fixture of refs. A stored fixture's files (``stored``) become a commit of
+    their own here, and from then on are any freeze commit's."""
+    if not task.get("stored_fixture"):
+        return task.get("fixture_source")
+    if stored is None or fixture_store.fixture_id(stored) != task["stored_fixture"]:
+        raise _StepError("the files are not the stored fixture's", "stored_fixture_invalid")
+    entries = []
+    for path, file in stored.items():
+        blob = _git(scratch, "hash-object", "-w", "--stdin", stdin=fixture_store.content_of(file))
+        mode = "100755" if file["executable"] else "100644"
+        entries.append(f"{mode} {blob}\tcase/{path}\0")
+    _git(scratch, "read-tree", "--empty")
+    _git(scratch, "update-index", "-z", "--index-info", stdin="".join(entries).encode())
+    commit = _git(scratch, "commit-tree", _git(scratch, "write-tree"), "-m", "case", env=_PATCH_ENV)
+    _git(scratch, "update-ref", _TESTS, commit)
+    return {"commit": commit, "case_path": "case"}
+
+
+def _blobs(scratch: Path, tree: str) -> dict[str, str]:
+    """git's name for each file's content under ``tree``, by path."""
+    listed = _git_bytes(scratch, "ls-tree", "-r", "-z", tree).decode(errors="surrogateescape")
+    found = {}
+    for entry in filter(None, listed.split("\0")):
+        about, path = entry.split("\t", 1)
+        found[path] = about.split(" ")[2]
+    return found
+
+
+def _in_base(scratch: Path) -> set[str]:
+    """The stored fixture's hidden files that ``base`` has at the same path: support files
+    their author laid over themselves, which hide nothing."""
+    base = _blobs(scratch, _BASE)
+    return {
+        path
+        for path, blob in _blobs(scratch, f"{_TESTS}:case").items()
+        if path.startswith("hidden/") and base.get(path.removeprefix("hidden/")) == blob
+    }
+
+
+def _published_files(
+    scratch: Path, url: str, files: dict[str, str], in_base: set[str]
+) -> list[str]:
+    """The hashes of the stored fixture's files whose content the benchmark repository holds.
+
+    Those ``in_base`` are not looked for, and a blank file says nothing. One of ``hidden/``
+    must be left; whether the tests need it is seen once they have run
+    (:func:`_hides_nothing`)."""
+    secret = {}
+    for path, blob in _blobs(scratch, f"{_TESTS}:case").items():
+        if path in in_base:
+            continue
+        if _git_bytes(scratch, "cat-file", "blob", blob).strip():
+            secret[path] = blob
+    if not any(path.startswith("hidden/") for path in secret):
+        raise _StepError("every file of hidden/ is in base already", "nothing_hidden")
+    found = published(url, set(secret.values()))
+    return sorted({files[path] for path, blob in secret.items() if blob in found})
+
+
+def _hides_nothing(
+    scratch: Path,
+    hidden: dict[str, Any],
+    timeout_seconds: float,
+    sandbox: dict[str, str] | None,
+    tests_digest: str,
+    in_base: set[str],
+) -> bool:
+    """Whether the same tests pass on the reference with only the hidden files ``in_base``
+    laid over it: they are then in the repository for any entrant to read, whatever else
+    ``hidden/`` holds. Seen by running them, for a command does not say which files its tests
+    are in (``pytest`` finds the repository's own)."""
+    entries = _git_bytes(scratch, "ls-tree", "-r", "-z", f"{_TESTS}:case/hidden").split(b"\0")
+    support = [
+        entry
+        for entry in entries
+        if entry and "hidden/" + os.fsdecode(entry.split(b"\t", 1)[1]) in in_base
+    ]
+    _git(scratch, "read-tree", "--empty")
+    _git(scratch, "update-index", "-z", "--index-info", stdin=b"".join(e + b"\0" for e in support))
+    tree = _git(scratch, "write-tree")
+    commit = _git(scratch, "commit-tree", tree, "-m", "support", env=_PATCH_ENV)
+    _git(scratch, "update-ref", _SUPPORT, commit)
+    workspace = _workspace(scratch, _REFERENCE, overlay=_SUPPORT)
+    try:
+        run = run_command(
+            hidden, workspace, timeout_seconds, tests_digest=tests_digest, sandbox=sandbox
+        )
+    finally:
+        shutil.rmtree(workspace, ignore_errors=True)
+    return run["status"] == "passed"
+
+
+def _fetch_tests(
+    scratch: Path, suite: bench.Suite, task: dict[str, Any], source: dict[str, str] | None
+) -> dict[str, str] | None:
     """Fetch the task's hidden tests from the grading remote into the store, and commit what
     a workspace overlays, alone, as ``_HIDDEN``: the hidden ref's ``paths``, checked against
     its pinned commit; or everything under a freeze commit's ``hidden/``. Returns the hash of
     each file of the case (``None`` for a ref)."""
     hidden = task["hidden_tests"]
-    source = task.get("fixture_source")
     if source:
-        files = _fetch_case(scratch, source)
+        if not task.get("stored_fixture"):
+            _fetch(scratch, source["repo"], f"+{source['commit']}:{_TESTS}")
+        files = _read_case(scratch, source)
         names = [path.split("/", 1)[1] for path in files if path.startswith("hidden/")]
         problems = hidden_tests.command_problems(hidden["command"], names, "hidden_tests.command")
         if problems:
@@ -596,9 +730,8 @@ def _commit_hidden(scratch: Path, tree: str) -> None:
 # --------------------------------------------------------------------------- #
 
 
-def _fetch_case(scratch: Path, source: dict[str, str]) -> dict[str, str]:
-    """Fetch the freeze commit; the SHA-256 of each input in the case directory, by path."""
-    _fetch(scratch, source["repo"], f"+{source['commit']}:{_TESTS}")
+def _read_case(scratch: Path, source: dict[str, str]) -> dict[str, str]:
+    """The SHA-256 of each input in the fetched freeze commit's case directory, by path."""
     if _commit(scratch, _TESTS) != source["commit"]:
         raise _StepError(
             f"fixture_source.commit {source['commit'][:12]} is not a commit",
@@ -697,6 +830,7 @@ def validate_task(
     *,
     failure: dict[str, str] | None = None,
     before_tests: Callable[[], None] | None = None,
+    stored: fixture_store.Files | None = None,
 ) -> dict[str, Any]:
     """Qualify one task's hidden tests (module docstring) in a scratch repository.
 
@@ -705,10 +839,11 @@ def validate_task(
     for an ``error`` or a ``patch_failed`` with the ``gate`` it happened at
     (:data:`nimbus.agentjobs.validation_runs.GATES`) and the ``error``'s name, neither of
     which quotes the fixture. ``before_tests``, when given, is called once everything has been
-    fetched and before any of the fixture's code runs: git needs no credential after it."""
+    fetched and before any of the fixture's code runs: git needs no credential after it.
+    ``stored`` is the files of a task's ``stored_fixture``."""
     gate = "fetch"
     hidden = task["hidden_tests"]
-    source = task.get("fixture_source")
+    cased = fixtures.cased(task)
     result: dict[str, Any] = {
         "task_id": task["id"],
         "status": ERROR,
@@ -716,10 +851,10 @@ def validate_task(
         "key": validation_key(suite, task),
         # What the key covers: the stack holds recorded evidence to it.
         "identity": validation_identity(suite, task),
-        "ref": fixtures.hidden_name(source) if source else hidden["ref"],
+        "ref": fixtures.hidden_name(task),
         "sha": fixtures.hidden_sha(task),
         "base_sha": task["base"],
-        "reference": fixtures.REFERENCE_PATCH if source else task.get("reference"),
+        "reference": fixtures.REFERENCE_PATCH if cased else task.get("reference"),
         "reference_sha": None,
         "expected_total": hidden["expected_total"],
         # The test cases the reference ran: what a graded head must run too.
@@ -738,7 +873,8 @@ def validate_task(
             _fetch(scratch, repository_url(suite.repository), f"+{task['base']}:{_BASE}")
         except _StepError as exc:
             raise _StepError(str(exc), "base_not_fetchable") from None
-        files = _fetch_tests(scratch, suite, task)
+        source = _case_source(scratch, task, stored)
+        files = _fetch_tests(scratch, suite, task, source)
         reference = result["reference"]
         fault_names = task.get("faults") or []
         if files is not None:
@@ -754,19 +890,29 @@ def validate_task(
             fault_shas.append(_commit(scratch, _FAULT.format(index)))
 
         gate = "isolation"
-        if not isolated(suite, task):
+        in_base: set[str] = set()
+        if task.get("stored_fixture"):
+            # Nothing to ask for by name: what could be read there is the files themselves.
+            assert files is not None
+            secret = [task["stored_fixture"]]
+            in_base = _in_base(scratch)
+            exposed = _published_files(scratch, repository_url(suite.repository), files, in_base)[
+                :100
+            ]
+        elif not isolated(suite, task):
             result["isolation"] = {"separate_remote": False, "checked": [], "exposed": []}
             result["status"] = NOT_ISOLATED
             return result
-        if source:
-            # The one commit everything is in; the patched ones exist only here.
-            secret = [source["commit"]]
         else:
-            secret = [hidden["ref"], hidden["sha"]]
-            secret += [reference, result["reference_sha"]] if reference else []
-            secret += [*fault_names, *fault_shas]
-        secret = list(dict.fromkeys(name for name in secret if name != task["base"]))
-        exposed = retrievable(repository_url(suite.repository), secret)
+            if source:
+                # The one commit everything is in; the patched ones exist only here.
+                secret = [source["commit"]]
+            else:
+                secret = [hidden["ref"], hidden["sha"]]
+                secret += [reference, result["reference_sha"]] if reference else []
+                secret += [*fault_names, *fault_shas]
+            secret = list(dict.fromkeys(name for name in secret if name != task["base"]))
+            exposed = retrievable(repository_url(suite.repository), secret)
         result["isolation"] = {"separate_remote": True, "checked": secret, "exposed": exposed}
         if exposed:
             result["status"] = EXPOSED
@@ -841,6 +987,15 @@ def validate_task(
                 result["status"] = FLAKY
                 return result
 
+        if task.get("stored_fixture"):
+            gate = "isolation"
+            if _hides_nothing(
+                scratch, hidden, timeout_seconds, sandbox, result["tests_digest"], in_base
+            ):
+                raise _StepError(
+                    "the same tests pass without the files base does not have", "nothing_hidden"
+                )
+
         gate = "faults"
         for index, (fault, sha) in enumerate(zip(fault_names, fault_shas, strict=True)):
             run = _overlay_and_run(
@@ -894,6 +1049,7 @@ def validation_identity(suite: bench.Suite, task: dict[str, Any]) -> dict[str, A
         faults=task.get("faults"),
         sandbox=sandbox_of(suite),
         source=task.get("fixture_source"),
+        stored=task.get("stored_fixture"),
     )
 
 
@@ -1129,7 +1285,7 @@ def grade_head(
             _fetch(scratch, url, f"+refs/pull/{pull_request}/head:{_HEAD}")
         if _commit(scratch, _HEAD) != head_sha:
             raise _StepError("the pull request moved after the job finished")
-        if _fetch_tests(scratch, suite, task) != files:
+        if _fetch_tests(scratch, suite, task, task.get("fixture_source")) != files:
             raise _StepError("the case's files are not the ones validated (their hashes differ)")
         workspace = _workspace(scratch, _HEAD)
         # With --host nothing else keeps the entrant's code from reading it.

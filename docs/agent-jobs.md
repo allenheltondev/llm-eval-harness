@@ -355,7 +355,42 @@ grades share. A task whose jobs were graded under different validations (a regra
 reached only some teams, a changed command) is listed in the report's `grading.mixed_tasks`
 or named in `grading_issues`, and no ranking rests on it until all are graded again.
 
-#### Validating hidden tests on the stack
+#### Stored fixtures
+
+A task's hidden tests, reference and faults can be kept in Nimbus instead of a grading remote.
+A stored fixture is a directory laid out as a freeze commit's case is:
+
+```
+hidden/            files at repository-relative paths, laid over the checkout
+reference.patch    the known-good solution, as a patch of the task's base
+faults/*.patch     deliberately broken solutions (optional)
+```
+
+`nimbus bench fixture push DIR` keeps it and prints its id: the SHA-256 of every file's path,
+content and executable bit. A task names it as `stored_fixture`. Any change to a file is
+another id, so a fixture no validation covers. At most 3.5 MB in all.
+
+- **Where it is.** The files are in the stack's fixture bucket under the user's own prefix;
+  the table has the id, label, counts and sizes. The bucket outlives the stack.
+- **Who reads it.** The user who stored it, signed in themselves
+  (`GET /fixtures/{id}/content`, `nimbus bench fixture pull`); each read is logged. An MCP key
+  cannot upload or read content, only list. Another user's fixture is "not found".
+- **Validating.** `validate_bench` runs the same gates, in a MicroVM only
+  (`BENCH_VALIDATION=microvm`): the broker hands the run its files. On CodeBuild the task is
+  refused with `stored_fixture_needs_microvm`. That is the only way: evidence recorded by hand
+  (`record_bench_validation`, and the bench and suite `validations` routes) is refused, since
+  only the broker compares it with the files stored.
+- **Isolation.** There is no commit to look for, so the gate looks for the files: none of
+  their contents may be in the history of any branch, tag or pull request of the benchmark
+  repository. A file `base` already has at the same path is a support file and may be; blank
+  files are ignored. It finds exact copies only, not an edited one. A fixture whose every
+  hidden file is in `base` fails as `nothing_hidden`. So does one whose tests all pass on the
+  reference without the files that are not in `base`: another file beside a public test hides
+  nothing, whether the fixture holds that test or the command finds it in the repository.
+- **Grading: not yet.** Nothing grades a job by a stored fixture so far, so preflight blocks
+  dispatching such a task with `stored_fixture_not_gradable`, validated or not.
+
+### Validating hidden tests on the stack
 
 `validate_bench` needs a machine that runs containers and read access to the grading remote. Both are
 off until you set them up, once per stack:

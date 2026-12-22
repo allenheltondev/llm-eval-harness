@@ -318,6 +318,7 @@ def test_without_a_table_or_updraft_the_bench_and_suite_tools_are_not_offered(ap
     bare = Settings(db_path=str(tmp_path / "h.db"), history_backend="sqlite")
     names = {tool.name for tool in server_on(app, bare).list_tools()}
     assert not names & {
+        "list_bench_fixtures",
         "list_benchmarks",
         "get_bench_report",
         "get_bench_production",

@@ -141,6 +141,7 @@ def _validate(run: Mapping[str, Any], forget: Callable[[], None]) -> dict[str, A
         sandbox,
         failure=failure,
         before_tests=forget,
+        stored=run.get("fixture"),
     )
     if result["error"]:
         logger.warning("%s: %s", result["status"], result["error"])

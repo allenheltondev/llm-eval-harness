@@ -13,6 +13,7 @@ from nimbus.mcpserver.endpoint import McpEndpoint
 from nimbus.routers import (
     agent_jobs,
     benches,
+    fixtures,
     guardrails,
     health,
     mcp,
@@ -76,6 +77,7 @@ def create_app() -> FastAPI:
     app.include_router(mcp.router, prefix=API_PREFIX, dependencies=protected)
     app.include_router(agent_jobs.router, prefix=API_PREFIX, dependencies=protected)
     app.include_router(benches.router, prefix=API_PREFIX, dependencies=protected)
+    app.include_router(fixtures.router, prefix=API_PREFIX, dependencies=protected)
     app.include_router(suites.router, prefix=API_PREFIX, dependencies=protected)
     app.include_router(installation_settings.router, prefix=API_PREFIX, dependencies=protected)
     app.include_router(mcp_keys.router, prefix=API_PREFIX, dependencies=protected)

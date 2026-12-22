@@ -42,6 +42,7 @@ from pydantic import ValidationError
 from nimbus.cli import (
     auto_tags,
     bench,
+    bench_fixture,
     bench_grading,
     bench_suite,
     commands,
@@ -617,6 +618,7 @@ def build_parser() -> argparse.ArgumentParser:
     bench_runs.add_argument("--until", help="only benchmarks finishing before this ISO time")
     bench_runs.add_argument("--stack", help=stack_help)
     bench_suite.add_parser(bench_actions, output)
+    bench_fixture.add_parser(bench_actions, output)
 
     compare = subparsers.add_parser(
         "compare",
