@@ -201,13 +201,16 @@ class AgentJobStore:
         while True:
             response = self._table.query(**query)
             last = response.get("LastEvaluatedKey")
-            seen = [record_of(item) for item in response.get("Items", []) if self._sees(item)]
+            seen = [item for item in response.get("Items", []) if self._sees(item)]
             # A page holding only jobs this reader may not see is not the end of its own.
             if seen or not last:
                 break
             query["ExclusiveStartKey"] = last
-        next_cursor = ddb_items.encode_cursor(str(last[GSI1_SK]), str(last["pk"])) if last else None
-        return seen, next_cursor
+        # From the last job answered with, never the last one read: a cursor spells out its
+        # job's id and time, and that one may be another reader's.
+        end = seen[-1] if seen and last else None
+        next_cursor = ddb_items.encode_cursor(str(end[GSI1_SK]), str(end["pk"])) if end else None
+        return [record_of(item) for item in seen], next_cursor
 
     def between(
         self, since: datetime, until: datetime, *, max_jobs: int = MAX_COMPARED_JOBS

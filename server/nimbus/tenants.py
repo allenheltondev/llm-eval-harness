@@ -22,7 +22,11 @@ only read by the server::
     pk TENANTMEMBER#{sub}     sk META   the tenant of one user
 
 Updraft's jobs arrive naming the installation that ran them, not a Nimbus tenant. A tenant
-sees the jobs of the installations it owns; the default tenant sees those nobody owns.
+sees the jobs of the installations it owns; the default tenant sees those nobody owns. By
+the same rule a tenant may only start jobs with the key of an installation it owns
+(:func:`nimbus.agentjobs.updraft_key.require_owned`): another's would be reported to someone
+else. An installation is its id alone: Updraft's are GitHub App installations, whose ids
+no two share, whichever Updraft they are on.
 """
 
 from __future__ import annotations
@@ -42,6 +46,8 @@ from nimbus.store import ddb_items
 
 DEFAULT_TENANT = "default"
 TENANT_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
+#: An Updraft installation's id, as its keys and its jobs spell it.
+INSTALLATION = re.compile(r"[1-9][0-9]{0,15}")
 REGISTRY_PK = "TENANTS"
 MEMBER_PREFIX = "TENANTMEMBER#"
 META_SK = "META"
@@ -70,11 +76,6 @@ def scoped(partition: str, tenant: str, item_id: str) -> str:
     return f"{listing(partition, tenant)}#{item_id}"
 
 
-def installation(stack: str, tenant_id: str) -> str:
-    """An Updraft installation as the registry names it."""
-    return f"{stack}/{tenant_id}"
-
-
 @dataclass(frozen=True)
 class Tenant:
     """The tenant a request is for."""
@@ -87,10 +88,16 @@ class Tenant:
     def is_default(self) -> bool:
         return self.id == DEFAULT_TENANT
 
+    def owns(self, installation: str | None) -> bool:
+        """Whether an Updraft installation is this tenant's. One that cannot be told
+        (``None``) is the default tenant's while no other tenant owns any."""
+        if installation is None:
+            return self.is_default and not self.installations
+        return (installation in self.installations) != self.is_default
+
     def sees_job(self, job: Mapping[str, Any]) -> bool:
-        """Whether a stored job (its ``stack`` and Updraft's ``tenant_id``) is this tenant's."""
-        named = installation(str(job.get("stack")), str(job.get("tenant_id")))
-        return (named in self.installations) != self.is_default
+        """Whether a stored job (by Updraft's ``tenant_id``) is this tenant's."""
+        return self.owns(str(job.get("tenant_id")))
 
 
 class TenantStore:
@@ -144,18 +151,21 @@ class TenantStore:
 
         self._change(add)
 
-    def connect(self, tenant: str, stack: str, tenant_id: str) -> None:
+    def connect(self, tenant: str, installation: str) -> None:
         """Make an Updraft installation's jobs the tenant's; the default tenant's again when
         ``tenant`` is that. An installation is one tenant's at a time."""
-        named = installation(stack, tenant_id)
+        if not INSTALLATION.fullmatch(installation):
+            raise BadRequestError(
+                "An Updraft installation id is a number", detail={"installation": installation}
+            )
 
         def claim(tenants: dict[str, dict[str, Any]]) -> None:
             if tenant != DEFAULT_TENANT:
                 self._known(tenants, tenant)
             for entry in tenants.values():
-                entry["installations"] = [i for i in entry["installations"] if i != named]
+                entry["installations"] = [i for i in entry["installations"] if i != installation]
             if tenant != DEFAULT_TENANT:
-                tenants[tenant]["installations"].append(named)
+                tenants[tenant]["installations"].append(installation)
 
         self._change(claim)
 

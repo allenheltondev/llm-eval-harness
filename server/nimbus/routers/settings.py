@@ -16,7 +16,7 @@ from typing import Any
 from fastapi import APIRouter, Body, Depends
 
 from nimbus.agentjobs import updraft as contract
-from nimbus.agentjobs.updraft_key import StoredKey, current_key, key_store
+from nimbus.agentjobs.updraft_key import StoredKey, current_key, key_store, require_owned
 from nimbus.config import Settings, get_settings
 from nimbus.errors import AppError, BadRequestError, ConflictError
 from nimbus.tenants import Tenant, get_tenant
@@ -31,12 +31,16 @@ class KeyStoreUnavailableError(AppError):
     code = "updraft_key_store_unavailable"
 
 
-def _auth(settings: Settings, stored: StoredKey | None) -> str:
+def _auth(settings: Settings, stored: StoredKey | None, tenant: Tenant) -> str:
     """How the Benchmarks tab reaches Updraft now: as :func:`nimbus.routers.benches.get_updraft`
     decides."""
-    if settings.updraft_url and stored is not None:
+    if settings.updraft_url and stored is not None and _owned(stored, tenant):
         return "api_key"
     return "none"
+
+
+def _owned(stored: StoredKey, tenant: Tenant) -> bool:
+    return tenant.owns(contract.installation_of(stored.api_key))
 
 
 def _from_environment(settings: Settings, tenant: Tenant) -> bool:
@@ -47,7 +51,7 @@ def _from_environment(settings: Settings, tenant: Tenant) -> bool:
 def _view(settings: Settings, stored: StoredKey | None, tenant: Tenant) -> dict[str, Any]:
     return {
         "url": settings.updraft_url,
-        "auth": _auth(settings, stored),
+        "auth": _auth(settings, stored, tenant),
         "api_key": {
             "configured": stored is not None,
             # A stored value that cannot be a key is never sent, and no part of it is shown.
@@ -100,4 +104,4 @@ def set_updraft_key(
             f"{contract.MAX_KEY_LENGTH} letters, digits or _.~+/=-",
             detail={"field": "api_key"},
         )
-    return _view(settings, store.put(key), tenant)
+    return _view(settings, store.put(require_owned(key, tenant)), tenant)

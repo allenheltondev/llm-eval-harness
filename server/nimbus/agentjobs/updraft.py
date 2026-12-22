@@ -201,6 +201,25 @@ def key_ok(key: Any) -> bool:
     )
 
 
+#: The keys Updraft issues: ``updraft_tr_<installation>_<key id>_<secret>``.
+ISSUED_KEY = re.compile(r"updraft_tr_([1-9][0-9]{0,15})_[0-9a-f]{16}_[0-9a-f]{64}")
+
+
+def installation_of(key: str) -> str | None:
+    """The installation a key is for; ``None`` when it does not say. Updraft looks a key up
+    under the installation it names, so one naming another than its own is no key at all."""
+    named = ISSUED_KEY.fullmatch(key)
+    return named.group(1) if named else None
+
+
+class UpdraftInstallationError(AppError):
+    """The key is for an installation whose jobs are not this tenant's. Not ``403``: the app
+    takes that to mean the account has no access to this stack at all."""
+
+    status_code = 409
+    code = "updraft_installation_not_owned"
+
+
 def key_prefix(key: str | None) -> str | None:
     """The first :data:`KEY_PREFIX_LENGTH` characters of a valid key, for recognising it;
     ``None`` for anything else, so no part of an invalid value is ever shown."""

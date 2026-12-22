@@ -144,11 +144,14 @@ def deployed_table(ctx: ToolContext) -> bool:
 
 
 def updraft_connected(ctx: ToolContext) -> bool:
-    """The stack knows Updraft's URL and has an API key to send it for the caller's tenant."""
+    """The stack knows Updraft's URL and has a key to send it for the caller's tenant, of an
+    installation that tenant owns."""
+    from nimbus.agentjobs.updraft import installation_of
     from nimbus.agentjobs.updraft_key import current_key
     from nimbus.tenants import tenant_of
 
     if not ctx.settings.updraft_url:
         return False
     tenant = tenant_of(ctx.settings, ctx.grant.user.sub if ctx.grant.user else None)
-    return current_key(ctx.settings, tenant.id) is not None
+    stored = current_key(ctx.settings, tenant.id)
+    return stored is not None and tenant.owns(installation_of(stored.api_key))

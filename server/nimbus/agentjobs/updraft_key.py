@@ -28,7 +28,7 @@ from typing import Any, Literal
 from nimbus.agentjobs import updraft as contract
 from nimbus.config import Settings
 from nimbus.errors import UpstreamError
-from nimbus.tenants import DEFAULT_TENANT, tenant_ok
+from nimbus.tenants import DEFAULT_TENANT, Tenant, tenant_ok
 
 logger = logging.getLogger(__name__)
 
@@ -186,6 +186,19 @@ def key_store(settings: Settings, tenant: str = DEFAULT_TENANT) -> SecretsManage
 def tenant_secret(prefix: str, tenant: str) -> str:
     """The name of the secret holding a tenant's Updraft API key."""
     return f"{prefix}/{tenant_ok(tenant)}/updraft-api-key"
+
+
+def require_owned(api_key: str, tenant: Tenant) -> str:
+    """``api_key``, if the jobs it starts would be this tenant's to see. Asked of a key each
+    time it is used, not only when it is set: who owns an installation can change."""
+    installation = contract.installation_of(api_key)
+    if tenant.owns(installation):
+        return api_key
+    raise contract.UpdraftInstallationError(
+        "This Updraft API key is for an installation that is not connected to your team, so "
+        "its jobs would not be yours to see. An operator can connect it: nimbus tenants connect",
+        detail={"installation": installation},
+    )
 
 
 def current_key(settings: Settings, tenant: str = DEFAULT_TENANT) -> StoredKey | None:

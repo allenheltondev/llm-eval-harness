@@ -49,7 +49,7 @@ from nimbus.agentjobs.preflight import (
 )
 from nimbus.agentjobs.store import AgentJobStore
 from nimbus.agentjobs.teams import require_runnable
-from nimbus.agentjobs.updraft_key import current_key
+from nimbus.agentjobs.updraft_key import current_key, require_owned
 from nimbus.agentjobs.validation_runs import (
     CodeBuildStarter,
     MicrovmStarter,
@@ -89,7 +89,7 @@ def get_updraft(
     """Updraft at its URL with this installation's API key."""
     stored = current_key(settings, tenant.id) if settings.updraft_url else None
     if settings.updraft_url and stored is not None:
-        return UpdraftClient(settings.updraft_url, api_key=stored.checked())
+        return UpdraftClient(settings.updraft_url, api_key=require_owned(stored.checked(), tenant))
     if settings.updraft_url:
         raise UpdraftUnavailableError(
             "This stack knows Updraft's URL but has no API key: set one under Settings",

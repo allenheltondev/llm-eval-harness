@@ -946,7 +946,7 @@ credentials, as `keys` does: no route or MCP tool changes a tenant.
 ```bash
 nimbus tenants create acme --name 'Acme' --stack llm-eval-harness
 nimbus tenants assign acme --user you@example.com --stack llm-eval-harness
-nimbus tenants connect acme --updraft-stack <stack> --installation <id> --stack llm-eval-harness
+nimbus tenants connect acme --installation <id> --stack llm-eval-harness
 nimbus tenants list --stack llm-eval-harness
 ```
 
@@ -956,9 +956,12 @@ nimbus tenants list --stack llm-eval-harness
 - `assign` moves a user, and every MCP key acting as them, from their next request.
   **Assign someone before you grant them access to the stack**: until then they are in
   `default` and see what it holds. `assign default` takes them out of their tenant.
-- `connect` gives a tenant the jobs of one Updraft installation, those already stored
-  included (`stack` and `tenant_id`, as `GET /agent-jobs` shows them). An installation is
-  one tenant's at a time; the jobs of one nobody claims are the default tenant's.
+- `connect` gives a tenant one Updraft installation: its jobs, those already stored
+  included, and the use of its API keys. Its id is the number in its keys
+  (`updraft_tr_<id>_...`). An installation is one tenant's at a time; one nobody claims is
+  the default tenant's. **Connect it before setting the key**: a key of an installation the
+  tenant does not own is refused, both when it is set and at every dispatch, because its
+  jobs would be reported to someone else.
 
 Not separated yet: evaluations and runs outside benches, saved MCP servers and the list of
 MCP keys are the whole stack's. Tenants keep teams apart, not customers who must not trust

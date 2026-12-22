@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import base64
 import io
 import json
 from pathlib import Path
@@ -14,6 +15,7 @@ from botocore.exceptions import ClientError
 from fastapi import Depends, FastAPI, Request
 
 import nimbus
+from nimbus.agentjobs import updraft as contract
 from nimbus.agentjobs import updraft_key
 from nimbus.agentjobs.benches import BenchStore, bench_key
 from nimbus.agentjobs.schemas import JobFinished
@@ -38,11 +40,16 @@ from nimbus.routers import settings as settings_router
 from nimbus.tenants import Tenant, TenantStore, listing, scoped
 from tests.fake_table import FakeTable
 from tests.test_agentjobs import detail
-from tests.test_benches import FakeUpdraft
+from tests.test_benches import FakeUpdraft, full
 from tests.test_suites import titled
 
 ADA, BOB = "ada-sub", "bob-sub"  # Ada is assigned to nobody's tenant; Bob is in acme.
 KEY = "upd_live_0123456789abcdef"
+
+
+def issued(installation: str) -> str:
+    """A key as Updraft issues one."""
+    return f"updraft_tr_{installation}_{'a' * 16}_{'b' * 64}"
 
 
 @pytest.fixture
@@ -168,16 +175,14 @@ async def test_jobs_follow_the_updraft_installation_that_ran_them(app, table):
     jobs = AgentJobStore(table)
     jobs.put(finished("1", "ours"))
     jobs.put(finished("2", "acmes"))
-    TenantStore(table).connect("acme", "updraft", "2")
-    # Another Updraft's installation 2 is another installation.
-    jobs.put(JobFinished.model_validate(detail(stack="other", tenantId="2", jobId="elsewhere")))
+    TenantStore(table).connect("acme", "2")
 
     async with caller(app, ADA) as ada, caller(app, BOB) as bob:
 
         async def listed(client: httpx.AsyncClient) -> set[str]:
             return {job["id"] for job in (await client.get("/agent-jobs")).json()["items"]}
 
-        assert await listed(ada) == {"updraft#ours", "other#elsewhere"}
+        assert await listed(ada) == {"updraft#ours"}
         assert await listed(bob) == {"updraft#acmes"}
         assert (await ada.get("/agent-jobs/updraft%23acmes")).status_code == 404
         assert (await bob.get("/agent-jobs/updraft%23acmes")).status_code == 200
@@ -263,6 +268,30 @@ def test_a_page_of_other_tenants_jobs_is_not_the_end():
     assert store.page(limit=1) == ([], None)
 
 
+async def test_a_cursor_never_names_a_job_the_caller_may_not_see(app, table):
+    """The page is cut on another tenant's job, after one of the caller's."""
+    jobs = AgentJobStore(table)
+    TenantStore(table).connect("acme", "2")
+    for minute, (owner, job_id) in enumerate(
+        [("1", "ours-1"), ("2", "secret-1"), ("2", "secret-2"), ("1", "ours-2")]
+    ):
+        at = f"2026-12-01T10:{minute:02d}:00.000Z"
+        jobs.put(finished(owner, job_id, finishedAt=at))
+    async with caller(app, ADA) as ada:
+        found: list[str] = []
+        cursor = None
+        for _ in range(9):
+            query = {"limit": 2, **({"cursor": cursor} if cursor else {})}
+            page = (await ada.get("/agent-jobs", params=query)).json()
+            found += [job["id"] for job in page["items"]]
+            cursor = page["next_cursor"]
+            if cursor is None:
+                break
+            named = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)).decode()
+            assert "secret" not in named and "ours" in named
+    assert found == ["updraft#ours-2", "updraft#ours-1"]
+
+
 # -- the registry -- #
 
 
@@ -273,16 +302,19 @@ def test_a_tenant_is_made_once_and_an_installation_is_one_tenants():
     for taken in ("acme", "default"):
         with pytest.raises(ConflictError):
             store.create(taken)
-    store.connect("acme", "updraft", "7")
-    assert store.of("someone").installations == {"updraft/7"}
-    store.connect("beta", "updraft", "7")
+    store.connect("acme", "7")
+    assert store.of("someone").installations == {"7"}
+    store.connect("beta", "7")
     assert store.tenants()["acme"]["installations"] == []
-    assert store.tenants()["beta"] == {"name": "Beta", "installations": ["updraft/7"]}
-    store.connect("default", "updraft", "7")
+    assert store.tenants()["beta"] == {"name": "Beta", "installations": ["7"]}
+    store.connect("default", "7")
     assert store.of("someone") == Tenant()
-    for unknown in (lambda: store.connect("no", "s", "1"), lambda: store.assign("u", "no")):
+    for unknown in (lambda: store.connect("no", "1"), lambda: store.assign("u", "no")):
         with pytest.raises(NotFoundError):
             unknown()
+    for bad in ("", "0", "updraft/7", "7\n"):
+        with pytest.raises(BadRequestError):
+            store.connect("acme", bad)
     store.assign("Sub-1", "acme")
     assert store.of("SUB-1").id == "acme"
     store.assign("sub-1", "default")
@@ -369,7 +401,8 @@ async def test_a_tenant_never_sends_or_replaces_the_stacks_updraft_key(table, se
         refused = await bob.get("/benchmark-catalog")
         assert refused.json()["error"]["detail"] == {"missing": "api_key"}
 
-        own = "acme_key_0123456789abcdef"
+        TenantStore(table).connect("acme", "2")
+        own = issued("2")
         put = await bob.put("/settings/updraft/api-key", json={"api_key": own})
         assert put.status_code == 200 and put.json()["auth"] == "api_key"
     assert json.loads(secrets.values["stack-key"]) == {"apiKey": KEY}
@@ -390,6 +423,78 @@ def test_an_mcp_keys_user_is_in_their_tenant(table, secrets):
 
     assert connected(ADA) is True
     assert connected(BOB) is False
+
+
+async def test_a_key_is_used_only_while_its_installation_is_the_tenants(
+    table, secrets, monkeypatch
+):
+    settings = Settings(
+        eval_table="t",
+        updraft_url="https://updraft.example",
+        updraft_api_key_secret="stack-key",
+        tenant_secret_prefix="/nimbus/s/tenant",
+    )
+    updraft = FakeUpdraft()
+    updraft.catalog = titled()
+    real = benches.UpdraftClient
+    http = httpx.Client(transport=httpx.MockTransport(updraft.handler))
+    monkeypatch.setattr(
+        benches, "UpdraftClient", lambda url, api_key: real(url, api_key=api_key, http=http)
+    )
+    tenants = TenantStore(table)
+    acmes, secret = issued("2"), "/nimbus/s/tenant/acme/updraft-api-key"
+    app = make_app(settings, updraft=False)
+
+    def sent() -> int:
+        return sum(r.method == "POST" for r in updraft.requests)
+
+    async def refused(client: httpx.AsyncClient) -> None:
+        answer = await client.post("/benches/pilot/dispatch", json={})
+        assert answer.status_code == 409, answer.text
+        assert answer.json()["error"]["code"] == "updraft_installation_not_owned"
+
+    async with caller(app, ADA) as ada, caller(app, BOB) as bob:
+        # Not connected yet: the key is not taken, and one already there is not used.
+        put = await bob.put("/settings/updraft/api-key", json={"api_key": acmes})
+        assert put.status_code == 409 and secret not in secrets.values
+        secrets.values[secret] = json.dumps({"apiKey": acmes})
+        BenchStore(table, tenant="acme").create(full(benchmark_id="pilot"))
+        await refused(bob)
+        assert (await bob.get("/settings/updraft")).json()["auth"] == "none"
+        # Connected to another installation than the key's.
+        tenants.connect("acme", "3")
+        await refused(bob)
+        assert sent() == 0
+
+        tenants.connect("acme", "2")
+        assert (await bob.post("/benches/pilot/dispatch", json={})).status_code == 200
+        dispatched = sent()
+        assert dispatched > 0
+
+        # Rotating to another's key leaves the one that works.
+        put = await bob.put("/settings/updraft/api-key", json={"api_key": issued("4")})
+        assert put.status_code == 409
+        assert json.loads(secrets.values[secret]) == {"apiKey": acmes}
+
+        # The default tenant may use what nobody owns, and not what acme does.
+        BenchStore(table).create(full(benchmark_id="pilot"))
+        updraft_key.clear_cache()
+        secrets.values["stack-key"] = json.dumps({"apiKey": acmes})
+        await refused(ada)
+        assert sent() == dispatched
+        updraft_key.clear_cache()
+        secrets.values["stack-key"] = json.dumps({"apiKey": issued("1")})
+        assert (await ada.post("/benches/pilot/dispatch", json={})).status_code == 200
+
+
+def test_the_installation_a_key_does_not_name():
+    assert contract.installation_of(issued("42")) == "42"
+    for other in (KEY, issued("0"), issued("4") + "0", "x" + issued("4")):
+        assert contract.installation_of(other) is None
+    # Nobody has claimed any: there is nobody whose jobs it could start.
+    assert Tenant().owns(None) is True
+    assert Tenant(installations=frozenset({"2"})).owns(None) is False
+    assert Tenant("acme", frozenset({"2"})).owns(None) is False
 
 
 # -- the command -- #
@@ -433,12 +538,12 @@ def test_the_command_makes_fills_and_lists_tenants(cli, table, secrets):
     assert code == 1 and "no single user" in err
     assert cli("assign", "nope", "--user", "eve@example.com", *on)[0] == 1
 
-    connect = ("connect", "beta", "--updraft-stack", "updraft", "--installation", "9")
+    connect = ("connect", "beta", "--installation", "9")
     assert cli(*connect, *on)[0] == 0
     code, out, _ = cli("list", *on)
-    assert code == 0 and "Beta" in out and "updraft/9" in out
+    assert code == 0 and "Beta" in out and "9" in out
     listed = json.loads(cli("list", "--json", *on)[1])["tenants"]
-    assert {t["id"]: t["installations"] for t in listed} == {"acme": [], "beta": ["updraft/9"]}
+    assert {t["id"]: t["installations"] for t in listed} == {"acme": [], "beta": ["9"]}
 
 
 def test_the_command_says_what_it_needs(cli, table, secrets, monkeypatch):

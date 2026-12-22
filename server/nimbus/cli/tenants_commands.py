@@ -66,10 +66,10 @@ def add_parser(subparsers: Any, output: argparse.ArgumentParser) -> None:
     )
     connect.add_argument("id", help=f"the tenant ('{DEFAULT_TENANT}' to give them back)")
     connect.add_argument(
-        "--updraft-stack", required=True, metavar="STACK", help="a job's `stack`: which Updraft"
-    )
-    connect.add_argument(
-        "--installation", required=True, metavar="ID", help="a job's `tenant_id` in that Updraft"
+        "--installation",
+        required=True,
+        metavar="ID",
+        help="its number: in its keys (updraft_tr_<ID>_...), and a job's `tenant_id`",
     )
 
 
@@ -99,7 +99,7 @@ def _dispatch(args: argparse.Namespace, settings: Settings, out: TextIO, err: Te
         # The secret first: should the rest fail, create can simply be run again.
         result["secret"] = _secret(args.stack, args.id, stack.region)
         store.create(args.id, args.name)
-        said = "created; set its Updraft API key in the app's Settings, as a user in it"
+        said = "created; connect its Updraft installation, then have a user in it set its key"
     elif action == "assign":
         if not stack.user_pool_id:
             err.write("nimbus: name the stack's user pool: --stack NAME or --user-pool-id ID\n")
@@ -115,9 +115,9 @@ def _dispatch(args: argparse.Namespace, settings: Settings, out: TextIO, err: Te
         result["user"] = args.user
         said = f"{args.user} is in it from their next request, and so are their MCP keys"
     else:
-        store.connect(args.id, args.updraft_stack, args.installation)
-        result["installation"] = f"{args.updraft_stack}/{args.installation}"
-        said = f"has the jobs of {result['installation']}"
+        store.connect(args.id, args.installation)
+        result["installation"] = args.installation
+        said = f"has the jobs of Updraft installation {args.installation}, and may use its keys"
     if args.json:
         out.write(render.dumps(result) + "\n")
     err.write(f"| {args.id}: {said}\n")

@@ -23,6 +23,7 @@ from nimbus.agentjobs.suites import (
     runs_of,
     suite_id_ok,
 )
+from nimbus.agentjobs.updraft import UpdraftInstallationError
 from nimbus.agentjobs.validations import ValidationStore
 from nimbus.config import Settings, get_settings
 from nimbus.errors import BadRequestError
@@ -54,7 +55,7 @@ def get_optional_updraft(
     """Updraft, when this stack is connected to it: a snapshot reads issue titles there."""
     try:
         return get_updraft(settings, tenant)
-    except UpdraftUnavailableError:
+    except (UpdraftUnavailableError, UpdraftInstallationError):
         return None
 
 
