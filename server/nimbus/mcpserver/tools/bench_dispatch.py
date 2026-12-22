@@ -615,7 +615,8 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             bool,
             Field(
                 description="Start over the tasks whose last validation failed. Leave it out "
-                "to follow a validation: a call without it never repeats one."
+                "to follow a validation: a call without it repeats none, except a retry already "
+                "asked for that did not fit in that call (not_started)."
             ),
         ] = False,
     ) -> Any:
@@ -629,7 +630,8 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
         if counts.get("not_started"):
             answer["next"] = (
                 f"{counts['not_started']} tasks were not started in this call: call this tool "
-                "again with the same arguments, without rerun."
+                "again with the same arguments, without rerun. A retry asked for with rerun is "
+                "remembered for them."
             )
         elif counts.get("queued") or counts.get("running"):
             answer["next"] = (

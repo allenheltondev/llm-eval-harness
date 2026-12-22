@@ -285,7 +285,7 @@ graded task it answers with a `state`:
 | `validated` | `ok` evidence of exactly this fixture is on record, whoever produced it. Nothing runs. |
 | `queued`, `running` | A machine is starting or at work. Call again in a minute or two. |
 | `failed` | The last run failed: `result.failing_gate` and `result.error` say how. Calling again repeats the answer; `rerun: true` starts it over (never a task that is `validated`). |
-| `not_started` | One call starts at most 20 runs; call again for the rest. |
+| `not_started` | One call starts at most 20 runs; call again, without `rerun`, for the rest. A retry asked for with `rerun` is remembered. |
 
 `result` holds each gate (`fetch`, `isolation`, `patches` for a freeze commit, `base`,
 `reference`, `repeats`, `faults`) as `pass`, `fail` or `not_run`, the counts of every run, each

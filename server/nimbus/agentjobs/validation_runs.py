@@ -61,6 +61,8 @@ GATE_OF = {
 }
 #: The most runs one request starts: it must answer within an MCP request's time.
 MAX_STARTS = 20
+#: On a failed run: a retry was asked for that its call had no start left for.
+RETRY = "retry_requested"
 #: A run claimed this long ago and never handed to a machine was abandoned by its request.
 START_GRACE = timedelta(minutes=2)
 ATTEMPTS = 6
@@ -356,6 +358,27 @@ def _view(task_id: str, key: str, state: str, run: Mapping[str, Any] | None) -> 
     return view
 
 
+def _standing(
+    task_id: str, key: str, run: Mapping[str, Any] | None, record: Mapping[str, Any] | None
+) -> dict[str, Any]:
+    """Where a task with a run or evidence stands. ``ok`` evidence settles it, whatever its
+    run says."""
+    if record is not None and is_ok(record):
+        fields = ("digest", "validated_at", "validated_by", "recorded_by")
+        return {
+            **_view(task_id, key, "validated", None),
+            "result": outcome_of(record),
+            "evidence": {field: record.get(field) for field in fields},
+        }
+    assert run is not None
+    if run["state"] in ACTIVE:
+        return _view(task_id, key, run["state"], run)
+    outcome = run.get("outcome") or {}
+    # A run that ended ok whose evidence was since superseded (a flaky record, say).
+    result = outcome_of(record) if outcome.get("ok") and record is not None else outcome
+    return {**_view(task_id, key, "failed", run), "result": result}
+
+
 def request_validations(
     bench: Mapping[str, Any],
     *,
@@ -371,7 +394,8 @@ def request_validations(
 
     A task whose current evidence is ``ok`` is answered from it: nothing runs. One being
     validated is answered as it stands. One whose last run failed is answered with that
-    failure, so asking again is always a read; ``rerun`` starts it over. Any other is queued.
+    failure, so asking again is a read; ``rerun`` starts it over, and one that did not fit in
+    this call's :data:`MAX_STARTS` is started by the next. Any other is queued.
     """
     now = now or datetime.now(UTC)
     tasks = [task for task in bench["tasks"] if task_id is None or task["id"] == task_id]
@@ -388,49 +412,31 @@ def request_validations(
             if task_id is not None
             else "No task of this bench has a grading fixture: there is nothing to validate"
         )
-    views: list[dict[str, Any]] = []
+    graded = [task for task in tasks if task["id"] in keys]
+    # Each run is read before its evidence: a run finishes only after recording it.
+    found = {
+        task["id"]: _settled(runs.get(keys[task["id"]]), runs, starter, now) for task in graded
+    }
+    views: dict[str, dict[str, Any]] = {}
     started = 0
-    for task in tasks:
-        key = keys.get(task["id"])
-        if key is None:
-            continue
-        # The run before the evidence: a run finishes only after recording its evidence.
-        run = _settled(runs.get(key), runs, starter, now)
+    # The never-run first, then the longest since their last run: however often a call is
+    # repeated, the bound on starts keeps no task from its turn.
+    for task in sorted(graded, key=lambda task: (found[task["id"]] or {}).get("requested_at", "")):
+        name, key = task["id"], keys[task["id"]]
+        run = found[name]
         record = validations.current(key)
-        if is_ok(record):
-            assert record is not None
-            views.append(
-                {
-                    "task_id": task["id"],
-                    "key": key,
-                    "state": "validated",
-                    "result": outcome_of(record),
-                    "evidence": {
-                        field: record.get(field)
-                        for field in ("digest", "validated_at", "validated_by", "recorded_by")
-                    },
-                }
-            )
-            continue
-        # A run that ended ok whose evidence was since superseded (a flaky record, say).
-        superseded = bool(run and (run.get("outcome") or {}).get("ok")) and record is not None
-        if run is not None and run["state"] in ACTIVE:
-            views.append(_view(task["id"], key, run["state"], run))
-            continue
-        if run is not None and not rerun:
-            result = outcome_of(record) if superseded and record else run.get("outcome")
-            views.append({**_view(task["id"], key, "failed", run), "result": result})
+        again = rerun or bool(run and run.get(RETRY))
+        if is_ok(record) or (run is not None and (run["state"] in ACTIVE or not again)):
+            views[name] = _standing(name, key, run, record)
             continue
         refused = sandbox_problem(
             fixtures.sandbox_of(fixtures.effective_grading(task, bench.get("grading")))
         )
         if refused:
-            views.append(
-                {
-                    **_view(task["id"], key, "failed", None),
-                    "result": failed_outcome(RUNNER, refused),
-                }
-            )
+            views[name] = {
+                **_view(name, key, "failed", None),
+                "result": failed_outcome(RUNNER, refused),
+            }
             continue
         if starter is None:
             raise ValidatorUnavailableError(
@@ -438,11 +444,16 @@ def request_validations(
                 "machine that can is deployed. Deploy with BENCH_VALIDATION=true and set the "
                 "grading credential, or run nimbus bench validate and record_bench_validation"
             )
-        if started == MAX_STARTS:
-            views.append(_view(task["id"], key, "not_started", None))
-            continue
-        mine = _new_run(bench, task, key, requested_by, now)
         seen = run["run_id"] if run else None
+        full = started == MAX_STARTS
+        if full and run is None:
+            views[name] = _view(name, key, "not_started", None)
+            continue
+        # Past the bound, the failed run is marked instead: the retry asked for here is
+        # owed, and the next call starts it whether or not that call says rerun.
+        mine = (
+            {**run, RETRY: True} if full and run else _new_run(bench, task, key, requested_by, now)
+        )
 
         def claim(
             current: dict[str, Any] | None,
@@ -454,26 +465,27 @@ def request_validations(
             return mine if (current or {}).get("run_id") == seen else None
 
         stored, claimed = runs.change(key, claim)
+        if claimed and full:
+            views[name] = _view(name, key, "not_started", None)
+            continue
         if claimed:
             started += 1
             stored = _start(mine, runs, starter, now)
         assert stored is not None
-        state = "failed" if stored["state"] == FINISHED else stored["state"]
-        views.append(
-            {
-                **_view(task["id"], key, state, stored),
-                **({"started": True} if claimed and state != "failed" else {}),
-                **({"result": stored["outcome"]} if state == "failed" else {}),
-            }
-        )
+        # Read again: another call's run may have started and finished, and its evidence been
+        # recorded, since this call looked.
+        views[name] = _standing(name, key, stored, validations.current(key))
+        if claimed and views[name]["state"] in ACTIVE:
+            views[name]["started"] = True
+    answered = [views[task["id"]] for task in graded]
     counts: dict[str, int] = {}
-    for view in views:
+    for view in answered:
         counts[view["state"]] = counts.get(view["state"], 0) + 1
     return {
         "benchmark_id": bench["benchmark_id"],
-        "all_validated": counts.get("validated", 0) == len(views),
+        "all_validated": counts.get("validated", 0) == len(answered),
         "counts": counts,
-        "tasks": views,
+        "tasks": answered,
     }
 
 

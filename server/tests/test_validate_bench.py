@@ -572,6 +572,74 @@ def test_one_call_starts_a_bounded_number_and_says_what_is_left(table, machines,
     assert ask(table, machines, bench)["counts"] == {"queued": 2}
 
 
+def fail_all(table: FakeTable, machines: Machines) -> None:
+    """Every run started so far and still going ends as a failure."""
+    outcome = validation_runs.failed_outcome("base", "no_report")
+    for key, run_id in machines.started:
+        RunStore(table).advance(key, run_id, state="finished", outcome=outcome)
+
+
+def test_retries_past_the_bound_are_started_by_the_next_plain_call(table, machines):
+    tasks = [graded_task(id=f"t{n}", base=f"{n:040x}") for n in range(21)]
+    bench = graded(*tasks)
+    ask(table, machines, bench)
+    ask(table, machines, bench)
+    fail_all(table, machines)
+    assert ask(table, machines, bench)["counts"] == {"failed": 21}
+
+    assert ask(table, machines, bench, rerun=True)["counts"] == {"queued": 20, "not_started": 1}
+    fail_all(table, machines)
+    # The one left is retried without rerun; the twenty that failed again are only read.
+    after = ask(table, machines, bench)
+    assert after["counts"] == {"failed": 20, "queued": 1} and len(machines.started) == 42
+    assert len({key for key, _ in machines.started[21:]}) == 21
+    # Once: its own failure is then an answer like any other.
+    fail_all(table, machines)
+    assert ask(table, machines, bench)["counts"] == {"failed": 21}
+
+
+def test_repeating_rerun_reaches_every_task(table, machines, monkeypatch):
+    monkeypatch.setattr(validation_runs, "MAX_STARTS", 1)
+    bench = graded(*(graded_task(id=f"t{n}", base=f"{n:040x}") for n in range(3)))
+    for minute in range(6):
+        ask(table, machines, bench, rerun=True, now=NOW + timedelta(minutes=minute))
+        fail_all(table, machines)
+    keys = [key for key, _ in machines.started]
+    assert len(set(keys[:3])) == 3 and keys[3:] == keys[:3]
+    # Whatever order they are started in, they are answered in the bench's.
+    answer = ask(table, machines, bench)
+    assert [task["task_id"] for task in answer["tasks"]] == ["t0", "t1", "t2"]
+
+
+@pytest.mark.parametrize("status", ["ok", "flaky"])
+def test_a_run_another_call_finished_first_is_answered_from_its_evidence(
+    table, machines, monkeypatch, status
+):
+    """Another call starts and finishes the validation between this one's reads and claim."""
+    change = RunStore.change
+
+    def overtaken(self: RunStore, key: str, decide: Any) -> Any:
+        monkeypatch.setattr(RunStore, "change", change)
+        ask(table, machines)
+        ((_, run_id),) = machines.started
+        entry = evidence(status=status, ok=status == "ok")
+        ValidationStore(table).record(
+            fixtures.ValidationEvidence.model_validate(entry), recorded_by="b", recorded_for={}
+        )
+        self.advance(key, run_id, state="finished", outcome={"ok": True, "status": "ok"})
+        return change(self, key, decide)
+
+    monkeypatch.setattr(RunStore, "change", overtaken)
+    answer = ask(table, machines)
+    (task,) = answer["tasks"]
+    assert len(machines.started) == 1 and "started" not in task
+    if status == "ok":
+        assert task["state"] == "validated" and answer["all_validated"] is True
+        assert task["evidence"]["digest"] and task["result"]["ok"] is True
+    else:
+        assert task["state"] == "failed" and task["result"]["failing_gate"] == "repeats"
+
+
 def test_evidence_that_went_flaky_since_is_not_a_validated_task(table, machines):
     ask(table, machines)
     key, run_id = machines.started[0]
