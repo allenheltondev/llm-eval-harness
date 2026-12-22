@@ -60,7 +60,8 @@ What they cannot do:
 
 `grading-images/envs.json` has each lockfile commit. A push that changes `grading-images/` runs
 the *Grading images* workflow, which builds each image, proves it with `verify.py`, publishes it
-under a tag of its own and prints `PIN name@sha256:...`. Nothing uses a new image until a bench
+under a tag of its own, proves the published digest again in the microVM's sandbox and only then
+prints `PIN name@sha256:...`. Nothing uses a new image until a bench
 names it; update the table above when one should.
 
 `verify.py` runs a probe in a fresh checkout with the function validation and grading run hidden
