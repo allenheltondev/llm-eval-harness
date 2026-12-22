@@ -1,0 +1,559 @@
+{
+  "cases": {
+    "by_ref": {
+      "error": null,
+      "failing_gate": null,
+      "gates": {
+        "base": {
+          "result": "pass",
+          "runs": [
+            {
+              "errored": 0,
+              "failed": 2,
+              "passed": 0,
+              "status": "failed",
+              "total": 2
+            },
+            {
+              "errored": 0,
+              "failed": 2,
+              "passed": 0,
+              "status": "failed",
+              "total": 2
+            },
+            {
+              "errored": 0,
+              "failed": 2,
+              "passed": 0,
+              "status": "failed",
+              "total": 2
+            }
+          ]
+        },
+        "faults": {
+          "result": "pass",
+          "runs": [
+            {
+              "caught": true,
+              "errored": 0,
+              "failed": 1,
+              "fault": 1,
+              "passed": 1,
+              "ref": "refs/nimbus/spike/fault",
+              "sha": "1ed736706778e90fb310e9214240f7d893a35fc3",
+              "status": "failed",
+              "total": 2
+            }
+          ]
+        },
+        "fetch": {
+          "result": "pass"
+        },
+        "isolation": {
+          "checked": 6,
+          "exposed": [],
+          "result": "pass",
+          "separate_remote": true
+        },
+        "reference": {
+          "expected_total": 2,
+          "result": "pass",
+          "runs": [
+            {
+              "errored": 0,
+              "failed": 0,
+              "passed": 2,
+              "status": "passed",
+              "total": 2
+            },
+            {
+              "errored": 0,
+              "failed": 0,
+              "passed": 2,
+              "status": "passed",
+              "total": 2
+            },
+            {
+              "errored": 0,
+              "failed": 0,
+              "passed": 2,
+              "status": "passed",
+              "total": 2
+            }
+          ]
+        },
+        "repeats": {
+          "result": "pass"
+        }
+      },
+      "identity": {
+        "base": "8cc2a42833c7fa6af6085d43038a7bd425c5165a",
+        "faults": [
+          "refs/nimbus/spike/fault"
+        ],
+        "hidden_tests": {
+          "command": "sh hidden/check.sh",
+          "expected_total": 2,
+          "paths": [
+            "hidden/"
+          ],
+          "ref": "refs/nimbus/spike/hidden-ok",
+          "report": "report.xml",
+          "sha": "4ab3b73bc605c74b3142bb4f5fc4915e501e69d7"
+        },
+        "reference": "refs/nimbus/spike/reference",
+        "remote": "/tmp/nimbus-spike-cases/grading",
+        "repository": "owner/benchmark",
+        "sandbox": {
+          "image": "mirror.gcr.io/library/python@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14",
+          "network": "none",
+          "runtime": "docker"
+        }
+      },
+      "ok": true,
+      "reference_sha": "7df1790f8c80d713284388782076ad376d5033ec",
+      "status": "ok",
+      "tests_digest": "de9638af4fc3599ee33dceeb9af54691baf86264280c53e957d67554e15dd316"
+    },
+    "freeze_commit": {
+      "error": null,
+      "failing_gate": null,
+      "gates": {
+        "base": {
+          "result": "pass",
+          "runs": [
+            {
+              "errored": 0,
+              "failed": 2,
+              "passed": 0,
+              "status": "failed",
+              "total": 2
+            },
+            {
+              "errored": 0,
+              "failed": 2,
+              "passed": 0,
+              "status": "failed",
+              "total": 2
+            },
+            {
+              "errored": 0,
+              "failed": 2,
+              "passed": 0,
+              "status": "failed",
+              "total": 2
+            }
+          ]
+        },
+        "faults": {
+          "result": "pass",
+          "runs": [
+            {
+              "caught": true,
+              "errored": 0,
+              "failed": 1,
+              "fault": 1,
+              "passed": 1,
+              "patch_sha256": "17c08ceb8f9a74944ccb5c56540a2f534cf4fc959f8cf4eb8e80448bcfbc8971",
+              "semantics": "reference+fault",
+              "sha": "d240a4c3ab5a4059e9912e13ef80e9f3742905df",
+              "status": "failed",
+              "total": 2
+            },
+            {
+              "caught": true,
+              "errored": 0,
+              "failed": 1,
+              "fault": 2,
+              "passed": 1,
+              "patch_sha256": "cedbf03b04d8daa95ee46fe58a4f2caacbbe4be1d8320283bb3ec56336ae7538",
+              "semantics": "base+fault",
+              "sha": "ff0946b25c0b744539bcbc150e3b68a005cfb340",
+              "status": "failed",
+              "total": 2
+            }
+          ]
+        },
+        "fetch": {
+          "result": "pass"
+        },
+        "isolation": {
+          "checked": 1,
+          "exposed": [],
+          "result": "pass",
+          "separate_remote": true
+        },
+        "patches": {
+          "result": "pass"
+        },
+        "reference": {
+          "expected_total": 2,
+          "result": "pass",
+          "runs": [
+            {
+              "errored": 0,
+              "failed": 0,
+              "passed": 2,
+              "status": "passed",
+              "total": 2
+            },
+            {
+              "errored": 0,
+              "failed": 0,
+              "passed": 2,
+              "status": "passed",
+              "total": 2
+            },
+            {
+              "errored": 0,
+              "failed": 0,
+              "passed": 2,
+              "status": "passed",
+              "total": 2
+            }
+          ]
+        },
+        "repeats": {
+          "result": "pass"
+        }
+      },
+      "identity": {
+        "base": "8cc2a42833c7fa6af6085d43038a7bd425c5165a",
+        "files": {
+          "count": 4,
+          "sha256": "430956f26abbf35dbea0820fde9705b6da2700069ba94d2e277767d50e50650c"
+        },
+        "fixture_source": {
+          "case_path": "cases/t1",
+          "commit": "d6be2892ef4ccb0225071c11d4bfb6291ba98d4e",
+          "repo": "/tmp/nimbus-spike-cases/grading"
+        },
+        "hidden_tests": {
+          "command": "sh hidden/check.sh",
+          "expected_total": 2,
+          "report": "report.xml"
+        },
+        "repository": "owner/benchmark",
+        "sandbox": {
+          "image": "mirror.gcr.io/library/python@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14",
+          "network": "none",
+          "runtime": "docker"
+        }
+      },
+      "ok": true,
+      "reference_sha": "f87ec64ce612af25e2ab4b08d0e1dc6a5cad4bdb",
+      "status": "ok",
+      "tests_digest": "de9638af4fc3599ee33dceeb9af54691baf86264280c53e957d67554e15dd316"
+    },
+    "needs_the_image": {
+      "error": null,
+      "failing_gate": null,
+      "gates": {
+        "base": {
+          "result": "pass",
+          "runs": [
+            {
+              "errored": 0,
+              "failed": 2,
+              "passed": 0,
+              "status": "failed",
+              "total": 2
+            },
+            {
+              "errored": 0,
+              "failed": 2,
+              "passed": 0,
+              "status": "failed",
+              "total": 2
+            },
+            {
+              "errored": 0,
+              "failed": 2,
+              "passed": 0,
+              "status": "failed",
+              "total": 2
+            }
+          ]
+        },
+        "faults": {
+          "result": "pass",
+          "runs": [
+            {
+              "caught": true,
+              "errored": 0,
+              "failed": 1,
+              "fault": 1,
+              "passed": 1,
+              "ref": "refs/nimbus/spike/fault",
+              "sha": "1ed736706778e90fb310e9214240f7d893a35fc3",
+              "status": "failed",
+              "total": 2
+            }
+          ]
+        },
+        "fetch": {
+          "result": "pass"
+        },
+        "isolation": {
+          "checked": 6,
+          "exposed": [],
+          "result": "pass",
+          "separate_remote": true
+        },
+        "reference": {
+          "expected_total": 2,
+          "result": "pass",
+          "runs": [
+            {
+              "errored": 0,
+              "failed": 0,
+              "passed": 2,
+              "status": "passed",
+              "total": 2
+            },
+            {
+              "errored": 0,
+              "failed": 0,
+              "passed": 2,
+              "status": "passed",
+              "total": 2
+            },
+            {
+              "errored": 0,
+              "failed": 0,
+              "passed": 2,
+              "status": "passed",
+              "total": 2
+            }
+          ]
+        },
+        "repeats": {
+          "result": "pass"
+        }
+      },
+      "identity": {
+        "base": "8cc2a42833c7fa6af6085d43038a7bd425c5165a",
+        "faults": [
+          "refs/nimbus/spike/fault"
+        ],
+        "hidden_tests": {
+          "command": "sh hidden/check.sh",
+          "expected_total": 2,
+          "paths": [
+            "hidden/"
+          ],
+          "ref": "refs/nimbus/spike/hidden-image",
+          "report": "report.xml",
+          "sha": "5f1dbf035c480da1cd12d9d35eec82fae0947eab"
+        },
+        "reference": "refs/nimbus/spike/reference",
+        "remote": "/tmp/nimbus-spike-cases/grading",
+        "repository": "owner/benchmark",
+        "sandbox": {
+          "image": "mirror.gcr.io/library/python@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14",
+          "network": "none",
+          "runtime": "docker"
+        }
+      },
+      "ok": true,
+      "reference_sha": "7df1790f8c80d713284388782076ad376d5033ec",
+      "status": "ok",
+      "tests_digest": "de9638af4fc3599ee33dceeb9af54691baf86264280c53e957d67554e15dd316"
+    },
+    "never_ends": {
+      "error": "timed_out",
+      "failing_gate": "base",
+      "gates": {
+        "base": {
+          "result": "fail",
+          "runs": [
+            {
+              "status": "error"
+            }
+          ]
+        },
+        "faults": {
+          "result": "not_run",
+          "runs": []
+        },
+        "fetch": {
+          "result": "pass"
+        },
+        "isolation": {
+          "checked": 6,
+          "exposed": [],
+          "result": "pass",
+          "separate_remote": true
+        },
+        "reference": {
+          "expected_total": 2,
+          "result": "not_run",
+          "runs": []
+        },
+        "repeats": {
+          "result": "not_run"
+        }
+      },
+      "identity": {
+        "base": "8cc2a42833c7fa6af6085d43038a7bd425c5165a",
+        "faults": [
+          "refs/nimbus/spike/fault"
+        ],
+        "hidden_tests": {
+          "command": "sh hidden/check.sh",
+          "expected_total": 2,
+          "paths": [
+            "hidden/"
+          ],
+          "ref": "refs/nimbus/spike/hidden-slow",
+          "report": "report.xml",
+          "sha": "2032bc97094141a01cdc8729281b4027ccc9ae00"
+        },
+        "reference": "refs/nimbus/spike/reference",
+        "remote": "/tmp/nimbus-spike-cases/grading",
+        "repository": "owner/benchmark",
+        "sandbox": {
+          "image": "mirror.gcr.io/library/python@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14",
+          "network": "none",
+          "runtime": "docker"
+        }
+      },
+      "ok": false,
+      "reference_sha": "7df1790f8c80d713284388782076ad376d5033ec",
+      "status": "error",
+      "tests_digest": null
+    },
+    "passes_on_base": {
+      "error": "passes_on_base",
+      "failing_gate": "base",
+      "gates": {
+        "base": {
+          "result": "fail",
+          "runs": [
+            {
+              "errored": 0,
+              "failed": 0,
+              "passed": 2,
+              "status": "passed",
+              "total": 2
+            }
+          ]
+        },
+        "faults": {
+          "result": "not_run",
+          "runs": []
+        },
+        "fetch": {
+          "result": "pass"
+        },
+        "isolation": {
+          "checked": 6,
+          "exposed": [],
+          "result": "pass",
+          "separate_remote": true
+        },
+        "reference": {
+          "expected_total": 2,
+          "result": "not_run",
+          "runs": []
+        },
+        "repeats": {
+          "result": "not_run"
+        }
+      },
+      "identity": {
+        "base": "8cc2a42833c7fa6af6085d43038a7bd425c5165a",
+        "faults": [
+          "refs/nimbus/spike/fault"
+        ],
+        "hidden_tests": {
+          "command": "sh hidden/check.sh",
+          "expected_total": 2,
+          "paths": [
+            "hidden/"
+          ],
+          "ref": "refs/nimbus/spike/hidden-lenient",
+          "report": "report.xml",
+          "sha": "ba45200786367ad9958296727d18a9b0802963ba"
+        },
+        "reference": "refs/nimbus/spike/reference",
+        "remote": "/tmp/nimbus-spike-cases/grading",
+        "repository": "owner/benchmark",
+        "sandbox": {
+          "image": "mirror.gcr.io/library/python@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14",
+          "network": "none",
+          "runtime": "docker"
+        }
+      },
+      "ok": false,
+      "reference_sha": "7df1790f8c80d713284388782076ad376d5033ec",
+      "status": "passes_on_base",
+      "tests_digest": null
+    },
+    "writes_no_report": {
+      "error": "no_report",
+      "failing_gate": "base",
+      "gates": {
+        "base": {
+          "result": "fail",
+          "runs": [
+            {
+              "reason": "no_report",
+              "status": "failed"
+            }
+          ]
+        },
+        "faults": {
+          "result": "not_run",
+          "runs": []
+        },
+        "fetch": {
+          "result": "pass"
+        },
+        "isolation": {
+          "checked": 6,
+          "exposed": [],
+          "result": "pass",
+          "separate_remote": true
+        },
+        "reference": {
+          "expected_total": 2,
+          "result": "not_run",
+          "runs": []
+        },
+        "repeats": {
+          "result": "not_run"
+        }
+      },
+      "identity": {
+        "base": "8cc2a42833c7fa6af6085d43038a7bd425c5165a",
+        "faults": [
+          "refs/nimbus/spike/fault"
+        ],
+        "hidden_tests": {
+          "command": "sh hidden/check.sh",
+          "expected_total": 2,
+          "paths": [
+            "hidden/"
+          ],
+          "ref": "refs/nimbus/spike/hidden-silent",
+          "report": "report.xml",
+          "sha": "8b06c70bd4a3ee724952e5b9d7a3205707c75297"
+        },
+        "reference": "refs/nimbus/spike/reference",
+        "remote": "/tmp/nimbus-spike-cases/grading",
+        "repository": "owner/benchmark",
+        "sandbox": {
+          "image": "mirror.gcr.io/library/python@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14",
+          "network": "none",
+          "runtime": "docker"
+        }
+      },
+      "ok": false,
+      "reference_sha": "7df1790f8c80d713284388782076ad376d5033ec",
+      "status": "error",
+      "tests_digest": null
+    }
+  },
+  "image": "mirror.gcr.io/library/python@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14"
+}
