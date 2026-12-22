@@ -181,6 +181,22 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             "GET", f"{API}/benchmark-catalog", query={"repository": repository}
         )
 
+    async def list_bench_fixtures() -> Any:
+        return await backend.request("GET", f"{API}/fixtures")
+
+    registrar.register(
+        "list_bench_fixtures",
+        list_bench_fixtures,
+        title="List stored fixtures",
+        description=(
+            "The grading fixtures (hidden tests, reference and faults) you keep in Nimbus, "
+            "newest first: id, label, counts and size, never a file's name or content. A bench "
+            "task names one as stored_fixture. They are uploaded, and read back, with "
+            "`nimbus bench fixture` alone."
+        ),
+        annotations=READ,
+        requires=deployed_table,
+    )
     registrar.register(
         "list_benchmarks",
         list_benchmarks,

@@ -6,8 +6,9 @@ Every user's hidden tests run on a machine of the same role, so on a MicroVM
 presents the one-time token it was started with (:mod:`.validation_runs` keeps only the
 hash), and gets
 
-- ``start``: its run's fixture and the grading credential, once. A run that is no longer
-  queued is served nothing, so what escapes a sandbox later can ask for nothing;
+- ``start``: its run's fixture (a stored one with its files) and the grading credential, once.
+  A run that is no longer queued is served nothing, so what escapes a sandbox later can ask
+  for nothing;
 - ``finish``: what it found, recorded for the run's own user. The evidence is held to the
   fixture *stored with the run* (:func:`nimbus.agentjobs.evidence.checked_evidence`), and may
   say nothing but counts, hashes and names known here: at worst a machine lies about its run;
@@ -33,6 +34,7 @@ from typing import Any
 
 from nimbus.agentjobs import fixtures, hidden_tests
 from nimbus.agentjobs.evidence import checked_evidence
+from nimbus.agentjobs.fixture_store import FixtureFiles, hashes
 from nimbus.agentjobs.validation_runs import (
     FINISHED,
     GATES,
@@ -83,8 +85,11 @@ ERRORS = frozenset(
         "hidden_path_missing",
         "hidden_ref_moved",
         "no_hidden_test_failed",
+        "nothing_hidden",
         "patch_does_not_apply",
         "reference_patch_missing",
+        "stored_fixture_invalid",
+        "stored_fixture_missing",
         "timed_out",
         "too_many_case_files",
         "too_many_faults",
@@ -153,7 +158,11 @@ def begin(
 
 
 def finish(
-    table: Any, tenant: str, run: Mapping[str, Any], report: Mapping[str, Any]
+    table: Any,
+    tenant: str,
+    run: Mapping[str, Any],
+    report: Mapping[str, Any],
+    files: Mapping[str, str] | None = None,
 ) -> dict[str, Any] | None:
     """Settle a run on what its machine reported. Returns the run's outcome, or ``None`` when
     it is no longer the identity's run and nothing it says counts.
@@ -162,10 +171,10 @@ def finish(
     {"gate", "error"}}``, and is not taken at its word. The first report the run accepts is
     the only one: an ``ok``'s evidence is bound to the run before it is recorded
     (:meth:`RunStore.complete`), so a second call, at the same moment or after a failure
-    halfway, records that same evidence or none."""
+    halfway, records that same evidence or none. ``files`` is a stored fixture's hashes."""
     runs = RunStore(table, tenant=tenant)
     now = datetime.now(UTC).isoformat()
-    outcome, evidence = _outcome(run, report, now)
+    outcome, evidence = _outcome(run, report, now, files)
     settled: dict[str, Any] = {"finished_at": now, "outcome": outcome}
     fields = {"accepted": {**settled, "evidence": evidence}} if evidence else settled
     if not evidence:
@@ -181,7 +190,10 @@ def finish(
 
 
 def _outcome(
-    run: Mapping[str, Any], report: Mapping[str, Any], now: str
+    run: Mapping[str, Any],
+    report: Mapping[str, Any],
+    now: str,
+    files: Mapping[str, str] | None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """What is kept of a report: the outcome and, of an ``ok``, the evidence to record."""
     result = report.get("result")
@@ -211,6 +223,11 @@ def _outcome(
             body={"task_id": run["task"]["id"], "evidence": entry},
         )
         problems = _unaccountable(evidence, run["task"])
+        # A stored fixture's files are known here; a run that ended early may have read none.
+        if run["task"].get("stored_fixture") and (
+            evidence.identity["files"] != files and (evidence.ok or evidence.identity["files"])
+        ):
+            problems.append("files")
         found = evidence.model_dump(exclude_none=True)
         if len(json.dumps(found)) > MAX_EVIDENCE:
             problems.append("size")
@@ -228,7 +245,7 @@ def _unaccountable(evidence: fixtures.ValidationEvidence, task: Mapping[str, Any
     run's own fixture already has. The evidence has been held to the fixture's identity, which
     leaves what the machine alone reports."""
     problems = []
-    source = task.get("fixture_source")
+    cased = fixtures.cased(task)
     for run in (*evidence.base_runs, *evidence.reference_runs, *evidence.faults):
         if run.reason is not None and run.reason not in REASONS:
             problems.append("reason")
@@ -238,22 +255,24 @@ def _unaccountable(evidence: fixtures.ValidationEvidence, task: Mapping[str, Any
         if abs(run.exit_code or 0) > MAX_COUNT or (run.duration_ms or 0) > MAX_DURATION_MS:
             problems.append("exit_code or duration_ms")
     # Faults run in the order they are named, up to the one that ended the run.
-    if source:
-        faults = fixtures.fault_files(evidence.identity["files"])
-        refs = {source["commit"]}
+    if cased:
+        files = evidence.identity["files"]
+        faults = fixtures.fault_files(files)
+        stored = task.get("stored_fixture")
+        refs = {stored, *files.values()} if stored else {task["fixture_source"]["commit"]}
     else:
         faults = list(task.get("faults") or [])
         hidden = task["hidden_tests"]
         refs = {hidden["ref"], hidden["sha"], task.get("reference"), *faults}
     if [fault.fault for fault in evidence.faults] != faults[: len(evidence.faults)]:
         problems.append("faults")
-    if any((fault.fault_semantics is not None) != bool(source) for fault in evidence.faults):
+    if any((fault.fault_semantics is not None) != cased for fault in evidence.faults):
         problems.append("fault_semantics")
     if evidence.isolation:
         named = {*evidence.isolation.checked, *evidence.isolation.exposed}
         # A ref's commit is the machine's to resolve.
         if any(
-            name not in refs and (source or not hidden_tests.SHA.fullmatch(name)) for name in named
+            name not in refs and (cased or not hidden_tests.SHA.fullmatch(name)) for name in named
         ):
             problems.append("isolation")
     return problems
@@ -277,12 +296,23 @@ class Broker:
         region: str,
         secrets: Any | None = None,
         microvms: Any | None = None,
+        bucket: str | None = None,
+        s3: Any | None = None,
     ) -> None:
         self._table = table
         self._secret_id = secret_id
         self._region = region
         self._secrets = secrets
         self._microvms = microvms
+        self._bucket = bucket
+        self._s3 = s3
+
+    def _files(self, tenant: str, run: Mapping[str, Any]) -> dict[str, dict[str, Any]] | None:
+        """The files of the run's stored fixture, from the run's own user's."""
+        stored = run["task"].get("stored_fixture")
+        if not stored or not self._bucket:
+            return None
+        return FixtureFiles(self._bucket, self._region, tenant=tenant, client=self._s3).read(stored)
 
     def handle(self, request: Any) -> dict[str, Any]:
         if not isinstance(request, Mapping):
@@ -318,12 +348,21 @@ class Broker:
         taken = begin(RunStore(self._table, tenant=tenant), run["key"], run["run_id"])
         if taken is None:
             return REFUSED
+        given = {name: taken[name] for name in GIVEN}
+        stored = bool(taken["task"].get("stored_fixture"))
+        credential: str | None = None
         try:
+            if stored:
+                given["fixture"] = self._files(tenant, taken)
+                if given["fixture"] is None:
+                    raise RunnerError("stored_fixture_missing")
             credential = grading_token(self._secret_id, self._region, self._secrets)
         except RunnerError as exc:
-            finish(self._table, tenant, taken, {"error": str(exc)})
-            return REFUSED
-        return {"ok": True, "run": {name: taken[name] for name in GIVEN}, "credential": credential}
+            # A stored fixture needs one only for a private benchmark repository.
+            if not (stored and str(exc) == "grading_credential_missing"):
+                finish(self._table, tenant, taken, {"error": str(exc)})
+                return REFUSED
+        return {"ok": True, "run": given, "credential": credential}
 
     def _finish(
         self, tenant: str, run: dict[str, Any], request: Mapping[str, Any]
@@ -336,7 +375,9 @@ class Broker:
         if run["state"] != RUNNING and "result" in report:
             return REFUSED  # it was never given anything to find a result with
         try:
-            outcome = finish(self._table, tenant, run, report)
+            files = self._files(tenant, run) if "result" in report else None
+            known = hashes(files) if files is not None else None
+            outcome = finish(self._table, tenant, run, report, known)
         except ConflictError:
             return UNAVAILABLE  # accepted: asked again, it is finished from there
         if outcome is None:
@@ -366,4 +407,5 @@ def handler(event: Any, _: Any) -> dict[str, Any]:
         build_table(os.environ["NIMBUS_EVAL_TABLE"], region),
         secret_id=os.environ.get("NIMBUS_GRADING_CREDENTIAL_SECRET"),
         region=region,
+        bucket=os.environ.get("NIMBUS_FIXTURE_BUCKET"),
     ).handle(event)

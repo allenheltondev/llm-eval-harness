@@ -607,6 +607,27 @@ Resources:
     Properties:
       Name: !Sub /nimbus/${AWS::StackName}/grading-credential
       Description: Nimbus -- read-only GitHub token for the grading remote (bench validator only)
+  # The hidden tests users keep in Nimbus (nimbus.agentjobs.fixture_store), each
+  # under its user's prefix. Only the server and the broker read it; it outlives
+  # the stack, as nothing else holds them.
+  FixtureBucket:
+    Type: AWS::S3::Bucket
+    Condition: DeployServer
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
   BenchValidatorLogGroup:
     Type: AWS::Logs::LogGroup
     Condition: DeployBenchValidator
@@ -711,6 +732,7 @@ Resources:
           NIMBUS_EVAL_TABLE: !Ref EvalTable
           # The secret's ARN; the broker reads its value itself.
           NIMBUS_GRADING_CREDENTIAL_SECRET: !Ref GradingCredentialSecret
+          NIMBUS_FIXTURE_BUCKET: !Ref FixtureBucket
       Policies:
         - Version: 2012-10-17
           Statement:
@@ -726,6 +748,9 @@ Resources:
                 ForAllValues:StringLike:
                   dynamodb:LeadingKeys:
                     - VALIDATION#*
+            - Effect: Allow
+              Action: s3:GetObject
+              Resource: !Sub ${FixtureBucket.Arn}/fixtures/*
             - Effect: Allow
               Action: lambda:TerminateMicrovm
               Resource: !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:microvm-image:${AWS::StackName}-bench-validator
@@ -890,6 +915,8 @@ Resources:
           NIMBUS_UPDRAFT_URL: !If [HasUpdraftUrl, !Ref UpdraftUrl, 'https://updraft.readysetcloud.io']
           # Where each user's Updraft API key is, one secret each.
           NIMBUS_TENANT_SECRET_PREFIX: !Sub /nimbus/${AWS::StackName}/tenant
+          # Where each user's stored grading fixtures are.
+          NIMBUS_FIXTURE_BUCKET: !Ref FixtureBucket
           # Where validate_bench runs hidden tests; unset, it can start none.
           NIMBUS_BENCH_VALIDATOR_PROJECT: !If
             - DeployBenchValidatorProject
@@ -1007,6 +1034,12 @@ Resources:
                 - secretsmanager:GetSecretValue
                 - secretsmanager:PutSecretValue
               Resource: !Sub arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:/nimbus/${AWS::StackName}/tenant/*
+            # Keeping a user's grading fixtures and reading them back to that user.
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+                - s3:PutObject
+              Resource: !Sub ${FixtureBucket.Arn}/fixtures/*
             # Starting a hidden-test validation, and telling one whose machine died.
             - !If
               - DeployBenchValidatorProject

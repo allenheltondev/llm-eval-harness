@@ -765,6 +765,22 @@ both populations' sample sizes, success rates with intervals, cost, median time 
 criteria. It is read-only: a proposal is for a person to approve and apply in Updraft's config.
 See [Benchmark vs production](agent-jobs.md#benchmark-vs-production) for what each field means.
 
+### `nimbus bench fixture`
+
+Hidden tests kept in Nimbus instead of a grading remote
+([Stored fixtures](agent-jobs.md#stored-fixtures)):
+
+```bash
+nimbus bench fixture push cases/retry --label retry   # prints the id
+nimbus bench fixture list
+nimbus bench fixture pull ID --to retry-copy          # a directory that does not exist yet
+```
+
+`push` sends `hidden/`, `reference.patch` and `faults/*.patch` and ignores everything else in
+the directory; a symbolic link is refused. A bench on the stack names the id as
+`stored_fixture`. A local suite file cannot: `nimbus bench validate` and `grade` do not read
+them.
+
 ### `nimbus bench suite`
 
 Immutable suite versions (hashed sets of tasks) on the stack, and benchmarks launched from

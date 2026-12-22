@@ -142,7 +142,8 @@ def suite_task(raw: Any, grading: Mapping[str, Any] | None = None) -> dict[str, 
     if fixtures.missing_grading(fixture, grading):
         raise _problem(
             task_id,
-            "a task with a grading fixture needs grading (remote and image), its own or the "
+            "a task with a grading fixture needs grading (an image and, unless its "
+            "fixture is stored in Nimbus, a remote), its own or the "
             "suite's; missing: grading",
         )
     return {

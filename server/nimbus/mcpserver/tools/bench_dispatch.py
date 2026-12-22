@@ -132,9 +132,11 @@ class GradingSpec(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    remote: str = Field(
+    remote: str | None = Field(
+        default=None,
         description="The private grading repository's git URL (not the benchmark repository; "
-        "no credentials in it): where the hidden tests, reference and faults live."
+        "no credentials in it): where the hidden tests, reference and faults live. Required "
+        "unless every graded task has a stored_fixture.",
     )
     image: str = Field(
         description="The container image grading runs in, pinned by digest (name@sha256:<64 hex>)."
@@ -160,15 +162,15 @@ class FixtureSource(BaseModel):
 
 
 class HiddenTestsSpec(BaseModel):
-    """A task's hidden tests by ref and commit: never their content. With a fixture_source,
-    only command, report and expected_total."""
+    """A task's hidden tests by ref and commit: never their content. With a fixture_source
+    or a stored_fixture, only command, report and expected_total."""
 
     model_config = ConfigDict(extra="forbid")
 
     ref: str | None = Field(
         default=None,
         description="The ref in the grading remote, e.g. refs/nimbus/hidden/x-v1. Required, "
-        "with sha and paths, unless the task has a fixture_source.",
+        "with sha and paths, unless the task has a fixture_source or a stored_fixture.",
     )
     sha: str | None = Field(default=None, description="The full commit SHA the ref is frozen at.")
     paths: list[str] | None = Field(
@@ -201,13 +203,18 @@ class BenchTask(BaseModel):
     )
     hidden_tests: HiddenTestsSpec | None = Field(
         default=None,
-        description="Optional grading fixture: with it, base and either reference or "
-        "fixture_source are required.",
+        description="Optional grading fixture: with it, base and one of reference, "
+        "fixture_source and stored_fixture are required.",
     )
     fixture_source: FixtureSource | None = Field(
         default=None,
         description="Instead of hidden_tests' ref, sha and paths, reference and faults: the "
         "freeze commit and case directory holding all of them.",
+    )
+    stored_fixture: str | None = Field(
+        default=None,
+        description="Instead of fixture_source: the id of a fixture kept in Nimbus "
+        "(list_bench_fixtures).",
     )
     reference: str | None = Field(
         default=None, description="A ref in the grading remote holding a known-good solution."
@@ -342,11 +349,11 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             "on the next dispatch. Sending a task that is already there only updates its "
             "tags. A task may pin its base commit and carry a grading fixture (base, "
             "hidden_tests by ref and SHA, reference, faults, grading; or a fixture_source, one "
-            "case directory of a freeze commit, in place of the refs): refs, SHAs and paths only, "
-            "never test content; a partial fixture is refused naming what is missing, and a "
-            "fixture never changes once added. A graded task is dispatched only once "
-            "validate_bench (or record_bench_validation) has an ok validation of exactly its "
-            "fixture. If one is "
+            "case directory of a freeze commit, or a stored_fixture, in place of the refs): refs, "
+            "SHAs, ids and paths only, never test content; a partial fixture is refused naming "
+            "what is missing, and a fixture never changes once added. A graded task is dispatched "
+            "only once validate_bench (or record_bench_validation) has an ok validation of "
+            "exactly its fixture. If one is "
             "refused, the ones before it are kept and the error says which. Dispatches nothing."
         ),
         annotations=WRITE,

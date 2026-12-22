@@ -679,12 +679,24 @@ def test_a_microvms_role_reaches_the_broker_and_nobodys_data(resources: dict) ->
         "secretsmanager:GetSecretValue",
         "['dynamodb:GetItem', 'dynamodb:PutItem']",
         "lambda:TerminateMicrovm",
+        "s3:GetObject",
     }
+    stored = {"Fn::Sub": "${FixtureBucket.Arn}/fixtures/*"}
+    assert statements["s3:GetObject"]["Resource"] == stored
     table = statements["['dynamodb:GetItem', 'dynamodb:PutItem']"]["Condition"]
     assert table == {"ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["VALIDATION#*"]}}
     image = resources["BenchValidatorImage"]["Properties"]["Name"]["Fn::Sub"]
     ends = statements["lambda:TerminateMicrovm"]["Resource"]["Fn::Sub"]
     assert ends.endswith(f":microvm-image:{image}")
+
+
+def test_stored_fixtures_are_private_and_outlive_the_stack(resources: dict) -> None:
+    bucket = resources["FixtureBucket"]
+    assert bucket["DeletionPolicy"] == bucket["UpdateReplacePolicy"] == "Retain"
+    assert all(bucket["Properties"]["PublicAccessBlockConfiguration"].values())
+    # The server and the broker, and no machine that runs anyone's tests.
+    readers = {name for name, found in resources.items() if "FixtureBucket" in str(found)}
+    assert readers - {"FixtureBucket"} == {"ServerFunction", "BenchValidatorBroker"}
 
 
 def test_the_validators_build_runs_the_packaged_script(resources: dict) -> None:

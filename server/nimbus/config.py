@@ -180,6 +180,8 @@ class Settings(BaseSettings):
     bench_validator_microvm_image: str | None = None
     bench_validator_microvm_role: str | None = None
     bench_validator_microvm_log_group: str | None = None
+    #: The bucket users' grading fixtures are kept in (nimbus.agentjobs.fixture_store).
+    fixture_bucket: str | None = None
 
     # -- saved MCP servers (nimbus.mcp) ------------------------------------- #
     #: DynamoDB table holding saved MCP server definitions. Unset: they live in
@@ -276,6 +278,7 @@ class Settings(BaseSettings):
         "bench_validator_microvm_image",
         "bench_validator_microvm_role",
         "bench_validator_microvm_log_group",
+        "fixture_bucket",
     )
     @classmethod
     def _blank_key_is_unset(cls, value: str | None) -> str | None:

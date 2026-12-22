@@ -1546,6 +1546,12 @@ async def _suite(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     return await bench_suite.suite(args, out, err)
 
 
+async def _fixture(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
+    from nimbus.cli import bench_fixture
+
+    return await bench_fixture.fixture(args, out, err)
+
+
 _ACTIONS = {
     "init": _init,
     "run": _run,
@@ -1557,6 +1563,7 @@ _ACTIONS = {
     "blind": _blind,
     "production": _production,
     "suite": _suite,
+    "fixture": _fixture,
 }
 
 

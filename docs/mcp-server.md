@@ -148,6 +148,7 @@ benchmark or record what its ranking rests on.
 | `list_benchmarks` | `bench:read` | Benchmarks with jobs in a window, plus every bench built in the app. |
 | `get_bench_report` | `bench:read` | One benchmark's paired report, as `nimbus bench report --json` gives it: the hidden-test pass rate from Nimbus's own grades (recorded by `nimbus bench grade` or `record_bench_grades`; no MCP tool runs one), merge-ready and success rates from each job's review and CI, and whether each task's arms (teams) ran the same base commit and issue text (a task that pins its `base` is held to it: a job that ran another commit is in `ran.off_base_jobs`). A graded benchmark ranks only once every decided job of a graded task has a grade under its one current validation; `grading.ungraded_jobs` and `grading.stale_jobs` name the jobs it waits on. |
 | `get_bench_production` | `bench:read` | A benchmark's difficulty-tier routes beside production outcomes. |
+| `list_bench_fixtures` | `bench:read` | The grading fixtures you keep in Nimbus: id, label, counts and size. Never a file's name or content, and no tool uploads or reads one back. |
 | `list_benches` / `get_bench` | `bench:read` | Benches built in the app; one in full (teams, tasks with their grading fixtures, progress). A graded task carries `validation`: `validated` only when an `ok` record matches its current fixture exactly. |
 | `get_agent_job` | `bench:read` | One finished Updraft job as Nimbus stored it, by Updraft's `stack` and `jobId`: model, tier and how its route was chosen, cost, duration, outcome, review, CI, merge, tags. |
 | `list_agent_jobs` | `bench:read` | Finished Updraft jobs, newest first; pages with `next_cursor`. |
@@ -239,7 +240,10 @@ alone pins an ungraded task. Instead of a ref for each part, a task may name one
 `report` and `expected_total`, and no `reference` or `faults`
 ([which to use](cli.md#two-fixture-sources-refs-or-a-freeze-commit)). It still needs a
 `grading` for the image; `repo`, not `grading.remote`, is where its files come from. The
-stack stores the three names and reads nothing there. A fixture never changes on a stored bench (add the task under
+stack stores the three names and reads nothing there. Or it names a **stored fixture**,
+`stored_fixture`: the id of the same files kept in Nimbus ([Stored
+fixtures](agent-jobs.md#stored-fixtures)), with `hidden_tests` again only `command`, `report`
+and `expected_total`, and a `grading` that needs only an `image`. A fixture never changes on a stored bench (add the task under
 a new id), and a suite version's hash covers it.
 
 Everything a fixture names is one **validation identity**, the same key
@@ -256,6 +260,10 @@ the key leaves `files` out: `commit` already fixes their content. In such eviden
 the freeze commit, `ref` is `<commit>:<case_path>/hidden`, `reference` is `reference.patch`
 and each fault is named `faults/<name>.patch`. File names and hashes reach the stack; file
 contents never do.
+
+A `stored_fixture` task's identity has `stored_fixture` (the id) in place of `fixture_source`.
+Its evidence names the first 40 characters of the id where a commit goes, and
+`stored:<id>/hidden` as the `ref`. Its hashes are compared with the stored files.
 
 **Recording a validation** (`record_bench_validation`): pass the task's entry of
 `nimbus bench validate --json` (it includes `identity`, what the key covers) with

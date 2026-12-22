@@ -111,13 +111,13 @@ def command_problems(command: str, paths: list[Any] | None, where: str) -> list[
 
 def spec_problems(raw: Any, where: str, *, sourced: bool = False) -> list[str]:
     """Everything wrong with a task's ``hidden_tests`` mapping. ``sourced``: the task names a
-    ``fixture_source``, which stands for ``ref``, ``sha`` and ``paths``."""
+    ``fixture_source`` or a ``stored_fixture``, which stands for ``ref``, ``sha`` and ``paths``."""
     keys = SOURCED_KEYS if sourced else HIDDEN_KEYS
     if not isinstance(raw, dict):
         named = "" if sourced else "ref, sha, paths, "
         return [f"{where}: expected a mapping of {named}command, report, expected_total"]
     problems = [
-        f"{where}.{key}: not with fixture_source, which names the commit and the files"
+        f"{where}.{key}: not with fixture_source or stored_fixture, which name the files"
         if sourced and key in HIDDEN_KEYS
         else f"{where}: unknown key {key!r} (expected: {', '.join(sorted(keys))})"
         for key in sorted(set(raw) - keys, key=str)

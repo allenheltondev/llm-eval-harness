@@ -314,7 +314,7 @@ def outcome_of(
     ``failure`` names the gate and error of an ``error`` or ``patch_failed``."""
     status = str(evidence["status"])
     identity = dict(evidence.get("identity") or {})
-    sourced = "fixture_source" in identity
+    sourced = fixtures.cased(identity)
     files = identity.pop("files", None) or {}
     failing = None
     error = None
@@ -386,6 +386,14 @@ def outcome_of(
 # --------------------------------------------------------------------------- #
 # Asking for one
 # --------------------------------------------------------------------------- #
+
+
+def host_problem(task: Mapping[str, Any], host: str) -> str | None:
+    """Why this kind of machine cannot validate the task. A build has no broker, and reads no
+    one's stored fixtures."""
+    if task.get("stored_fixture") and host != MICROVM:
+        return "stored_fixture_needs_microvm"
+    return None
 
 
 def sandbox_problem(sandbox: Mapping[str, Any] | None) -> str | None:
@@ -560,6 +568,8 @@ def request_validations(
         refused = sandbox_problem(
             fixtures.sandbox_of(fixtures.effective_grading(task, bench.get("grading")))
         )
+        if refused is None and starter is not None:
+            refused = host_problem(task, starter.host)
         if refused:
             views[name] = {
                 **_view(name, key, "failed", None),
