@@ -20,6 +20,47 @@ Parameters:
     Description: The Nimbus stack that role deploys; every grant is scoped to its resources
 
 Resources:
+  # The ceiling on BenchValidatorRole. The deploy role writes that role's policies and
+  # the build it runs, so without this it could grant the role anything and use it. The
+  # same permissions as the role has in template.yaml, by name pattern where
+  # CloudFormation generates the name; no statement on the deploy role can edit it here.
+  BenchValidatorBoundary:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub ${AppStackName}-bench-validator-boundary
+      Description: The most the Nimbus bench validator's role can ever do
+      PolicyDocument:
+        Version: 2012-10-17
+        Statement:
+          - Sid: Logs
+            Effect: Allow
+            Action:
+              - logs:CreateLogStream
+              - logs:PutLogEvents
+            Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${AppStackName}-BenchValidatorLogGroup-*
+          - Sid: Artifact
+            Effect: Allow
+            Action:
+              - s3:GetObject
+              - s3:GetObjectVersion
+              - s3:GetBucketAcl
+              - s3:GetBucketLocation
+            Resource:
+              - !Sub arn:${AWS::Partition}:s3:::${AppStackName}-artifactbucket-*
+          - Sid: Credential
+            Effect: Allow
+            Action: secretsmanager:GetSecretValue
+            Resource: !Sub arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:/nimbus/${AppStackName}/grading-credential-*
+          - Sid: Evidence
+            Effect: Allow
+            Action:
+              - dynamodb:GetItem
+              - dynamodb:PutItem
+            Resource: !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${AppStackName}-EvalTable-*
+            Condition:
+              ForAllValues:StringLike:
+                dynamodb:LeadingKeys:
+                  - VALIDATION#*
   BenchValidatorDeployPolicy:
     Type: AWS::IAM::ManagedPolicy
     Properties:
@@ -40,12 +81,10 @@ Resources:
           - Sid: ProjectRole
             Effect: Allow
             Action:
-              - iam:CreateRole
               - iam:GetRole
               - iam:UpdateRole
               - iam:UpdateAssumeRolePolicy
               - iam:DeleteRole
-              - iam:PutRolePolicy
               - iam:GetRolePolicy
               - iam:DeleteRolePolicy
               - iam:ListRolePolicies
@@ -53,6 +92,17 @@ Resources:
               - iam:TagRole
               - iam:UntagRole
             Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AppStackName}-BenchValidatorRole-*
+          # Only while the role carries the boundary. Taking it off is granted nowhere here.
+          - Sid: ProjectRoleUnderItsBoundary
+            Effect: Allow
+            Action:
+              - iam:CreateRole
+              - iam:PutRolePolicy
+              - iam:PutRolePermissionsBoundary
+            Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AppStackName}-BenchValidatorRole-*
+            Condition:
+              StringEquals:
+                iam:PermissionsBoundary: !Ref BenchValidatorBoundary
           - Sid: HandTheRoleToCodeBuildOnly
             Effect: Allow
             Action: iam:PassRole

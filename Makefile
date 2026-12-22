@@ -263,7 +263,7 @@ deploy-role-policy:
 	aws cloudformation deploy --stack-name $(STACK_NAME)-deploy-role-policy \
 		$(if $(DEPLOY_REGION),--region $(DEPLOY_REGION),) \
 		--template-file infra/deploy-role-policy.yaml \
-		--capabilities CAPABILITY_IAM --no-fail-on-empty-changeset \
+		--capabilities CAPABILITY_NAMED_IAM --no-fail-on-empty-changeset \
 		--parameter-overrides "DeployRoleName=$(notdir $(DEPLOY_ROLE))" "AppStackName=$(STACK_NAME)"
 
 deploy-frontend:

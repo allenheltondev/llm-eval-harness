@@ -636,6 +636,46 @@ def test_the_deploy_role_policy_covers_the_validators_resources_and_no_others(
     assert [sid for sid, s in statements.items() if s["Resource"] == "*"] == ["FindBuildLogs"]
     assert not [a for s in statements.values() for a in s["Action"] if a.endswith(":*")]
     assert "secretsmanager:GetSecretValue" not in str(statements)
+    # Nothing here writes on the validator's role unless it carries the boundary.
+    bounded = statements["ProjectRoleUnderItsBoundary"]
+    assert bounded["Condition"] == {
+        "StringEquals": {"iam:PermissionsBoundary": {"Fn::Ref": "BenchValidatorBoundary"}}
+    }
+    writes = {"iam:CreateRole", "iam:PutRolePolicy", "iam:PutRolePermissionsBoundary"}
+    assert set(bounded["Action"]) == writes
+    others = str([s for sid, s in statements.items() if sid != "ProjectRoleUnderItsBoundary"])
+    for action in (*writes, "iam:AttachRolePolicy", "iam:DeleteRolePermissionsBoundary"):
+        assert action not in others
+    assert "iam:CreatePolicyVersion" not in str(statements)
     # The deploy role never deploys its own grant.
     for workflow in ("deploy.yaml", "pull-request.yaml"):
         assert "deploy-role-policy" not in _workflow(workflow)
+
+
+def test_the_validators_boundary_allows_what_its_role_needs_and_nothing_more(
+    resources: dict,
+) -> None:
+    text = (TEMPLATE.parent / "deploy-role-policy.yaml").read_text()
+    boundary = yaml.load(text, Loader=_CfnLoader)["Resources"]["BenchValidatorBoundary"]
+    role = resources["BenchValidatorRole"]["Properties"]
+    name = boundary["Properties"]["ManagedPolicyName"]["Fn::Sub"]
+    assert role["PermissionsBoundary"]["Fn::Sub"].endswith(
+        ":policy/" + name.replace("AppStackName", "AWS::StackName")
+    )
+
+    def actions(document: dict) -> set[str]:
+        found: set[str] = set()
+        for statement in document["Statement"]:
+            action = statement["Action"]
+            found |= {action} if isinstance(action, str) else set(action)
+        return found
+
+    ceiling = boundary["Properties"]["PolicyDocument"]
+    assert actions(ceiling) == actions(role["Policies"][0]["PolicyDocument"])
+    assert all(s["Resource"] != "*" for s in ceiling["Statement"])
+    assert [s["Condition"] for s in ceiling["Statement"] if "Condition" in s] == [
+        {"ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["VALIDATION#*"]}}
+    ]
+    # Its name patterns hold only while CloudFormation generates these names.
+    assert "TableName" not in resources["EvalTable"]["Properties"]
+    assert "BucketName" not in resources["ArtifactBucket"]["Properties"]

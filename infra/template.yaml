@@ -601,6 +601,10 @@ Resources:
     Type: AWS::IAM::Role
     Condition: DeployBenchValidator
     Properties:
+      # The most this role can ever do, whatever the deploy role writes on it. Made by
+      # an administrator (`make deploy-role-policy`); without it this role cannot be
+      # created. A new permission below is needed there too, or it has no effect.
+      PermissionsBoundary: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/${AWS::StackName}-bench-validator-boundary
       AssumeRolePolicyDocument:
         Version: 2012-10-17
         Statement:

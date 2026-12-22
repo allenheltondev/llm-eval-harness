@@ -329,6 +329,10 @@ off until you set them up, once per stack:
    attaches one policy (`infra/deploy-role-policy.yaml`) to the existing role, scoped to this
    stack's validator resources, and changes nothing else about it. Do this before deploying
    this version at all: the credential's (empty) secret is created even with the flag off.
+   It also creates the validator role's permissions boundary, the most that role can ever do,
+   without which the role cannot be created. The boundary limits this policy's grants only:
+   a deploy role whose other policies allow `iam:*Role*` broadly can still go around it, and
+   whoever can change the project can have a build read the grading token.
 2. Deploy with `make deploy-backend BENCH_VALIDATION=true`. In CI, set the GitHub
    environment's `BENCH_VALIDATION` variable to `true`. This adds a CodeBuild project, its role
    and a log group. A later deploy without the flag removes them; the credential stays.
