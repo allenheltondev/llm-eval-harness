@@ -16,7 +16,8 @@ each became and whether all of it was copied, so a run that was cut short is fin
 next, and one that was not is never repeated over what the user did since.
 
 The old items stay, unseen, until ``--delete-old``, which removes only what was moved whole.
-Run this once the stack has the version that reads the copies, not before.
+Run this once the stack has the version that reads the copies, not before, and leave
+benches alone while it runs: one used before all of it was moved is left as it is, and said.
 
 Usage, from AWS CloudShell or anywhere with python3 and boto3::
 
@@ -54,14 +55,19 @@ def code_of(exc: ClientError) -> str:
     return exc.response.get("Error", {}).get("Code", "")
 
 
-def scan(table: Any, condition: Any) -> Iterator[dict[str, Any]]:
-    query: dict[str, Any] = {"FilterExpression": condition, "ConsistentRead": True}
+def pages(read: Any, **query: Any) -> Iterator[dict[str, Any]]:
+    """Every item a scan or query finds."""
+    query["ConsistentRead"] = True
     while True:
-        page = table.scan(**query)
+        page = read(**query)
         yield from page.get("Items", [])
         if not page.get("LastEvaluatedKey"):
             return
         query["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+
+
+def scan(table: Any, condition: Any) -> Iterator[dict[str, Any]]:
+    return pages(table.scan, FilterExpression=condition)
 
 
 def moved(item: dict[str, Any], sub: str) -> dict[str, Any] | None:
@@ -91,6 +97,21 @@ def old_partitions(table: Any, sub: str) -> dict[str, list[tuple[dict[str, Any],
     return found
 
 
+CHANGED = "used before all of it was moved, so both are kept as they are"
+
+
+def compare(table: Any, pairs: list[Any]) -> str:
+    """The user's partition beside the copies it should hold: ``whole``, ``part``, or
+    ``changed`` when it has anything else. Until the last item is there, what they do is done
+    to part of a bench or suite, and must not pass for what was moved."""
+    copies = {copy["sk"]: copy for _, copy in pairs}
+    asked = Key("pk").eq(pairs[0][1]["pk"])
+    there = {item["sk"]: item for item in pages(table.query, KeyConditionExpression=asked)}
+    if any(item != copies.get(sk) for sk, item in there.items()):
+        return "changed"
+    return "whole" if len(there) == len(copies) else "part"
+
+
 def marker_key(old_pk: str) -> dict[str, str]:
     return {"pk": f"MOVED#{old_pk}", "sk": "META"}
 
@@ -103,6 +124,8 @@ def standing(table: Any, old_pk: str, pairs: list[Any], sub: str) -> str:
             return "already moved to another user"
         if marker["state"] == "done" and len(pairs) > marker["items"]:
             return "already moved, but the old one has been added to since"
+        if marker["state"] == "started" and compare(table, pairs) == "changed":
+            return CHANGED
         return marker["state"]
     taken = table.query(
         KeyConditionExpression=Key("pk").eq(pairs[0][1]["pk"]), ConsistentRead=True, Limit=1
@@ -110,8 +133,9 @@ def standing(table: Any, old_pk: str, pairs: list[Any], sub: str) -> str:
     return "they have one of their own with that id" if taken else "new"
 
 
-def copy_partition(table: Any, old_pk: str, pairs: list[Any], sub: str, state: str) -> bool:
-    """Copy one whole; ``False``, with none of it copied, when its id was taken meanwhile."""
+def copy_partition(table: Any, old_pk: str, pairs: list[Any], sub: str, state: str) -> str:
+    """Copy one, and say ``done`` only once the copy is the whole of it and nothing else;
+    otherwise why it is not."""
     marker = {**marker_key(old_pk), "to": sub, "items": len(pairs)}
     if state == "new":
         new = "attribute_not_exists(pk)"
@@ -125,12 +149,14 @@ def copy_partition(table: Any, old_pk: str, pairs: list[Any], sub: str, state: s
             )
         except ClientError as exc:
             if code_of(exc) == "TransactionCanceledException":
-                return False
+                return "its id was just taken, or the table was busy"
             raise
     for _, copy in pairs:
         put_new(table, copy)
+    if compare(table, pairs) != "whole":
+        return CHANGED
     table.put_item(Item={**marker, "state": "done"})
-    return True
+    return "done"
 
 
 def put_new(table: Any, item: dict[str, Any]) -> None:
@@ -226,9 +252,8 @@ def move(table: Any, secrets: Any, stack: str, sub: str, *, apply: bool, delete_
     if apply:
         for pk, state in states.items():
             if state in ("new", "started"):
-                done = copy_partition(table, pk, partitions[pk], sub, state)
-                states[pk] = "done" if done else "its id was just taken, or the table was busy"
-                if not done:
+                states[pk] = copy_partition(table, pk, partitions[pk], sub, state)
+                if states[pk] != "done":
                     print(f"{pk}: LEFT ALONE, {states[pk]}")
         print(f"Moved: {sum(state == 'done' for state in states.values())} of {len(states)}")
     if delete_old:

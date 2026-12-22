@@ -194,6 +194,38 @@ def test_a_move_cut_short_is_finished_and_never_done_again(table, secrets, monke
     assert len(rows(table, f"BENCHMARK#T#{SUB}#pilot")) == 1
 
 
+@pytest.mark.parametrize("sk", ["REV#000002", "REV#000003"])
+@pytest.mark.parametrize("cut_short", [True, False])
+def test_what_they_do_to_part_of_a_suite_does_not_pass_for_the_move(
+    table, secrets, monkeypatch, capsys, sk, cut_short
+):
+    """Only revision 1 was there when they published one of their own."""
+    old, new = suite_key("two"), suite_key("two", SUB)
+    table.add(*({"pk": old, "sk": f"REV#00000{n}", "suite": f"old {n}"} for n in (1, 2)))
+    theirs = {"pk": new, "sk": sk, "suite": "theirs"}
+    put = move.put_new
+
+    def publish(table: Any, item: dict[str, Any]) -> None:
+        if item["pk"] == new and not table.get_item(Key={"pk": new, "sk": sk}):
+            table.add(theirs)
+            if cut_short:
+                raise KeyboardInterrupt
+        put(table, item)
+
+    monkeypatch.setattr(move, "put_new", publish)
+    if cut_short:
+        with pytest.raises(KeyboardInterrupt):
+            run(table, secrets)
+    for _ in range(2):
+        assert run(table, secrets, delete_old=True) is False
+        assert f"{old} (2 items): LEFT ALONE" in (said := capsys.readouterr().out) or (
+            f"{old}: LEFT ALONE" in said
+        )
+        assert [i["suite"] for i in rows(table, old)] == ["old 1", "old 2"]
+        assert theirs in rows(table, new)
+        assert rows(table, move.marker_key(old)["pk"])[0]["state"] == "started"
+
+
 def test_what_became_one_users_does_not_become_anothers_too(table, secrets):
     run(table, secrets)
     assert move.move(table, secrets, "s", "eve", apply=True, delete_old=True) is False
