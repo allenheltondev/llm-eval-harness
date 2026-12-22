@@ -1,0 +1,51 @@
+name: Grading images
+
+# Builds, proves and publishes what the benchmark repositories' hidden tests run in
+# (docs/grading-images.md). A bench pins an image by digest, so publishing one changes nothing
+# until a bench names it; every build keeps its own tag, so a pinned one is never untagged.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - grading-images/**
+      - .github/workflows/grading-images.yaml
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    name: ${{ matrix.environment }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        environment: [kids-and-dragons, audio-enhancer, llm-eval-harness]
+    env:
+      IMAGE: ghcr.io/allenheltondev/nimbus-grading-${{ matrix.environment }}
+      TAG: ${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --dev
+        working-directory: server
+      - name: Build
+        run: python3 grading-images/build.py ${{ matrix.environment }} --tag "$IMAGE:$TAG"
+      - name: Verify
+        run: uv run python ../grading-images/verify.py ${{ matrix.environment }} "$IMAGE:$TAG"
+        working-directory: server
+      - name: Publish
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "$GITHUB_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker push "$IMAGE:$TAG"
+          docker logout ghcr.io
+          digest="$(docker buildx imagetools inspect "$IMAGE:$TAG" --format '{{.Manifest.Digest}}')"
+          echo "PIN $IMAGE@$digest" | tee -a "$GITHUB_STEP_SUMMARY"
