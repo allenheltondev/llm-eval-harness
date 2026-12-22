@@ -28,6 +28,7 @@ import { selectBaseline, useBenchmarkStore } from '../../stores'
 import { BenchEditor, NewBenchForm } from './BenchBuilder'
 import ProductionCard from './ProductionCard'
 import { SuitesPanel } from './SuitesPanel'
+import TrajectoryComparePanel from '../../components/TrajectoryComparePanel'
 import {
   armRows,
   EXCLUDED_REASONS,
@@ -173,6 +174,12 @@ function PageBody({
         </Alert>
       )}
       <ReportView />
+      {current && (
+        <TrajectoryComparePanel
+          initialLeft={{ source: 'benchmark', benchmarkId: current }}
+          initialRight={{ source: 'benchmark', benchmarkId: current }}
+        />
+      )}
     </>
   )
 }

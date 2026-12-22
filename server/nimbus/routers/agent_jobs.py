@@ -15,18 +15,20 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
 
-from nimbus.agentjobs.benches import BenchStore, pinned_base, progress, tag_summary
+from nimbus.agentjobs.benches import BenchStore, progress, tag_summary
 from nimbus.agentjobs.benchmark import BENCHMARK_ID as BENCHMARK_ID_PATTERN
 from nimbus.agentjobs.benchmark import MAX_TRIALS, benchmark_report, comparability, list_runs
 from nimbus.agentjobs.compare import DEFAULT_KIND, GroupBy, compare_jobs
-from nimbus.agentjobs.evidence import GradesBody, grading_definitions, record_grades, recorder
-from nimbus.agentjobs.grades import GradeStore, GradingRequest, attach
+from nimbus.agentjobs.grades import GradesRequest, GradeStore, GradingRequest, attach
 from nimbus.agentjobs.production import benchmark_context, production_comparison
 from nimbus.agentjobs.store import AgentJobStore
-from nimbus.agentjobs.validations import ValidationStore
+from nimbus.agentjobs.trajectory import compare_attempts, select_benchmark_attempt
 from nimbus.config import Settings, get_settings
 from nimbus.errors import AppError, BadRequestError, NotFoundError
 from nimbus.evals.ddb_reader import build_table
+from nimbus.schemas.runs import RunDetail
+from nimbus.spend import principal_from_claims
+from nimbus.store.repo import HistoryRepo, get_repo
 
 router = APIRouter(tags=["agent-jobs"])
 
@@ -267,24 +269,11 @@ def get_benchmark_report(
     if grades is not None:
         jobs = attach(jobs, grades.of(benchmark_id))
     described = bench is not None and not (arm or task or trials)
-    # What each graded task is held to, read as grades are written (one definition for
-    # both): a stored bench's graded task to its fixture, counted only while the current
-    # validation of exactly that fixture is ok; any other to the definition the CLI
-    # recorded.
-    expected = (
-        grading_definitions(benchmark_id, bench, grades, ValidationStore(store.table))
-        if grades is not None
-        else None
-    )
-    pinned: dict[str, str] = {}
-    if bench is not None:
-        pinned = {t["id"]: t["base"] for t in bench["tasks"] if pinned_base(t)}
     report = benchmark_report(
         jobs,
         benchmark_id,
         stack=stack,
-        grading=expected,
-        pinned_bases=pinned,
+        grading=grades.expected(benchmark_id) if grades is not None else None,
         arms=list(bench["teams"]) if described else arm,
         tasks=[t["id"] for t in bench["tasks"]] if described else task,
         trials=bench["trials"] if described else trials,
@@ -311,31 +300,18 @@ def get_benchmark_report(
 @router.put("/agent-jobs/benchmarks/{benchmark_id}/grades")
 def put_benchmark_grades(
     benchmark_id: str,
-    body: GradesBody,
-    request: Request,
-    store: AgentJobStore | None = Depends(get_agent_job_store),
-    benches: BenchStore | None = Depends(get_optional_bench_store),
+    body: GradesRequest,
+    grades: GradeStore | None = Depends(get_grade_store),
 ) -> dict[str, Any]:
     """Record the hidden-test grade of each named job of the benchmark (``nimbus bench
-    grade``), by the same rules and the same code as ``POST /benches/{id}/grades``
-    (:func:`nimbus.agentjobs.evidence.record_grades`): each held to its job and its task's
-    grading definition, the same grade again a no-op, a different one only as a justified
-    ``regrade``, a grader error kept aside as an attempt."""
-    if store is None:
+    grade``). A job graded again is replaced."""
+    if grades is None:
         raise AgentJobsUnavailableError(
             "Grades are stored in the deployed table; this server has none configured"
         )
     if not BENCHMARK_ID_PATTERN.match(benchmark_id):
         raise BadRequestError("Not a benchmark id", detail={"benchmark_id": benchmark_id})
-    return record_grades(
-        benchmark_id=benchmark_id,
-        bench=benches.get(benchmark_id) if benches is not None else None,
-        body=body,
-        jobs=store,
-        grades=GradeStore(store.table),
-        validations=ValidationStore(store.table),
-        recorded_by=recorder(getattr(request.state, "user", None)),
-    )
+    return {"benchmark_id": benchmark_id, "recorded": grades.put(benchmark_id, body.grades)}
 
 
 @router.put("/agent-jobs/benchmarks/{benchmark_id}/grading")
@@ -420,6 +396,114 @@ def compare_benchmark_with_production(
             "Narrow them with since/until."
         )
     return comparison
+
+
+def _attempt_record(
+    side: str,
+    source: str,
+    attempt_id: str | None,
+    benchmark_id: str | None,
+    case_id: str | None,
+    arm: str | None,
+    trial: int | None,
+    since: datetime | None,
+    until: datetime | None,
+    repo: HistoryRepo,
+    store: AgentJobStore | None,
+) -> tuple[dict[str, Any], str]:
+    """One side of a trajectory comparison, as stored, with its source kind."""
+    if source == "run":
+        if not attempt_id:
+            raise BadRequestError(f"The {side} run needs an id", code="trajectory_id_required")
+        record = RunDetail.model_validate(repo.get_run(attempt_id))
+        return record.model_dump(mode="json"), "native_run"
+    if source == "job":
+        if not attempt_id:
+            raise BadRequestError(f"The {side} job needs an id", code="trajectory_id_required")
+        record = _require(store).get(attempt_id)
+        if record is None:
+            raise NotFoundError("Agent job not found", detail={"id": attempt_id})
+        return record, "updraft_job"
+    if source == "benchmark":
+        if not (benchmark_id and case_id and arm):
+            raise BadRequestError(
+                f"The {side} benchmark attempt needs benchmark_id, case_id and arm",
+                code="trajectory_selection_incomplete",
+            )
+        start, end = _window(since, until)
+        jobs, truncated = _require(store).between(start, end)
+        try:
+            job = select_benchmark_attempt(
+                jobs, benchmark_id=benchmark_id, case_id=case_id, arm=arm, trial=trial
+            )
+        except Exception:
+            if truncated:
+                raise BadRequestError(
+                    "The window held more jobs than one read takes; narrow it "
+                    "with since/until",
+                    code="trajectory_window_truncated",
+                ) from None
+            raise
+        return job, "updraft_job"
+    raise BadRequestError(
+        f"The {side} source is 'run', 'job' or 'benchmark'",
+        detail={"source": source},
+        code="trajectory_unknown_source",
+    )
+
+
+# Declared before ``/agent-jobs/{job_ref:path}``, which would take it as an id.
+@router.get("/agent-jobs/trajectory-compare")
+def compare_trajectories(
+    request: Request,
+    left_source: Literal["run", "job", "benchmark"],
+    right_source: Literal["run", "job", "benchmark"],
+    left_id: str | None = None,
+    right_id: str | None = None,
+    left_benchmark_id: str | None = None,
+    left_case_id: str | None = None,
+    left_arm: str | None = None,
+    left_trial: int | None = Query(default=None, ge=1),
+    right_benchmark_id: str | None = None,
+    right_case_id: str | None = None,
+    right_arm: str | None = None,
+    right_trial: int | None = Query(default=None, ge=1),
+    since: datetime | None = None,
+    until: datetime | None = None,
+    repo: HistoryRepo = Depends(get_repo),
+    store: AgentJobStore | None = Depends(get_agent_job_store),
+) -> dict[str, Any]:
+    """Compare two attempts side by side (#122).
+
+    Each side is a native run (``source=run``, by id), an Updraft job
+    (``source=job``, by ``{stack}#{jobId}``) or a benchmark attempt
+    (``source=benchmark``, by case, arm and trial). Native calls and Updraft
+    steps are normalized separately, with ordering, source ids, the credited
+    step and missing fields preserved; mismatched or unverifiable inputs are
+    flagged and no paired conclusion is offered for them. A native-only
+    comparison needs no agent-job table.
+    """
+    left, left_kind = _attempt_record(
+        "left", left_source, left_id, left_benchmark_id, left_case_id, left_arm,
+        left_trial, since, until, repo, store,
+    )
+    right, right_kind = _attempt_record(
+        "right", right_source, right_id, right_benchmark_id, right_case_id, right_arm,
+        right_trial, since, until, repo, store,
+    )
+    claims = getattr(request.state, "user", None)
+    principal = principal_from_claims(claims)
+    tenant = None
+    if isinstance(claims, dict):
+        tenant = claims.get("custom:tenant_id") or claims.get("tenant_id")
+    return compare_attempts(
+        left,
+        right,
+        left_source=left_kind,
+        right_source=right_kind,
+        viewer_user=principal.user if principal else None,
+        viewer_tenants=frozenset({str(tenant)}) if tenant else None,
+    )
 
 
 @router.get("/agent-jobs/{job_ref:path}")
