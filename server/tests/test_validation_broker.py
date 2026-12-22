@@ -3,8 +3,13 @@ run's machine may have, and what it may say."""
 
 from __future__ import annotations
 
+import ast
+import copy
+import inspect
 import json
 import logging
+import re
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -13,8 +18,12 @@ from nimbus.agentjobs import validation_broker, validation_runs
 from nimbus.agentjobs.validation_broker import Broker
 from nimbus.agentjobs.validation_runs import RunStore, request_validations
 from nimbus.agentjobs.validations import ValidationStore, is_ok
+from nimbus.cli import bench_grading
+from nimbus.errors import ConflictError
+from nimbus.worker import bench_validator
+from nimbus.worker.microvm import hooks
 from tests.fake_table import FakeTable
-from tests.test_grading_evidence import evidence
+from tests.test_grading_evidence import evidence, graded_task, sourced_evidence, sourced_task
 from tests.test_validate_bench import NOW, TOKEN, Machines, Secrets, graded
 
 ADA, BOB = "ada-sub", "b0b-1111-2222"
@@ -42,10 +51,11 @@ class Stack:
             microvms=self.microvms,
         )
 
-    def start(self, tenant: str = ADA, rerun: bool = False) -> dict[str, str]:
-        """Queue the bench's one task for a user; what its microVM is told."""
-        request_validations(
-            graded(),
+    def request(
+        self, tenant: str = ADA, rerun: bool = False, bench: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        return request_validations(
+            bench or graded(),
             task_id=None,
             rerun=rerun,
             validations=ValidationStore(self.table, tenant=tenant),
@@ -54,6 +64,10 @@ class Stack:
             requested_by="allen",
             now=NOW,
         )
+
+    def start(self, tenant: str = ADA, **given: Any) -> dict[str, str]:
+        """Queue the bench's one task for a user; what its microVM is told."""
+        self.request(tenant, **given)
         key, run_id = self.machines.started[-1]
         token = self.machines.tokens[-1]
         return {"tenant": tenant, "key": key, "run_id": run_id, "token": token}
@@ -72,10 +86,12 @@ def stack() -> Stack:
     return Stack()
 
 
-def ok_report(ref: dict[str, str], **changes: Any) -> dict[str, Any]:
+def ok_report(
+    ref: dict[str, str], found: dict[str, Any] | None = None, **changes: Any
+) -> dict[str, Any]:
     entry = {
         k: v
-        for k, v in evidence().items()
+        for k, v in copy.deepcopy(found or evidence()).items()
         if k not in ("started_at", "validated_at", "validated_by")
     }
     assert entry["key"] == ref["key"]
@@ -156,43 +172,228 @@ def test_an_ok_is_recorded_for_the_runs_own_user(stack):
 
 
 @pytest.mark.parametrize(
-    ("changes", "error"),
+    "changes",
     [
-        ({"key": "1" * 64}, "bad_request"),
-        ({"identity": {"repository": "acme/other"}}, "bad_request"),
-        ({"expected_total": 99}, "bad_request"),
-        ({"base_runs": []}, "bad_request"),
-        ({"status": "flaky"}, "report_invalid"),
-        ({"ok": False}, "report_invalid"),
-        ({"base_runs": "none"}, "report_invalid"),
-        ({"more": 1}, "report_invalid"),
+        {"key": "1" * 64},
+        {"identity": {"repository": "acme/other"}},
+        {"expected_total": 99},
+        {"base_runs": []},
+        {"status": "flaky"},
+        {"ok": False},
+        {"base_runs": "none"},
+        {"more": 1},
     ],
 )
-def test_a_result_that_does_not_hold_together_records_nothing(stack, changes, error):
+def test_a_result_that_does_not_hold_together_records_nothing(stack, changes):
     ref = stack.start()
     stack.ask(ref, "start")
     assert stack.ask(ref, "finish", report=ok_report(ref, **changes)) == {"ok": True}
-    assert ValidationStore(stack.table, tenant=ADA).current(ref["key"]) is None
-    outcome = stack.run(ref)["outcome"]
-    assert (outcome["ok"], outcome["failing_gate"], outcome["error"]) == (False, "runner", error)
+    refused(stack, ref)
+
+
+def refused(stack: Stack, ref: dict[str, str]) -> None:
+    """The run is over, over its report and not its fixture, and nothing of it was kept."""
+    assert ValidationStore(stack.table, tenant=ADA).history(ref["key"]) == []
+    run = stack.run(ref)
+    assert "accepted" not in run
+    assert run["outcome"] == {
+        "status": "error",
+        "ok": False,
+        "failing_gate": "runner",
+        "error": "report_invalid",
+    }
 
 
 def test_a_failure_is_stored_as_names_and_counts_whatever_the_machine_says(stack):
     ref = stack.start()
     stack.ask(ref, "start")
-    report = ok_report(
-        ref,
-        status="error",
-        ok=False,
-        error="tests/secret_test.py: boom",
-        identity={"tests/secret_test.py": "boom"},
-    )
-    report["failure"] = {"gate": "base", "error": "Tests/secret_test.py boom"}
+    report = ok_report(ref, status="error", ok=False, error=f"{SENTINEL}.py: boom")
+    # Even one that looks like a name.
+    report["failure"] = {"gate": "base", "error": SENTINEL}
     stack.ask(ref, "finish", report=report)
     outcome = stack.run(ref)["outcome"]
     assert (outcome["failing_gate"], outcome["error"]) == ("base", "error")
     assert outcome["identity"]["repository"] == graded()["repository"]
-    assert "secret_test" not in json.dumps(stack.table.items)
+    assert SENTINEL not in json.dumps(stack.table.items)
+
+
+SENTINEL = "secret_test_content"
+#: Where a report can hold a machine's own words, by a path into its result.
+NESTED: list[tuple[tuple[Any, ...], Any]] = [
+    (("base_runs", 0, "reason"), SENTINEL),
+    (("reference_runs", 1, "reason"), SENTINEL),
+    (("faults", 0, "reason"), SENTINEL),
+    (("faults", 0, "fault"), SENTINEL),
+    (("isolation", "exposed"), [SENTINEL]),
+    (("isolation", "checked"), [SENTINEL]),
+    (("identity", "repository"), SENTINEL),
+    (("identity", "sandbox"), {"image": SENTINEL}),
+    (("base_runs", 0, "failed"), 10**60),
+    (("base_runs", 0, "exit_code"), -(10**60)),
+    (("base_runs", 0, "duration_ms"), 10**60),
+]
+SOURCED: list[tuple[tuple[Any, ...], Any]] = [
+    (("identity", "files", "faults/race.patch"), SENTINEL),
+    (("identity", "files", "faults/race.patch"), "3" * 64 + "\n"),
+    (("identity", "files", SENTINEL), "3" * 64),
+    (("identity", "files", "hidden/" + SENTINEL * 20_000), "3" * 64),
+    (("faults", 0, "fault_semantics"), None),
+    # Only the freeze commit is looked for: no other hash is this fixture's.
+    (("isolation", "checked"), ["f" * 40]),
+]
+
+
+@pytest.mark.parametrize("status", ["ok", "error", "patch_failed", "exposed", "misses_fault"])
+@pytest.mark.parametrize(
+    ("task", "path", "value"),
+    [(graded_task, *case) for case in NESTED]
+    + [(sourced_task, *case) for case in NESTED + SOURCED],
+)
+def test_no_nested_field_carries_a_machines_own_words(task, path, value, status):
+    stack = Stack()
+    ref = stack.start(bench=graded(task()))
+    stack.ask(ref, "start")
+    report = ok_report(ref, sourced_evidence() if task is sourced_task else evidence())
+    result = report["result"]
+    result |= {"status": status, "ok": status == "ok"}
+    if status == "exposed":
+        result["isolation"]["exposed"] = result["isolation"]["checked"][:1]
+    if status == "misses_fault":
+        result["faults"][0] |= {"status": "passed"}
+    at = result
+    for name in path[:-1]:
+        at = at[name]
+    at[path[-1]] = value
+    assert stack.ask(ref, "finish", report=report) == {"ok": True}
+    refused(stack, ref)
+    assert SENTINEL not in json.dumps(stack.table.items)
+
+
+@pytest.mark.parametrize("task", [graded_task, sourced_task])
+@pytest.mark.parametrize("status", ["ok", "error", "exposed", "misses_fault"])
+def test_what_the_gates_do_say_is_accepted(task, status):
+    """The reports the test above breaks, whole."""
+    stack = Stack()
+    ref = stack.start(bench=graded(task()))
+    stack.ask(ref, "start")
+    report = ok_report(ref, sourced_evidence() if task is sourced_task else evidence())
+    result = report["result"]
+    result |= {"status": status, "ok": status == "ok"}
+    if status == "exposed":
+        result["isolation"]["exposed"] = result["isolation"]["checked"][:1]
+    if status == "misses_fault":
+        result["faults"][0] |= {"status": "passed"}
+    if status == "error":
+        result["base_runs"][0]["reason"] = "no_report"
+        report["failure"] = {"gate": "base", "error": "no_report"}
+    stack.ask(ref, "finish", report=report)
+    outcome = stack.run(ref)["outcome"]
+    assert (outcome["status"], outcome["ok"]) == (status, status == "ok")
+    assert outcome["failing_gate"] != "runner"
+
+
+def test_every_error_the_machine_can_name_is_one_that_is_repeated():
+    named = {"git_failed", "patch_does_not_apply"}  # what they are without a code
+    for module in (bench_grading, bench_validator, validation_broker):
+        for node in ast.walk(ast.parse(inspect.getsource(module))):
+            called = getattr(getattr(node, "func", None), "id", None)
+            if called in ("_StepError", "_PatchError", "RunnerError"):
+                last = node.args[-1]
+                if isinstance(last, ast.Constant) and " " not in last.value:
+                    named.add(last.value)
+    for source in (bench_grading._run_code, validation_runs.sandbox_problem):
+        named |= set(re.findall(r'"([a-z]+(?:_[a-z]+)+)"', inspect.getsource(source)))
+    named |= set(re.findall(r'"error": "([a-z_]+)"', inspect.getsource(hooks)))
+    assert len(named) > 25 and named <= validation_broker.ERRORS
+
+
+# --------------------------------------------------------------------------- #
+# Two finishes of one run
+# --------------------------------------------------------------------------- #
+
+
+def interrupt(monkeypatch, owner: type, method: str, meanwhile: Callable[[], Any]) -> None:
+    """Have ``meanwhile`` happen just before the next call of ``method`` does anything."""
+    real = getattr(owner, method)
+
+    def interrupted(self: Any, *args: Any, **kwargs: Any) -> Any:
+        monkeypatch.setattr(owner, method, real)
+        meanwhile()
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(owner, method, interrupted)
+
+
+@pytest.mark.parametrize(
+    ("owner", "method"),
+    [(RunStore, "advance"), (RunStore, "complete"), (ValidationStore, "record")],
+)
+@pytest.mark.parametrize("second", ["ok", "error"])
+def test_two_finishes_at_once_record_one_evidence(stack, monkeypatch, owner, method, second):
+    ref = stack.start()
+    stack.ask(ref, "start")
+    other = ok_report(ref) if second == "ok" else {"error": "runner_failed"}
+    said = []
+    interrupt(
+        monkeypatch, owner, method, lambda: said.append(stack.ask(ref, "finish", report=other))
+    )
+    assert stack.ask(ref, "finish", report=ok_report(ref)) == {"ok": True}
+    assert said == [{"ok": True}]
+    run = stack.run(ref)
+    assert run["state"] == "finished" and "accepted" not in run
+    history = ValidationStore(stack.table, tenant=ADA).history(ref["key"])
+    # Whichever the run accepted first is all there is.
+    first = second if method == "advance" else "ok"
+    assert (len(history), run["outcome"]["ok"]) == ((1, True) if first == "ok" else (0, False))
+
+
+def test_a_finish_overtaken_by_a_new_run_records_nothing(stack, monkeypatch):
+    first = stack.start()
+    stack.ask(first, "start")
+
+    def meanwhile() -> None:
+        stack.ask(first, "finish", report={"error": "runner_failed"})
+        stack.start(rerun=True)
+
+    interrupt(monkeypatch, RunStore, "advance", meanwhile)
+    assert stack.ask(first, "finish", report=ok_report(first)) == REFUSED
+    assert ValidationStore(stack.table, tenant=ADA).history(first["key"]) == []
+    run = stack.run(first)
+    assert run["run_id"] != first["run_id"] and run["state"] == "queued"
+
+
+def test_a_finish_that_stopped_halfway_is_finished_with_the_same_evidence(stack, monkeypatch):
+    ref = stack.start()
+    stack.ask(ref, "start")
+
+    def busy() -> None:
+        raise ConflictError("busy")
+
+    interrupt(monkeypatch, ValidationStore, "_promote", busy)
+    assert stack.ask(ref, "finish", report=ok_report(ref))["error"] == "unavailable"
+    accepted = stack.run(ref)["accepted"]
+    # Accepted is not over: it can be neither lost, nor started over, nor said otherwise.
+    assert RunStore(stack.table, tenant=ADA).advance(ref["key"], ref["run_id"], state="x") is None
+    assert stack.ask(ref, "finish", report={"error": "runner_failed"}) == {"ok": True}
+    (record,) = ValidationStore(stack.table, tenant=ADA).history(ref["key"])
+    assert record["validated_at"] == accepted["evidence"]["validated_at"]
+    assert stack.run(ref)["outcome"]["ok"] is True
+
+
+def test_a_run_whose_machine_died_after_its_report_is_finished_by_the_server(stack, monkeypatch):
+    ref = stack.start()
+    stack.ask(ref, "start")
+
+    def busy() -> None:
+        raise ConflictError("busy")
+
+    interrupt(monkeypatch, ValidationStore, "record", busy)
+    stack.ask(ref, "finish", report=ok_report(ref))
+    stack.machines.gone.add(f"validator:{ref['run_id']}")
+    interrupt(monkeypatch, ValidationStore, "record", busy)
+    assert stack.request()["tasks"][0]["state"] == "running"
+    (task,) = stack.request(rerun=True)["tasks"]
+    assert task["state"] == "validated" and len(stack.machines.started) == 1
 
 
 @pytest.mark.parametrize(
@@ -200,6 +401,7 @@ def test_a_failure_is_stored_as_names_and_counts_whatever_the_machine_says(stack
     [
         ("image_pull_failed", "image_pull_failed"),
         ("a sentence", "runner_failed"),
+        ("secret_test_content", "runner_failed"),
         (None, "runner_failed"),
         (["x"], "runner_failed"),
     ],

@@ -198,6 +198,9 @@ def execute(
     finally:
         shutil.rmtree(private, ignore_errors=True)
     outcome = finish(table, tenant, run, report)
+    if outcome is None:
+        logger.info("Run %s was superseded: nothing it found counts", run_id)
+        return None
     logger.info(
         "%s: %s%s",
         run["task"]["id"],

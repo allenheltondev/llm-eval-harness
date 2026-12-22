@@ -9,8 +9,8 @@ hash), and gets
 - ``start``: its run's fixture and the grading credential, once. A run that is no longer
   queued is served nothing, so what escapes a sandbox later can ask for nothing;
 - ``finish``: what it found, recorded for the run's own user. The evidence is held to the
-  fixture *stored with the run* (:func:`nimbus.agentjobs.evidence.record_validation`), and an
-  outcome is made here of counts, hashes and names: at worst a machine lies about its own run;
+  fixture *stored with the run* (:func:`nimbus.agentjobs.evidence.checked_evidence`), and may
+  say nothing but counts, hashes and names known here: at worst a machine lies about its run;
 - ``terminate``: an end to its own microVM, the one the server recorded.
 
 An unknown run, a wrong token and a run that is over are refused alike, without a reason.
@@ -31,10 +31,8 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 
-from pydantic import ValidationError
-
-from nimbus.agentjobs import fixtures
-from nimbus.agentjobs.evidence import record_validation
+from nimbus.agentjobs import fixtures, hidden_tests
+from nimbus.agentjobs.evidence import checked_evidence
 from nimbus.agentjobs.validation_runs import (
     FINISHED,
     GATES,
@@ -44,8 +42,7 @@ from nimbus.agentjobs.validation_runs import (
     failed_outcome,
     outcome_of,
 )
-from nimbus.agentjobs.validations import ValidationStore
-from nimbus.errors import AppError
+from nimbus.errors import AppError, ConflictError
 from nimbus.tenants import TENANT_ID
 
 logger = logging.getLogger("nimbus.bench_validator")
@@ -53,8 +50,54 @@ logger = logging.getLogger("nimbus.bench_validator")
 VALIDATED_BY = "nimbus validate_bench"
 #: A GitHub token, and nothing that could end the line it is written on.
 TOKEN = re.compile(r"^[A-Za-z0-9_.-]{20,1000}$")
-#: An error is answered over MCP, so it is a name and can be nothing else.
-ERROR_NAME = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+#: Every error a machine may name. It is answered over MCP, so any other is not repeated.
+ERRORS = frozenset(
+    {
+        # The machine's own (nimbus.worker), a CodeBuild one's reading of the secret included.
+        "broker_unreachable",
+        "container_runtime_missing",
+        "container_runtime_unavailable",
+        "grading_credential_invalid",
+        "grading_credential_missing",
+        "grading_credential_unreadable",
+        "identity_mismatch",
+        "image_missing",
+        "image_pull_failed",
+        "internal_error",
+        "network_not_none",
+        "runner_failed",
+        "runtime_not_docker",
+        # The gates' (nimbus.cli.bench_grading).
+        "ambiguous_fault_patch",
+        "base_not_fetchable",
+        "case_file_name_invalid",
+        "case_file_not_regular",
+        "case_path_missing",
+        "command_not_from_hidden_files",
+        "could_not_run",
+        "fault_applies_to_neither_tree",
+        "freeze_commit_invalid",
+        "git_failed",
+        "git_timed_out",
+        "hidden_files_missing",
+        "hidden_path_missing",
+        "hidden_ref_moved",
+        "no_hidden_test_failed",
+        "patch_does_not_apply",
+        "reference_patch_missing",
+        "timed_out",
+        "too_many_case_files",
+        "too_many_faults",
+    }
+    | hidden_tests.REASONS
+)
+#: Why a run of the tests failed, or is an error (:func:`nimbus.agentjobs.hidden_tests.outcome`).
+REASONS = hidden_tests.REASONS
+#: More test cases than any report holds, and a longer run than any machine lives.
+MAX_COUNT = 10_000_000
+MAX_DURATION_MS = 24 * 60 * 60 * 1000
+#: Characters of JSON. The run's item holds it for a moment, and an item holds 400 KB.
+MAX_EVIDENCE = 200_000
 #: What of a run its machine is given.
 GIVEN = ("run_id", "key", "repository", "task", "grading")
 
@@ -111,74 +154,113 @@ def begin(
 
 def finish(
     table: Any, tenant: str, run: Mapping[str, Any], report: Mapping[str, Any]
-) -> dict[str, Any]:
-    """Record what a run's machine reported, an ``ok``'s evidence first. Returns the outcome.
+) -> dict[str, Any] | None:
+    """Settle a run on what its machine reported. Returns the run's outcome, or ``None`` when
+    it is no longer the identity's run and nothing it says counts.
 
     ``report`` is ``{"error": name}``, or ``{"result": bench validate's entry, "failure":
-    {"gate", "error"}}``, and is not taken at its word."""
-    try:
-        outcome = _outcome(ValidationStore(table, tenant=tenant), run, report)
-    except AppError as exc:
-        # The store or the fixture refused the evidence. Not the message: it quotes it.
-        logger.warning("The evidence was refused: %s", exc.code)
-        outcome = failed_outcome(RUNNER, exc.code)
-    RunStore(table, tenant=tenant).advance(
-        run["key"],
-        run["run_id"],
-        state=FINISHED,
-        finished_at=datetime.now(UTC).isoformat(),
-        outcome=outcome,
-    )
-    return outcome
+    {"gate", "error"}}``, and is not taken at its word. The first report the run accepts is
+    the only one: an ``ok``'s evidence is bound to the run before it is recorded
+    (:meth:`RunStore.complete`), so a second call, at the same moment or after a failure
+    halfway, records that same evidence or none."""
+    runs = RunStore(table, tenant=tenant)
+    now = datetime.now(UTC).isoformat()
+    outcome, evidence = _outcome(run, report, now)
+    settled: dict[str, Any] = {"finished_at": now, "outcome": outcome}
+    fields = {"accepted": {**settled, "evidence": evidence}} if evidence else settled
+    if not evidence:
+        fields["state"] = FINISHED
+    stored = runs.advance(run["key"], run["run_id"], **fields) or runs.get(run["key"])
+    if stored is None or stored["run_id"] != run["run_id"]:
+        return None
+    if stored.get("accepted"):
+        stored = runs.complete(stored)
+        if stored is None or stored["run_id"] != run["run_id"]:
+            return outcome  # recorded by another call, and started over since
+    return stored["outcome"]
 
 
 def _outcome(
-    validations: ValidationStore, run: Mapping[str, Any], report: Mapping[str, Any]
-) -> dict[str, Any]:
+    run: Mapping[str, Any], report: Mapping[str, Any], now: str
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """What is kept of a report: the outcome and, of an ``ok``, the evidence to record."""
     result = report.get("result")
     if not isinstance(result, Mapping):
-        return failed_outcome(RUNNER, _name(report.get("error"), "runner_failed"))
+        return failed_outcome(RUNNER, _name(report.get("error"), "runner_failed")), None
+    status = result.get("status")
+    failure: dict[str, str] = {}
+    if status in ("error", "patch_failed"):
+        given = report.get("failure")
+        given = given if isinstance(given, Mapping) else {}
+        failure["error"] = _name(given.get("error"), str(status))
+        if given.get("gate") in GATES:
+            failure["gate"] = given["gate"]
     entry = {
         **result,
-        # Its message may quote the fixture, and stays on the machine.
-        "error": None,
+        # Its own message may quote the fixture, and stays on the machine.
+        "error": failure.get("error"),
         "started_at": run["started_at"],
-        "validated_at": datetime.now(UTC).isoformat(),
+        "validated_at": now,
         "validated_by": VALIDATED_BY,
     }
     try:
-        checked = fixtures.ValidationEvidence.model_validate(entry)
-    except ValidationError:
-        return failed_outcome(RUNNER, "report_invalid")
-    if checked.ok != (checked.status == "ok"):
-        return failed_outcome(RUNNER, "report_invalid")
-    if checked.ok:
-        record_validation(
-            validations,
+        evidence = checked_evidence(
             repository=run["repository"],
             default_grading=run["grading"],
             tasks=[run["task"]],
             body={"task_id": run["task"]["id"], "evidence": entry},
-            recorded_by=run["requested_by"],
-            recorded_for={"benchmark_id": run["benchmark_id"]},
         )
-    given = report.get("failure")
-    failure: dict[str, str] = {}
-    if isinstance(given, Mapping) and given.get("gate") in GATES:
-        failure = {"gate": given["gate"], "error": _name(given.get("error"), checked.status)}
-    found = checked.model_dump(exclude_none=True)
-    # The identity is the stored fixture's; of the machine's, only the case's files, which
-    # are answered as a count and a digest.
-    files = found["identity"].get("files")
-    found["identity"] = {
-        **(fixtures.identity(run["repository"], run["task"], run["grading"]) or {}),
-        **({"files": files} if isinstance(files, dict) else {}),
-    }
-    return outcome_of(found, failure)
+        problems = _unaccountable(evidence, run["task"])
+        found = evidence.model_dump(exclude_none=True)
+        if len(json.dumps(found)) > MAX_EVIDENCE:
+            problems.append("size")
+    except AppError as exc:
+        # Not the message: it quotes the evidence.
+        problems = [exc.code]
+    if problems:
+        logger.warning("The report was refused: %s", ", ".join(problems))
+        return failed_outcome(RUNNER, "report_invalid"), None
+    return outcome_of(found, failure), found if evidence.ok else None
+
+
+def _unaccountable(evidence: fixtures.ValidationEvidence, task: Mapping[str, Any]) -> list[str]:
+    """The fields that say something other than a count, a hash, or a name this module or the
+    run's own fixture already has. The evidence has been held to the fixture's identity, which
+    leaves what the machine alone reports."""
+    problems = []
+    source = task.get("fixture_source")
+    for run in (*evidence.base_runs, *evidence.reference_runs, *evidence.faults):
+        if run.reason is not None and run.reason not in REASONS:
+            problems.append("reason")
+        counts = (run.passed, run.failed, run.errored, run.total, run.failed_known)
+        if any(count is not None and count > MAX_COUNT for count in counts):
+            problems.append("counts")
+        if abs(run.exit_code or 0) > MAX_COUNT or (run.duration_ms or 0) > MAX_DURATION_MS:
+            problems.append("exit_code or duration_ms")
+    # Faults run in the order they are named, up to the one that ended the run.
+    if source:
+        faults = fixtures.fault_files(evidence.identity["files"])
+        refs = {source["commit"]}
+    else:
+        faults = list(task.get("faults") or [])
+        hidden = task["hidden_tests"]
+        refs = {hidden["ref"], hidden["sha"], task.get("reference"), *faults}
+    if [fault.fault for fault in evidence.faults] != faults[: len(evidence.faults)]:
+        problems.append("faults")
+    if any((fault.fault_semantics is not None) != bool(source) for fault in evidence.faults):
+        problems.append("fault_semantics")
+    if evidence.isolation:
+        named = {*evidence.isolation.checked, *evidence.isolation.exposed}
+        # A ref's commit is the machine's to resolve.
+        if any(
+            name not in refs and (source or not hidden_tests.SHA.fullmatch(name)) for name in named
+        ):
+            problems.append("isolation")
+    return problems
 
 
 def _name(given: Any, otherwise: str) -> str:
-    return given if isinstance(given, str) and ERROR_NAME.fullmatch(given) else otherwise
+    return given if isinstance(given, str) and given in ERRORS else otherwise
 
 
 # --------------------------------------------------------------------------- #
@@ -253,7 +335,12 @@ class Broker:
             return {"ok": True}  # said again: the answer to the first was lost
         if run["state"] != RUNNING and "result" in report:
             return REFUSED  # it was never given anything to find a result with
-        outcome = finish(self._table, tenant, run, report)
+        try:
+            outcome = finish(self._table, tenant, run, report)
+        except ConflictError:
+            return UNAVAILABLE  # accepted: asked again, it is finished from there
+        if outcome is None:
+            return REFUSED
         logger.info("Run %s: %s (%s)", run["run_id"], outcome["status"], outcome.get("error"))
         return {"ok": True}
 

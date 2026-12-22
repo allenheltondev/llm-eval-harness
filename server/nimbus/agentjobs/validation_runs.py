@@ -5,9 +5,9 @@ must not run a fixture's code. So it *queues* the validation: one run per valida
 identity, on a machine made for it (the template's ``BenchValidatorProject``, a CodeBuild
 project with docker, or ``BenchValidatorImage``, a MicroVM). That machine
 (:mod:`nimbus.worker.bench_validator`) runs the very gates
-``nimbus bench validate`` runs (:func:`nimbus.cli.bench_grading.validate_task`) and records an
-``ok`` through :func:`nimbus.agentjobs.evidence.record_validation`, as
-``record_bench_validation`` does. Nothing else validates a task: a run that fails records no
+``nimbus bench validate`` runs (:func:`nimbus.cli.bench_grading.validate_task`), and an ``ok``
+is held to :func:`nimbus.agentjobs.evidence.checked_evidence` and recorded, as
+``record_bench_validation``'s is. Nothing else validates a task: a run that fails records no
 evidence, only its own outcome here.
 
 One item per identity, beside its evidence::
@@ -253,10 +253,12 @@ class RunStore:
 
     def advance(self, key: str, run_id: str, **fields: Any) -> dict[str, Any] | None:
         """Change fields of run ``run_id``; ``None`` when it is no longer the identity's
-        run or has finished: nothing it says counts then."""
+        run, has finished or has had a report accepted: nothing else said of it counts."""
 
         def decide(run: dict[str, Any] | None) -> dict[str, Any] | None:
             if run is None or run["run_id"] != run_id or run["state"] == FINISHED:
+                return None
+            if run.get("accepted"):
                 return None
             if fields.get("state") == RUNNING and run["state"] != QUEUED:
                 return None
@@ -264,6 +266,28 @@ class RunStore:
 
         run, written = self.change(key, decide)
         return run if written else None
+
+    def complete(self, run: Mapping[str, Any]) -> dict[str, Any] | None:
+        """Finish a run whose ``ok`` report was accepted: record the evidence kept with it,
+        then its outcome. Whoever finds such a run may do it, and more than once: it is the
+        same evidence each time, so the same record. Returns the identity's run now."""
+        accepted = run["accepted"]
+        ValidationStore(self._table, tenant=self.tenant).record(
+            fixtures.ValidationEvidence.model_validate(accepted["evidence"]),
+            recorded_by=run["requested_by"],
+            recorded_for={"benchmark_id": run["benchmark_id"], "task_id": run["task"]["id"]},
+        )
+
+        def decide(current: dict[str, Any] | None) -> dict[str, Any] | None:
+            if current is None or current["run_id"] != run["run_id"]:
+                return None
+            if current["state"] == FINISHED:
+                return None
+            rest = {name: value for name, value in current.items() if name != "accepted"}
+            settled = {name: accepted[name] for name in ("finished_at", "outcome")}
+            return {**rest, "state": FINISHED, **settled}
+
+        return self.change(run["key"], decide)[0]
 
 
 # --------------------------------------------------------------------------- #
@@ -419,9 +443,15 @@ def _settled(
 ) -> dict[str, Any] | None:
     """The run, finished with an error if its machine is gone without a word, or is on a host
     this stack has left: then after a while, or at once when a rerun is asked for. Should that
-    machine still be at work, an ``ok`` it records counts as ever, and nothing else it says."""
+    machine still be at work, nothing it says counts any more. A run whose report was accepted
+    and whose machine got no further is finished from there."""
     if run is None or run["state"] not in ACTIVE:
         return run
+    if run.get("accepted"):
+        try:
+            return runs.complete(run)
+        except ConflictError:
+            return run
     if not run.get("build_id"):
         error = "runner_never_started" if _abandoned(run, now) else None
     elif starter is None or run.get("host", CODEBUILD) != starter.host:
