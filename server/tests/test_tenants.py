@@ -1,10 +1,9 @@
-"""Tenants (#150): two teams on one table, each reaching only its own through the routes."""
+"""Tenants (#150): two users on one table, each reaching only its own through the routes."""
 
 from __future__ import annotations
 
 import ast
 import base64
-import io
 import json
 from pathlib import Path
 from typing import Any
@@ -20,16 +19,13 @@ from nimbus.agentjobs import updraft_key
 from nimbus.agentjobs.benches import BenchStore, bench_key
 from nimbus.agentjobs.schemas import JobFinished
 from nimbus.agentjobs.store import AgentJobStore
-from nimbus.agentjobs.suites import SuiteStore, suite_key
+from nimbus.agentjobs.suites import suite_key
 from nimbus.agentjobs.validation_runs import RunStore
 from nimbus.agentjobs.validations import ValidationStore, validation_pk
-from nimbus.cli import keys_commands, tenants_commands
-from nimbus.cli.main import main
 from nimbus.config import Settings, get_settings
 from nimbus.errors import (
     BadRequestError,
     ConflictError,
-    ForbiddenError,
     NotFoundError,
     register_exception_handlers,
 )
@@ -37,19 +33,19 @@ from nimbus.mcpserver import shared
 from nimbus.mcpserver.grant import Grant, KeyUser
 from nimbus.routers import agent_jobs, benches, suites
 from nimbus.routers import settings as settings_router
-from nimbus.tenants import Tenant, TenantStore, listing, scoped
+from nimbus.tenants import InstallationClaims, Tenant, listing, scoped, tenant_of
 from tests.fake_table import FakeTable
 from tests.test_agentjobs import detail
 from tests.test_benches import FakeUpdraft, full
 from tests.test_suites import titled
 
-ADA, BOB = "ada-sub", "bob-sub"  # Ada is assigned to nobody's tenant; Bob is in acme.
+ADA, BOB = "ada-sub", "b0b-1111-2222"  # Ada is the stack's owner.
 KEY = "upd_live_0123456789abcdef"
 
 
-def issued(installation: str) -> str:
+def issued(installation: str, secret: str = "b") -> str:
     """A key as Updraft issues one."""
-    return f"updraft_tr_{installation}_{'a' * 16}_{'b' * 64}"
+    return f"updraft_tr_{installation}_{'a' * 16}_{secret * 64}"
 
 
 @pytest.fixture
@@ -57,9 +53,6 @@ def table(monkeypatch) -> FakeTable:
     table = FakeTable()
     for module in ("evals.ddb_reader", "routers.benches", "routers.suites", "routers.agent_jobs"):
         monkeypatch.setattr(f"nimbus.{module}.build_table", lambda name, region: table)
-    tenants = TenantStore(table)
-    tenants.create("acme", "Acme")
-    tenants.assign(BOB, "acme")
     return table
 
 
@@ -92,7 +85,7 @@ def caller(app: FastAPI, sub: str) -> httpx.AsyncClient:
 
 @pytest.fixture
 def app(table) -> FastAPI:
-    return make_app(Settings(eval_table="t"))
+    return make_app(Settings(eval_table="t", owner_sub=ADA))
 
 
 async def build(client: httpx.AsyncClient, bench_id: str = "pilot") -> None:
@@ -154,10 +147,10 @@ async def test_an_id_cannot_spell_another_tenants_key(app, sub):
         await build(bob)
         await bob.post("/suites", json={"suite_id": "core", "bench": "pilot"})
         for path in (
-            "/benches/T%23acme%23pilot",
-            "/suites/T%23acme%23core",
-            "/suites/T%23acme%23core/revisions/1",
-            "/agent-jobs/benchmarks/T%23acme%23pilot",
+            "/benches/T%23b0b-1111-2222%23pilot",
+            "/suites/T%23b0b-1111-2222%23core",
+            "/suites/T%23b0b-1111-2222%23core/revisions/1",
+            "/agent-jobs/benchmarks/T%23b0b-1111-2222%23pilot",
         ):
             assert (await client.get(path)).status_code == 404, path
 
@@ -165,9 +158,9 @@ async def test_an_id_cannot_spell_another_tenants_key(app, sub):
 async def test_no_request_says_which_tenant_it_is_for(app):
     async with caller(app, BOB) as bob, caller(app, ADA) as ada:
         await build(bob)
-        for query in ({"tenant": "acme"}, {"tenant_id": "acme"}):
+        for query in ({"tenant": BOB}, {"tenant_id": BOB}):
             assert (await ada.get("/benches", params=query)).json()["items"] == []
-        headers = {"x-tenant": "acme", "tenant": "acme"}
+        headers = {"x-tenant": BOB, "tenant": BOB}
         assert (await ada.get("/benches/pilot", headers=headers)).status_code == 404
 
 
@@ -175,7 +168,7 @@ async def test_jobs_follow_the_updraft_installation_that_ran_them(app, table):
     jobs = AgentJobStore(table)
     jobs.put(finished("1", "ours"))
     jobs.put(finished("2", "acmes"))
-    TenantStore(table).connect("acme", "2")
+    InstallationClaims(table).claim("2", BOB)
 
     async with caller(app, ADA) as ada, caller(app, BOB) as bob:
 
@@ -194,15 +187,24 @@ async def test_grading_recorded_in_one_tenant_is_not_in_another(app, table):
     async with caller(app, BOB) as bob:
         answer = await bob.put("/agent-jobs/benchmarks/pilot/grading", json=body)
         assert answer.status_code == 200, answer.text
-    assert {i["pk"] for i in table.items if "grading" in i} == {"BENCHMARK#T#acme#pilot"}
+    assert {i["pk"] for i in table.items if "grading" in i} == {f"BENCHMARK#T#{BOB}#pilot"}
 
 
-async def test_a_sign_in_that_names_no_user_and_a_lost_tenant_get_nothing(app, table):
-    async with caller(app, "") as nobody:
-        assert (await nobody.get("/benches")).status_code == 403
-    table.put_item(Item={"pk": "TENANTMEMBER#eve", "sk": "META", "tenant": "gone"})
-    async with caller(app, "eve") as eve:
-        assert (await eve.get("/benches")).status_code == 403
+async def test_a_sign_in_that_names_no_user_gets_nothing(app):
+    for sub in ("", "default", "a#b"):
+        async with caller(app, sub) as nobody:
+            assert (await nobody.get("/benches")).status_code == 403, sub
+
+
+async def test_until_an_owner_is_named_everyone_shares_what_there_is(table):
+    before, after = (make_app(Settings(eval_table="t", owner_sub=o)) for o in (None, ADA.upper()))
+    async with caller(before, BOB) as bob, caller(before, ADA) as ada:
+        await build(bob)
+        assert (await ada.get("/benches/pilot")).status_code == 200
+    assert "BENCHMARK#pilot" in {i["pk"] for i in table.items}
+    async with caller(after, BOB) as bob, caller(after, ADA) as ada:
+        assert (await ada.get("/benches/pilot")).status_code == 200
+        assert (await bob.get("/benches/pilot")).status_code == 404
 
 
 # -- stored items -- #
@@ -217,7 +219,7 @@ def test_the_default_tenants_keys_are_the_ones_from_before_tenants():
     assert validation_pk("k", "acme") == "VALIDATION#T#acme#k"
     with pytest.raises(NotFoundError):
         scoped("BENCHMARK", "acme", "a#b")
-    for bad in ("Acme", "a#b", "", "-a", "a" * 33, "acme\n"):
+    for bad in ("Acme", "a#b", "", "-a", "a" * 65, "acme\n"):
         with pytest.raises(BadRequestError):
             scoped("BENCHMARK", bad, "x")
 
@@ -271,7 +273,7 @@ def test_a_page_of_other_tenants_jobs_is_not_the_end():
 async def test_a_cursor_never_names_a_job_the_caller_may_not_see(app, table):
     """The page is cut on another tenant's job, after one of the caller's."""
     jobs = AgentJobStore(table)
-    TenantStore(table).connect("acme", "2")
+    InstallationClaims(table).claim("2", BOB)
     for minute, (owner, job_id) in enumerate(
         [("1", "ours-1"), ("2", "secret-1"), ("2", "secret-2"), ("1", "ours-2")]
     ):
@@ -292,49 +294,36 @@ async def test_a_cursor_never_names_a_job_the_caller_may_not_see(app, table):
     assert found == ["updraft#ours-2", "updraft#ours-1"]
 
 
-# -- the registry -- #
+# -- whose an installation is -- #
 
 
-def test_a_tenant_is_made_once_and_an_installation_is_one_tenants():
-    store = TenantStore(FakeTable())
-    store.create("acme")
-    store.create("beta", "Beta")
-    for taken in ("acme", "default"):
-        with pytest.raises(ConflictError):
-            store.create(taken)
-    store.connect("acme", "7")
-    assert store.of("someone").installations == {"7"}
-    store.connect("beta", "7")
-    assert store.tenants()["acme"]["installations"] == []
-    assert store.tenants()["beta"] == {"name": "Beta", "installations": ["7"]}
-    store.connect("default", "7")
-    assert store.of("someone") == Tenant()
-    for unknown in (lambda: store.connect("no", "1"), lambda: store.assign("u", "no")):
-        with pytest.raises(NotFoundError):
-            unknown()
-    for bad in ("", "0", "updraft/7", "7\n"):
-        with pytest.raises(BadRequestError):
-            store.connect("acme", bad)
-    store.assign("Sub-1", "acme")
-    assert store.of("SUB-1").id == "acme"
-    store.assign("sub-1", "default")
-    assert store.of("sub-1").is_default
-
-
-def test_a_change_made_beside_another_is_made_again_on_top_of_it(monkeypatch):
+def test_an_installation_is_one_users_for_good(monkeypatch):
     table = FakeTable()
-    store = TenantStore(table)
+    claims = InstallationClaims(table)
+    assert claims.tenant("default") == Tenant()
+    claims.claim("7", BOB)
+    claims.claim("7", BOB)
+    with pytest.raises(ConflictError):
+        claims.claim("7", "eve")
+    claims.claim("8", "eve")
+    assert claims.tenant("default").installations == {"7", "8"}
+    assert claims.tenant(BOB) == Tenant(BOB, frozenset({"7"}))
+    settings = Settings(owner_sub=ADA)
+    assert tenant_of(settings, BOB) == Tenant()  # no table: a local server
+
+    # A claim made beside another is made again on top of it, and never over it.
     real, raced = table.put_item, []
 
     def race(**given: Any) -> Any:
         if not raced:
             raced.append(True)
-            TenantStore(table).create("beta")
+            InstallationClaims(table).claim("9", "eve")
         return real(**given)
 
     monkeypatch.setattr(table, "put_item", race)
-    store.create("acme")
-    assert set(store.tenants()) == {"acme", "beta"}
+    with pytest.raises(ConflictError):
+        claims.claim("9", BOB)
+    assert claims.tenant("eve").installations == {"8", "9"}
 
     def refuse(code: str) -> Any:
         def put(**given: Any) -> None:
@@ -344,32 +333,71 @@ def test_a_change_made_beside_another_is_made_again_on_top_of_it(monkeypatch):
 
     monkeypatch.setattr(table, "put_item", refuse("ConditionalCheckFailedException"))
     with pytest.raises(ConflictError):
-        store.create("gamma")
+        claims.claim("10", BOB)
     monkeypatch.setattr(table, "put_item", refuse("AccessDeniedException"))
     with pytest.raises(ClientError):
-        store.create("gamma")
+        claims.claim("10", BOB)
 
 
-# -- each tenant's Updraft key -- #
+# -- each user's Updraft key -- #
 
 
 class Secrets:
+    """Secrets Manager: only the stack's own secret is there from the start."""
+
     def __init__(self) -> None:
-        self.values: dict[str, str] = {}
-        self.made: list[str] = []
+        self.values: dict[str, str | None] = {"stack-key": None}
 
     def get_secret_value(self, SecretId: str) -> dict[str, Any]:  # noqa: N803
-        if SecretId not in self.values:
+        if self.values.get(SecretId) is None:
             raise ClientError({"Error": {"Code": "ResourceNotFoundException"}}, "GetSecretValue")
         return {"SecretString": self.values[SecretId]}
 
     def put_secret_value(self, SecretId: str, SecretString: str) -> None:  # noqa: N803
+        if SecretId not in self.values:
+            raise ClientError({"Error": {"Code": "ResourceNotFoundException"}}, "PutSecretValue")
         self.values[SecretId] = SecretString
 
-    def create_secret(self, Name: str, Description: str) -> None:  # noqa: N803
-        if Name in self.made:
-            raise ClientError({"Error": {"Code": "ResourceExistsException"}}, "CreateSecret")
-        self.made.append(Name)
+    def create_secret(self, Name: str, Description: str, SecretString: str) -> None:  # noqa: N803
+        assert Name not in self.values
+        self.values[Name] = SecretString
+
+
+BOBS_SECRET = f"/nimbus/s/tenant/{BOB}/updraft-api-key"
+
+
+@pytest.fixture
+def updraft(monkeypatch) -> FakeUpdraft:
+    """Updraft at the end of every client the server makes; it refuses ``updraft.unknown``."""
+    fake = FakeUpdraft()
+    fake.catalog = titled()
+    fake.unknown = set()
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if request.headers[contract.API_KEY_HEADER] in fake.unknown:
+            return httpx.Response(401, json={})
+        return fake.handler(request)
+
+    real = benches.UpdraftClient
+    http = httpx.Client(transport=httpx.MockTransport(answer))
+    for module in (benches, settings_router):
+        monkeypatch.setattr(
+            module, "UpdraftClient", lambda url, api_key: real(url, api_key=api_key, http=http)
+        )
+    return fake
+
+
+def deployed(**given: Any) -> Settings:
+    return Settings(
+        **{
+            "eval_table": "t",
+            "owner_sub": ADA,
+            "updraft_url": "https://updraft.example",
+            "updraft_api_key_secret": "stack-key",
+            "tenant_secret_prefix": "/nimbus/s/tenant",
+            **given,
+        }
+    )
 
 
 @pytest.fixture
@@ -382,16 +410,12 @@ def secrets(monkeypatch) -> Secrets:
 
 
 @pytest.mark.parametrize("stack_key", ["environment", "secret"])
-async def test_a_tenant_never_sends_or_replaces_the_stacks_updraft_key(table, secrets, stack_key):
-    kept = {"updraft_api_key": KEY} if stack_key == "environment" else {}
-    settings = Settings(
-        eval_table="t",
-        updraft_url="https://updraft.example",
-        updraft_api_key_secret="stack-key",
-        tenant_secret_prefix="/nimbus/s/tenant",
-        **kept,
-    )
-    secrets.values["stack-key"] = json.dumps({"apiKey": KEY})
+async def test_a_user_never_sends_or_replaces_the_owners_updraft_key(
+    table, secrets, updraft, stack_key
+):
+    owners = issued("1")
+    settings = deployed(**({"updraft_api_key": owners} if stack_key == "environment" else {}))
+    secrets.values["stack-key"] = json.dumps({"apiKey": owners})
     app = make_app(settings, updraft=False)
     async with caller(app, ADA) as ada, caller(app, BOB) as bob:
         assert (await ada.get("/settings/updraft")).json()["auth"] == "api_key"
@@ -401,20 +425,82 @@ async def test_a_tenant_never_sends_or_replaces_the_stacks_updraft_key(table, se
         refused = await bob.get("/benchmark-catalog")
         assert refused.json()["error"]["detail"] == {"missing": "api_key"}
 
-        TenantStore(table).connect("acme", "2")
-        own = issued("2")
-        put = await bob.put("/settings/updraft/api-key", json={"api_key": own})
-        assert put.status_code == 200 and put.json()["auth"] == "api_key"
-    assert json.loads(secrets.values["stack-key"]) == {"apiKey": KEY}
-    assert json.loads(secrets.values["/nimbus/s/tenant/acme/updraft-api-key"]) == {"apiKey": own}
-    assert updraft_key.key_store(Settings(updraft_api_key_secret="stack-key"), "acme") is None
+        for own in (issued("2"), issued("2", "c")):  # made, then rotated
+            put = await bob.put("/settings/updraft/api-key", json={"api_key": own})
+            assert put.status_code == 200 and put.json()["auth"] == "api_key", put.text
+            assert json.loads(secrets.values[BOBS_SECRET]) == {"apiKey": own}
+    assert json.loads(secrets.values["stack-key"]) == {"apiKey": owners}
+    assert updraft_key.key_store(Settings(updraft_api_key_secret="stack-key"), BOB) is None
 
 
-def test_an_mcp_keys_user_is_in_their_tenant(table, secrets):
-    settings = Settings(
-        eval_table="t", updraft_url="https://u.example", updraft_api_key=KEY,
-        tenant_secret_prefix="/nimbus/s/tenant",
-    )  # fmt: skip
+async def test_a_key_makes_its_installation_the_users_only_when_updraft_accepts_it(
+    table, secrets, updraft
+):
+    app = make_app(deployed(), updraft=False)
+    secrets.values["stack-key"] = json.dumps({"apiKey": issued("1")})
+    AgentJobStore(table).put(finished("2", "secret"))
+    InstallationClaims(table).claim("5", "eve")
+    updraft.unknown = {issued("2")}
+
+    async def refused(key: str, status: int) -> None:
+        answer = await bob.put("/settings/updraft/api-key", json={"api_key": key})
+        assert answer.status_code == status, answer.text
+        assert BOBS_SECRET not in secrets.values
+        assert (await bob.get("/agent-jobs")).json()["items"] == []
+        assert InstallationClaims(table).tenant("default").installations == {"5"}
+
+    async with caller(app, BOB) as bob:
+        await refused(issued("2"), 502)  # written by hand: Updraft does not know it
+        await refused(issued("1"), 409)  # the owner's installation
+        await refused(issued("5"), 409)  # another user's
+        await refused(KEY, 409)  # does not say
+        updraft.unknown = set()
+        put = await bob.put("/settings/updraft/api-key", json={"api_key": issued("2")})
+        assert put.status_code == 200
+        assert len((await bob.get("/agent-jobs")).json()["items"]) == 1
+
+    # An owner's key that does not say whose it is could be of any installation.
+    updraft_key.clear_cache()
+    secrets.values["stack-key"] = json.dumps({"apiKey": KEY})
+    eve = Tenant("eve", frozenset({"5"}))
+    with pytest.raises(contract.UpdraftInstallationError):
+        updraft_key.claim(deployed(), eve, issued("6"), lambda: None)
+
+
+async def test_a_key_cannot_be_checked_without_updrafts_url(table, secrets):
+    app = make_app(deployed(updraft_url=None), updraft=False)
+    async with caller(app, BOB) as bob:
+        put = await bob.put("/settings/updraft/api-key", json={"api_key": issued("2")})
+    assert put.status_code == 409 and BOBS_SECRET not in secrets.values
+
+
+async def test_no_job_is_started_whose_result_would_be_someone_elses(table, secrets, updraft):
+    app = make_app(deployed(), updraft=False)
+    secrets.values["stack-key"] = json.dumps({"apiKey": issued("2")})
+    secrets.values[BOBS_SECRET] = json.dumps({"apiKey": issued("3")})
+    BenchStore(table).create(full(benchmark_id="pilot"))
+    BenchStore(table, tenant=BOB).create(full(benchmark_id="pilot"))
+    InstallationClaims(table).claim("2", BOB)
+    async with caller(app, ADA) as ada, caller(app, BOB) as bob:
+        for client in (ada, bob):  # Bob's installation; and one Bob never claimed
+            answer = await client.post("/benches/pilot/dispatch", json={})
+            assert answer.status_code == 409, answer.text
+            assert answer.json()["error"]["code"] == "updraft_installation_not_owned"
+            assert (await client.get("/settings/updraft")).json()["auth"] == "none"
+        put = await ada.put("/settings/updraft/api-key", json={"api_key": issued("2")})
+        assert put.status_code == 409
+        assert updraft.posts() == []
+
+        updraft_key.clear_cache()
+        secrets.values["stack-key"] = json.dumps({"apiKey": issued("1")})
+        secrets.values[BOBS_SECRET] = json.dumps({"apiKey": issued("2")})
+        for client in (ada, bob):
+            assert (await client.post("/benches/pilot/dispatch", json={})).status_code == 200
+        assert updraft.posts()
+
+
+def test_an_mcp_keys_user_is_their_tenant(table, secrets):
+    settings = deployed(updraft_api_key=KEY)
 
     def connected(sub: str) -> bool:
         user = KeyUser(sub=sub, username=sub)
@@ -425,68 +511,6 @@ def test_an_mcp_keys_user_is_in_their_tenant(table, secrets):
     assert connected(BOB) is False
 
 
-async def test_a_key_is_used_only_while_its_installation_is_the_tenants(
-    table, secrets, monkeypatch
-):
-    settings = Settings(
-        eval_table="t",
-        updraft_url="https://updraft.example",
-        updraft_api_key_secret="stack-key",
-        tenant_secret_prefix="/nimbus/s/tenant",
-    )
-    updraft = FakeUpdraft()
-    updraft.catalog = titled()
-    real = benches.UpdraftClient
-    http = httpx.Client(transport=httpx.MockTransport(updraft.handler))
-    monkeypatch.setattr(
-        benches, "UpdraftClient", lambda url, api_key: real(url, api_key=api_key, http=http)
-    )
-    tenants = TenantStore(table)
-    acmes, secret = issued("2"), "/nimbus/s/tenant/acme/updraft-api-key"
-    app = make_app(settings, updraft=False)
-
-    def sent() -> int:
-        return sum(r.method == "POST" for r in updraft.requests)
-
-    async def refused(client: httpx.AsyncClient) -> None:
-        answer = await client.post("/benches/pilot/dispatch", json={})
-        assert answer.status_code == 409, answer.text
-        assert answer.json()["error"]["code"] == "updraft_installation_not_owned"
-
-    async with caller(app, ADA) as ada, caller(app, BOB) as bob:
-        # Not connected yet: the key is not taken, and one already there is not used.
-        put = await bob.put("/settings/updraft/api-key", json={"api_key": acmes})
-        assert put.status_code == 409 and secret not in secrets.values
-        secrets.values[secret] = json.dumps({"apiKey": acmes})
-        BenchStore(table, tenant="acme").create(full(benchmark_id="pilot"))
-        await refused(bob)
-        assert (await bob.get("/settings/updraft")).json()["auth"] == "none"
-        # Connected to another installation than the key's.
-        tenants.connect("acme", "3")
-        await refused(bob)
-        assert sent() == 0
-
-        tenants.connect("acme", "2")
-        assert (await bob.post("/benches/pilot/dispatch", json={})).status_code == 200
-        dispatched = sent()
-        assert dispatched > 0
-
-        # Rotating to another's key leaves the one that works.
-        put = await bob.put("/settings/updraft/api-key", json={"api_key": issued("4")})
-        assert put.status_code == 409
-        assert json.loads(secrets.values[secret]) == {"apiKey": acmes}
-
-        # The default tenant may use what nobody owns, and not what acme does.
-        BenchStore(table).create(full(benchmark_id="pilot"))
-        updraft_key.clear_cache()
-        secrets.values["stack-key"] = json.dumps({"apiKey": acmes})
-        await refused(ada)
-        assert sent() == dispatched
-        updraft_key.clear_cache()
-        secrets.values["stack-key"] = json.dumps({"apiKey": issued("1")})
-        assert (await ada.post("/benches/pilot/dispatch", json={})).status_code == 200
-
-
 def test_the_installation_a_key_does_not_name():
     assert contract.installation_of(issued("42")) == "42"
     for other in (KEY, issued("0"), issued("4") + "0", "x" + issued("4")):
@@ -494,79 +518,4 @@ def test_the_installation_a_key_does_not_name():
     # Nobody has claimed any: there is nobody whose jobs it could start.
     assert Tenant().owns(None) is True
     assert Tenant(installations=frozenset({"2"})).owns(None) is False
-    assert Tenant("acme", frozenset({"2"})).owns(None) is False
-
-
-# -- the command -- #
-
-
-@pytest.fixture
-def cli(table, secrets, monkeypatch):
-    class Directory:
-        def __init__(self, *_: Any) -> None: ...
-
-        def find_by_email(self, email: str) -> KeyUser | None:
-            return KeyUser(sub="eve", username="eve") if email == "eve@example.com" else None
-
-    outputs = {"TableName": "t", "UserPoolId": "us-east-1_abc", "AccessGroupName": "g"}
-    monkeypatch.setattr(keys_commands, "_outputs", lambda name, region: outputs)
-    monkeypatch.setattr(keys_commands, "dynamodb_table", lambda name, region: table)
-    monkeypatch.setattr(tenants_commands, "CognitoUserDirectory", Directory)
-    for name in ("NIMBUS_EVAL_TABLE", "NIMBUS_AUTH_USER_POOL_ID"):
-        monkeypatch.delenv(name, raising=False)
-
-    def run(*argv: str) -> tuple[int, str, str]:
-        out, err = io.StringIO(), io.StringIO()
-        code = main(["tenants", *argv], stdout=out, stderr=err)
-        return code, out.getvalue(), err.getvalue()
-
-    return run
-
-
-def test_the_command_makes_fills_and_lists_tenants(cli, table, secrets):
-    on = ("--stack", "s")
-    code, out, _ = cli("create", "beta", "--name", "Beta", "--json", *on)
-    assert code == 0
-    assert json.loads(out) == {"tenant": "beta", "secret": "/nimbus/s/tenant/beta/updraft-api-key"}
-    assert secrets.made == ["/nimbus/s/tenant/beta/updraft-api-key"]
-    code, _, err = cli("create", "beta", *on)
-    assert code == 1 and "already exists" in err
-
-    assert cli("assign", "beta", "--user", "eve@example.com", *on)[0] == 0
-    assert TenantStore(table).of("eve").id == "beta"
-    code, _, err = cli("assign", "beta", "--user", "no@example.com", *on)
-    assert code == 1 and "no single user" in err
-    assert cli("assign", "nope", "--user", "eve@example.com", *on)[0] == 1
-
-    connect = ("connect", "beta", "--installation", "9")
-    assert cli(*connect, *on)[0] == 0
-    code, out, _ = cli("list", *on)
-    assert code == 0 and "Beta" in out and "9" in out
-    listed = json.loads(cli("list", "--json", *on)[1])["tenants"]
-    assert {t["id"]: t["installations"] for t in listed} == {"acme": [], "beta": ["9"]}
-
-
-def test_the_command_says_what_it_needs(cli, table, secrets, monkeypatch):
-    assert cli("list")[0] == 2
-    assert cli("create", "beta", "--table", "t")[0] == 2
-    assert cli("assign", "acme", "--user", "eve@example.com", "--table", "t")[0] == 2
-    assert cli("create", "Not An Id", "--stack", "s")[0] == 1
-    assert secrets.made == []
-    table.items.clear()
-    code, out, err = cli("list", "--stack", "s")
-    assert code == 0 and out == "" and "only the default tenant" in err
-
-    def denied(**_: Any) -> None:
-        raise ClientError({"Error": {"Code": "AccessDeniedException"}}, "CreateSecret")
-
-    monkeypatch.setattr(secrets, "create_secret", denied)
-    code, _, err = cli("create", "beta", "--stack", "s")
-    assert code == 1 and "AWS refused" in err
-    assert TenantStore(table).tenants() == {}
-
-
-def test_a_lost_tenant_is_refused_by_name(table):
-    table.put_item(Item={"pk": "TENANTMEMBER#eve", "sk": "META", "tenant": "gone"})
-    with pytest.raises(ForbiddenError):
-        TenantStore(table).of("eve")
-    assert BenchStore(table).tenant == SuiteStore(table).tenant == "default"
+    assert Tenant(BOB, frozenset({"2"})).owns(None) is False

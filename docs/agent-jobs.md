@@ -291,18 +291,32 @@ Updraft job.
 
 ### Whose benchmarks
 
-Benches, suites, grades and validation evidence belong to the caller's **tenant**
-([`nimbus tenants`](cli.md#tenants)): the one their sign-in, or the user their MCP key acts
-as, is assigned to. A request cannot name one. Another tenant's bench answers 404, two
-tenants may use the same ids, and the same fixture is validated in each.
+Benches, suites, grades and validation evidence belong to a **user**, by their Cognito `sub`:
+that of the sign-in, or of the user an MCP key acts as. A request cannot name one. Another
+user's bench answers 404, two users may use the same ids, and the same fixture is validated
+for each.
 
-| Tenant | Key |
+**Turning it on.** What a stack already holds belongs to nobody's `sub`, so say whose it is:
+set the GitHub environment's `OWNER_SUB` variable to that user's `sub` (the user pool's page
+for them in the Cognito console shows it) and deploy, or run
+`make deploy-backend OWNER_SUB=<sub>`. They keep everything there is, under the keys it has,
+and everyone else starts with nothing. **Until it is set, everyone granted the stack shares
+one set of benches.** A deploy without it keeps the value the stack has.
+
+| Whose | Key |
 |---|---|
-| `default`, and everything stored before tenants | `BENCHMARK#{id}`, `BENCHSUITE#{id}`, `VALIDATION#{key}` |
-| any other | `BENCHMARK#T#{tenant}#{id}`, and so on |
+| the owner's, and everything stored before | `BENCHMARK#{id}`, `BENCHSUITE#{id}`, `VALIDATION#{key}` |
+| anyone else's | `BENCHMARK#T#{sub}#{id}`, and so on |
 
-Jobs arrive naming an Updraft installation. A tenant sees the jobs of the installations
-connected to it, and `default` sees the rest.
+**Updraft.** The stack's API key is the owner's. Anyone else saves their own under Settings,
+and cannot dispatch until they do. Nimbus asks Updraft whether it accepts the key, then makes
+the installation the key names theirs: they see its jobs, those already stored included. An
+installation is one user's, for good, and the owner has those nobody else saved a key of. A
+key of someone else's installation is refused, when it is set and at every dispatch, because
+its jobs would be reported to them.
+
+Not separated: evaluations and runs outside benches, saved MCP servers and the list of MCP
+keys are the whole stack's.
 
 ### Hidden tests
 

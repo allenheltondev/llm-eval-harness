@@ -1,38 +1,36 @@
 """Tenants: whose benches, suites, grades and validation evidence an item is (#150).
 
-A tenant is a team using this stack. It comes from who the caller is -- the verified
-token's subject, or the user an MCP key acts as -- and never from anything a request
-says. A user nobody has assigned is in the ``default`` tenant.
+A tenant is one user, and its id is their Cognito ``sub``, as in the other apps on the
+shared pool. It comes from the verified token, or the user an MCP key acts as, and never
+from anything a request says.
 
-Keys. The default tenant's items keep the keys every item had before there were tenants,
-so none is rewritten. Any other tenant's id is part of the partition key::
+The owner. What a stack stored before it had tenants belongs to no ``sub``, and keeps the
+keys it had. ``NIMBUS_OWNER_SUB`` names the user it is all for: they are the ``default``
+tenant. Until it is set everyone is, sharing one set of benches as they did before.
 
-    BENCHMARK#{id}              the default tenant's
-    BENCHMARK#T#{tenant}#{id}   another tenant's
+Keys. The default tenant's have no tenant in them; any other's do::
 
-``T#{tenant}#`` comes after the partition's name so that an IAM ``dynamodb:LeadingKeys``
-condition can name one tenant (``VALIDATION#T#acme#*``) or a whole partition
+    BENCHMARK#{id}            the default tenant's
+    BENCHMARK#T#{sub}#{id}    another user's
+
+``T#{sub}#`` comes after the partition's name so that an IAM ``dynamodb:LeadingKeys``
+condition can name one tenant (``VALIDATION#T#{sub}#*``) or a whole partition
 (``VALIDATION#*``). An id holding a ``#`` is refused by :func:`scoped`: as a default
 tenant's id it could otherwise spell another tenant's key.
 
-Two items say who is where, both written by ``nimbus tenants`` with AWS credentials and
-only read by the server::
-
-    pk TENANTS                sk META   every tenant, and the Updraft installations it owns
-    pk TENANTMEMBER#{sub}     sk META   the tenant of one user
-
-Updraft's jobs arrive naming the installation that ran them, not a Nimbus tenant. A tenant
-sees the jobs of the installations it owns; the default tenant sees those nobody owns. By
-the same rule a tenant may only start jobs with the key of an installation it owns
-(:func:`nimbus.agentjobs.updraft_key.require_owned`): another's would be reported to someone
-else. An installation is its id alone: Updraft's are GitHub App installations, whose ids
-no two share, whichever Updraft they are on.
+Updraft's jobs arrive naming the installation that ran them, not a user. One item,
+``pk TENANTS, sk META``, says whose each installation is: a user's from when they save a key
+of it that Updraft accepts (:func:`nimbus.agentjobs.updraft_key.claim`). They see its jobs,
+and the default tenant sees those of the installations nobody has claimed. By the same rule
+a key only starts jobs while its installation is the caller's: another's would be reported
+to someone else. An installation is its id alone: Updraft's are GitHub App installations,
+whose ids no two share.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -45,22 +43,15 @@ from nimbus.errors import BadRequestError, ConflictError, ForbiddenError, NotFou
 from nimbus.store import ddb_items
 
 DEFAULT_TENANT = "default"
-TENANT_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
-#: An Updraft installation's id, as its keys and its jobs spell it.
-INSTALLATION = re.compile(r"[1-9][0-9]{0,15}")
-REGISTRY_PK = "TENANTS"
-MEMBER_PREFIX = "TENANTMEMBER#"
-META_SK = "META"
+TENANT_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+CLAIMS_KEY = {"pk": "TENANTS", "sk": "META"}
 ATTEMPTS = 4
 
 
 def tenant_ok(tenant: str) -> str:
-    """``tenant`` when it can be a tenant's id."""
+    """``tenant`` when it can be part of a key."""
     if not TENANT_ID.fullmatch(tenant):
-        raise BadRequestError(
-            "A tenant id is 1-32 lowercase letters, digits or '-', starting with a letter or digit",
-            detail={"tenant": tenant},
-        )
+        raise BadRequestError("That is not a tenant's id", detail={"tenant": tenant})
     return tenant
 
 
@@ -81,7 +72,7 @@ class Tenant:
     """The tenant a request is for."""
 
     id: str = DEFAULT_TENANT
-    #: The Updraft installations it owns; of the default tenant, those others own.
+    #: The Updraft installations it claimed; of the default tenant, those others did.
     installations: frozenset[str] = field(default_factory=frozenset)
 
     @property
@@ -90,7 +81,7 @@ class Tenant:
 
     def owns(self, installation: str | None) -> bool:
         """Whether an Updraft installation is this tenant's. One that cannot be told
-        (``None``) is the default tenant's while no other tenant owns any."""
+        (``None``) is the default tenant's while nobody has claimed any."""
         if installation is None:
             return self.is_default and not self.installations
         return (installation in self.installations) != self.is_default
@@ -100,35 +91,40 @@ class Tenant:
         return self.owns(str(job.get("tenant_id")))
 
 
-class TenantStore:
-    """The tenants of a stack and who is in them, on its table."""
+class InstallationClaims:
+    """Which user claimed which Updraft installation, in one item of the stack's table."""
 
     def __init__(self, table: Any) -> None:
         self._table = table
 
-    def _registry(self) -> tuple[dict[str, dict[str, Any]], int]:
-        item = self._table.get_item(
-            Key={"pk": REGISTRY_PK, "sk": META_SK}, ConsistentRead=True
-        ).get("Item")
+    def _read(self) -> tuple[dict[str, str], int]:
+        item = self._table.get_item(Key=CLAIMS_KEY, ConsistentRead=True).get("Item")
         if not item:
             return {}, 0
-        return ddb_items.parse_json(item.get("tenants"), default={}) or {}, int(item["version"])
+        claims = ddb_items.parse_json(item.get("installations"), default={}) or {}
+        return claims, int(item["version"])
 
-    def tenants(self) -> dict[str, dict[str, Any]]:
-        """Every tenant but the default one, by id: ``{name, installations}``."""
-        return self._registry()[0]
+    def tenant(self, tenant_id: str) -> Tenant:
+        claims, _ = self._read()
+        if tenant_id == DEFAULT_TENANT:
+            return Tenant(DEFAULT_TENANT, frozenset(claims))
+        return Tenant(tenant_id, frozenset(i for i, sub in claims.items() if sub == tenant_id))
 
-    def _change(self, change: Callable[[dict[str, dict[str, Any]]], None]) -> None:
+    def claim(self, installation: str, tenant_id: str) -> None:
+        """Make an installation a user's, for good: it is never taken from who has it."""
         for _ in range(ATTEMPTS):
-            tenants, version = self._registry()
-            change(tenants)
+            claims, version = self._read()
+            if claims.setdefault(installation, tenant_id) != tenant_id:
+                raise ConflictError(
+                    "Another account on this stack already uses that Updraft installation",
+                    detail={"installation": installation},
+                )
             try:
                 self._table.put_item(
                     Item={
-                        "pk": REGISTRY_PK,
-                        "sk": META_SK,
+                        **CLAIMS_KEY,
                         "version": version + 1,
-                        "tenants": ddb_items.dump_json(tenants),
+                        "installations": ddb_items.dump_json(claims),
                     },
                     ConditionExpression=Attr("version").eq(version)
                     if version
@@ -139,76 +135,26 @@ class TenantStore:
                     raise
                 continue
             return
-        raise ConflictError("The tenants kept changing at the same time; try again")
+        raise ConflictError("Others were connecting Updraft at the same time; try again")
 
-    def create(self, tenant: str, name: str | None = None) -> None:
-        tenant_ok(tenant)
 
-        def add(tenants: dict[str, dict[str, Any]]) -> None:
-            if tenant == DEFAULT_TENANT or tenant in tenants:
-                raise ConflictError("That tenant already exists", detail={"tenant": tenant})
-            tenants[tenant] = {"name": name or tenant, "installations": []}
+def installation_claims(settings: Settings) -> InstallationClaims:
+    from nimbus.evals.ddb_reader import build_table
 
-        self._change(add)
-
-    def connect(self, tenant: str, installation: str) -> None:
-        """Make an Updraft installation's jobs the tenant's; the default tenant's again when
-        ``tenant`` is that. An installation is one tenant's at a time."""
-        if not INSTALLATION.fullmatch(installation):
-            raise BadRequestError(
-                "An Updraft installation id is a number", detail={"installation": installation}
-            )
-
-        def claim(tenants: dict[str, dict[str, Any]]) -> None:
-            if tenant != DEFAULT_TENANT:
-                self._known(tenants, tenant)
-            for entry in tenants.values():
-                entry["installations"] = [i for i in entry["installations"] if i != installation]
-            if tenant != DEFAULT_TENANT:
-                tenants[tenant]["installations"].append(installation)
-
-        self._change(claim)
-
-    def assign(self, sub: str, tenant: str) -> None:
-        """Put a user in a tenant: out of the one they were in."""
-        key = {"pk": MEMBER_PREFIX + sub.lower(), "sk": META_SK}
-        if tenant == DEFAULT_TENANT:
-            self._table.delete_item(Key=key)
-            return
-        self._known(self.tenants(), tenant)
-        self._table.put_item(Item={**key, "tenant": tenant})
-
-    @staticmethod
-    def _known(tenants: Mapping[str, Any], tenant: str) -> None:
-        if tenant not in tenants:
-            raise NotFoundError("No tenant with that id", detail={"tenant": tenant})
-
-    def of(self, sub: str) -> Tenant:
-        """The tenant of a user. One assigned to a tenant that is not there gets nothing."""
-        item = self._table.get_item(
-            Key={"pk": MEMBER_PREFIX + sub.lower(), "sk": META_SK}, ConsistentRead=True
-        ).get("Item")
-        tenants = self.tenants()
-        if not item:
-            owned = {i for entry in tenants.values() for i in entry["installations"]}
-            return Tenant(DEFAULT_TENANT, frozenset(owned))
-        tenant = str(item.get("tenant"))
-        if tenant not in tenants:
-            raise ForbiddenError(
-                "This account is assigned to a tenant this stack does not have",
-                detail={"tenant": tenant},
-            )
-        return Tenant(tenant, frozenset(tenants[tenant]["installations"]))
+    return InstallationClaims(build_table(str(settings.eval_table), settings.aws_region))
 
 
 def tenant_of(settings: Settings, sub: str | None) -> Tenant:
-    """The tenant of the user ``sub``; the default one where there is no sign-in or no table
-    (a local server), so nobody to tell apart."""
-    if not settings.eval_table or sub is None:
+    """The tenant of the user ``sub``; the default one where there is nobody to tell apart:
+    no owner named, no sign-in, or no table (a local server)."""
+    if not settings.eval_table or not settings.owner_sub or sub is None:
         return Tenant()
-    from nimbus.evals.ddb_reader import build_table
-
-    return TenantStore(build_table(settings.eval_table, settings.aws_region)).of(sub)
+    sub = sub.lower()
+    if sub == settings.owner_sub.lower():
+        return installation_claims(settings).tenant(DEFAULT_TENANT)
+    if sub == DEFAULT_TENANT or not TENANT_ID.fullmatch(sub):
+        raise ForbiddenError("This sign-in names no user, so it has no tenant")
+    return installation_claims(settings).tenant(sub)
 
 
 def get_tenant(request: Request, settings: Settings = Depends(get_settings)) -> Tenant:
@@ -217,7 +163,4 @@ def get_tenant(request: Request, settings: Settings = Depends(get_settings)) -> 
     claims = getattr(request.state, "user", None)
     if claims is None:
         return Tenant()
-    sub = claims.get("sub")
-    if not isinstance(sub, str) or not sub:
-        raise ForbiddenError("This sign-in names no user, so it has no tenant")
-    return tenant_of(settings, sub)
+    return tenant_of(settings, str(claims.get("sub") or ""))

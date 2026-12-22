@@ -5,8 +5,8 @@ at, how it authenticates, and the API key -- set and rotated here, write-only. T
 never returned, logged or put in an error; the most of it shown is its prefix
 (:func:`nimbus.agentjobs.updraft.key_prefix`) and when it was set.
 
-Like every route but ``/health`` this is behind the stack's sign-in and access group: on
-a single-tenant stack, the people granted it are its admins.
+Like every route but ``/health`` this is behind the stack's sign-in and access group. The
+stack's own key is its owner's; anyone else sets their own (:mod:`nimbus.tenants`).
 """
 
 from __future__ import annotations
@@ -16,10 +16,11 @@ from typing import Any
 from fastapi import APIRouter, Body, Depends
 
 from nimbus.agentjobs import updraft as contract
-from nimbus.agentjobs.updraft_key import StoredKey, current_key, key_store, require_owned
+from nimbus.agentjobs.benches import UpdraftClient
+from nimbus.agentjobs.updraft_key import StoredKey, claim, current_key, key_store
 from nimbus.config import Settings, get_settings
 from nimbus.errors import AppError, BadRequestError, ConflictError
-from nimbus.tenants import Tenant, get_tenant
+from nimbus.tenants import Tenant, get_tenant, tenant_of
 
 router = APIRouter(tags=["settings"])
 
@@ -104,4 +105,14 @@ def set_updraft_key(
             f"{contract.MAX_KEY_LENGTH} letters, digits or _.~+/=-",
             detail={"field": "api_key"},
         )
-    return _view(settings, store.put(require_owned(key, tenant)), tenant)
+
+    def verify() -> None:
+        if not settings.updraft_url:
+            raise ConflictError("This server has no Updraft URL to check that key with")
+        UpdraftClient(settings.updraft_url, api_key=key).catalog()
+
+    claim(settings, tenant, key, verify)
+    stored = store.put(key)
+    if not tenant.is_default:
+        tenant = tenant_of(settings, tenant.id)
+    return _view(settings, stored, tenant)

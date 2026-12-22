@@ -263,7 +263,8 @@ CloudFormation or API Gateway.
 | `NIMBUS_EVAL_FUNCTION_NAME` | `!Ref EvalWorkerFunction`, or absent when the worker is not deployed | The cloud evaluation lane |
 | `NIMBUS_AUTH_USER_POOL_ID` / `NIMBUS_AUTH_CLIENT_ID` | `!Ref AuthUserPoolId` / `!Ref AuthClient` | The bearer-token gate ("Auth" below) |
 | `NIMBUS_AUTH_REQUIRED_GROUP` | `!Ref AccessGroup` | Who, of the shared pool's accounts, may use this stack |
-| `NIMBUS_TENANT_SECRET_PREFIX` | `/nimbus/${AWS::StackName}/tenant` | Where the other tenants' Updraft API keys are, one secret each ([`nimbus tenants`](cli.md#tenants)) |
+| `NIMBUS_OWNER_SUB` | `OwnerSub`, or absent when empty | Whose the benches stored before each user had their own are ([Whose benchmarks](agent-jobs.md#whose-benchmarks)) |
+| `NIMBUS_TENANT_SECRET_PREFIX` | `/nimbus/${AWS::StackName}/tenant` | Where the other users' Updraft API keys are, one secret each |
 | `NIMBUS_DB_PATH` | `/tmp/nimbus.db` | `/var/task` is read-only; the run engine opens a SQLite file for scratch even under the DynamoDB history backend |
 | `NIMBUS_HISTORY_BACKEND` | `dynamodb` | Explicit rather than relying on `auto`'s `AWS_LAMBDA_FUNCTION_NAME` detection |
 | `NIMBUS_LOCAL_EVALS` | `off` | Same reasoning |

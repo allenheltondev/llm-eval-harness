@@ -28,7 +28,7 @@ from typing import Any, Literal
 from nimbus.agentjobs import updraft as contract
 from nimbus.config import Settings
 from nimbus.errors import UpstreamError
-from nimbus.tenants import DEFAULT_TENANT, Tenant, tenant_ok
+from nimbus.tenants import DEFAULT_TENANT, Tenant, installation_claims, tenant_ok
 
 logger = logging.getLogger(__name__)
 
@@ -101,11 +101,14 @@ class SecretsManagerKeyStore:
         secret_id: str,
         region: str,
         *,
+        create: bool = False,
         client: Any | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.secret_id = secret_id
         self._region = region
+        #: Whether a first key makes the secret: the stack's own is the template's.
+        self._create = create
         self._client = client
         self._clock = clock
 
@@ -152,10 +155,19 @@ class SecretsManagerKeyStore:
 
         contract.require_key(api_key, "the request")
 
+        value = json.dumps({"apiKey": api_key})
         try:
-            self._sm().put_secret_value(
-                SecretId=self.secret_id, SecretString=json.dumps({"apiKey": api_key})
-            )
+            try:
+                self._sm().put_secret_value(SecretId=self.secret_id, SecretString=value)
+            except ClientError as exc:
+                missing = exc.response.get("Error", {}).get("Code") == "ResourceNotFoundException"
+                if not (self._create and missing):
+                    raise
+                self._sm().create_secret(
+                    Name=self.secret_id,
+                    Description="Nimbus -- one user's Updraft API key (write-only from the app)",
+                    SecretString=value,
+                )
         except ClientError as exc:
             code = exc.response.get("Error", {}).get("Code")
             logger.warning("Saving the Updraft API key secret failed: %s", code)
@@ -170,22 +182,19 @@ class SecretsManagerKeyStore:
 
 
 def key_store(settings: Settings, tenant: str = DEFAULT_TENANT) -> SecretsManagerKeyStore | None:
-    """The secret this server keeps the tenant's key in, if it has one. A tenant's own is
-    made by ``nimbus tenants create``: the server may fill it, not create it."""
+    """The secret this server keeps the tenant's key in, if it has one. A user's own is made
+    when they first save a key."""
     if tenant != DEFAULT_TENANT:
         if not settings.tenant_secret_prefix:
             return None
         return SecretsManagerKeyStore(
-            tenant_secret(settings.tenant_secret_prefix, tenant), settings.aws_region
+            f"{settings.tenant_secret_prefix}/{tenant_ok(tenant)}/updraft-api-key",
+            settings.aws_region,
+            create=True,
         )
     if not settings.updraft_api_key_secret:
         return None
     return SecretsManagerKeyStore(settings.updraft_api_key_secret, settings.aws_region)
-
-
-def tenant_secret(prefix: str, tenant: str) -> str:
-    """The name of the secret holding a tenant's Updraft API key."""
-    return f"{prefix}/{tenant_ok(tenant)}/updraft-api-key"
 
 
 def require_owned(api_key: str, tenant: Tenant) -> str:
@@ -195,10 +204,38 @@ def require_owned(api_key: str, tenant: Tenant) -> str:
     if tenant.owns(installation):
         return api_key
     raise contract.UpdraftInstallationError(
-        "This Updraft API key is for an installation that is not connected to your team, so "
-        "its jobs would not be yours to see. An operator can connect it: nimbus tenants connect",
+        "This Updraft API key's installation is not yours on this stack, so its jobs would be "
+        "reported to someone else: set your own key under Settings",
         detail={"installation": installation},
     )
+
+
+def claim(settings: Settings, tenant: Tenant, api_key: str, verify: Callable[[], Any]) -> None:
+    """Make the installation of a key the tenant is saving theirs, so its jobs are.
+
+    ``verify`` asks Updraft whether it accepts the key, and raises if not: the installation
+    is only as good as the key naming it, and anyone can write a key. The default tenant
+    claims none: it has those nobody else did, so its own installation is not to be claimed.
+    """
+    if tenant.is_default:
+        require_owned(api_key, tenant)
+        return
+    installation = contract.installation_of(api_key)
+    if installation in tenant.installations:
+        return
+    if installation is None:
+        raise contract.UpdraftInstallationError(
+            "This Updraft API key does not say which installation it is for: issue a new one",
+            detail={"installation": None},
+        )
+    owners = current_key(settings)
+    if owners and contract.installation_of(owners.api_key) in (installation, None):
+        raise contract.UpdraftInstallationError(
+            "This stack's owner already uses that Updraft installation",
+            detail={"installation": installation},
+        )
+    verify()
+    installation_claims(settings).claim(installation, tenant.id)
 
 
 def current_key(settings: Settings, tenant: str = DEFAULT_TENANT) -> StoredKey | None:

@@ -158,6 +158,7 @@ smoke-agent-jobs:
 #   HISTORY_RETENTION_DAYS=365 make deploy-backend  # expire history after a year (default: keep forever)
 #   make deploy-backend ACCESS_GROUP_NAME=nimbus-team  # access group on the shared pool (default: the stack name)
 #   make deploy-backend INGEST_AGENT_JOBS=true  # store Updraft Job Finished events (the intended stack only; docs/agent-jobs.md)
+#   make deploy-backend OWNER_SUB=<sub>        # give each user their own benches; this one keeps those there are
 #   make deploy-backend BENCH_VALIDATION=true  # let validate_bench run hidden tests (CodeBuild; docs/agent-jobs.md);
 #       # BENCH_VALIDATION=microvm runs them in a Lambda MicroVM instead;
 #       # a deploy without it takes the validator away. Then `make set-grading-credential` (reads the token from stdin)
@@ -236,6 +237,7 @@ deploy-backend:
 		$${SPEND_LIMIT_USD:+"SpendLimitUsd=$$SPEND_LIMIT_USD"} \
 		$${SPEND_WINDOW:+"SpendWindow=$$SPEND_WINDOW"} \
 		$(if $(ACCESS_GROUP_NAME),"AccessGroupName=$(ACCESS_GROUP_NAME)",) \
+		$(if $(OWNER_SUB),"OwnerSub=$(OWNER_SUB)",) \
 		$(if $(INGEST_AGENT_JOBS),"IngestAgentJobs=$(INGEST_AGENT_JOBS)",) \
 		$(if $(UPDRAFT_URL),"UpdraftUrl=$(UPDRAFT_URL)",) \
 		$(call domain_override,AppDomainName,APP_DOMAIN_NAME) \

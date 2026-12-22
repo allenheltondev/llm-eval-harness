@@ -936,37 +936,6 @@ which take only a Cognito session, never an MCP key. Locally, with sign-in off, 
 no keys: the MCP server is open on localhost. What a key reaches, and how to connect a
 client with one, is in [docs/mcp-server.md](mcp-server.md).
 
-## `tenants`
-
-A tenant is a team with its own benches, suites, grades, validation evidence and Updraft
-API key on a deployed stack. Anyone not assigned to one is in the `default` tenant, which
-holds everything stored before there were tenants. `tenants` runs with your AWS
-credentials, as `keys` does: no route or MCP tool changes a tenant.
-
-```bash
-nimbus tenants create acme --name 'Acme' --stack llm-eval-harness
-nimbus tenants assign acme --user you@example.com --stack llm-eval-harness
-nimbus tenants connect acme --installation <id> --stack llm-eval-harness
-nimbus tenants list --stack llm-eval-harness
-```
-
-- `create` also makes the empty secret `/nimbus/<stack>/tenant/<id>/updraft-api-key`. A
-  user in the tenant then sets the key under **Settings**. Until then the tenant cannot
-  dispatch: it never falls back to the stack's own key.
-- `assign` moves a user, and every MCP key acting as them, from their next request.
-  **Assign someone before you grant them access to the stack**: until then they are in
-  `default` and see what it holds. `assign default` takes them out of their tenant.
-- `connect` gives a tenant one Updraft installation: its jobs, those already stored
-  included, and the use of its API keys. Its id is the number in its keys
-  (`updraft_tr_<id>_...`). An installation is one tenant's at a time; one nobody claims is
-  the default tenant's. **Connect it before setting the key**: a key of an installation the
-  tenant does not own is refused, both when it is set and at every dispatch, because its
-  jobs would be reported to someone else.
-
-Not separated yet: evaluations and runs outside benches, saved MCP servers and the list of
-MCP keys are the whole stack's. Tenants keep teams apart, not customers who must not trust
-each other.
-
 ## `runs`, `show`
 
 ```bash

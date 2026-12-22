@@ -213,6 +213,13 @@ Parameters:
       readysetcloud/rsc-core publishes in this account and region; anyone can
       hold an account there, so access to this stack is the AccessGroupName
       group, not the account.
+  OwnerSub:
+    Type: String
+    Default: ''
+    AllowedPattern: '[A-Za-z0-9-]{0,64}'
+    Description: >-
+      The Cognito `sub` of the user who keeps the benches stored before each user had
+      their own. Empty, everyone granted this stack shares one set of benches.
   AccessGroupName:
     Type: String
     Default: ''
@@ -265,6 +272,7 @@ Conditions:
   # Groups live in the shared pool, so their names are shared by every stack
   # that uses it: without an explicit name, the stack's own (unique per account
   # and region) is the group's.
+  HasOwnerSub: !Not [!Equals [!Ref OwnerSub, '']]
   HasAccessGroupName: !Not [!Equals [!Ref AccessGroupName, '']]
   # No limit unless one is given; an unset variable is what "uncapped" means.
   HasSpendLimit: !Not [!Equals [!Ref SpendLimitUsd, '']]
@@ -844,7 +852,8 @@ Resources:
           # Updraft's well-known URL unless the stack names another (UpdraftUrl).
           NIMBUS_UPDRAFT_URL: !If [HasUpdraftUrl, !Ref UpdraftUrl, 'https://updraft.readysetcloud.io']
           NIMBUS_UPDRAFT_API_KEY_SECRET: !Ref UpdraftApiKeySecret
-          # The other tenants' keys, one secret each, made by `nimbus tenants create`.
+          # Whose everything stored before tenants is, and where other users' keys are.
+          NIMBUS_OWNER_SUB: !If [HasOwnerSub, !Ref OwnerSub, !Ref AWS::NoValue]
           NIMBUS_TENANT_SECRET_PREFIX: !Sub /nimbus/${AWS::StackName}/tenant
           # Where validate_bench runs hidden tests; unset, it can start none.
           NIMBUS_BENCH_VALIDATOR_PROJECT: !If
@@ -962,9 +971,14 @@ Resources:
               Action:
                 - secretsmanager:GetSecretValue
                 - secretsmanager:PutSecretValue
-              Resource:
-                - !Ref UpdraftApiKeySecret
-                - !Sub arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:/nimbus/${AWS::StackName}/tenant/*
+              Resource: !Ref UpdraftApiKeySecret
+            # Every other user's own key, in a secret made when they first save one.
+            - Effect: Allow
+              Action:
+                - secretsmanager:CreateSecret
+                - secretsmanager:GetSecretValue
+                - secretsmanager:PutSecretValue
+              Resource: !Sub arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:/nimbus/${AWS::StackName}/tenant/*
             # Starting a hidden-test validation, and telling one whose machine died.
             - !If
               - DeployBenchValidatorProject
