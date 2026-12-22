@@ -102,7 +102,16 @@ def record_validation(
     recorded_by: str,
     recorded_for: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Check one task's validation evidence against its fixture and store it."""
+    """Check one task's validation evidence against its fixture and store it.
+
+    Never a stored fixture's: evidence is held to the files in the bucket, which only the
+    broker of the run that read them can do (``validate_bench``)."""
+    if _task(tasks, body.get("task_id")).get("stored_fixture"):
+        raise BadRequestError(
+            f"Task {body.get('task_id')} has a stored fixture, which only validate_bench "
+            "validates: its evidence cannot be recorded by hand",
+            detail={"task_id": body.get("task_id")},
+        )
     evidence = checked_evidence(
         repository=repository, default_grading=default_grading, tasks=tasks, body=body
     )

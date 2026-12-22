@@ -21,6 +21,7 @@ from nimbus.agentjobs import fixture_store, fixtures, validation_runs
 from nimbus.agentjobs.benches import BenchStore
 from nimbus.agentjobs.fixture_store import FixtureFiles, FixtureStore, checked_files, fixture_id
 from nimbus.agentjobs.validation_broker import Broker
+from nimbus.agentjobs.validations import ValidationStore
 from nimbus.auth import MCP_GRANT_SCOPE_KEY
 from nimbus.cli import bench_fixture, bench_grading, remote
 from nimbus.config import Settings, get_settings
@@ -32,6 +33,7 @@ from nimbus.mcpserver.server import ServerDeps, build_server
 from nimbus.mcpserver.tools import bench_dispatch, bench_reports
 from nimbus.routers import benches
 from nimbus.routers import fixtures as fixtures_router
+from nimbus.routers.benches import get_validation_store
 from nimbus.worker import bench_validator
 from tests.fake_table import FakeTable
 from tests.test_benches import FakeUpdraft
@@ -554,6 +556,73 @@ async def test_a_fixture_that_hides_nothing_is_no_fixture(
     await make(server, repos, table, s3)
     task = await validated(server, machines)
     assert task["state"] == "failed" and task["result"]["error"] == "nothing_hidden"
+
+
+async def test_a_private_file_the_tests_do_not_use_hides_nothing(
+    server, repos, table, s3, machines
+):
+    repos.base = commit(repos.bench, {"hidden/check.sh": CHECK}, "tests in the open")
+    await make(server, repos, table, s3, **{"hidden/hidden/notes.txt": file("mine")})
+    task = await validated(server, machines)
+    assert task["state"] == "failed"
+    assert (task["result"]["failing_gate"], task["result"]["error"]) == (
+        "isolation",
+        "nothing_hidden",
+    )
+    assert evidence_items(table) == []
+
+
+async def test_a_public_runner_of_private_tests_is_validated(server, repos, table, s3, machines):
+    """What the command names is in base; the tests it runs are not."""
+    runner = "sh hidden/tests.sh\n"
+    repos.base = commit(repos.bench, {"hidden/check.sh": runner}, "the runner in the open")
+    files = {"hidden/hidden/check.sh": file(runner), "hidden/hidden/tests.sh": file(CHECK)}
+    await make(server, repos, table, s3, **files)
+    assert (await validated(server, machines))["state"] == "validated"
+
+
+@pytest.mark.parametrize("route", ["bench", "tool", "suite"])
+@pytest.mark.parametrize("files", ["other", "missing"])
+async def test_evidence_of_a_stored_fixture_is_never_recorded_by_hand(
+    server, repos, table, s3, machines, route, files
+):
+    """It holds together, but nobody compared its files with the bucket's."""
+    await make(server, repos, table, s3)
+    assert (await validated(server, machines))["state"] == "validated"
+    (record,) = [json.loads(i["record"]) for i in evidence_items(table) if "record" in i][:1]
+    evidence = {
+        key: value
+        for key, value in record.items()
+        if key not in ("digest", "recorded_at", "recorded_by", "recorded_for")
+    }
+    # As if it had never been validated here.
+    table.items[:] = [i for i in table.items if not i["pk"].startswith("VALIDATION#")]
+    if files == "missing":
+        s3.objects.clear()
+    else:
+        evidence["identity"]["files"] = {path: "0" * 64 for path in evidence["identity"]["files"]}
+    given = {"task_id": "t1", "evidence": evidence}
+
+    if route == "tool":
+        said = await refused(server, "record_bench_validation", {"benchmark_id": "b1", **given})
+    else:
+        application = make_app(table, None)
+        application.dependency_overrides[get_validation_store] = lambda: ValidationStore(table)
+        transport = httpx.ASGITransport(app=application)
+        async with httpx.AsyncClient(transport=transport, base_url="http://t/api/v1") as client:
+            url = "/benches/b1/validations"
+            if route == "suite":
+                saved = await client.post("/suites", json={"suite_id": "core", "bench": "b1"})
+                assert saved.status_code == 201, saved.text
+                url = "/suites/core/revisions/latest/validations"
+            answer = await client.post(url, json=given)
+        assert answer.status_code == 400
+        said = answer.text
+    assert "only validate_bench" in said
+    assert evidence_items(table) == []
+    count = len(machines.started)
+    asked = await call(server, "validate_bench", {"benchmark_id": "b1"})
+    assert asked["tasks"][0]["state"] == "queued" and len(machines.started) == count + 1
 
 
 async def test_a_report_on_other_files_than_the_stored_ones_is_refused(

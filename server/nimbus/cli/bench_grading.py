@@ -457,20 +457,23 @@ def run_command(
     }
 
 
-def _workspace(store: Path, ref: str) -> Path:
+def _workspace(store: Path, ref: str, *, overlay: bool = True) -> Path:
     """A new repository, for one run, with ``ref`` of the store checked out and the hidden
     files over it. Only those two trees are copied, without their history: nothing else the
-    store fetched is in it, nor where the store is. The caller removes it."""
+    store fetched is in it, nor where the store is. Without ``overlay``, only ``ref``. The
+    caller removes it."""
+    trees = [f"+{ref}:{_HEAD}", *([f"+{_HIDDEN}:{_HIDDEN}"] if overlay else [])]
     workspace = Path(tempfile.mkdtemp(prefix="nimbus-bench-workspace-"))
     try:
         _git(workspace, "init", "-q")
         _git(
             workspace,
             *("fetch", "--no-tags", "--depth=1", "--quiet", "--no-write-fetch-head"),
-            *(store.as_uri(), f"+{ref}:{_HEAD}", f"+{_HIDDEN}:{_HIDDEN}"),
+            *(store.as_uri(), *trees),
         )
         _git(workspace, "checkout", "-q", "-f", "--detach", _HEAD)
-        _git(workspace, "checkout", "-q", _HIDDEN, "--", ".")
+        if overlay:
+            _git(workspace, "checkout", "-q", _HIDDEN, "--", ".")
     except BaseException:
         shutil.rmtree(workspace, ignore_errors=True)
         raise
@@ -612,18 +615,28 @@ def _blobs(scratch: Path, tree: str) -> dict[str, str]:
     return found
 
 
-def _published_files(scratch: Path, url: str, files: dict[str, str]) -> list[str]:
+def _in_base(scratch: Path) -> set[str]:
+    """The stored fixture's hidden files that ``base`` has at the same path: support files
+    their author laid over themselves, which hide nothing."""
+    base = _blobs(scratch, _BASE)
+    return {
+        path
+        for path, blob in _blobs(scratch, f"{_TESTS}:case").items()
+        if path.startswith("hidden/") and base.get(path.removeprefix("hidden/")) == blob
+    }
+
+
+def _published_files(
+    scratch: Path, url: str, files: dict[str, str], in_base: set[str]
+) -> list[str]:
     """The hashes of the stored fixture's files whose content the benchmark repository holds.
 
-    A hidden file the task's ``base`` has at the same path is a support file its author laid
-    over itself, not a hidden one; and a blank file says nothing. One that is left must be a
-    test."""
-    case = _blobs(scratch, f"{_TESTS}:case")
-    base = _blobs(scratch, _BASE)
+    Those ``in_base`` are not looked for, and a blank file says nothing. One of ``hidden/``
+    must be left; whether the tests need it is seen once they have run
+    (:func:`_hides_nothing`)."""
     secret = {}
-    for path, blob in case.items():
-        hidden = path.startswith("hidden/")
-        if hidden and base.get(path.removeprefix("hidden/")) == blob:
+    for path, blob in _blobs(scratch, f"{_TESTS}:case").items():
+        if path in in_base:
             continue
         if _git_bytes(scratch, "cat-file", "blob", blob).strip():
             secret[path] = blob
@@ -631,6 +644,26 @@ def _published_files(scratch: Path, url: str, files: dict[str, str]) -> list[str
         raise _StepError("every file of hidden/ is in base already", "nothing_hidden")
     found = published(url, set(secret.values()))
     return sorted({files[path] for path, blob in secret.items() if blob in found})
+
+
+def _hides_nothing(
+    scratch: Path,
+    hidden: dict[str, Any],
+    timeout_seconds: float,
+    sandbox: dict[str, str] | None,
+    tests_digest: str,
+) -> bool:
+    """Whether the same tests pass on the reference with none of the hidden files there: they
+    are then in ``base`` for any entrant to read, whatever else ``hidden/`` holds. Seen by
+    running them, for a command does not say which files its tests are in."""
+    workspace = _workspace(scratch, _REFERENCE, overlay=False)
+    try:
+        run = run_command(
+            hidden, workspace, timeout_seconds, tests_digest=tests_digest, sandbox=sandbox
+        )
+    finally:
+        shutil.rmtree(workspace, ignore_errors=True)
+    return run["status"] == "passed"
 
 
 def _fetch_tests(
@@ -843,11 +876,15 @@ def validate_task(
             fault_shas.append(_commit(scratch, _FAULT.format(index)))
 
         gate = "isolation"
+        in_base: set[str] = set()
         if task.get("stored_fixture"):
             # Nothing to ask for by name: what could be read there is the files themselves.
             assert files is not None
             secret = [task["stored_fixture"]]
-            exposed = _published_files(scratch, repository_url(suite.repository), files)[:100]
+            in_base = _in_base(scratch)
+            exposed = _published_files(scratch, repository_url(suite.repository), files, in_base)[
+                :100
+            ]
         elif not isolated(suite, task):
             result["isolation"] = {"separate_remote": False, "checked": [], "exposed": []}
             result["status"] = NOT_ISOLATED
@@ -935,6 +972,13 @@ def validate_task(
             if len({_signature(run) for run in runs}) > 1:
                 result["status"] = FLAKY
                 return result
+
+        if in_base:
+            gate = "isolation"
+            if _hides_nothing(scratch, hidden, timeout_seconds, sandbox, result["tests_digest"]):
+                raise _StepError(
+                    "the same tests pass without the files that are not in base", "nothing_hidden"
+                )
 
         gate = "faults"
         for index, (fault, sha) in enumerate(zip(fault_names, fault_shas, strict=True)):

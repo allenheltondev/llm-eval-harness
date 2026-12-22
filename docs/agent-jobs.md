@@ -377,12 +377,16 @@ another id, so a fixture no validation covers. At most 3.5 MB in all.
   cannot upload or read content, only list. Another user's fixture is "not found".
 - **Validating.** `validate_bench` runs the same gates, in a MicroVM only
   (`BENCH_VALIDATION=microvm`): the broker hands the run its files. On CodeBuild the task is
-  refused with `stored_fixture_needs_microvm`.
+  refused with `stored_fixture_needs_microvm`. That is the only way: evidence recorded by hand
+  (`record_bench_validation`, and the bench and suite `validations` routes) is refused, since
+  only the broker compares it with the files stored.
 - **Isolation.** There is no commit to look for, so the gate looks for the files: none of
   their contents may be in the history of any branch, tag or pull request of the benchmark
   repository. A file `base` already has at the same path is a support file and may be; blank
   files are ignored. It finds exact copies only, not an edited one. A fixture whose every
-  hidden file is in `base` fails as `nothing_hidden`.
+  hidden file is in `base` fails as `nothing_hidden`. So does one whose tests all pass on the
+  reference without the files that are not in `base`: another file beside a public test hides
+  nothing.
 - **Grading: not yet.** Nothing grades a job by a stored fixture so far, so preflight blocks
   dispatching such a task with `stored_fixture_not_gradable`, validated or not.
 
