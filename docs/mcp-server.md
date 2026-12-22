@@ -231,12 +231,28 @@ only.
 optional `runtime` and `network`), which may instead be the bench's or suite version's
 default. A task with any grading field must have `base`, `hidden_tests` and `reference` and
 a grading from somewhere; a partial fixture is refused naming what is missing. `base`
-alone pins an ungraded task. A fixture never changes on a stored bench (add the task under
+alone pins an ungraded task. Instead of a ref for each part, a task may name one freeze commit:
+`fixture_source` (`repo`, `commit`, `case_path`), with `hidden_tests` then only `command`,
+`report` and `expected_total`, and no `reference` or `faults`
+([which to use](cli.md#two-fixture-sources-refs-or-a-freeze-commit)). It still needs a
+`grading` for the image; `repo`, not `grading.remote`, is where its files come from. The
+stack stores the three names and reads nothing there. A fixture never changes on a stored bench (add the task under
 a new id), and a suite version's hash covers it.
 
 Everything a fixture names is one **validation identity**, the same key
 `nimbus bench validate` keys its records by: a validation made by the CLI and one recorded
 over MCP are one record. Change any field and the task is unvalidated again.
+
+The identity of a `fixture_source` task is `{repository, fixture_source: {repo, commit,
+case_path}, files, hidden_tests: {command, report, expected_total}, base, sandbox}`. `files`
+maps each input's path in the case directory (`hidden/...`, `reference.patch`,
+`faults/*.patch`) to its SHA-256. Only the grader can read them, so the stack checks that
+`files` is well formed, that an `ok` hashes the reference and at least one hidden file, and
+that the faults run are exactly the ones hashed. It cannot compare the hashes themselves, and
+the key leaves `files` out: `commit` already fixes their content. In such evidence `sha` is
+the freeze commit, `ref` is `<commit>:<case_path>/hidden`, `reference` is `reference.patch`
+and each fault is named `faults/<name>.patch`. File names and hashes reach the stack; file
+contents never do.
 
 **Recording a validation** (`record_bench_validation`): pass the task's entry of
 `nimbus bench validate --json` (it includes `identity`, what the key covers) with
@@ -248,7 +264,7 @@ cases with none failed, errored or skipped and the same cases each time, every f
 caught, no error). A mismatch is refused naming the field; nothing is coerced. Records are
 kept per identity (`VALIDATION#{key}`): the same evidence again changes nothing, a newer one
 supersedes (one that went `flaky` unvalidates the task), an `error` is kept in the history
-only, and nothing is deleted. A task is **validated** only when the current record of
+only (a `patch_failed` is a result like any other), and nothing is deleted. A task is **validated** only when the current record of
 exactly its fixture is `ok`. The history record and the current one are two writes; if a
 call stores the first and fails before the second, sending the same evidence again
 finishes making it current (unless a newer record already is), rather than answering

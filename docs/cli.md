@@ -428,9 +428,59 @@ unless `paths` supplies that file. A `cd`, `--prefix` or `-C` that leaves the ch
 uses a variable cannot be resolved, and is refused when such a file follows it. `report` may sit in a subdirectory; if any directory of its path
 is a link in the checkout under test, the command is not run and the job is an `error`.
 
+#### Two fixture sources: refs or a freeze commit
+
+The task above names a ref for its hidden tests, its reference and each fault. A task may
+instead name one **freeze commit** of the grading repository, and its own directory in it:
+
+```yaml
+  - id: ogf-507
+    issue: 507
+    base: 3f9c2e...              # as above, required
+    fixture_source:
+      repo: git@github.com:owner/benchmark-grading.git   # a git URL, no credentials in it
+      commit: 5be1c7...          # the freeze commit's full SHA (never a branch name)
+      case_path: cases/ogf-507   # the case's directory in that commit
+    hidden_tests:                # no ref, sha or paths: the case directory supplies them
+      command: npx vitest run tests/hidden --reporter=junit --outputFile=hidden-report.xml
+      report: hidden-report.xml
+      expected_total: 4
+```
+
+```
+cases/ogf-507/
+  hidden/tests/hidden/race.test.ts   # overlaid as tests/hidden/race.test.ts
+  reference.patch                    # base -> known-good solution
+  faults/no-jitter.patch             # each a broken solution (optional, at most 20)
+```
+
+- **Hidden tests**: every file under `hidden/`, at its path below it. The rule that a
+  `command` starts only from hidden files is checked when the commit is read.
+- **Reference**: `base` with `reference.patch` applied.
+- **Faults**: each `faults/*.patch` may be incremental (a diff of the reference) or full (a
+  diff of `base`). `validate` tries each patch on both trees and uses the one it applies to,
+  recorded as the fault's `fault_semantics`: `base+fault` or `reference+fault`. One that
+  applies to both (say, it touches only files the reference does not) is ambiguous and is
+  refused, never guessed at: rewrite it so that it applies to one.
+- Patches are applied by `git apply`: whole, with exact context. One that does not apply
+  (`reference.patch` to `base`, or a fault to either tree), and an ambiguous fault, makes the task `patch_failed`,
+  naming the patch.
+- Any other file in the case directory is ignored, including one in `faults/` not named
+  `*.patch`. The number of faults run is in `validate`'s output.
+- `reference` and `faults` cannot be given with `fixture_source`. `repo` takes the place of
+  `grading.remote` for the task, so a suite may mix both kinds.
+
+| Use | When |
+|---|---|
+| `fixture_source` | Many cases frozen together: one push holds every hidden test, reference and fault, and one commit names them all. Fixtures that are written as patches. |
+| `ref`, `sha`, `reference`, `faults` | A few tasks, or tasks revised one at a time: a new ref for one changes no other task. Fixtures that already are commits, or that a patch cannot express. |
+
+Moving to another freeze commit unvalidates **every** task that names it, those whose files
+did not change included. To revise one case, point only that task at the new commit.
+
 `base` is sent to Updraft as `baseSha` with the task's first request; a task with
 `hidden_tests` must name it, because its tests were validated on that commit. `reference`,
-`faults` and `hidden_tests` never leave this machine's grading: Updraft and the stack are told
+`faults`, `fixture_source` and `hidden_tests` never leave this machine's grading: Updraft and the stack are told
 a task's id, issue and tags only.
 
 The whole file is checked before anything is dispatched: unknown keys, missing fields,
@@ -537,8 +587,10 @@ remote, and both commands run on this machine with your own git credentials.
 dispatched. In a scratch repository that is removed afterwards, for each task:
 
 1. fetch `base` from `https://github.com/<repository>`, and the hidden ref, `reference` and
-   `faults` from `grading.remote`; the hidden ref must be at its pinned `sha`;
-2. check that none of them can be fetched from the benchmark repository, by name or by commit;
+   `faults` from `grading.remote`; the hidden ref must be at its pinned `sha`. With a
+   `fixture_source`, fetch its `commit` from its `repo` and hash each of the case's files;
+2. check that none of them can be fetched from the benchmark repository, by name or by commit
+   (with a `fixture_source`, that the freeze commit cannot), then apply the case's patches;
 3. check out `base`, check out exactly the hidden `paths` over it, run `command`: its report
    must show a hidden test failing an assertion (`<failure>`), and that test must be one the
    reference then runs. A command that only exits non-zero and leaves no report (a broken
@@ -563,9 +615,10 @@ checkout mounted, as your user); with no image it runs here, and `validate` says
 | `no_reference` | fails on `base`, but the task names no `reference`: only half checked |
 | `flaky` | the outcome, the counts or the test cases changed between repeats |
 | `misses_fault` | the hidden tests pass a deliberately broken solution |
-| `not_isolated` | no `grading.remote`, or it is the benchmark repository itself |
-| `exposed` | the hidden ref, the reference or a fault can be fetched from the benchmark repository |
-| `error` | a git step failed, the hidden ref is not at its pinned `sha`, the command could not run or timed out, its report could not be read, or a run on `base`, `reference` or a fault fell short without a hidden test failing (no report, another number of test cases, a non-zero exit with every case passed, test cases that errored instead of failing, a failure of a case the reference never ran) |
+| `patch_failed` | a `fixture_source`'s `reference.patch` or a `faults/*.patch` does not apply, or a fault patch applies to both trees (ambiguous); the detail names it |
+| `not_isolated` | no `grading.remote` or `fixture_source.repo`, or it is the benchmark repository itself |
+| `exposed` | the hidden ref, the reference, a fault or the freeze commit can be fetched from the benchmark repository |
+| `error` | a git step failed, the hidden ref is not at its pinned `sha`, the case directory is missing or has no `hidden/` files or `reference.patch`, the command could not run or timed out, its report could not be read, or a run on `base`, `reference` or a fault fell short without a hidden test failing (no report, another number of test cases, a non-zero exit with every case passed, test cases that errored instead of failing, a failure of a case the reference never ran) |
 
 A run is read from the JUnit XML report the command writes at `report` (pytest
 `--junitxml`, vitest `--reporter=junit`, jest-junit, go-junit-report, cargo-nextest). The
@@ -589,7 +642,9 @@ entry is what `record_bench_validation` records for a bench or suite built on th
 `$XDG_DATA_HOME/nimbus/benchmarks/.validated.json`, with the digest of the test cases the
 reference ran, keyed by everything it covered (the repository, the grading remote, the hidden
 ref, commit, paths, command, report and expected count, the base, reference and faults, and
-the image). That key is the task's **validation**: its grading definition. Change any of them and the task is
+the image). For a `fixture_source` that is its `repo`, `commit` and `case_path` in place of
+the remote, ref, commit, paths, reference and faults; `identity.files` also records the
+SHA-256 of every hidden file and patch, which `grade` checks again. That key is the task's **validation**: its grading definition. Change any of them and the task is
 unvalidated again; `bench run` then refuses it.
 
 `nimbus bench grade BENCHMARK_ID --suite bench.yaml [--task ID] [--regrade --justification TEXT] [--host]

@@ -70,6 +70,15 @@ tasks:
 #       report: hidden-report.xml
 #       expected_total: 4
 #
+# With many tasks, freeze them all in one commit of the grading repository instead of
+# pushing a ref for each part. This replaces `reference`, `faults` and hidden_tests' `ref`,
+# `sha` and `paths` (the directory holds hidden/, reference.patch and faults/*.patch):
+#
+#     fixture_source:
+#       repo: git@github.com:owner/benchmark-grading.git
+#       commit: <full SHA of the freeze commit>
+#       case_path: cases/add-retry-backoff
+#
 # A job passes only by its JUnit report: exactly expected_total test cases, all passed,
 # and the same ones the reference ran. What the command prints or how it exits is never
 # trusted, because the submitted code runs in the same checkout. For the same reason,

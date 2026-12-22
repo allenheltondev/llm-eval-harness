@@ -295,7 +295,7 @@ A task's hidden tests are a test suite no entrant sees. They are Nimbus's, start
 
 | Step | Where | What |
 |---|---|---|
-| Keep | The suite's **grading remote** (`grading.remote`): a private git repository that is not the benchmark repository | The hidden tests at a frozen commit (`hidden_tests.ref` and `sha`), a known-good `reference` solution, and optional `faults` (deliberately broken solutions). |
+| Keep | The suite's **grading remote** (`grading.remote`): a private git repository that is not the benchmark repository | The hidden tests at a frozen commit (`hidden_tests.ref` and `sha`), a known-good `reference` solution, and optional `faults` (deliberately broken solutions). Or one freeze commit holding all of them for every case, as files and patches ([`fixture_source`](cli.md#two-fixture-sources-refs-or-a-freeze-commit)). |
 | Qualify | `nimbus bench validate`, on the machine that holds the suite | Isolation, the base gate, the reference gate, repeats and fault sensitivity. An `ok` task is recorded for exactly what was checked. |
 | Dispatch | `nimbus bench run` | Refuses a task whose hidden tests have no `ok` record. Records on the stack which tasks are graded and under which validation (`PUT /agent-jobs/benchmarks/{id}/grading`: task ids, validation keys and the hidden commit, nothing of the tests), and dispatches nothing if that fails. Sends Updraft the issue and the `base` commit, nothing else. |
 | Grade | `nimbus bench grade`, after the jobs finish | Each job's pull request head, the hidden paths over it, the command, in the suite's container image. The run is read from its JUnit report and held to the test cases the reference ran. |
@@ -320,8 +320,9 @@ or named in `grading_issues`, and no ranking rests on it until all are graded ag
 
 What this does not do:
 - **Isolation is checked with the grader's own git credentials.** `validate` proves the hidden
-  ref, the reference and the faults cannot be fetched from the benchmark repository by name or
-  by commit. It cannot see Updraft's agent sandbox, so keep the grading remote outside the
+  ref, the reference and the faults (or the freeze commit) cannot be fetched from the
+  benchmark repository by name or by commit. It does not check who can read the grading
+  repository itself: keep it private. It cannot see Updraft's agent sandbox, so keep the grading remote outside the
   installation Updraft's GitHub App can reach.
 - **Grading is not adversarial.** The submitted code runs in the same checkout, and usually
   the same process, as the tests. A pass needs the validated test cases in the report, and
@@ -332,6 +333,11 @@ What this does not do:
   objective for agents that do not know a grader exists, which is what a benchmark run is;
   it is not proof against a submission built to defeat it, and the container protects the
   host, not the result.
+- **The command sees one case, not the grading repository.** Each run gets a new repository
+  holding only the tree under test and this task's hidden files. The reference, the faults and
+  other cases are fetched elsewhere, never mounted, and removed before entrant code runs. With
+  `--host` that code still runs as you, with your files and git credentials: use an image for
+  code you do not trust.
 - **The paths the hidden tests occupy are overwritten, nothing else.** Runner configuration
   the hidden commit does not supply (a `vitest.config`, a `conftest.py`, the lockfile) is the
   submission's, and the runner loads it. List it among `paths` to grade every head with the

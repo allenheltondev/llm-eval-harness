@@ -8,17 +8,19 @@ for real. Updraft and the stack are the in-memory ``World`` of ``test_cli_bench`
 # ruff: noqa: F811 - the `world` fixture is imported, then named as a parameter
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import stat
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
 
-from nimbus.agentjobs import hidden_tests
+from nimbus.agentjobs import fixtures, hidden_tests
 from nimbus.cli import bench, bench_grading, bench_preflight
 from tests.test_cli_bench import KEY, UPDRAFT, World, cli, world  # noqa: F401
 
@@ -1369,3 +1371,324 @@ class TestEdges:
         with pytest.raises(RuntimeError):
             bench_grading._atomic_write(target, {"a": 1})
         assert list(target.parent.iterdir()) == []
+
+
+# --------------------------------------------------------------------------- #
+# Freeze commits (`fixture_source`)
+# --------------------------------------------------------------------------- #
+
+#: The reference rewrites base's one line as two; the first fault is incremental (a diff of
+#: the reference), the second full (a diff of base).
+REFERENCE_PATCH = """\
+diff --git a/app.txt b/app.txt
+--- a/app.txt
++++ b/app.txt
+@@ -1 +1,2 @@
+-nothing
++first
++second
+"""
+INCREMENTAL = """\
+diff --git a/app.txt b/app.txt
+--- a/app.txt
++++ b/app.txt
+@@ -1,2 +1 @@
+ first
+-second
+"""
+WHOLE = """\
+diff --git a/app.txt b/app.txt
+--- a/app.txt
++++ b/app.txt
+@@ -1 +1 @@
+-nothing
++second
+"""
+#: Applies to base and to the reference alike.
+EITHER = """\
+diff --git a/extra.txt b/extra.txt
+new file mode 100644
+--- /dev/null
++++ b/extra.txt
+@@ -0,0 +1 @@
++harmless
+"""
+CASE = "cases/t1"
+
+
+def freeze(repos: Repos, **files: str | None) -> str:
+    """A freeze commit of the grading remote holding the case; ``files`` by path in it
+    (``None`` leaves one out)."""
+    case: dict[str, str | None] = {
+        "hidden/hidden/check.sh": CHECK,
+        "reference.patch": REFERENCE_PATCH,
+        "faults/incremental.patch": INCREMENTAL,
+        "faults/whole.patch": WHOLE,
+        "case.yaml": "id: t1\n",
+        **files,
+    }
+    git(repos.grading, "checkout", "-q", "--orphan", "freeze")
+    git(repos.grading, "rm", "-rfq", "--ignore-unmatch", ".")
+    kept = {
+        os.path.normpath(f"{CASE}/{path}"): text for path, text in case.items() if text is not None
+    }
+    sha = commit(repos.grading, kept, "freeze")
+    git(repos.grading, "checkout", "-q", "--detach")
+    git(repos.grading, "branch", "-qD", "freeze")
+    git(repos.grading, "update-ref", "refs/heads/freeze-v1", sha)
+    return sha
+
+
+def sourced(repos: Repos, sha: str) -> dict[str, Any]:
+    """The suite with its task's fixture taken from the freeze commit alone."""
+    spec = without(repos.suite(), "reference", "faults")
+    task = spec["tasks"][0]
+    task["fixture_source"] = {"repo": str(repos.grading), "commit": sha, "case_path": CASE}
+    task["hidden_tests"] = {
+        "command": "sh hidden/check.sh",
+        "report": REPORT,
+        "expected_total": 2,
+    }
+    return {key: value for key, value in spec.items() if key != "grading"}
+
+
+def check(path: str):
+    return cli("bench", "validate", "--suite", path, "--json", "--repeats", "1")
+
+
+def sha256(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+class TestFreezeCommit:
+    def test_a_case_is_validated_from_the_freeze_commit(self, repos, write):
+        sha = freeze(repos)
+        path = write(sourced(repos, sha))
+        result = check(path)
+        assert result.code == 0, result.err
+        task = validated(result)
+        assert task["status"] == "ok"
+        assert task["base_runs"][0]["failed_known"] == 2
+        assert task["reference_runs"][0]["passed"] == 2
+        assert [(f["fault"], f["status"], f["fault_semantics"]) for f in task["faults"]] == [
+            ("faults/incremental.patch", "failed", "reference+fault"),
+            ("faults/whole.patch", "failed", "base+fault"),
+        ]
+        # Each fault is its own broken tree: one line of the two is missing, not both.
+        assert [f["failed"] for f in task["faults"]] == [1, 1]
+        assert task["sha"] == sha and task["ref"] == f"{sha}:{CASE}/hidden"
+        assert task["isolation"] == {"separate_remote": True, "checked": [sha], "exposed": []}
+        assert task["identity"]["fixture_source"] == {
+            "repo": str(repos.grading),
+            "commit": sha,
+            "case_path": CASE,
+        }
+        assert task["identity"]["files"] == {
+            "hidden/hidden/check.sh": sha256(CHECK),
+            "reference.patch": sha256(REFERENCE_PATCH),
+            "faults/incremental.patch": sha256(INCREMENTAL),
+            "faults/whole.patch": sha256(WHOLE),
+        }
+        assert bench_grading.unvalidated_tasks(bench.load_suite(Path(path))) == []
+
+        # The patched commits are the same on every machine and run.
+        again = validated(check(path))
+        assert again["reference_sha"] == task["reference_sha"]
+        assert [f["sha"] for f in again["faults"]] == [f["sha"] for f in task["faults"]]
+
+        # What it printed is evidence the stack takes for the same fixture, unread there.
+        image = "node:22@sha256:" + "0" * 64
+        sandbox = {"runtime": "docker", "image": image, "network": "none"}
+        entry = {**task, "image": image, "identity": {**task["identity"], "sandbox": sandbox}}
+        entry["key"] = fixtures.key_of(entry["identity"])
+        expected = fixtures.identity(
+            "owner/benchmark-repo",
+            bench.load_suite(Path(path)).tasks[0],
+            {"remote": str(repos.grading), "image": image},
+        )
+        evidence = fixtures.ValidationEvidence.model_validate(
+            {**entry, "validated_at": "2026-12-22T00:00:00Z", "validated_by": "x"}
+        )
+        assert fixtures.validation_problems(evidence, expected) == []
+
+    def test_a_fault_that_applies_to_both_trees_is_refused_as_ambiguous(self, repos, write):
+        path = write(sourced(repos, freeze(repos, **{"faults/either.patch": EITHER})))
+        result = check(path)
+        task = validated(result)
+        assert result.code == 1 and task["status"] == "patch_failed"
+        assert f"ambiguous fault patch: {CASE}/faults/either.patch" in task["error"]
+        assert task["faults"] == [] and "ambiguous" in result.err
+        assert bench_grading.unvalidated_tasks(bench.load_suite(Path(path))) == ["t1"]
+
+    def test_a_fault_that_applies_to_neither_tree_carries_both_apply_errors(self, repos, write):
+        bad = WHOLE.replace("-nothing", "-something else")
+        error = validated(
+            check(write(sourced(repos, freeze(repos, **{"faults/whole.patch": bad}))))
+        )["error"]
+        assert "does not apply to base: " in error
+        assert "does not apply to base with reference.patch: " in error
+        assert error.count("app.txt: patch does not apply") == 2
+
+    @pytest.mark.parametrize(
+        ("patch", "text"),
+        [
+            ("reference.patch", REFERENCE_PATCH.replace("-nothing", "-something else")),
+            ("reference.patch", ""),
+            ("faults/whole.patch", WHOLE.replace("-nothing", "-something else")),
+            ("faults/whole.patch", "not a patch\n"),
+        ],
+    )
+    def test_a_patch_that_does_not_apply_fails_validation_by_name(self, repos, write, patch, text):
+        path = write(sourced(repos, freeze(repos, **{patch: text})))
+        result = check(path)
+        task = validated(result)
+        assert result.code == 1 and task["status"] == "patch_failed" and task["ok"] is False
+        assert f"{CASE}/{patch} does not apply to base" in task["error"]
+        assert f"{CASE}/{patch}" in result.err
+        assert task["base_runs"] == [] and task["faults"] == []
+        assert bench_grading.unvalidated_tasks(bench.load_suite(Path(path))) == ["t1"]
+
+    @pytest.mark.parametrize(
+        ("files", "problem"),
+        [
+            ({"hidden/hidden/check.sh": None}, "has no hidden/ files"),
+            ({"reference.patch": None}, "has no reference.patch"),
+            (
+                {"hidden/hidden/check.sh": None, "hidden/other.sh": CHECK},
+                "it runs hidden/check.sh, which the checkout under test defines",
+            ),
+        ],
+    )
+    def test_an_incomplete_case_is_an_error(self, repos, write, files, problem):
+        result = check(write(sourced(repos, freeze(repos, **files))))
+        task = validated(result)
+        assert result.code == 1 and task["status"] == "error" and problem in task["error"]
+
+    def test_a_missing_case_directory_is_an_error(self, repos, write):
+        spec = sourced(repos, freeze(repos))
+        spec["tasks"][0]["fixture_source"]["case_path"] = "cases/t2"
+        assert "has no directory cases/t2" in validated(check(write(spec)))["error"]
+
+    def test_another_freeze_commit_is_unvalidated(self, repos, write):
+        path = write(sourced(repos, freeze(repos)))
+        assert check(path).code == 0
+        changed = freeze(repos, **{"hidden/hidden/check.sh": CHECK + "# v2\n"})
+        path = write(sourced(repos, changed))
+        assert bench_grading.unvalidated_tasks(bench.load_suite(Path(path))) == ["t1"]
+        result = cli("bench", "grade", "b1", "--suite", path, "--host")
+        assert result.code == 2 and "not validated for t1" in result.err
+
+    def test_a_freeze_commit_entrants_can_fetch_is_exposed(self, repos, write):
+        sha = freeze(repos)
+        git(repos.bench, "fetch", "-q", str(repos.grading), sha)
+        task = validated(check(write(sourced(repos, sha))))
+        assert task["status"] == "exposed" and task["isolation"]["exposed"] == [sha]
+
+    def test_the_benchmark_repository_is_no_place_for_a_freeze_commit(self, repos, write):
+        sha = freeze(repos)
+        git(repos.bench, "fetch", "-q", str(repos.grading), sha)
+        spec = sourced(repos, sha)
+        spec["tasks"][0]["fixture_source"]["repo"] = str(repos.bench)
+        assert validated(check(write(spec)))["status"] == "not_isolated"
+
+    def test_heads_are_graded_with_the_case(self, repos, world, write):
+        sha = freeze(repos)
+        path = write(sourced(repos, sha))
+        assert check(path).code == 0
+        good, bad = repos.head("first\nsecond\n", 7), repos.head("first\n", 8)
+        jobs = {"flash": [trial("j1", good, 7)], "baseline": [trial("j2", bad, 8)]}
+        world.reports = [report_of(jobs)]
+        result = cli("bench", "grade", "b1", "--suite", path, "--host", "--json")
+        assert result.code == 0, result.err
+        (sent,) = puts(world)
+        grades = [entry["hidden_tests"] for entry in sent["grades"]]
+        assert [grade["status"] for grade in grades] == ["passed", "failed"]
+        assert {grade["sha"] for grade in grades} == {sha}
+        assert {grade["validation"] for grade in grades} == {key_of(path)}
+        assert gradings(world)[0]["tasks"][0]["sha"] == sha
+
+    @pytest.mark.parametrize("source", ["freeze", "ref"])
+    def test_entrant_code_can_read_no_fixture_but_its_own_hidden_files(
+        self, repos, world, write, runtime, tmp_path, monkeypatch, source
+    ):
+        """The entrant's code dumps every file and git object it is given, the container's
+        one mount, and lists the temporary directory beside it (what --host would show)."""
+        temporary = tmp_path / "tmp"
+        temporary.mkdir()
+        monkeypatch.setattr(tempfile, "tempdir", str(temporary))
+        dump = tmp_path / "dump"
+        probed = CHECK + "if [ -f probe.sh ]; then sh probe.sh; fi\n"
+        if source == "freeze":
+            sha = freeze(
+                repos,
+                **{
+                    "hidden/hidden/check.sh": probed,
+                    "../t2/hidden/other.sh": "SENTINEL-OTHER-CASE\n",
+                    "reference.patch": "SENTINEL-REFERENCE\n" + REFERENCE_PATCH,
+                    "faults/whole.patch": "SENTINEL-FAULT\n" + WHOLE,
+                },
+            )
+            spec = sourced(repos, sha)
+        else:
+            sha = repos.tests(probed, HIDDEN_REF, {"unlisted.sh": "SENTINEL-UNLISTED\n"})
+            spec = repos.suite()
+            spec["tasks"][0]["hidden_tests"]["sha"] = sha
+        spec["grading"] = {"remote": str(repos.grading), "image": "node:22"}
+        path = write(spec)
+        assert check(path).code == 0
+        probe = (
+            f"{{ git cat-file --batch-all-objects --batch; find . -type f -exec cat {{}} +; "
+            f"git for-each-ref; ls {temporary}; }} > {dump} 2>&1\n"
+        )
+        head = repos.head("first\nsecond\n", 7, {"probe.sh": probe})
+        world.reports = [report_of({"flash": [trial("j1", head, 7)]})]
+        runtime.write_text("", encoding="utf-8")
+        result = cli("bench", "grade", "b1", "--suite", path, "--json")
+        assert result.code == 0, result.err
+        assert json.loads(result.out)["grades"][0]["status"] == "passed"
+
+        # The one mount is the workspace, and all of it was dumped.
+        words = runtime.read_text(encoding="utf-8").split()
+        assert words.count("--volume") == 1
+        mounted = words[words.index("--volume") + 1].removesuffix(":/work")
+        assert Path(mounted).name.startswith("nimbus-bench-workspace-")
+        seen = dump.read_bytes().decode(errors="replace")
+        assert "probe.sh" in seen and 'classname="hidden"' in seen  # its own hidden file
+        assert "SENTINEL" not in seen
+        assert sha not in seen and str(repos.grading) not in seen
+        assert "nimbus-bench-grade-" not in seen
+        assert list(temporary.iterdir()) == []
+
+    def test_files_other_than_the_validated_ones_grade_nothing(self, repos, world, write):
+        path = write(sourced(repos, freeze(repos)))
+        assert check(path).code == 0
+        records = bench_grading.load_validated()
+        records[key_of(path)]["identity"]["files"]["reference.patch"] = "0" * 64
+        bench_grading.validated_path().write_text(json.dumps(records), encoding="utf-8")
+        world.reports = [report_of({"flash": [trial("j1", repos.head("first\nsecond\n", 7), 7)]})]
+        result = cli("bench", "grade", "b1", "--suite", path, "--host")
+        assert result.code == 1 and "their hashes differ" in result.err
+
+    @pytest.mark.parametrize(
+        ("change", "problem"),
+        [
+            ({"reference": REFERENCE_REF}, "tasks[0].reference: not with fixture_source"),
+            ({"faults": [FAULT_REF]}, "tasks[0].faults: not with fixture_source"),
+            ({"hidden_tests": {"ref": HIDDEN_REF}}, "hidden_tests.ref: not with fixture_source"),
+            ({"hidden_tests": None}, "fixture_source: only a task with hidden_tests"),
+            ({"fixture_source": {"commit": "main"}}, "fixture_source.commit"),
+            ({"fixture_source": {"repo": "owner/grading"}}, "fixture_source.repo"),
+            ({"fixture_source": {"case_path": "../x"}}, "fixture_source.case_path"),
+        ],
+    )
+    def test_problems_are_named(self, repos, change, problem):
+        spec = sourced(repos, "a" * 40)
+        task = {**spec["tasks"][0], **change}
+        with pytest.raises(bench.BenchSuiteError) as caught:
+            bench.parse_suite({**spec, "tasks": [task]})
+        assert problem in str(caught.value)
+
+
+def test_a_repository_that_cannot_be_reached_is_not_called_isolated(tmp_path):
+    with pytest.raises(bench_grading._StepError, match="ls-remote"):
+        bench_grading.retrievable(str(tmp_path / "nowhere"), ["a" * 40])

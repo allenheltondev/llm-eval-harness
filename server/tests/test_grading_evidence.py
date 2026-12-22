@@ -10,6 +10,8 @@ bench with none of this dispatches and reports exactly as before.
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from typing import Any
@@ -420,6 +422,122 @@ def test_the_clis_own_json_entry_is_accepted_as_evidence():
         "validated_by": "allen",
     }
     assert problems(entry) == []
+
+
+# --------------------------------------------------------------------------- #
+# Freeze commits (``fixture_source``)
+# --------------------------------------------------------------------------- #
+
+COMMIT = "7" * 40
+SOURCE = {"repo": REMOTE, "commit": COMMIT, "case_path": "cases/retry"}
+
+
+def sourced_task(**overrides: Any) -> dict[str, Any]:
+    sub = {key: HIDDEN[key] for key in ("command", "report", "expected_total")}
+    return graded_task(
+        **{
+            "hidden_tests": sub,
+            "reference": None,
+            "faults": None,
+            "fixture_source": dict(SOURCE),
+            **overrides,
+        }
+    )
+
+
+def sourced_evidence(**overrides: Any) -> dict[str, Any]:
+    task = sourced_task()
+    found = identity(task)
+    found["files"] = {
+        "hidden/tests/hidden/retry.test.ts": "1" * 64,
+        "reference.patch": "2" * 64,
+        "faults/race.patch": "3" * 64,
+    }
+    fault = {"fault": "faults/race.patch", "sha": FAULT_SHA, "fault_semantics": "base+fault"}
+    return evidence(
+        **{
+            "key": key(task),
+            "identity": found,
+            "ref": f"{COMMIT}:cases/retry/hidden",
+            "sha": COMMIT,
+            "reference": "reference.patch",
+            "faults": [{**fault, **run("failed")}],
+            "isolation": {"separate_remote": True, "checked": [COMMIT], "exposed": []},
+            **overrides,
+        }
+    )
+
+
+def test_a_ref_fixtures_key_is_what_it_always_was():
+    """Validations on record before ``fixture_source`` existed must still be found."""
+    assert set(identity()) == {
+        "repository",
+        "remote",
+        "hidden_tests",
+        "base",
+        "reference",
+        "faults",
+        "sandbox",
+    }
+    canonical = json.dumps(identity(), sort_keys=True).encode()
+    assert key() == hashlib.sha256(canonical).hexdigest()
+
+
+def test_freeze_commit_evidence_is_held_to_the_fixture_and_keyed_without_its_files():
+    body = sourced_evidence()
+    assert problems(body, sourced_task()) == []
+    assert fixtures.key_of(body["identity"]) == key(sourced_task())
+
+
+@pytest.mark.parametrize("field", ["commit", "case_path", "repo"])
+def test_evidence_of_another_freeze_commit_or_case_is_refused(field):
+    other = {"commit": "8" * 40, "case_path": "cases/other", "repo": REMOTE + "x"}[field]
+    task = sourced_task(fixture_source={**SOURCE, field: other})
+    assert key(task) != key(sourced_task())
+    found = problems(sourced_evidence(), task)
+    assert any(p.startswith(f"identity.fixture_source.{field}:") for p in found), found
+
+
+@pytest.mark.parametrize(
+    ("change", "problem"),
+    [
+        (lambda e: e["identity"].update(files={}), "ok needs the hash of reference.patch"),
+        (lambda e: e["identity"]["files"].update({"case.yaml": "1" * 64}), "case.yaml"),
+        (lambda e: e["identity"]["files"].update({"reference.patch": "x"}), "expected a SHA-256"),
+        (lambda e: e["identity"]["files"].update({"faults/b.patch": "1" * 64}), "faults: ran"),
+        (lambda e: e.update(sha=HIDDEN_SHA), "sha:"),
+        (lambda e: e["faults"][0].pop("fault_semantics"), "faults[0].fault_semantics"),
+        (lambda e: e.update(status="patch_failed", ok=False), "patch_failed names the patch"),
+    ],
+)
+def test_each_freeze_commit_inconsistency_is_refused(change, problem):
+    body = sourced_evidence()
+    change(body)
+    found = problems(body, sourced_task())
+    assert any(problem in p for p in found), found
+
+
+def test_ref_evidence_is_no_evidence_of_a_freeze_commit_fixture():
+    assert any(p.startswith("identity:") for p in problems(evidence(), sourced_task()))
+    assert any(p.startswith("identity:") for p in problems(sourced_evidence()))
+
+
+def test_a_bench_and_a_suite_take_a_freeze_commit_fixture():
+    empty = new_bench({"benchmark_id": "gb", "workflow": "build", "grading": GRADING}, catalog())
+    b = add_task(empty, sourced_task(fixture_source={**SOURCE, "case_path": "cases/retry/"}))
+    assert b["tasks"][0]["fixture_source"] == SOURCE
+    assert from_bench(b)["tasks"][0]["fixture_source"] == SOURCE
+    assert add_task(b, sourced_task(tags=["ui"]))["tasks"][0]["tags"] == ["ui"]
+    with pytest.raises(ConflictError, match="never changes"):
+        add_task(b, sourced_task(fixture_source={**SOURCE, "commit": "8" * 40}))
+    for bad, message in (
+        ({"reference": REFERENCE}, "reference: not with fixture_source"),
+        ({"hidden_tests": None}, "missing: hidden_tests"),
+        ({"hidden_tests": HIDDEN}, "hidden_tests.sha: not with fixture_source"),
+        ({"fixture_source": {**SOURCE, "repo": "https://x@github.com/a/b"}}, "credentials"),
+    ):
+        with pytest.raises(BadRequestError, match=message):
+            add_task(empty, sourced_task(**bad))
 
 
 # --------------------------------------------------------------------------- #

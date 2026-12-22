@@ -189,7 +189,7 @@ def grading_definitions(
             record = current.get(key)
             found[task_id] = {
                 "validation": key,
-                "sha": task["hidden_tests"]["sha"],
+                "sha": fixtures.hidden_sha(task),
                 "expected_total": task["hidden_tests"]["expected_total"],
                 "tests_digest": record.get("tests_digest") if is_ok(record) else None,
                 "source": "fixture",
