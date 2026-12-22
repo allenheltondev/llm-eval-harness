@@ -39,6 +39,7 @@ from nimbus.agentjobs import fixtures
 from nimbus.agentjobs.validations import ValidationStore, is_ok, parse_time, validation_pk
 from nimbus.errors import BadRequestError, ConflictError, NotFoundError
 from nimbus.store import ddb_items
+from nimbus.tenants import DEFAULT_TENANT
 
 logger = logging.getLogger(__name__)
 
@@ -92,14 +93,14 @@ class Starter(Protocol):
     #: What kind of machine: only a starter of the same kind can be asked about one.
     host: str
 
-    def start(self, key: str, run_id: str) -> str: ...
+    def start(self, key: str, run_id: str, tenant: str) -> str: ...
 
     def ended(self, build_id: str) -> bool: ...
 
 
 class CodeBuildStarter:
-    """One build of the stack's validator project per run. A build is given two names (the
-    identity's key and the run's id); it reads the rest from the table."""
+    """One build of the stack's validator project per run. A build is given three names (the
+    identity's key, the run's id and the tenant); it reads the rest from the table."""
 
     host = CODEBUILD
 
@@ -116,13 +117,14 @@ class CodeBuildStarter:
             self._client = boto3.client("codebuild", region_name=self._region)
         return self._client
 
-    def start(self, key: str, run_id: str) -> str:
+    def start(self, key: str, run_id: str, tenant: str) -> str:
         build = self.client.start_build(
             projectName=self._project,
             idempotencyToken=run_id,
             environmentVariablesOverride=[
                 {"name": "NIMBUS_VALIDATION_KEY", "value": key, "type": "PLAINTEXT"},
                 {"name": "NIMBUS_VALIDATION_RUN", "value": run_id, "type": "PLAINTEXT"},
+                {"name": "NIMBUS_VALIDATION_TENANT", "value": tenant, "type": "PLAINTEXT"},
             ],
         )
         return str(build["build"]["id"])
@@ -134,7 +136,7 @@ class CodeBuildStarter:
 
 class MicrovmStarter:
     """One MicroVM of the stack's validator image per run (:mod:`nimbus.worker.microvm`). It
-    is given the same two names as a build, and terminates itself when the run is over."""
+    is given the same three names as a build, and terminates itself when the run is over."""
 
     host = MICROVM
     #: Three repeats on two trees and up to 20 faults, at 10 minutes a run: as the build's.
@@ -157,7 +159,7 @@ class MicrovmStarter:
             self._client = boto3.client("lambda-microvms", region_name=self._region)
         return self._client
 
-    def start(self, key: str, run_id: str) -> str:
+    def start(self, key: str, run_id: str, tenant: str) -> str:
         partition = self._image.split(":")[1]
         connector = (
             f"arn:{partition}:lambda:{self._region}:aws:network-connector:aws-network-connector"
@@ -176,7 +178,7 @@ class MicrovmStarter:
                 "autoResumeEnabled": False,
             },
             logging={"cloudWatch": {"logGroup": self._log_group, "logStream": f"run/{run_id}"}},
-            runHookPayload=json.dumps({"key": key, "run_id": run_id}),
+            runHookPayload=json.dumps({"key": key, "run_id": run_id, "tenant": tenant}),
             clientToken=run_id,
         )
         return str(started["microvmId"])
@@ -197,10 +199,11 @@ class MicrovmStarter:
 
 
 class RunStore:
-    """The latest run of each validation identity, on the shared table."""
+    """The latest run of each of one tenant's validation identities, on the shared table."""
 
-    def __init__(self, table: Any) -> None:
+    def __init__(self, table: Any, *, tenant: str = DEFAULT_TENANT) -> None:
         self._table = table
+        self.tenant = tenant
 
     def get(self, key: str) -> dict[str, Any] | None:
         found = self._read(key)
@@ -208,7 +211,7 @@ class RunStore:
 
     def _read(self, key: str) -> tuple[dict[str, Any], str] | None:
         item = self._table.get_item(
-            Key={"pk": validation_pk(key), "sk": RUN_SK}, ConsistentRead=True
+            Key={"pk": validation_pk(key, self.tenant), "sk": RUN_SK}, ConsistentRead=True
         ).get("Item")
         run = ddb_items.parse_json(item.get("run"), default=None) if item else None
         return (run, item["rev"]) if isinstance(run, dict) else None
@@ -228,7 +231,7 @@ class RunStore:
             try:
                 self._table.put_item(
                     Item={
-                        "pk": validation_pk(key),
+                        "pk": validation_pk(key, self.tenant),
                         "sk": RUN_SK,
                         "rev": secrets.token_hex(8),
                         "run": ddb_items.dump_json(wanted),
@@ -584,7 +587,7 @@ def _start(
 ) -> dict[str, Any] | None:
     """Hand a claimed run to a machine."""
     try:
-        build_id = starter.start(run["key"], run["run_id"])
+        build_id = starter.start(run["key"], run["run_id"], runs.tenant)
     except (ClientError, BotoCoreError) as exc:
         code = (
             exc.response.get("Error", {}).get("Code")

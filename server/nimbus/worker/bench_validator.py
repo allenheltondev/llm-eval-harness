@@ -51,6 +51,7 @@ from nimbus.agentjobs.validation_runs import (
 from nimbus.agentjobs.validations import ValidationStore
 from nimbus.cli import bench, bench_grading
 from nimbus.errors import AppError
+from nimbus.tenants import DEFAULT_TENANT
 
 logger = logging.getLogger("nimbus.bench_validator")
 
@@ -201,13 +202,14 @@ def execute(
     key: str,
     run_id: str,
     *,
+    tenant: str = DEFAULT_TENANT,
     secret_id: str | None,
     region: str,
     build_id: str | None = None,
     secrets_client: Any | None = None,
 ) -> dict[str, Any] | None:
     """Carry out one run; its outcome, or ``None`` when it was not this machine's to do."""
-    runs = RunStore(table)
+    runs = RunStore(table, tenant=tenant)
     started = {"state": RUNNING, "started_at": datetime.now(UTC).isoformat()}
     if build_id:
         started["build_id"] = build_id
@@ -219,7 +221,7 @@ def execute(
     before = dict(os.environ)
     try:
         os.environ.update(git_access(grading_token(secret_id, region, secrets_client), private))
-        outcome = _validate(run, ValidationStore(table))
+        outcome = _validate(run, ValidationStore(table, tenant=tenant))
     except RunnerError as exc:
         outcome = failed_outcome(RUNNER, str(exc))
     except AppError as exc:
@@ -259,6 +261,7 @@ def main() -> int:
         build_table(os.environ["NIMBUS_EVAL_TABLE"], region),
         os.environ["NIMBUS_VALIDATION_KEY"],
         os.environ["NIMBUS_VALIDATION_RUN"],
+        tenant=os.environ["NIMBUS_VALIDATION_TENANT"],
         secret_id=os.environ.get("NIMBUS_GRADING_CREDENTIAL_SECRET"),
         region=region,
         build_id=os.environ.get("CODEBUILD_BUILD_ID")

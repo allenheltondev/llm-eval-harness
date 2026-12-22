@@ -555,7 +555,12 @@ def test_updraft_is_reached_by_url_with_a_key_kept_in_a_secret(
         for s in policy["Statement"]
         if isinstance(s, dict) and "Action" in s
     ]
-    (grant,) = [s for s in statements if s["Resource"] == {"Fn::Ref": "UpdraftApiKeySecret"}]
+    own = {"Fn::Ref": "UpdraftApiKeySecret"}
+    (grant,) = [s for s in statements if isinstance(s["Resource"], list) and own in s["Resource"]]
+    # And the other tenants' keys: filled by the server, made by `nimbus tenants create`.
+    _, tenants = grant["Resource"]
+    assert tenants["Fn::Sub"].endswith(":secret:/nimbus/${AWS::StackName}/tenant/*")
+    assert env["NIMBUS_TENANT_SECRET_PREFIX"] == {"Fn::Sub": "/nimbus/${AWS::StackName}/tenant"}
     assert sorted(grant["Action"]) == [
         "secretsmanager:GetSecretValue",
         "secretsmanager:PutSecretValue",

@@ -31,6 +31,13 @@ class AppError(Exception):
         super().__init__(message)
 
 
+class ForbiddenError(AppError):
+    """A valid token for someone who has not been granted this stack."""
+
+    status_code = status.HTTP_403_FORBIDDEN
+    code = "forbidden"
+
+
 class NotFoundError(AppError):
     status_code = status.HTTP_404_NOT_FOUND
     code = "not_found"

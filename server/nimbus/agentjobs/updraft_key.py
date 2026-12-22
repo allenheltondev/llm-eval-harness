@@ -28,6 +28,7 @@ from typing import Any, Literal
 from nimbus.agentjobs import updraft as contract
 from nimbus.config import Settings
 from nimbus.errors import UpstreamError
+from nimbus.tenants import DEFAULT_TENANT, tenant_ok
 
 logger = logging.getLogger(__name__)
 
@@ -168,16 +169,30 @@ class SecretsManagerKeyStore:
         return stored
 
 
-def key_store(settings: Settings) -> SecretsManagerKeyStore | None:
-    """The secret this server keeps the key in, if it has one."""
+def key_store(settings: Settings, tenant: str = DEFAULT_TENANT) -> SecretsManagerKeyStore | None:
+    """The secret this server keeps the tenant's key in, if it has one. A tenant's own is
+    made by ``nimbus tenants create``: the server may fill it, not create it."""
+    if tenant != DEFAULT_TENANT:
+        if not settings.tenant_secret_prefix:
+            return None
+        return SecretsManagerKeyStore(
+            tenant_secret(settings.tenant_secret_prefix, tenant), settings.aws_region
+        )
     if not settings.updraft_api_key_secret:
         return None
     return SecretsManagerKeyStore(settings.updraft_api_key_secret, settings.aws_region)
 
 
-def current_key(settings: Settings) -> StoredKey | None:
-    """The key this server sends: the environment's, else the secret's, else none."""
-    if settings.updraft_api_key:
+def tenant_secret(prefix: str, tenant: str) -> str:
+    """The name of the secret holding a tenant's Updraft API key."""
+    return f"{prefix}/{tenant_ok(tenant)}/updraft-api-key"
+
+
+def current_key(settings: Settings, tenant: str = DEFAULT_TENANT) -> StoredKey | None:
+    """The key this server sends for the tenant: the environment's, else the secret's, else
+    none. The environment's and the stack's own secret are the default tenant's: another
+    tenant with no key of its own has none, never that one."""
+    if settings.updraft_api_key and tenant == DEFAULT_TENANT:
         return StoredKey(settings.updraft_api_key, "environment")
-    store = key_store(settings)
+    store = key_store(settings, tenant)
     return store.get() if store is not None else None

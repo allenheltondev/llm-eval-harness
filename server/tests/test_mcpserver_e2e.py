@@ -67,6 +67,7 @@ def stack(monkeypatch) -> dict[str, Any]:
 
     table, updraft = FakeTable(), FakeUpdraft()
     updraft.catalog = titled()
+    monkeypatch.setattr("nimbus.evals.ddb_reader.build_table", lambda name, region: table)
     yield {"keys": keys, "directory": directory, "table": table, "updraft": updraft}
 
 

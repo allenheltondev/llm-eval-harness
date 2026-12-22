@@ -50,6 +50,7 @@ from nimbus.agentjobs.teams import require_runnable
 from nimbus.errors import BadRequestError, ConflictError, NotFoundError
 from nimbus.store import ddb_items
 from nimbus.store.ddb_items import GSI1_PK, GSI1_SK
+from nimbus.tenants import DEFAULT_TENANT, listing, scoped
 
 SUITE_PARTITION = "BENCHSUITE"
 REVISION_PREFIX = "REV#"
@@ -70,8 +71,8 @@ _TASK_KEYS = {"id", "issue", "issue_title", "tags", "difficulty", *fixtures.FIXT
 _HASHED = ("format", "repository", "grading", "tasks")
 
 
-def suite_key(suite_id: str) -> str:
-    return f"{SUITE_PARTITION}#{suite_id}"
+def suite_key(suite_id: str, tenant: str = DEFAULT_TENANT) -> str:
+    return scoped(SUITE_PARTITION, tenant, suite_id)
 
 
 def revision_key(revision: int) -> str:
@@ -282,10 +283,11 @@ def summary(version: Mapping[str, Any]) -> dict[str, Any]:
 
 
 class SuiteStore:
-    """Suite versions on the shared table: written once, never changed."""
+    """One tenant's suite versions on the shared table: written once, never changed."""
 
-    def __init__(self, table: Any) -> None:
+    def __init__(self, table: Any, *, tenant: str = DEFAULT_TENANT) -> None:
         self._table = table
+        self.tenant = tenant
 
     def revisions(self, suite_id: str) -> list[dict[str, Any]]:
         """Every version of the suite, oldest first."""
@@ -293,7 +295,7 @@ class SuiteStore:
         start: dict[str, Any] | None = None
         while True:
             kwargs: dict[str, Any] = {
-                "KeyConditionExpression": Key("pk").eq(suite_key(suite_id))
+                "KeyConditionExpression": Key("pk").eq(suite_key(suite_id, self.tenant))
                 & Key("sk").begins_with(REVISION_PREFIX)
             }
             if start is not None:
@@ -313,7 +315,8 @@ class SuiteStore:
             listed = self.revisions(suite_id)
             return listed[-1] if listed else None
         item = self._table.get_item(
-            Key={"pk": suite_key(suite_id), "sk": revision_key(revision)}, ConsistentRead=True
+            Key={"pk": suite_key(suite_id, self.tenant), "sk": revision_key(revision)},
+            ConsistentRead=True,
         ).get("Item")
         return ddb_items.parse_json(item.get("suite"), default=None) if item else None
 
@@ -330,7 +333,7 @@ class SuiteStore:
         with how many revisions it has."""
         response = self._table.query(
             IndexName=ddb_items.GSI1_INDEX_NAME,
-            KeyConditionExpression=Key(GSI1_PK).eq(SUITE_PARTITION),
+            KeyConditionExpression=Key(GSI1_PK).eq(listing(SUITE_PARTITION, self.tenant)),
             ScanIndexForward=False,
             Limit=MAX_LISTED,
         )
@@ -352,9 +355,9 @@ class SuiteStore:
         try:
             self._table.put_item(
                 Item={
-                    "pk": suite_key(version["suite_id"]),
+                    "pk": suite_key(version["suite_id"], self.tenant),
                     "sk": revision_key(version["revision"]),
-                    GSI1_PK: SUITE_PARTITION,
+                    GSI1_PK: listing(SUITE_PARTITION, self.tenant),
                     GSI1_SK: version["created_at"],
                     "hash": version["hash"],
                     "suite": ddb_items.dump_json(version),

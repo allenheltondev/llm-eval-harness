@@ -27,6 +27,7 @@ from nimbus.agentjobs.validations import ValidationStore
 from nimbus.config import Settings, get_settings
 from nimbus.errors import AppError, BadRequestError, NotFoundError
 from nimbus.evals.ddb_reader import build_table
+from nimbus.tenants import Tenant, get_tenant
 
 router = APIRouter(tags=["agent-jobs"])
 
@@ -46,29 +47,35 @@ class AgentJobsUnavailableError(AppError):
     code = "agent_jobs_unavailable"
 
 
-def get_agent_job_store(settings: Settings = Depends(get_settings)) -> AgentJobStore | None:
+def get_agent_job_store(
+    settings: Settings = Depends(get_settings), tenant: Tenant = Depends(get_tenant)
+) -> AgentJobStore | None:
     """FastAPI dependency: the store, or ``None`` when this server has no table."""
     if not settings.eval_table:
         return None
     return AgentJobStore(
         build_table(settings.eval_table, settings.aws_region),
         retention_days=settings.history_retention_days,
+        sees=tenant.sees_job,
     )
 
 
-def get_optional_bench_store(settings: Settings = Depends(get_settings)) -> BenchStore | None:
+def get_optional_bench_store(
+    settings: Settings = Depends(get_settings), tenant: Tenant = Depends(get_tenant)
+) -> BenchStore | None:
     """The stored benches (nimbus.agentjobs.benches), or ``None`` without a table."""
     if not settings.eval_table:
         return None
-    return BenchStore(build_table(settings.eval_table, settings.aws_region))
+    return BenchStore(build_table(settings.eval_table, settings.aws_region), tenant=tenant.id)
 
 
 def get_grade_store(
     store: AgentJobStore | None = Depends(get_agent_job_store),
+    tenant: Tenant = Depends(get_tenant),
 ) -> GradeStore | None:
     """Benchmark grades (nimbus.agentjobs.grades), on the jobs' own table; ``None`` without
     one."""
-    return GradeStore(store.table) if store is not None else None
+    return GradeStore(store.table, tenant=tenant.id) if store is not None else None
 
 
 def _require(store: AgentJobStore | None) -> AgentJobStore:
@@ -272,7 +279,9 @@ def get_benchmark_report(
     # validation of exactly that fixture is ok; any other to the definition the CLI
     # recorded.
     expected = (
-        grading_definitions(benchmark_id, bench, grades, ValidationStore(store.table))
+        grading_definitions(
+            benchmark_id, bench, grades, ValidationStore(store.table, tenant=grades.tenant)
+        )
         if grades is not None
         else None
     )
@@ -315,6 +324,7 @@ def put_benchmark_grades(
     request: Request,
     store: AgentJobStore | None = Depends(get_agent_job_store),
     benches: BenchStore | None = Depends(get_optional_bench_store),
+    tenant: Tenant = Depends(get_tenant),
 ) -> dict[str, Any]:
     """Record the hidden-test grade of each named job of the benchmark (``nimbus bench
     grade``), by the same rules and the same code as ``POST /benches/{id}/grades``
@@ -332,8 +342,8 @@ def put_benchmark_grades(
         bench=benches.get(benchmark_id) if benches is not None else None,
         body=body,
         jobs=store,
-        grades=GradeStore(store.table),
-        validations=ValidationStore(store.table),
+        grades=GradeStore(store.table, tenant=tenant.id),
+        validations=ValidationStore(store.table, tenant=tenant.id),
         recorded_by=recorder(getattr(request.state, "user", None)),
     )
 

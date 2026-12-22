@@ -19,6 +19,7 @@ from nimbus.agentjobs import updraft as contract
 from nimbus.agentjobs.updraft_key import StoredKey, current_key, key_store
 from nimbus.config import Settings, get_settings
 from nimbus.errors import AppError, BadRequestError, ConflictError
+from nimbus.tenants import Tenant, get_tenant
 
 router = APIRouter(tags=["settings"])
 
@@ -38,7 +39,12 @@ def _auth(settings: Settings, stored: StoredKey | None) -> str:
     return "none"
 
 
-def _view(settings: Settings, stored: StoredKey | None) -> dict[str, Any]:
+def _from_environment(settings: Settings, tenant: Tenant) -> bool:
+    """Whether the tenant's key is the environment's, which only the default one's can be."""
+    return bool(settings.updraft_api_key) and tenant.is_default
+
+
+def _view(settings: Settings, stored: StoredKey | None, tenant: Tenant) -> dict[str, Any]:
     return {
         "url": settings.updraft_url,
         "auth": _auth(settings, stored),
@@ -52,29 +58,34 @@ def _view(settings: Settings, stored: StoredKey | None) -> dict[str, Any]:
         },
         # Only a key kept in the stack's secret can be set here; one from the environment
         # is changed where it is set.
-        "can_set_key": key_store(settings) is not None and not settings.updraft_api_key,
+        "can_set_key": key_store(settings, tenant.id) is not None
+        and not _from_environment(settings, tenant),
         "scopes": sorted(set(contract.SCOPES.values())),
     }
 
 
 @router.get("/settings/updraft")
-def get_updraft_settings(settings: Settings = Depends(get_settings)) -> dict[str, Any]:
+def get_updraft_settings(
+    settings: Settings = Depends(get_settings), tenant: Tenant = Depends(get_tenant)
+) -> dict[str, Any]:
     """The Updraft connection: URL, how it authenticates, and the key's prefix and age."""
-    return _view(settings, current_key(settings))
+    return _view(settings, current_key(settings, tenant.id), tenant)
 
 
 @router.put("/settings/updraft/api-key")
 def set_updraft_key(
-    spec: dict[str, Any] = Body(...), settings: Settings = Depends(get_settings)
+    spec: dict[str, Any] = Body(...),
+    settings: Settings = Depends(get_settings),
+    tenant: Tenant = Depends(get_tenant),
 ) -> dict[str, Any]:
     """Set or rotate the installation's Updraft API key. Write-only: the answer shows its
     prefix and when it was set, never the key."""
-    if settings.updraft_api_key:
+    if _from_environment(settings, tenant):
         raise ConflictError(
             "This server's Updraft API key is set by NIMBUS_UPDRAFT_API_KEY; change it there",
             detail={"source": "environment"},
         )
-    store = key_store(settings)
+    store = key_store(settings, tenant.id)
     if store is None:
         raise KeyStoreUnavailableError(
             "This server has no secret to keep an Updraft API key in: deploy the stack, or "
@@ -89,4 +100,4 @@ def set_updraft_key(
             f"{contract.MAX_KEY_LENGTH} letters, digits or _.~+/=-",
             detail={"field": "api_key"},
         )
-    return _view(settings, store.put(key))
+    return _view(settings, store.put(key), tenant)

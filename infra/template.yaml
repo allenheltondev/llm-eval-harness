@@ -844,6 +844,8 @@ Resources:
           # Updraft's well-known URL unless the stack names another (UpdraftUrl).
           NIMBUS_UPDRAFT_URL: !If [HasUpdraftUrl, !Ref UpdraftUrl, 'https://updraft.readysetcloud.io']
           NIMBUS_UPDRAFT_API_KEY_SECRET: !Ref UpdraftApiKeySecret
+          # The other tenants' keys, one secret each, made by `nimbus tenants create`.
+          NIMBUS_TENANT_SECRET_PREFIX: !Sub /nimbus/${AWS::StackName}/tenant
           # Where validate_bench runs hidden tests; unset, it can start none.
           NIMBUS_BENCH_VALIDATOR_PROJECT: !If
             - DeployBenchValidatorProject
@@ -960,7 +962,9 @@ Resources:
               Action:
                 - secretsmanager:GetSecretValue
                 - secretsmanager:PutSecretValue
-              Resource: !Ref UpdraftApiKeySecret
+              Resource:
+                - !Ref UpdraftApiKeySecret
+                - !Sub arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:/nimbus/${AWS::StackName}/tenant/*
             # Starting a hidden-test validation, and telling one whose machine died.
             - !If
               - DeployBenchValidatorProject

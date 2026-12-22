@@ -84,13 +84,15 @@ class Machines:
     def __init__(self, table: FakeTable) -> None:
         self.table = table
         self.started: list[tuple[str, str]] = []
+        self.tenants: list[str] = []
         self.gone: set[str] = set()
         self.refuse = False
 
-    def start(self, key: str, run_id: str) -> str:
+    def start(self, key: str, run_id: str, tenant: str) -> str:
         if self.refuse:
             raise ClientError({"Error": {"Code": "AccountLimitExceededException"}}, "StartBuild")
         self.started.append((key, run_id))
+        self.tenants.append(tenant)
         return f"validator:{run_id}"
 
     def ended(self, build_id: str) -> bool:
@@ -102,6 +104,7 @@ class Machines:
             self.table,
             key,
             run_id,
+            tenant=self.tenants[index],
             secret_id="grading",
             region="us-east-1",
             build_id=f"validator:{run_id}",
@@ -376,6 +379,24 @@ async def test_a_broken_fixture_names_its_gate_and_records_nothing(
     assert f"failed at the {gate} gate ({error})" in blocker["message"]
     # Asking again reads; it does not run the failure over.
     assert len(machines.started) == 1
+
+
+async def test_a_tenants_validation_is_run_and_recorded_as_its_own(server, repos, table, machines):
+    await make(server, repos, sourced(repos, freeze(repos)))
+    bench = BenchStore(table).require("b1")
+    acme = {
+        "validations": ValidationStore(table, tenant="acme"),
+        "runs": RunStore(table, tenant="acme"),
+    }
+    assert ask(table, machines, bench, **acme)["counts"] == {"queued": 1}
+    assert machines.tenants == ["acme"]
+    assert machines.run()["ok"] is True
+    assert ask(table, machines, bench, **acme)["all_validated"] is True
+    key = machines.started[0][0]
+    written = {i["pk"] for i in table.items if i["pk"].startswith("VALIDATION#")}
+    assert written == {f"VALIDATION#T#acme#{key}"}
+    # The very same fixture, asked for by the default tenant: not validated, and not told so.
+    assert ask(table, machines, bench)["counts"] == {"queued": 1}
 
 
 async def test_a_fixture_an_entrant_could_fetch_fails_at_isolation(server, repos, table, machines):
@@ -822,6 +843,7 @@ def test_main_runs_the_run_the_build_was_given(table, machines, monkeypatch):
         "NIMBUS_EVAL_TABLE": "t",
         "NIMBUS_VALIDATION_KEY": key,
         "NIMBUS_VALIDATION_RUN": run_id,
+        "NIMBUS_VALIDATION_TENANT": "default",
         "CODEBUILD_BUILD_ID": "validator:x",
     }.items():
         monkeypatch.setenv(name, value)
@@ -848,7 +870,7 @@ def test_importing_the_machine_brings_in_no_model_provider():
 # --------------------------------------------------------------------------- #
 
 
-def test_a_build_is_named_a_key_and_a_run_and_nothing_else():
+def test_a_build_is_named_a_key_a_run_and_a_tenant_and_nothing_else():
     class Client:
         builds: list[dict[str, Any]] = [{"buildStatus": "IN_PROGRESS"}]
         calls: list[dict[str, Any]] = []
@@ -862,12 +884,13 @@ def test_a_build_is_named_a_key_and_a_run_and_nothing_else():
 
     client = Client()
     starter = CodeBuildStarter("p", "us-east-1", client)
-    assert starter.start("k", "r") == "p:1"
+    assert starter.start("k", "r", "acme") == "p:1"
     (given,) = client.calls
     assert given["projectName"] == "p" and given["idempotencyToken"] == "r"
     assert {v["name"]: v["value"] for v in given["environmentVariablesOverride"]} == {
         "NIMBUS_VALIDATION_KEY": "k",
         "NIMBUS_VALIDATION_RUN": "r",
+        "NIMBUS_VALIDATION_TENANT": "acme",
     }
     assert starter.ended("p:1") is False
     client.builds = [{"buildStatus": "FAILED"}]
@@ -883,7 +906,7 @@ def test_the_starter_is_there_when_the_stack_names_a_project():
     assert isinstance(found, CodeBuildStarter)
 
 
-def test_a_microvm_is_given_a_key_and_a_run_and_no_way_in():
+def test_a_microvm_is_given_a_key_a_run_and_a_tenant_and_no_way_in():
     class Client:
         state: Any = "RUNNING"
         calls: list[dict[str, Any]] = []
@@ -901,9 +924,9 @@ def test_a_microvm_is_given_a_key_and_a_run_and_no_way_in():
     image = "arn:aws:lambda:us-east-1:123456789012:microvm-image:nimbus-bench-validator"
     role = "arn:aws:iam::123456789012:role/validator"
     starter = MicrovmStarter(image, role, "logs", "us-east-1", client)
-    assert starter.start("k", "r") == "mvm-1"
+    assert starter.start("k", "r", "acme") == "mvm-1"
     (given,) = client.calls
-    assert json.loads(given["runHookPayload"]) == {"key": "k", "run_id": "r"}
+    assert json.loads(given["runHookPayload"]) == {"key": "k", "run_id": "r", "tenant": "acme"}
     assert given["imageIdentifier"] == image and given["executionRoleArn"] == role
     assert given["clientToken"] == "r"
     assert [c.rsplit(":", 1)[1] for c in given["ingressNetworkConnectors"]] == ["NO_INGRESS"]

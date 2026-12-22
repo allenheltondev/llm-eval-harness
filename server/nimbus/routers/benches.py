@@ -63,6 +63,7 @@ from nimbus.config import Settings, get_settings
 from nimbus.errors import AppError, BadRequestError
 from nimbus.evals.ddb_reader import build_table
 from nimbus.routers.agent_jobs import AgentJobsUnavailableError, get_agent_job_store
+from nimbus.tenants import Tenant, get_tenant
 
 router = APIRouter(tags=["benches"])
 
@@ -72,17 +73,21 @@ class BenchesUnavailableError(AppError):
     code = "agent_jobs_unavailable"
 
 
-def get_bench_store(settings: Settings = Depends(get_settings)) -> BenchStore:
+def get_bench_store(
+    settings: Settings = Depends(get_settings), tenant: Tenant = Depends(get_tenant)
+) -> BenchStore:
     if not settings.eval_table:
         raise BenchesUnavailableError(
             "Benchmarks are stored in the deployed table; this server has none configured"
         )
-    return BenchStore(build_table(settings.eval_table, settings.aws_region))
+    return BenchStore(build_table(settings.eval_table, settings.aws_region), tenant=tenant.id)
 
 
-def get_updraft(settings: Settings = Depends(get_settings)) -> UpdraftClient:
+def get_updraft(
+    settings: Settings = Depends(get_settings), tenant: Tenant = Depends(get_tenant)
+) -> UpdraftClient:
     """Updraft at its URL with this installation's API key."""
-    stored = current_key(settings) if settings.updraft_url else None
+    stored = current_key(settings, tenant.id) if settings.updraft_url else None
     if settings.updraft_url and stored is not None:
         return UpdraftClient(settings.updraft_url, api_key=stored.checked())
     if settings.updraft_url:
@@ -98,12 +103,12 @@ def get_updraft(settings: Settings = Depends(get_settings)) -> UpdraftClient:
 
 def get_validation_store(store: BenchStore = Depends(get_bench_store)) -> ValidationStore:
     """Validation records, on the benches' own table."""
-    return ValidationStore(store.table)
+    return ValidationStore(store.table, tenant=store.tenant)
 
 
 def get_run_store(store: BenchStore = Depends(get_bench_store)) -> RunStore:
     """The validations this stack ran, on the benches' own table."""
-    return RunStore(store.table)
+    return RunStore(store.table, tenant=store.tenant)
 
 
 def get_validation_starter(settings: Settings = Depends(get_settings)) -> Starter | None:
@@ -419,7 +424,7 @@ def post_grades(
         bench=store.require(benchmark_id),
         body=body,
         jobs=jobs,
-        grades=GradeStore(jobs.table),
+        grades=GradeStore(jobs.table, tenant=store.tenant),
         validations=validations,
         recorded_by=recorder(getattr(request.state, "user", None)),
     )

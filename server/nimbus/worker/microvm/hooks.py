@@ -75,7 +75,7 @@ def serve_pulls(path: Path = PULLS) -> None:
 
 
 def validator_env(
-    key: str, run_id: str, microvm_id: str, environ: Mapping[str, str]
+    key: str, run_id: str, tenant: str, microvm_id: str, environ: Mapping[str, str]
 ) -> dict[str, str]:
     """All of the validator's environment."""
     return {
@@ -88,6 +88,7 @@ def validator_env(
         **{name: environ[name] for name in PASSED_ON},
         "NIMBUS_VALIDATION_KEY": key,
         "NIMBUS_VALIDATION_RUN": run_id,
+        "NIMBUS_VALIDATION_TENANT": tenant,
         "NIMBUS_VALIDATION_MACHINE": microvm_id,
     }
 
@@ -99,7 +100,7 @@ def terminate(microvm_id: str) -> None:
     client.terminate_microvm(microvmIdentifier=microvm_id)
 
 
-def run(key: str, run_id: str, microvm_id: str) -> None:
+def run(key: str, run_id: str, tenant: str, microvm_id: str) -> None:
     try:
         serve_pulls()
         done = subprocess.run(
@@ -110,7 +111,7 @@ def run(key: str, run_id: str, microvm_id: str) -> None:
             group=GID,
             extra_groups=[],
             cwd="/",
-            env=validator_env(key, run_id, microvm_id, os.environ),
+            env=validator_env(key, run_id, tenant, microvm_id, os.environ),
         )
         log(f"validator exited {done.returncode}")
     except Exception as exc:  # noqa: BLE001 - the microVM must still end
@@ -121,12 +122,15 @@ def run(key: str, run_id: str, microvm_id: str) -> None:
         log(f"could not terminate: {type(exc).__name__}: {exc}")
 
 
-def asked(body: bytes) -> tuple[str, str, str] | None:
-    """``(key, run id, microVM id)`` of a ``/run`` request; ``None`` if it is not one."""
+def asked(body: bytes) -> tuple[str, ...] | None:
+    """``(key, run id, tenant, microVM id)`` of a ``/run`` request; ``None`` if it is not one."""
     try:
         request = json.loads(body)
         payload = json.loads(request["runHookPayload"])
-        found: tuple[Any, Any, Any] = (payload["key"], payload["run_id"], request["microvmId"])
+        found: tuple[Any, ...] = (
+            *(payload[name] for name in ("key", "run_id", "tenant")),
+            request["microvmId"],
+        )
     except (ValueError, KeyError, TypeError):
         return None
     return found if all(isinstance(value, str) and value for value in found) else None

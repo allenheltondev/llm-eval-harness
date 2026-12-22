@@ -289,6 +289,21 @@ Updraft job.
    varies within a team, or trials were excluded. A ranking also needs 20 decided, paired
    tasks: trials of one task do not add to that.
 
+### Whose benchmarks
+
+Benches, suites, grades and validation evidence belong to the caller's **tenant**
+([`nimbus tenants`](cli.md#tenants)): the one their sign-in, or the user their MCP key acts
+as, is assigned to. A request cannot name one. Another tenant's bench answers 404, two
+tenants may use the same ids, and the same fixture is validated in each.
+
+| Tenant | Key |
+|---|---|
+| `default`, and everything stored before tenants | `BENCHMARK#{id}`, `BENCHSUITE#{id}`, `VALIDATION#{key}` |
+| any other | `BENCHMARK#T#{tenant}#{id}`, and so on |
+
+Jobs arrive naming an Updraft installation. A tenant sees the jobs of the installations
+connected to it, and `default` sees the rest.
+
 ### Hidden tests
 
 A task's hidden tests are a test suite no entrant sees. They are Nimbus's, start to finish:

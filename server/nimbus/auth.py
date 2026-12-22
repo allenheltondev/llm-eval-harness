@@ -61,7 +61,7 @@ from fastapi import Depends, Request, status
 from jwt import PyJWK, PyJWTError
 
 from nimbus.config import Settings, get_settings
-from nimbus.errors import AppError, UpstreamError
+from nimbus.errors import AppError, ForbiddenError, UpstreamError
 from nimbus.mcpserver.grant import Grant, KeyUser
 
 logger = logging.getLogger(__name__)
@@ -78,13 +78,6 @@ MCP_GRANT_SCOPE_KEY = "nimbus.mcp_grant"
 #: The ``token_use`` values a Cognito pool mints, and the claim each one
 #: carries the app client id in.
 _CLIENT_CLAIM_BY_TOKEN_USE = {"id": "aud", "access": "client_id"}
-
-
-class ForbiddenError(AppError):
-    """A valid token for someone who has not been granted this stack."""
-
-    status_code = status.HTTP_403_FORBIDDEN
-    code = "forbidden"
 
 
 class UnauthorizedError(AppError):
