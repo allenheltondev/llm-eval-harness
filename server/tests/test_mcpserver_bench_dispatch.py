@@ -444,6 +444,26 @@ async def test_a_partial_fixture_is_refused_naming_what_is_missing(server):
 # --------------------------------------------------------------------------- #
 
 
+async def test_a_freeze_commit_task_is_added_validated_and_invalidated_by_its_commit(server):
+    """The whole recording path of a ``fixture_source`` task, over the tools alone."""
+    spec = {"workflow": "build", "grading": evidence_mod.GRADING}
+    record = {"task_id": "retry", "evidence": evidence_mod.sourced_evidence()}
+    await call(server, "create_bench", {"benchmark_id": "b1", **spec})
+    await call(
+        server, "add_bench_tasks", {"benchmark_id": "b1", "tasks": [evidence_mod.sourced_task()]}
+    )
+    recorded = await call(server, "record_bench_validation", {"benchmark_id": "b1", **record})
+    assert recorded["validation"]["validated"] is True
+
+    # The same case at another freeze commit has no validation, and takes none of the old one.
+    moved = evidence_mod.sourced_task(fixture_source={**evidence_mod.SOURCE, "commit": "8" * 40})
+    await call(server, "create_bench", {"benchmark_id": "b2", **spec})
+    added = await call(server, "add_bench_tasks", {"benchmark_id": "b2", "tasks": [moved]})
+    assert added["bench"]["tasks"][0]["validation"]["validated"] is False
+    text = await refused(server, "record_bench_validation", {"benchmark_id": "b2", **record})
+    assert "identity.fixture_source.commit" in text
+
+
 async def build_graded(server) -> None:
     await call(
         server,

@@ -42,7 +42,7 @@ from urllib.parse import urlencode
 import httpx
 import yaml
 
-from nimbus.agentjobs import benches, hidden_tests
+from nimbus.agentjobs import benches, fixtures, hidden_tests
 from nimbus.agentjobs import updraft as contract
 from nimbus.agentjobs.benchmark import MAX_ARMS, MAX_CELLS, MAX_TASKS, MAX_TRIALS
 from nimbus.cli import remote, render
@@ -72,7 +72,16 @@ _TOP_KEYS = {
 }
 _REQUIRED = ("updraft", "repository", "workflow", "actor", "teams", "tasks")
 _UPDRAFT_KEYS = {"url", "api_key"}
-_TASK_KEYS = {"id", "issue", "tags", "base", "reference", "faults", "hidden_tests"}
+_TASK_KEYS = {
+    "id",
+    "issue",
+    "tags",
+    "base",
+    "reference",
+    "faults",
+    "hidden_tests",
+    "fixture_source",
+}
 #: What Updraft and the stack are told of a task. Its hidden tests, reference and faults
 #: never leave this machine's grading.
 _DISPATCHED_TASK_KEYS = ("id", "issue", "tags")
@@ -279,8 +288,13 @@ def _task_grading(task: dict[str, Any], where: str, problems: list[str]) -> dict
         else:
             problems.append(f"{where}.base: expected the full commit SHA every team starts from")
     hidden = task.get("hidden_tests")
+    sourced = task.get("fixture_source") is not None
+    if sourced:
+        source, issues = fixtures.source_problems(task["fixture_source"], f"{where}.fixture_source")
+        problems.extend(issues + fixtures.source_conflicts(task, where))
+        found["fixture_source"] = source
     if hidden is not None:
-        issues = hidden_tests.spec_problems(hidden, f"{where}.hidden_tests")
+        issues = hidden_tests.spec_problems(hidden, f"{where}.hidden_tests", sourced=sourced)
         problems.extend(issues)
         if not issues:
             found["hidden_tests"] = hidden_tests.normalized(hidden)
@@ -288,7 +302,7 @@ def _task_grading(task: dict[str, Any], where: str, problems: list[str]) -> dict
             problems.append(
                 f"{where}.base: a task with hidden_tests names the commit they were validated on"
             )
-    for key in ("reference", "faults"):
+    for key in ("reference", "faults", "fixture_source"):
         if task.get(key) is not None and hidden is None:
             problems.append(f"{where}.{key}: only a task with hidden_tests has one")
     reference = task.get("reference")

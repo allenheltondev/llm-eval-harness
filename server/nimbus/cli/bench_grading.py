@@ -10,9 +10,13 @@ repository, removed afterwards:
 
 1. fetch the task's ``base`` from the benchmark repository, and the hidden ref, the
    ``reference`` and each of the ``faults`` from the grading remote; the hidden ref must
-   be at its pinned ``sha``;
+   be at its pinned ``sha``. A task with a ``fixture_source`` names one freeze commit
+   instead: its case directory's ``hidden/`` is what is overlaid, its reference is ``base``
+   with ``reference.patch`` applied, and each fault is one ``faults/*.patch`` applied to
+   that or to ``base``, whichever it is a diff of (:func:`_apply_fault`). A patch that
+   does not apply is ``patch_failed``;
 2. **isolation**: neither the hidden ref nor the reference, by name or by commit, may be
-   retrievable from the benchmark repository;
+   retrievable from the benchmark repository; nor may a freeze commit;
 3. **base gate**: the hidden paths over ``base``, then ``command``: its report must show
    a hidden test *failing*. A command that only exits non-zero (a broken install or build,
    no report) proves nothing ran, and is an error;
@@ -46,6 +50,7 @@ import argparse
 import asyncio
 import contextlib
 import getpass
+import hashlib
 import json
 import os
 import secrets
@@ -72,6 +77,7 @@ FAILS_ON_REFERENCE = "fails_on_reference"
 NO_REFERENCE = "no_reference"
 FLAKY = "flaky"
 MISSES_FAULT = "misses_fault"
+PATCH_FAILED = "patch_failed"
 NOT_ISOLATED = "not_isolated"
 EXPOSED = "exposed"
 ERROR = "error"
@@ -97,9 +103,12 @@ def repository_url(repository: str) -> str:
     return f"https://github.com/{repository}"
 
 
-def grading_remote(suite: bench.Suite) -> str:
-    """Where the hidden tests and references live: ``grading.remote``, else the benchmark
-    repository itself (which ``validate`` refuses as not isolated)."""
+def grading_remote(suite: bench.Suite, task: dict[str, Any] | None = None) -> str:
+    """Where the hidden tests and references live: the task's ``fixture_source.repo``, else
+    ``grading.remote``, else the benchmark repository itself (which ``validate`` refuses as
+    not isolated)."""
+    if task is not None and task.get("fixture_source"):
+        return task["fixture_source"]["repo"]
     return suite.grading.get("remote") or repository_url(suite.repository)
 
 
@@ -107,9 +116,9 @@ def _same_remote(a: str, b: str) -> bool:
     return fixtures.same_remote(a, b)
 
 
-def isolated(suite: bench.Suite) -> bool:
+def isolated(suite: bench.Suite, task: dict[str, Any] | None = None) -> bool:
     """Whether the grading remote is another repository than the one entrants work in."""
-    return not _same_remote(grading_remote(suite), repository_url(suite.repository))
+    return not _same_remote(grading_remote(suite, task), repository_url(suite.repository))
 
 
 def sandbox_of(suite: bench.Suite) -> dict[str, str] | None:
@@ -128,29 +137,45 @@ class _StepError(Exception):
     """A git step or the command could not be carried out: an ``error``."""
 
 
+class _PatchError(Exception):
+    """A freeze commit's patch does not apply: a verdict on the fixture, ``patch_failed``."""
+
+
 def _git_env() -> dict[str, str]:
     return {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_LITERAL_PATHSPECS": "1"}
 
 
-def _git(directory: Path, *args: str) -> str:
-    """One git step in the scratch repository; its stdout, or :class:`_StepError`."""
+def _run_git(
+    directory: Path, *args: str, stdin: bytes = b"", env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[bytes]:
+    """One git step in the scratch repository, whatever its exit code."""
     try:
-        done = subprocess.run(
+        return subprocess.run(
             ["git", "-C", str(directory), *args],
+            input=stdin,
             capture_output=True,
-            text=True,
             timeout=GIT_TIMEOUT_SECONDS,
-            env=_git_env(),
+            env={**_git_env(), **(env or {})},
             check=False,
         )
     except FileNotFoundError:
         raise AppError("hidden tests need `git`") from None
     except subprocess.TimeoutExpired:
         raise _StepError(f"git {args[0]} timed out after {GIT_TIMEOUT_SECONDS} s") from None
+
+
+def _git_bytes(directory: Path, *args: str, env: dict[str, str] | None = None) -> bytes:
+    """One git step's stdout as it is, or :class:`_StepError`."""
+    done = _run_git(directory, *args, env=env)
     if done.returncode != 0:
-        last = (done.stderr.strip().splitlines() or [""])[-1]
+        last = (done.stderr.decode(errors="replace").strip().splitlines() or [""])[-1]
         raise _StepError(f"git {args[0]} failed (exit {done.returncode}): {last}")
-    return done.stdout.strip()
+    return done.stdout
+
+
+def _git(directory: Path, *args: str, env: dict[str, str] | None = None) -> str:
+    """One git step in the scratch repository; its stdout, or :class:`_StepError`."""
+    return _git_bytes(directory, *args, env=env).decode(errors="replace").strip()
 
 
 def _fetch(directory: Path, url: str, *refspecs: str) -> None:
@@ -165,29 +190,18 @@ def retrievable(url: str, names: list[str]) -> list[str]:
     """Which of ``names`` (full refs or commit SHAs) can be fetched from ``url``.
 
     A ref is looked up by name; a commit is asked for outright, in a scratch repository.
-    Run with this machine's git credentials, which reach at least what an entrant's do.
+    The repository must answer first, so one that cannot be reached is an error, never "not
+    retrievable". Run with this machine's git credentials, which reach at least what an
+    entrant's do.
     """
     found: list[str] = []
     refs = [name for name in names if not hidden_tests.SHA.match(name)]
-    if refs:
-        listed = subprocess.run(
-            ["git", "ls-remote", "--", url, *refs],
-            capture_output=True,
-            text=True,
-            timeout=GIT_TIMEOUT_SECONDS,
-            env=_git_env(),
-            check=False,
-        )
-        if listed.returncode != 0:
-            last = (listed.stderr.strip().splitlines() or [""])[-1]
-            raise _StepError(f"git ls-remote failed (exit {listed.returncode}): {last}")
-        listed_refs = {
-            line.split("\t", 1)[1] for line in listed.stdout.splitlines() if "\t" in line
-        }
-        found += [ref for ref in refs if ref in listed_refs]
     scratch = Path(tempfile.mkdtemp(prefix="nimbus-bench-isolation-"))
     try:
         _git(scratch, "init", "-q")
+        listed = _git(scratch, "ls-remote", "--", url, *(refs or ["HEAD"]))
+        listed_refs = {line.split("\t", 1)[1] for line in listed.splitlines() if "\t" in line}
+        found += [ref for ref in refs if ref in listed_refs]
         for sha in (name for name in names if hidden_tests.SHA.match(name)):
             try:
                 _fetch(scratch, url, sha)
@@ -455,12 +469,128 @@ _NOT_THE_HIDDEN_TESTS = (
 )
 
 
-def _fetch_tests(scratch: Path, suite: bench.Suite, hidden: dict[str, Any]) -> None:
-    """The hidden ref from the grading remote, checked against its pinned commit."""
+def _apply_fault(
+    scratch: Path, source: dict[str, str], patch: str, ref: str
+) -> tuple[str, list[str]]:
+    """Commit a fault as ``ref``; the commit, and the trees its patch applies to.
+
+    A fault patch is either incremental (reference to faulty) or whole (base to faulty), by
+    how its case was written, so each is tried on both. One that applies to both is taken as
+    incremental: a broken change over bare ``base`` fails the hidden tests for want of the
+    fix, which would pass for catching the fault. One that applies to neither is
+    :class:`_PatchError`."""
+    shas: dict[str, str] = {}
+    failures: list[str] = []
+    for name, onto in (("reference", _REFERENCE), ("base", _BASE)):
+        try:
+            shas[name] = _apply_patch(scratch, source, patch, onto, ref)
+        except _PatchError as exc:
+            failures.append(str(exc))
+    if not shas:
+        raise _PatchError("; ".join(failures))
+    applies_to = list(shas)
+    _git(scratch, "update-ref", ref, shas[applies_to[0]])
+    return shas[applies_to[0]], applies_to
+
+
+def _fetch_tests(
+    scratch: Path, suite: bench.Suite, task: dict[str, Any]
+) -> tuple[dict[str, Any], dict[str, str] | None]:
+    """The task's hidden tests from the grading remote, as what :func:`_overlay_and_run`
+    overlays: the hidden ref's ``paths``, checked against its pinned commit; or everything
+    under a freeze commit's ``hidden/``, with the hash of each file of the case (``None``
+    for a ref)."""
+    hidden = task["hidden_tests"]
+    source = task.get("fixture_source")
+    if source:
+        files = _fetch_case(scratch, source)
+        names = [path.split("/", 1)[1] for path in files if path.startswith("hidden/")]
+        problems = hidden_tests.command_problems(hidden["command"], names, "hidden_tests.command")
+        if problems:
+            raise _StepError("; ".join(problems))
+        # `hidden/` is itself a tree of the checkout's shape: its root goes over the root.
+        return {**hidden, "sha": f"{_TESTS}:{source['case_path']}/hidden", "paths": ["."]}, files
     _fetch(scratch, grading_remote(suite), f"+{hidden['ref']}:{_TESTS}")
     at = _commit(scratch, _TESTS)
     if at != hidden["sha"]:
         raise _StepError(f"{hidden['ref']} is at {at[:12]}, not the pinned {hidden['sha'][:12]}")
+    return hidden, None
+
+
+# --------------------------------------------------------------------------- #
+# Freeze commits (``fixture_source``)
+# --------------------------------------------------------------------------- #
+
+
+def _fetch_case(scratch: Path, source: dict[str, str]) -> dict[str, str]:
+    """Fetch the freeze commit; the SHA-256 of each input in the case directory, by path."""
+    _fetch(scratch, source["repo"], f"+{source['commit']}:{_TESTS}")
+    if _commit(scratch, _TESTS) != source["commit"]:
+        raise _StepError(f"fixture_source.commit {source['commit'][:12]} is not a commit")
+    case = f"{source['case_path']} at {source['commit'][:12]}"
+    listed = _run_git(scratch, "ls-tree", "-r", "-z", f"{_TESTS}:{source['case_path']}")
+    if listed.returncode != 0:
+        raise _StepError(f"the freeze commit has no directory {case}")
+    try:
+        entries = [entry for entry in listed.stdout.decode().split("\0") if entry]
+    except UnicodeDecodeError:
+        raise _StepError(f"{case} holds a file name that is not UTF-8") from None
+    files: dict[str, str] = {}
+    for entry in entries:
+        about, path = entry.split("\t", 1)
+        mode, _, blob = about.split(" ")
+        if not fixtures.case_file(path):
+            continue
+        # A link is hidden content like any other, but never a patch.
+        if mode not in ("100644", "100755") and not (
+            mode == "120000" and path.startswith("hidden/")
+        ):
+            raise _StepError(f"{path} in {case} is not a regular file")
+        files[path] = hashlib.sha256(_git_bytes(scratch, "cat-file", "blob", blob)).hexdigest()
+    if len(files) > fixtures.MAX_CASE_FILES:
+        raise _StepError(f"{case} holds more than {fixtures.MAX_CASE_FILES} files")
+    if not any(path.startswith("hidden/") for path in files):
+        raise _StepError(f"{case} has no {fixtures.HIDDEN_DIR}/ files")
+    if fixtures.REFERENCE_PATCH not in files:
+        raise _StepError(f"{case} has no {fixtures.REFERENCE_PATCH}")
+    if len(fixtures.fault_files(files)) > fixtures.MAX_FAULTS:
+        raise _StepError(f"{case} holds more than {fixtures.MAX_FAULTS} fault patches")
+    return files
+
+
+#: The commits patches make are the same wherever they are made.
+_PATCH_ENV = {
+    f"GIT_{who}_{what}": value
+    for who in ("AUTHOR", "COMMITTER")
+    for what, value in (
+        ("NAME", "nimbus"),
+        ("EMAIL", "nimbus@localhost"),
+        ("DATE", "1970-01-01T00:00:00Z"),
+    )
+}
+
+
+def _apply_patch(scratch: Path, source: dict[str, str], patch: str, onto: str, ref: str) -> str:
+    """Commit the tree of ``onto`` with one of the case's patches applied, as ``ref``. It
+    applies whole and exactly, or is :class:`_PatchError` naming it."""
+    named = f"{source['case_path']}/{patch}"
+    content = _git_bytes(scratch, "cat-file", "blob", f"{_TESTS}:{named}")
+    # In the index only: no checkout filter or line-ending setting touches the content.
+    _git(scratch, "read-tree", onto)
+    done = _run_git(
+        scratch,
+        *("-c", "apply.ignoreWhitespace=no"),
+        *("apply", "--cached", "--whitespace=nowarn", "-"),
+        stdin=content,
+    )
+    if done.returncode != 0:
+        why = "; ".join(done.stderr.decode(errors="replace").strip().splitlines())
+        where = "base" if onto == _BASE else "base with reference.patch"
+        raise _PatchError(f"{named} does not apply to {where}: {why[:500]}")
+    tree = _git(scratch, "write-tree")
+    sha = _git(scratch, "commit-tree", tree, "-p", onto, "-m", patch, env=_PATCH_ENV)
+    _git(scratch, "update-ref", ref, sha)
+    return sha
 
 
 # --------------------------------------------------------------------------- #
@@ -484,6 +614,7 @@ def validate_task(
 ) -> dict[str, Any]:
     """Qualify one task's hidden tests (module docstring) in a scratch repository."""
     hidden = task["hidden_tests"]
+    source = task.get("fixture_source")
     result: dict[str, Any] = {
         "task_id": task["id"],
         "status": ERROR,
@@ -491,10 +622,10 @@ def validate_task(
         "key": validation_key(suite, task),
         # What the key covers: the stack holds recorded evidence to it.
         "identity": validation_identity(suite, task),
-        "ref": hidden["ref"],
-        "sha": hidden["sha"],
+        "ref": fixtures.hidden_name(source) if source else hidden["ref"],
+        "sha": fixtures.hidden_sha(task),
         "base_sha": task["base"],
-        "reference": task.get("reference"),
+        "reference": fixtures.REFERENCE_PATCH if source else task.get("reference"),
         "reference_sha": None,
         "expected_total": hidden["expected_total"],
         # The test cases the reference ran: what a graded head must run too.
@@ -510,30 +641,47 @@ def validate_task(
     try:
         _git(scratch, "init", "-q")
         _fetch(scratch, repository_url(suite.repository), f"+{task['base']}:{_BASE}")
-        _fetch_tests(scratch, suite, hidden)
-        reference = task.get("reference")
+        hidden, files = _fetch_tests(scratch, suite, task)
+        reference = result["reference"]
         fault_names = task.get("faults") or []
-        if reference:
+        if files is not None:
+            result["identity"]["files"] = files
+            fault_names = fixtures.fault_files(files)
+        elif reference:
             _fetch(scratch, grading_remote(suite), f"+{reference}:{_REFERENCE}")
             result["reference_sha"] = _commit(scratch, _REFERENCE)
         fault_shas = []
-        for index, fault in enumerate(fault_names):
+        applies_to: dict[str, list[str]] = {}
+        for index, fault in enumerate([] if source else fault_names):
             _fetch(scratch, grading_remote(suite), f"+{fault}:{_FAULT.format(index)}")
             fault_shas.append(_commit(scratch, _FAULT.format(index)))
 
-        if not isolated(suite):
+        if not isolated(suite, task):
             result["isolation"] = {"separate_remote": False, "checked": [], "exposed": []}
             result["status"] = NOT_ISOLATED
             return result
-        secret = [hidden["ref"], hidden["sha"]]
-        secret += [reference, result["reference_sha"]] if reference else []
-        secret += [*fault_names, *fault_shas]
+        if source:
+            # The one commit everything is in; the patched ones exist only here.
+            secret = [source["commit"]]
+        else:
+            secret = [hidden["ref"], hidden["sha"]]
+            secret += [reference, result["reference_sha"]] if reference else []
+            secret += [*fault_names, *fault_shas]
         secret = list(dict.fromkeys(name for name in secret if name != task["base"]))
         exposed = retrievable(repository_url(suite.repository), secret)
         result["isolation"] = {"separate_remote": True, "checked": secret, "exposed": exposed}
         if exposed:
             result["status"] = EXPOSED
             return result
+
+        if source:
+            result["reference_sha"] = _apply_patch(
+                scratch, source, fixtures.REFERENCE_PATCH, _BASE, _REFERENCE
+            )
+            for index, fault in enumerate(fault_names):
+                sha, trees = _apply_fault(scratch, source, fault, _FAULT.format(index))
+                fault_shas.append(sha)
+                applies_to[fault] = trees
 
         known: frozenset[str] = frozenset()
         for _ in range(repeats):
@@ -589,7 +737,8 @@ def validate_task(
             run = _overlay_and_run(
                 scratch, _FAULT.format(index), hidden, timeout_seconds, sandbox, known=known
             )
-            result["faults"].append({"fault": fault, "sha": sha, **run})
+            trees = {"applies_to": applies_to[fault]} if fault in applies_to else {}
+            result["faults"].append({"fault": fault, "sha": sha, **trees, **run})
             if run["status"] == "error":
                 raise _StepError(_why_error(run, f"fault {fault}", timeout_seconds))
             if run["status"] == "failed" and not hidden_tests.failed_a_test(run):
@@ -598,6 +747,9 @@ def validate_task(
             result["status"] = MISSES_FAULT
             return result
         result["status"], result["ok"] = OK, True
+        return result
+    except _PatchError as exc:
+        result["status"], result["error"] = PATCH_FAILED, str(exc)
         return result
     except _StepError as exc:
         result["error"] = str(exc)
@@ -622,12 +774,13 @@ def validation_identity(suite: bench.Suite, task: dict[str, Any]) -> dict[str, A
     the stack holds a recorded validation to (``record_bench_validation``)."""
     return fixtures.covered(
         repository=suite.repository,
-        remote=grading_remote(suite),
+        remote=grading_remote(suite, task),
         hidden=task["hidden_tests"],
         base=task["base"],
         reference=task.get("reference"),
         faults=task.get("faults"),
         sandbox=sandbox_of(suite),
+        source=task.get("fixture_source"),
     )
 
 
@@ -681,7 +834,7 @@ def grading_expectations(suite: bench.Suite, tasks: list[dict[str, Any]]) -> dic
             {
                 "task_id": task["id"],
                 "validation": validation_key(suite, task),
-                "sha": task["hidden_tests"]["sha"],
+                "sha": fixtures.hidden_sha(task),
                 "expected_total": task["hidden_tests"]["expected_total"],
                 **(
                     {"tests_digest": digest}
@@ -710,15 +863,27 @@ def unvalidated_tasks(suite: bench.Suite) -> list[str]:
 def _detail(result: dict[str, Any]) -> str:
     missed = [f["fault"] for f in result["faults"] if f["status"] != "failed"]
     exposed = (result["isolation"] or {}).get("exposed") or []
+    caught = "catches every fault"
+    if "files" in result["identity"]:
+        # Its faults are whatever the case directory holds: say how many that was.
+        caught = f"catches {len(result['faults'])} of {len(result['faults'])} faults/*.patch"
+        if not result["faults"]:
+            caught = "no faults/*.patch in the case, so sensitivity was not checked"
+        on_base = [f["fault"] for f in result["faults"] if f["applies_to"] == ["base"]]
+        either = [f["fault"] for f in result["faults"] if len(f["applies_to"]) > 1]
+        if on_base:
+            caught += f"; whole diffs of base: {', '.join(on_base)}"
+        if either:
+            caught += f"; apply to base too, run on reference: {', '.join(either)}"
     return {
-        OK: "isolated; a hidden test fails on base, all pass on reference, every time; "
-        "catches every fault",
+        OK: "isolated; a hidden test fails on base, all pass on reference, every time; " + caught,
         PASSES_ON_BASE: "the hidden tests pass before the fix",
         FAILS_ON_REFERENCE: "the hidden tests fail on the known-good solution",
         NO_REFERENCE: "fails on base; no `reference` to check a correct solution against",
         FLAKY: "the outcome, the counts or the test cases changed between repeats",
         MISSES_FAULT: "the hidden tests pass a broken solution: " + ", ".join(missed),
         NOT_ISOLATED: "the hidden tests are in the benchmark repository: set grading.remote",
+        PATCH_FAILED: result["error"] or "a patch does not apply",
         EXPOSED: "retrievable from the benchmark repository: " + ", ".join(exposed),
         ERROR: result["error"] or "error",
     }[result["status"]]
@@ -832,10 +997,11 @@ def grade_head(
     timeout_seconds: float,
     sandbox: dict[str, str] | None,
     tests_digest: str | None = None,
+    files: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """One job's hidden tests over its pull request head, in a scratch repository. A pass
-    must hold the test cases the validation's reference ran (``tests_digest``)."""
-    hidden = task["hidden_tests"]
+    must hold the test cases the validation's reference ran (``tests_digest``). ``files``
+    are the hashes a freeze commit's case was validated with: it must still have them."""
     scratch = Path(tempfile.mkdtemp(prefix="nimbus-bench-grade-"))
     try:
         _git(scratch, "init", "-q")
@@ -848,7 +1014,9 @@ def grade_head(
             _fetch(scratch, url, f"+refs/pull/{pull_request}/head:{_HEAD}")
         if _commit(scratch, _HEAD) != head_sha:
             raise _StepError("the pull request moved after the job finished")
-        _fetch_tests(scratch, suite, hidden)
+        hidden, found = _fetch_tests(scratch, suite, task)
+        if found != files:
+            raise _StepError("the case's files are not the ones validated (their hashes differ)")
         run = _overlay_and_run(scratch, _HEAD, hidden, timeout_seconds, sandbox, tests_digest)
         if run["status"] == "error":
             run["error"] = _why_error(run, "the job's head", timeout_seconds)
@@ -980,8 +1148,8 @@ async def grade(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         skipped = 0
         graded_by = grader()
         for task in tasks:
-            hidden = task["hidden_tests"]
             key = validation_key(suite, task)
+            record = validated.get(key) or {}
             for arm, trial in _trials(report, task["id"]):
                 if _current(trial, key) and not args.regrade:
                     skipped += 1
@@ -996,7 +1164,8 @@ async def grade(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
                         trial.get("pull_request"),
                         _timeout(args, suite),
                         sandbox,
-                        (validated.get(key) or {}).get("tests_digest"),
+                        record.get("tests_digest"),
+                        (record.get("identity") or {}).get("files"),
                     )
                 elif trial.get("pull_request"):
                     run = {"status": "error", "error": NO_HEAD, "output_tail": ""}
@@ -1006,7 +1175,7 @@ async def grade(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
                     "status": run["status"],
                     **({"reason": run["reason"]} if run.get("reason") else {}),
                     **{k: run[k] for k in _COUNTS if run.get(k) is not None},
-                    "sha": hidden["sha"],
+                    "sha": fixtures.hidden_sha(task),
                     **({"head_sha": head} if head else {}),
                     "validation": key,
                     **(

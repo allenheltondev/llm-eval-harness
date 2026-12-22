@@ -137,14 +137,37 @@ class GradingSpec(BaseModel):
     network: str | None = Field(default=None, description="The container network (none).")
 
 
-class HiddenTestsSpec(BaseModel):
-    """A task's hidden tests by ref and commit: never their content."""
+class FixtureSource(BaseModel):
+    """One case of a freeze commit: where it is, never what it holds."""
 
     model_config = ConfigDict(extra="forbid")
 
-    ref: str = Field(description="The ref in the grading remote, e.g. refs/nimbus/hidden/x-v1.")
-    sha: str = Field(description="The full commit SHA the ref is frozen at.")
-    paths: list[str] = Field(description="The paths overlaid from that commit.")
+    repo: str = Field(
+        description="The private grading repository's git URL (not the benchmark repository; "
+        "no credentials in it)."
+    )
+    commit: str = Field(description="The freeze commit's full 40-character SHA.")
+    case_path: str = Field(
+        description="The case's directory in that commit: hidden/ (files at repository-relative "
+        "paths), reference.patch and faults/*.patch."
+    )
+
+
+class HiddenTestsSpec(BaseModel):
+    """A task's hidden tests by ref and commit: never their content. With a fixture_source,
+    only command, report and expected_total."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ref: str | None = Field(
+        default=None,
+        description="The ref in the grading remote, e.g. refs/nimbus/hidden/x-v1. Required, "
+        "with sha and paths, unless the task has a fixture_source.",
+    )
+    sha: str | None = Field(default=None, description="The full commit SHA the ref is frozen at.")
+    paths: list[str] | None = Field(
+        default=None, description="The paths overlaid from that commit."
+    )
     command: str = Field(
         description="The command that runs them; it starts from hidden files or calls the "
         "test runner directly."
@@ -172,7 +195,13 @@ class BenchTask(BaseModel):
     )
     hidden_tests: HiddenTestsSpec | None = Field(
         default=None,
-        description="Optional grading fixture: with it, base and reference are required.",
+        description="Optional grading fixture: with it, base and either reference or "
+        "fixture_source are required.",
+    )
+    fixture_source: FixtureSource | None = Field(
+        default=None,
+        description="Instead of hidden_tests' ref, sha and paths, reference and faults: the "
+        "freeze commit and case directory holding all of them.",
     )
     reference: str | None = Field(
         default=None, description="A ref in the grading remote holding a known-good solution."
@@ -306,7 +335,8 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             "Add tasks (an issue, optionally tags) to a bench, in order; every team runs each "
             "on the next dispatch. Sending a task that is already there only updates its "
             "tags. A task may pin its base commit and carry a grading fixture (base, "
-            "hidden_tests by ref and SHA, reference, faults, grading): refs and SHAs only, "
+            "hidden_tests by ref and SHA, reference, faults, grading; or a fixture_source, one "
+            "case directory of a freeze commit, in place of the refs): refs, SHAs and paths only, "
             "never test content; a partial fixture is refused naming what is missing, and a "
             "fixture never changes once added. A graded task is dispatched only once "
             "record_bench_validation has an ok validation of exactly its fixture. If one is "

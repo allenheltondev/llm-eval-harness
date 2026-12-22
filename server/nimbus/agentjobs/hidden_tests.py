@@ -33,6 +33,9 @@ _SEGMENT = re.compile(r"^[A-Za-z0-9_@+=,.-]+$")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
 HIDDEN_KEYS = {"ref", "sha", "paths", "command", "report", "expected_total"}
+#: What a task whose fixture is a freeze commit's case directory (``fixture_source``) names
+#: instead: the commit and the files overlaid are the source's.
+SOURCED_KEYS = {"command", "report", "expected_total"}
 #: Package managers that run a script their manifest defines, the subcommands that do,
 #: and the options that name the directory the manifest is in.
 _PACKAGE_MANAGERS = frozenset({"npm", "pnpm", "yarn"})
@@ -87,24 +90,48 @@ def path_ok(raw: Any) -> bool:
     )
 
 
-def spec_problems(raw: Any, where: str) -> list[str]:
-    """Everything wrong with a task's ``hidden_tests`` mapping."""
+def command_problems(command: str, paths: list[Any] | None, where: str) -> list[str]:
+    """What the command starts from that the overlaid ``paths`` do not supply. With no
+    ``paths`` (a freeze commit's, read only when it is fetched) only a file that cannot be
+    told from the command is a problem."""
+    problems = []
+    for what, files in starts_from(command):
+        if files is None:
+            problems.append(
+                f"{where}: it runs {what} in a directory that cannot be told from "
+                "the command; `cd` only to a plain path inside the checkout"
+            )
+        elif paths is not None and not any(supplies(paths, file) for file in files):
+            problems.append(
+                f"{where}: it runs {what}, which the checkout under test defines; "
+                f"add {files[0]} to paths so the hidden commit's own is the one run"
+            )
+    return problems
+
+
+def spec_problems(raw: Any, where: str, *, sourced: bool = False) -> list[str]:
+    """Everything wrong with a task's ``hidden_tests`` mapping. ``sourced``: the task names a
+    ``fixture_source``, which stands for ``ref``, ``sha`` and ``paths``."""
+    keys = SOURCED_KEYS if sourced else HIDDEN_KEYS
     if not isinstance(raw, dict):
-        return [f"{where}: expected a mapping of ref, sha, paths, command, report, expected_total"]
+        named = "" if sourced else "ref, sha, paths, "
+        return [f"{where}: expected a mapping of {named}command, report, expected_total"]
     problems = [
-        f"{where}: unknown key {key!r} (expected: {', '.join(sorted(HIDDEN_KEYS))})"
-        for key in sorted(set(raw) - HIDDEN_KEYS, key=str)
+        f"{where}.{key}: not with fixture_source, which names the commit and the files"
+        if sourced and key in HIDDEN_KEYS
+        else f"{where}: unknown key {key!r} (expected: {', '.join(sorted(keys))})"
+        for key in sorted(set(raw) - keys, key=str)
     ]
-    if not ref_ok(raw.get("ref")):
+    if not sourced and not ref_ok(raw.get("ref")):
         problems.append(
             f"{where}.ref: expected a full ref outside refs/heads, refs/tags and refs/pull, "
             "e.g. refs/nimbus/hidden/<task>-v1"
         )
     sha = raw.get("sha")
-    if not (isinstance(sha, str) and SHA.match(sha)):
+    if not sourced and not (isinstance(sha, str) and SHA.match(sha)):
         problems.append(f"{where}.sha: expected the full commit SHA the ref is frozen at")
     paths = raw.get("paths")
-    if (
+    if not sourced and (
         not isinstance(paths, list)
         or not 1 <= len(paths) <= MAX_PATHS
         or not all(path_ok(path) for path in paths)
@@ -120,18 +147,8 @@ def spec_problems(raw: Any, where: str) -> list[str]:
         or _CONTROL.search(command)
     ):
         problems.append(f"{where}.command: expected one shell command line")
-    elif isinstance(paths, list):
-        for what, files in starts_from(command):
-            if files is None:
-                problems.append(
-                    f"{where}.command: it runs {what} in a directory that cannot be told from "
-                    "the command; `cd` only to a plain path inside the checkout"
-                )
-            elif not any(supplies(paths, file) for file in files):
-                problems.append(
-                    f"{where}.command: it runs {what}, which the checkout under test defines; "
-                    f"add {files[0]} to paths so the hidden commit's own is the one run"
-                )
+    elif sourced or isinstance(paths, list):
+        problems += command_problems(command, None if sourced else paths, f"{where}.command")
     report = raw.get("report")
     if not path_ok(report) or str(report).endswith("/"):
         problems.append(
@@ -282,6 +299,8 @@ def starts_from(command: str) -> list[tuple[str, tuple[str, ...] | None]]:
 
 def normalized(raw: dict[str, Any]) -> dict[str, Any]:
     """A checked ``hidden_tests`` mapping with only its own keys."""
+    if "ref" not in raw:  # a freeze commit's: checked as such (``sourced``)
+        return {key: raw[key] for key in ("command", "report", "expected_total")}
     spec = {
         "ref": raw["ref"],
         "sha": raw["sha"],
