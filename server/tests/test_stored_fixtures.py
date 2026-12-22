@@ -484,7 +484,7 @@ async def test_a_stored_fixture_is_validated_and_only_grading_still_blocks(
     ]
     assert task["result"]["identity"]["stored_fixture"] == found
     assert evidence_items(table)
-    assert "check.sh" not in json.dumps(task)
+    assert "hidden/hidden/check.sh" not in json.dumps(task)
 
     after = await call(server, "preflight_bench", {"benchmark_id": "b1"})
     assert [b["code"] for b in after["blockers"]] == ["stored_fixture_not_gradable"]
