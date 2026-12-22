@@ -297,7 +297,7 @@ A task's hidden tests are a test suite no entrant sees. They are Nimbus's, start
 |---|---|---|
 | Keep | The suite's **grading remote** (`grading.remote`): a private git repository that is not the benchmark repository | The hidden tests at a frozen commit (`hidden_tests.ref` and `sha`), a known-good `reference` solution, and optional `faults` (deliberately broken solutions). Or one freeze commit holding all of them for every case, as files and patches ([`fixture_source`](cli.md#two-fixture-sources-refs-or-a-freeze-commit)). |
 | Qualify | `nimbus bench validate`, on the machine that holds the suite | Isolation, the base gate, the reference gate, repeats and fault sensitivity. An `ok` task is recorded for exactly what was checked. |
-| Qualify (stored benches) | `validate_bench` (MCP), `POST /benches/{id}/validate` | The same gates by the same code, on a CodeBuild machine the stack starts. See [below](#validating-hidden-tests-on-the-stack). |
+| Qualify (stored benches) | `validate_bench` (MCP), `POST /benches/{id}/validate` | The same gates by the same code, on a machine the stack starts (CodeBuild, or a MicroVM). See [below](#validating-hidden-tests-on-the-stack). |
 | Dispatch | `nimbus bench run` | Refuses a task whose hidden tests have no `ok` record. Records on the stack which tasks are graded and under which validation (`PUT /agent-jobs/benchmarks/{id}/grading`: task ids, validation keys and the hidden commit, nothing of the tests), and dispatches nothing if that fails. Sends Updraft the issue and the `base` commit, nothing else. |
 | Grade | `nimbus bench grade`, after the jobs finish | Each job's pull request head, the hidden paths over it, the command, in the suite's container image. The run is read from its JUnit report and held to the test cases the reference ran. |
 | Record | `PUT /agent-jobs/benchmarks/{id}/grades` | One grade per job: `{status, reason, passed, failed, total, sha, head_sha, validation, tests_digest, duration_ms, graded_at, graded_by}`, stored beside the bench (`BENCHMARK#{id}` / `GRADE#{stack}#{jobId}`), up to 200 a request. Held to the same rules as `record_bench_grades`, by the same code: each to its job and the task's recorded definition; the same grade again changes nothing; a different one is refused per job unless the body has `regrade: true` and a `justification`, kept with the superseding grade in the job's history; a grader `error` is kept as an attempt, never a grade. The commands' output stays on the grading machine. |
@@ -321,7 +321,7 @@ or named in `grading_issues`, and no ranking rests on it until all are graded ag
 
 #### Validating hidden tests on the stack
 
-`validate_bench` needs a machine with docker and read access to the grading remote. Both are
+`validate_bench` needs a machine that runs containers and read access to the grading remote. Both are
 off until you set them up, once per stack:
 
 1. Let the deploy role create it: with administrator credentials, once per account,
@@ -336,6 +336,17 @@ off until you set them up, once per stack:
 2. Deploy with `make deploy-backend BENCH_VALIDATION=true`. In CI, set the GitHub
    environment's `BENCH_VALIDATION` variable to `true`. This adds a CodeBuild project, its role
    and a log group. A later deploy without the flag removes them; the credential stays.
+
+   **Or in a Lambda MicroVM (experimental):** `BENCH_VALIDATION=microvm` instead of `true`, for
+   `make` and the variable alike. The tool, the gates, the credential and the evidence are the
+   same; the project is replaced by a MicroVM image, which the deploy waits for Lambda to build.
+   A microVM has no docker daemon, so the pinned image is unpacked and the command runs in it
+   under a sandbox (bubblewrap, `server/nimbus/worker/microvm`), again with no network. Where the
+   sandbox cannot be made the run fails `container_runtime_unavailable`; it never runs outside
+   it. Unlike under docker, the image's own files are read-only: tests may write to the checkout,
+   `/tmp`, `/var/tmp` and `/run`. An image with zstd layers cannot be unpacked
+   (`image_pull_failed`; the log names the reason). If you applied the policy of step 1 before
+   this existed, apply it again first.
 3. Create a fine-grained GitHub token with read-only *Contents* on two repositories, the
    grading one and the benchmark one, and store it with `make set-grading-credential` (from
    stdin) or in the secret `/nimbus/<stack>/grading-credential` as `{"token": "..."}`. Only

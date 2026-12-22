@@ -275,3 +275,15 @@ def test_a_dry_run_of_the_deploy_never_runs_it():
     makefile = (SCRIPT.parent.parent / "Makefile").read_text()
     recipe = makefile.split("\ndeploy-backend:\n", 1)[1].split("\n\n", 1)[0]
     assert "$(MAKE)" not in recipe and "BenchValidatorArtifactKey" in recipe
+
+
+@pytest.mark.parametrize("value", ["yes", "codebuild"])
+def test_deploy_backend_refuses_a_bench_validation_it_does_not_know(value):
+    """Taken for "off", it would remove the validator a stack has."""
+    done = subprocess.run(
+        ["make", "-C", str(SCRIPT.parent.parent), "deploy-backend", f"BENCH_VALIDATION={value}"],
+        capture_output=True,
+        text=True,
+        env={"PATH": "/usr/bin:/bin"},
+    )
+    assert done.returncode != 0 and "BENCH_VALIDATION must be" in done.stderr

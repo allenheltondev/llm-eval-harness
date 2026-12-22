@@ -3,7 +3,8 @@
 The server is a Lambda: it has no container runtime, no git and no grading credential, and
 must not run a fixture's code. So it *queues* the validation: one run per validation
 identity, on a machine made for it (the template's ``BenchValidatorProject``, a CodeBuild
-project with docker). That machine (:mod:`nimbus.worker.bench_validator`) runs the very gates
+project with docker, or ``BenchValidatorImage``, a MicroVM). That machine
+(:mod:`nimbus.worker.bench_validator`) runs the very gates
 ``nimbus bench validate`` runs (:func:`nimbus.cli.bench_grading.validate_task`) and records an
 ``ok`` through :func:`nimbus.agentjobs.evidence.record_validation`, as
 ``record_bench_validation`` does. Nothing else validates a task: a run that fails records no
@@ -65,6 +66,12 @@ MAX_STARTS = 20
 RETRY = "retry_requested"
 #: A run claimed this long ago and never handed to a machine was abandoned by its request.
 START_GRACE = timedelta(minutes=2)
+#: How long a run on a host this stack no longer uses is waited for: nothing here can ask
+#: whether its machine is still there, and most runs take minutes.
+OTHER_HOST_GRACE = timedelta(hours=1)
+#: The host of the runs stored before there was a choice.
+CODEBUILD = "codebuild"
+MICROVM = "microvm"
 ATTEMPTS = 6
 
 
@@ -82,6 +89,9 @@ class ValidatorUnavailableError(BadRequestError):
 class Starter(Protocol):
     """Starts the machine one run needs, and says whether it is still there."""
 
+    #: What kind of machine: only a starter of the same kind can be asked about one.
+    host: str
+
     def start(self, key: str, run_id: str) -> str: ...
 
     def ended(self, build_id: str) -> bool: ...
@@ -90,6 +100,8 @@ class Starter(Protocol):
 class CodeBuildStarter:
     """One build of the stack's validator project per run. A build is given two names (the
     identity's key and the run's id); it reads the rest from the table."""
+
+    host = CODEBUILD
 
     def __init__(self, project: str, region: str, client: Any | None = None) -> None:
         self._project = project
@@ -118,6 +130,65 @@ class CodeBuildStarter:
     def ended(self, build_id: str) -> bool:
         builds = self.client.batch_get_builds(ids=[build_id]).get("builds") or []
         return not builds or builds[0].get("buildStatus") != "IN_PROGRESS"
+
+
+class MicrovmStarter:
+    """One MicroVM of the stack's validator image per run (:mod:`nimbus.worker.microvm`). It
+    is given the same two names as a build, and terminates itself when the run is over."""
+
+    host = MICROVM
+    #: Three repeats on two trees and up to 20 faults, at 10 minutes a run: as the build's.
+    MAX_SECONDS = 5 * 60 * 60
+
+    def __init__(
+        self, image: str, role: str, log_group: str, region: str, client: Any | None = None
+    ) -> None:
+        self._image = image
+        self._role = role
+        self._log_group = log_group
+        self._region = region
+        self._client = client
+
+    @property
+    def client(self) -> Any:
+        if self._client is None:
+            import boto3
+
+            self._client = boto3.client("lambda-microvms", region_name=self._region)
+        return self._client
+
+    def start(self, key: str, run_id: str) -> str:
+        partition = self._image.split(":")[1]
+        connector = (
+            f"arn:{partition}:lambda:{self._region}:aws:network-connector:aws-network-connector"
+        )
+        started = self.client.run_microvm(
+            imageIdentifier=self._image,
+            executionRoleArn=self._role,
+            ingressNetworkConnectors=[f"{connector}:NO_INGRESS"],
+            # For the grading remote and the image's registry; the tests' sandbox has none.
+            egressNetworkConnectors=[f"{connector}:INTERNET_EGRESS"],
+            maximumDurationInSeconds=self.MAX_SECONDS,
+            # Idle means no inbound traffic, and there never is any.
+            idlePolicy={
+                "maxIdleDurationSeconds": self.MAX_SECONDS,
+                "suspendedDurationSeconds": 0,
+                "autoResumeEnabled": False,
+            },
+            logging={"cloudWatch": {"logGroup": self._log_group, "logStream": f"run/{run_id}"}},
+            runHookPayload=json.dumps({"key": key, "run_id": run_id}),
+            clientToken=run_id,
+        )
+        return str(started["microvmId"])
+
+    def ended(self, build_id: str) -> bool:
+        try:
+            state = self.client.get_microvm(microvmIdentifier=build_id).get("state")
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") == "ResourceNotFoundException":
+                return True
+            raise
+        return state in ("TERMINATING", "TERMINATED")
 
 
 # --------------------------------------------------------------------------- #
@@ -297,7 +368,12 @@ def sandbox_problem(sandbox: Mapping[str, Any] | None) -> str | None:
 
 
 def _new_run(
-    bench: Mapping[str, Any], task: Mapping[str, Any], key: str, requested_by: str, now: datetime
+    bench: Mapping[str, Any],
+    task: Mapping[str, Any],
+    key: str,
+    requested_by: str,
+    now: datetime,
+    host: str,
 ) -> dict[str, Any]:
     return {
         "run_id": secrets.token_hex(12),
@@ -305,6 +381,7 @@ def _new_run(
         "state": QUEUED,
         "requested_at": now.isoformat(),
         "requested_by": requested_by,
+        "host": host,
         "benchmark_id": bench["benchmark_id"],
         "repository": bench["repository"],
         # The fixture as it is now: refs and SHAs only. The validator reaches the same key
@@ -324,16 +401,26 @@ def _abandoned(run: Mapping[str, Any], now: datetime) -> bool:
 
 
 def _settled(
-    run: dict[str, Any] | None, runs: RunStore, starter: Starter | None, now: datetime
+    run: dict[str, Any] | None,
+    runs: RunStore,
+    starter: Starter | None,
+    now: datetime,
+    rerun: bool,
 ) -> dict[str, Any] | None:
-    """The run, finished with an error if its machine is gone without a word."""
+    """The run, finished with an error if its machine is gone without a word, or is on a host
+    this stack has left: then after a while, or at once when a rerun is asked for. Should that
+    machine still be at work, an ``ok`` it records counts as ever, and nothing else it says."""
     if run is None or run["state"] not in ACTIVE:
         return run
     if not run.get("build_id"):
         error = "runner_never_started" if _abandoned(run, now) else None
+    elif starter is None or run.get("host", CODEBUILD) != starter.host:
+        at = parse_time(run.get("started_at") or run.get("requested_at"))
+        waited = at is None or now - at > OTHER_HOST_GRACE
+        error = "runner_host_changed" if waited or (rerun and starter is not None) else None
     else:
         try:
-            error = "runner_stopped" if starter and starter.ended(run["build_id"]) else None
+            error = "runner_stopped" if starter.ended(run["build_id"]) else None
         except (ClientError, BotoCoreError):
             logger.warning("The state of validation build %s could not be read", run["build_id"])
             error = None
@@ -415,7 +502,8 @@ def request_validations(
     graded = [task for task in tasks if task["id"] in keys]
     # Each run is read before its evidence: a run finishes only after recording it.
     found = {
-        task["id"]: _settled(runs.get(keys[task["id"]]), runs, starter, now) for task in graded
+        task["id"]: _settled(runs.get(keys[task["id"]]), runs, starter, now, rerun)
+        for task in graded
     }
     views: dict[str, dict[str, Any]] = {}
     started = 0
@@ -452,7 +540,9 @@ def request_validations(
         # Past the bound, the failed run is marked instead: the retry asked for here is
         # owed, and the next call starts it whether or not that call says rerun.
         mine = (
-            {**run, RETRY: True} if full and run else _new_run(bench, task, key, requested_by, now)
+            {**run, RETRY: True}
+            if full and run
+            else _new_run(bench, task, key, requested_by, now, starter.host)
         )
 
         def claim(

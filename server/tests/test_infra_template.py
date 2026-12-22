@@ -576,11 +576,51 @@ def test_the_bench_validator_is_off_unless_its_artifact_is_given(
     resources: dict, template: dict
 ) -> None:
     assert template["Parameters"]["BenchValidatorArtifactKey"]["Default"] == ""
-    for logical_id in ("BenchValidatorProject", "BenchValidatorRole", "BenchValidatorLogGroup"):
+    for logical_id in ("BenchValidatorRole", "BenchValidatorLogGroup"):
         assert resources[logical_id]["Condition"] == "DeployBenchValidator"
+    # One host or the other, never both; CodeBuild unless asked.
+    assert template["Parameters"]["BenchValidatorHost"]["Default"] == "codebuild"
+    for logical_id in ("BenchValidatorProject", "BenchValidatorImage"):
+        host = resources[logical_id]["Condition"]
+        assert host == "DeployBenchValidator" + logical_id.replace("BenchValidator", "").replace(
+            "Image", "Microvm"
+        )
+        assert {"Fn::Condition": "DeployBenchValidator"} in template["Conditions"][host]["Fn::And"]
     project = _env(resources, "ServerFunction")["NIMBUS_BENCH_VALIDATOR_PROJECT"]["Fn::If"]
-    assert project[0] == "DeployBenchValidator"
+    assert project[0] == "DeployBenchValidatorProject"
     assert project[1] == {"Fn::Ref": "BenchValidatorProject"}
+
+
+def _all_statements(document: dict) -> list[dict]:
+    """A policy's statements, the conditional ones as if they applied."""
+    return [s["Fn::If"][1] if "Fn::If" in s else s for s in document["Statement"]]
+
+
+def test_the_validators_microvm_image_is_built_from_the_packaged_artifact(
+    resources: dict,
+) -> None:
+    props = resources["BenchValidatorImage"]["Properties"]
+    key = resources["BenchValidatorProject"]["Properties"]["Source"]["Location"]["Fn::Sub"]
+    assert props["CodeArtifact"]["Uri"]["Fn::Sub"] == f"s3://{key}"
+    assert props["CpuConfigurations"] == [{"Architecture": "X86_64"}]
+    dockerfile = "server/nimbus/worker/microvm/Dockerfile"
+    root = TEMPLATE.parents[1]
+    assert (root / dockerfile).is_file()
+    assert (root / "Makefile").read_text().count(
+        f"EVAL_WORKER_DOCKERFILE=$(CURDIR)/{dockerfile}"
+    ) == 2
+    # Everything hooks.py hands to the validator is in the image's environment.
+    from nimbus.worker.microvm import hooks
+
+    assert {v["Key"] for v in props["EnvironmentVariables"]} == set(hooks.PASSED_ON)
+    assert props["Hooks"]["Port"] == hooks.PORT
+    # The server may start and look at microVMs of this image, with this role, and no other.
+    policies = resources["ServerFunction"]["Properties"]["Policies"]
+    granted = [s for p in policies if "Statement" in p for s in _all_statements(p)]
+    by_action = {str(s["Action"]): s["Resource"] for s in granted}
+    image = by_action["['lambda:RunMicrovm', 'lambda:GetMicrovm']"]
+    assert image == {"Fn::GetAtt": "BenchValidatorImage.ImageArn"}
+    assert by_action["iam:PassRole"] == {"Fn::GetAtt": "BenchValidatorRole.Arn"}
 
 
 def test_only_the_validator_reads_the_grading_credential_and_it_reads_nothing_else(
@@ -591,7 +631,7 @@ def test_only_the_validator_reads_the_grading_credential_and_it_reads_nothing_el
     assert "GradingCredentialSecret" not in str(resources["ServerFunction"])
     assert "GradingCredentialSecret" not in str(resources["EvalWorkerFunction"])
     (policy,) = resources["BenchValidatorRole"]["Properties"]["Policies"]
-    statements = policy["PolicyDocument"]["Statement"]
+    statements = _all_statements(policy["PolicyDocument"])
     granted = [s for s in statements if s["Resource"] == secret]
     assert [s["Action"] for s in granted] == ["secretsmanager:GetSecretValue"]
     # A validation can spend no model money, and touches validation items alone.
@@ -630,10 +670,20 @@ def test_the_deploy_role_policy_covers_the_validators_resources_and_no_others(
     assert {"BenchValidatorRole", "BenchValidatorLogGroup"} <= set(resources)
     assert "-BenchValidatorRole-*" in statements["ProjectRole"]["Resource"]["Fn::Sub"]
     assert "-BenchValidatorLogGroup-*" in statements["BuildLogs"]["Resource"]["Fn::Sub"]
-    condition = statements["HandTheRoleToCodeBuildOnly"]["Condition"]
-    assert condition == {"StringEquals": {"iam:PassedToService": "codebuild.amazonaws.com"}}
-    # Listing log groups cannot be scoped; everything else is.
-    assert [sid for sid, s in statements.items() if s["Resource"] == "*"] == ["FindBuildLogs"]
+    condition = statements["HandTheRoleToItsHostsOnly"]["Condition"]
+    hosts = ["codebuild.amazonaws.com", "lambda.amazonaws.com"]
+    assert condition == {"StringEquals": {"iam:PassedToService": hosts}}
+    image = resources["BenchValidatorImage"]["Properties"]
+    assert statements["Image"]["Resource"]["Fn::Sub"].endswith(
+        "microvm-image:" + image["Name"]["Fn::Sub"].replace("AWS::StackName", "AppStackName")
+    )
+    # These cannot be scoped to a resource; everything else is. Creating an image is
+    # limited by the tag the template gives it.
+    unscoped = {sid for sid, s in statements.items() if s["Resource"] == "*"}
+    assert unscoped == {"FindBuildLogs", "CreateImage", "ImageNetwork"}
+    tag = {"aws:RequestTag/nimbus:stack": {"Fn::Ref": "AppStackName"}}
+    assert statements["CreateImage"]["Condition"] == {"StringEquals": tag}
+    assert image["Tags"] == [{"Key": "nimbus:stack", "Value": {"Fn::Ref": "AWS::StackName"}}]
     assert not [a for s in statements.values() for a in s["Action"] if a.endswith(":*")]
     assert "secretsmanager:GetSecretValue" not in str(statements)
     # Nothing here writes on the validator's role unless it carries the boundary.
@@ -665,7 +715,7 @@ def test_the_validators_boundary_allows_what_its_role_needs_and_nothing_more(
 
     def actions(document: dict) -> set[str]:
         found: set[str] = set()
-        for statement in document["Statement"]:
+        for statement in _all_statements(document):
             action = statement["Action"]
             found |= {action} if isinstance(action, str) else set(action)
         return found

@@ -159,7 +159,8 @@ smoke-agent-jobs:
 #   make deploy-backend ACCESS_GROUP_NAME=nimbus-team  # access group on the shared pool (default: the stack name)
 #   make deploy-backend INGEST_AGENT_JOBS=true  # store Updraft Job Finished events (the intended stack only; docs/agent-jobs.md)
 #   make deploy-backend BENCH_VALIDATION=true  # let validate_bench run hidden tests (CodeBuild; docs/agent-jobs.md);
-#       # a deploy without it takes the project away. Then `make set-grading-credential` (reads the token from stdin)
+#       # BENCH_VALIDATION=microvm runs them in a Lambda MicroVM instead;
+#       # a deploy without it takes the validator away. Then `make set-grading-credential` (reads the token from stdin)
 #   make deploy-backend UPDRAFT_URL=https://updraft.example.com  # only for another Updraft than the well-known
 #       # https://updraft.readysetcloud.io, which every stack reaches by default (docs/agent-jobs.md);
 #       # either way, set its API key on the app's Settings screen, or `make set-updraft-key` (reads it from stdin)
@@ -174,11 +175,12 @@ smoke-agent-jobs:
 package-eval-worker:
 	EVAL_WORKER_BUILD_DIR=$(EVAL_WORKER_BUILD_DIR) ./scripts/package-eval-worker.sh
 
-# The same package for the CodeBuild machine that runs validate_bench: x86_64, so
+# The same package for the machine that runs validate_bench (CodeBuild or a MicroVM): x86_64, so
 # that it pulls the platform most grading images are pinned for.
 package-bench-validator:
 	EVAL_WORKER_BUILD_DIR=$(BENCH_VALIDATOR_BUILD_DIR) \
-		EVAL_WORKER_PYTHON_PLATFORM=$(BENCH_VALIDATOR_PLATFORM) ./scripts/package-eval-worker.sh
+		EVAL_WORKER_PYTHON_PLATFORM=$(BENCH_VALIDATOR_PLATFORM) \
+			EVAL_WORKER_DOCKERFILE=$(CURDIR)/server/nimbus/worker/microvm/Dockerfile ./scripts/package-eval-worker.sh
 
 package-server:
 	SERVER_BUILD_DIR=$(SERVER_BUILD_DIR) ./scripts/package-server.sh
@@ -190,7 +192,7 @@ package-server:
 domain_override = $(if $(filter undefined,$(origin $(2))),,$(if $($(2)),"$(1)=$($(2))",'$(1)=""'))
 
 deploy-backend:
-	@set -e; \
+	@$(if $(filter-out true false microvm,$(BENCH_VALIDATION)),$(error BENCH_VALIDATION must be true (CodeBuild), microvm or false))set -e; \
 	DEPLOY_REGION=$(DEPLOY_REGION) ./scripts/check-deploy-prerequisites.sh $(STACK_NAME); \
 	resolve_output() { \
 		aws cloudformation describe-stacks --stack-name $(STACK_NAME) \
@@ -215,10 +217,12 @@ deploy-backend:
 	echo "deploy-backend: uploading $$SERVER_KEY and $$WORKER_KEY to s3://$$BUCKET"; \
 	aws s3 cp "$$SERVER_ZIP" "s3://$$BUCKET/$$SERVER_KEY" $(if $(DEPLOY_REGION),--region $(DEPLOY_REGION),); \
 	aws s3 cp "$$WORKER_ZIP" "s3://$$BUCKET/$$WORKER_KEY" $(if $(DEPLOY_REGION),--region $(DEPLOY_REGION),); \
-	VALIDATOR_KEY=""; \
-	if [ "$(BENCH_VALIDATION)" = "true" ]; then \
+	VALIDATOR_KEY=""; VALIDATOR_HOST=codebuild; \
+	if [ "$(BENCH_VALIDATION)" = "microvm" ]; then VALIDATOR_HOST=microvm; fi; \
+	if [ "$(BENCH_VALIDATION)" = "true" ] || [ "$$VALIDATOR_HOST" = "microvm" ]; then \
 		EVAL_WORKER_BUILD_DIR=$(BENCH_VALIDATOR_BUILD_DIR) \
-			EVAL_WORKER_PYTHON_PLATFORM=$(BENCH_VALIDATOR_PLATFORM) ./scripts/package-eval-worker.sh; \
+			EVAL_WORKER_PYTHON_PLATFORM=$(BENCH_VALIDATOR_PLATFORM) \
+			EVAL_WORKER_DOCKERFILE=$(CURDIR)/server/nimbus/worker/microvm/Dockerfile ./scripts/package-eval-worker.sh; \
 		. $(BENCH_VALIDATOR_BUILD_DIR)/artifact.env; VALIDATOR_KEY="$$ARTIFACT_KEY"; \
 		aws s3 cp "$$ARTIFACT_ZIP" "s3://$$BUCKET/$$VALIDATOR_KEY" $(if $(DEPLOY_REGION),--region $(DEPLOY_REGION),); \
 	fi; \
@@ -226,6 +230,7 @@ deploy-backend:
 		"ServerArtifactKey=$$SERVER_KEY" \
 		"EvalWorkerArtifactKey=$$WORKER_KEY" \
 		"BenchValidatorArtifactKey=\"$$VALIDATOR_KEY\"" \
+		"BenchValidatorHost=$$VALIDATOR_HOST" \
 		$${SERVER_MEMORY:+"ServerMemorySize=$$SERVER_MEMORY"} \
 		$${HISTORY_RETENTION_DAYS:+"HistoryRetentionDays=$$HISTORY_RETENTION_DAYS"} \
 		$${SPEND_LIMIT_USD:+"SpendLimitUsd=$$SPEND_LIMIT_USD"} \

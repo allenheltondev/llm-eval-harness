@@ -507,7 +507,7 @@ the Lambda worker failed.
 The third is only used by the workflows' "Diagnose failed deploy" step; without it that step
 still runs but prints an `AccessDenied` instead of the change-set detail.
 
-A fourth covers `validate_bench`'s CodeBuild project and its credential secret, and is in code:
+A fourth covers `validate_bench`'s CodeBuild project or MicroVM image and its credential secret, and is in code:
 `make deploy-role-policy DEPLOY_ROLE=<role ARN>` attaches `infra/deploy-role-policy.yaml` to the
 role. An administrator runs it once per account, before the first deploy that has the secret
 (every server deploy creates it, whether or not `BENCH_VALIDATION` is set)

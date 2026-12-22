@@ -78,6 +78,10 @@ uv pip install \
 # 3. The application itself.
 log "Staging the nimbus package"
 cp -R "${SERVER}/nimbus" "${STAGING}/nimbus"
+# The bench validator's zip is also the build context of its MicroVM image.
+if [ -n "${EVAL_WORKER_DOCKERFILE:-}" ]; then
+  cp "${EVAL_WORKER_DOCKERFILE}" "${STAGING}/Dockerfile"
+fi
 
 # 4. Strip build noise so the hash reflects source, not incidental state.
 find "${STAGING}" -type d -name '__pycache__' -prune -exec rm -rf {} + 2>/dev/null || true

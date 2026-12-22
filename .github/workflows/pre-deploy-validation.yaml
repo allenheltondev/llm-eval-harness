@@ -61,6 +61,8 @@ jobs:
       - run: uv sync --dev
       - run: uv run ruff check .
       - run: uv run pytest --cov=nimbus --cov-report=term-missing
+      # Unpacking an image chroots and keeps file owners: skipped above, without root.
+      - run: sudo env PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest -p no:cacheprovider tests/test_bench_microvm.py
 
   infra:
     name: Template

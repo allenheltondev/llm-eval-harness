@@ -1,7 +1,8 @@
 """The machine behind ``validate_bench``: one validation run, in the grading image.
 
-Runs in the stack's CodeBuild project (``BenchValidatorProject``), started by the server with
-a validation key and a run id (:mod:`nimbus.agentjobs.validation_runs`). It
+Runs in the stack's CodeBuild project (``BenchValidatorProject``), or in a MicroVM
+(``BenchValidatorImage``, :mod:`nimbus.worker.microvm`), started by the server with a
+validation key and a run id (:mod:`nimbus.agentjobs.validation_runs`). It
 
 1. takes the run (one that is no longer queued, or was superseded, runs nothing);
 2. checks that the fixture stored with it still has that key, that its sandbox is docker,
@@ -260,7 +261,8 @@ def main() -> int:
         os.environ["NIMBUS_VALIDATION_RUN"],
         secret_id=os.environ.get("NIMBUS_GRADING_CREDENTIAL_SECRET"),
         region=region,
-        build_id=os.environ.get("CODEBUILD_BUILD_ID"),
+        build_id=os.environ.get("CODEBUILD_BUILD_ID")
+        or os.environ.get("NIMBUS_VALIDATION_MACHINE"),
     )
     # A fixture that fails is the run's answer, not a broken build.
     return 0
