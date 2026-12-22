@@ -565,3 +565,117 @@ def test_updraft_is_reached_by_url_with_a_key_kept_in_a_secret(
     assert "UpdraftApiId" not in parameters and "UpdraftApiStage" not in parameters
     assert "NIMBUS_UPDRAFT_API_URL" not in env
     assert "execute-api" not in str(resources["ServerFunction"])
+
+
+# --------------------------------------------------------------------------- #
+# The bench validator (validate_bench)
+# --------------------------------------------------------------------------- #
+
+
+def test_the_bench_validator_is_off_unless_its_artifact_is_given(
+    resources: dict, template: dict
+) -> None:
+    assert template["Parameters"]["BenchValidatorArtifactKey"]["Default"] == ""
+    for logical_id in ("BenchValidatorProject", "BenchValidatorRole", "BenchValidatorLogGroup"):
+        assert resources[logical_id]["Condition"] == "DeployBenchValidator"
+    project = _env(resources, "ServerFunction")["NIMBUS_BENCH_VALIDATOR_PROJECT"]["Fn::If"]
+    assert project[0] == "DeployBenchValidator"
+    assert project[1] == {"Fn::Ref": "BenchValidatorProject"}
+
+
+def test_only_the_validator_reads_the_grading_credential_and_it_reads_nothing_else(
+    resources: dict,
+) -> None:
+    secret = {"Fn::Ref": "GradingCredentialSecret"}
+    assert "SecretString" not in resources["GradingCredentialSecret"]["Properties"]
+    assert "GradingCredentialSecret" not in str(resources["ServerFunction"])
+    assert "GradingCredentialSecret" not in str(resources["EvalWorkerFunction"])
+    (policy,) = resources["BenchValidatorRole"]["Properties"]["Policies"]
+    statements = policy["PolicyDocument"]["Statement"]
+    granted = [s for s in statements if s["Resource"] == secret]
+    assert [s["Action"] for s in granted] == ["secretsmanager:GetSecretValue"]
+    # A validation can spend no model money, and touches validation items alone.
+    assert "bedrock" not in str(statements)
+    (table,) = [s for s in statements if "dynamodb" in str(s["Action"])]
+    assert table["Action"] == ["dynamodb:GetItem", "dynamodb:PutItem"]
+    leading = table["Condition"]["ForAllValues:StringLike"]["dynamodb:LeadingKeys"]
+    assert leading == ["VALIDATION#*"]
+
+
+def test_the_validators_build_runs_the_packaged_script(resources: dict) -> None:
+    props = resources["BenchValidatorProject"]["Properties"]
+    assert props["Environment"]["PrivilegedMode"] is True
+    build = yaml.safe_load(props["Source"]["BuildSpec"])
+    (command,) = build["phases"]["build"]["commands"]
+    script = "nimbus/worker/bench_validator.sh"
+    assert script in command and (TEMPLATE.parents[1] / "server" / script).is_file()
+    # The secret is named to the build, never put in its environment.
+    env = {v["Name"]: v for v in props["Environment"]["EnvironmentVariables"]}
+    secret = env["NIMBUS_GRADING_CREDENTIAL_SECRET"]["Value"]
+    assert secret == {"Fn::Ref": "GradingCredentialSecret"}
+    assert all(v.get("Type", "PLAINTEXT") == "PLAINTEXT" for v in env.values())
+
+
+def test_the_deploy_role_policy_covers_the_validators_resources_and_no_others(
+    resources: dict,
+) -> None:
+    text = (TEMPLATE.parent / "deploy-role-policy.yaml").read_text()
+    policy = yaml.load(text, Loader=_CfnLoader)["Resources"]["BenchValidatorDeployPolicy"]
+    statements = {s["Sid"]: s for s in policy["Properties"]["PolicyDocument"]["Statement"]}
+    # The names template.yaml gives (or CloudFormation makes of its logical ids).
+    name = resources["BenchValidatorProject"]["Properties"]["Name"]["Fn::Sub"]
+    assert statements["Project"]["Resource"]["Fn::Sub"].endswith(
+        "project/" + name.replace("AWS::StackName", "AppStackName")
+    )
+    assert {"BenchValidatorRole", "BenchValidatorLogGroup"} <= set(resources)
+    assert "-BenchValidatorRole-*" in statements["ProjectRole"]["Resource"]["Fn::Sub"]
+    assert "-BenchValidatorLogGroup-*" in statements["BuildLogs"]["Resource"]["Fn::Sub"]
+    condition = statements["HandTheRoleToCodeBuildOnly"]["Condition"]
+    assert condition == {"StringEquals": {"iam:PassedToService": "codebuild.amazonaws.com"}}
+    # Listing log groups cannot be scoped; everything else is.
+    assert [sid for sid, s in statements.items() if s["Resource"] == "*"] == ["FindBuildLogs"]
+    assert not [a for s in statements.values() for a in s["Action"] if a.endswith(":*")]
+    assert "secretsmanager:GetSecretValue" not in str(statements)
+    # Nothing here writes on the validator's role unless it carries the boundary.
+    bounded = statements["ProjectRoleUnderItsBoundary"]
+    assert bounded["Condition"] == {
+        "StringEquals": {"iam:PermissionsBoundary": {"Fn::Ref": "BenchValidatorBoundary"}}
+    }
+    writes = {"iam:CreateRole", "iam:PutRolePolicy", "iam:PutRolePermissionsBoundary"}
+    assert set(bounded["Action"]) == writes
+    others = str([s for sid, s in statements.items() if sid != "ProjectRoleUnderItsBoundary"])
+    for action in (*writes, "iam:AttachRolePolicy", "iam:DeleteRolePermissionsBoundary"):
+        assert action not in others
+    assert "iam:CreatePolicyVersion" not in str(statements)
+    # The deploy role never deploys its own grant.
+    for workflow in ("deploy.yaml", "pull-request.yaml"):
+        assert "deploy-role-policy" not in _workflow(workflow)
+
+
+def test_the_validators_boundary_allows_what_its_role_needs_and_nothing_more(
+    resources: dict,
+) -> None:
+    text = (TEMPLATE.parent / "deploy-role-policy.yaml").read_text()
+    boundary = yaml.load(text, Loader=_CfnLoader)["Resources"]["BenchValidatorBoundary"]
+    role = resources["BenchValidatorRole"]["Properties"]
+    name = boundary["Properties"]["ManagedPolicyName"]["Fn::Sub"]
+    assert role["PermissionsBoundary"]["Fn::Sub"].endswith(
+        ":policy/" + name.replace("AppStackName", "AWS::StackName")
+    )
+
+    def actions(document: dict) -> set[str]:
+        found: set[str] = set()
+        for statement in document["Statement"]:
+            action = statement["Action"]
+            found |= {action} if isinstance(action, str) else set(action)
+        return found
+
+    ceiling = boundary["Properties"]["PolicyDocument"]
+    assert actions(ceiling) == actions(role["Policies"][0]["PolicyDocument"])
+    assert all(s["Resource"] != "*" for s in ceiling["Statement"])
+    assert [s["Condition"] for s in ceiling["Statement"] if "Condition" in s] == [
+        {"ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["VALIDATION#*"]}}
+    ]
+    # Its name patterns hold only while CloudFormation generates these names.
+    assert "TableName" not in resources["EvalTable"]["Properties"]
+    assert "BucketName" not in resources["ArtifactBucket"]["Properties"]

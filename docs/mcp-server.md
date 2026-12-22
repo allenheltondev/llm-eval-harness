@@ -125,7 +125,7 @@ unknown-tool error. A tool whose dependency this stack lacks (the deployed table
 Updraft) is not registered either.
 
 **`bench:write` is the only scope that reaches anything Updraft charges for**
-(`dispatch_bench`) **or that writes grading evidence** (`record_bench_validation`,
+(`dispatch_bench`) **or that writes grading evidence** (`validate_bench`, `record_bench_validation`,
 `record_bench_grades`), and a test holds both there. So `all:read` plus `evals:write` is an
 assistant that can read everything and start evaluations, and can never dispatch a
 benchmark or record what its ranking rests on.
@@ -157,6 +157,7 @@ benchmark or record what its ranking rests on.
 | `create_bench` / `add_bench_team` / `add_bench_tasks` | `bench:write` | Build a bench: a workflow and the actor it is dispatched as (optionally a default `grading` and `single_agent_teams`), Updraft teams (pools; each is an arm) and tasks (issues, optionally a pinned `base` and a [grading fixture](#grading-evidence)). A team Updraft has no pool for, or with no enabled agent, is refused. Dispatch nothing. |
 | `dispatch_bench` | `bench:write` | Send the cells not yet dispatched as ordinary Updraft jobs tagged with the benchmark, task, team and trial. Spends on Updraft. Refuses, per cell with reasons, the cells of a team Updraft would not run and those a gated bench's preflight blocks. See [Dispatching](#dispatching). |
 | `launch_bench_suite` | `bench:write` | A new benchmark of a stored suite version's tasks (fixtures and the version's grading with them) on the given teams. Dispatches nothing. |
+| `validate_bench` | `bench:write` | Validate a bench's hidden tests (or one task's) on this stack: the gates of `nimbus bench validate`, in the task's pinned image with no network, on a machine started for it. Answers at once; call again to follow it. See [Validating on the stack](#validating-on-the-stack). |
 | `record_bench_validation` | `bench:write` | Record the evidence `nimbus bench validate` produced for one graded task of a bench or suite version, held to the task's frozen fixture. Runs nothing. See [Grading evidence](#grading-evidence). |
 | `record_bench_grades` | `bench:write` | Record jobs' hidden-test grades `nimbus bench grade` produced, each held to its job and its task's current validated fixture; idempotent, regrades need a justification. Runs nothing. |
 | `list_bench_suites` / `get_bench_suite` | `suites:read` | Stored benchmark suites; one suite's revisions, or one version whole. |
@@ -214,13 +215,15 @@ The Updraft key is the stack's configuration (Settings → Updraft), never a too
 
 ## Grading evidence
 
-Hidden tests are the objective grade of a benchmark, and the stack never runs them. They
+Hidden tests are the objective grade of a benchmark, and the server never runs them. They
 live in a private **grading remote** (a git repository Updraft's GitHub App cannot reach,
 under refs like `refs/nimbus/hidden/<task>-v1`), and `nimbus bench validate` and
 `nimbus bench grade` run them wherever the CLI runs, with that machine's git credentials and
 in the fixture's container image ([cli.md](cli.md#hidden-tests-nimbus-bench-validate-and-nimbus-bench-grade)).
-The deployed stack cannot fetch the grading remote and must not execute entrant code, so the
-MCP tools **record and enforce the evidence**; they never produce it. No tool accepts test
+The server cannot fetch the grading remote and must not execute entrant code, so the
+`record_*` tools **record and enforce the evidence**; they never produce it. The one part the
+stack can do itself is validation, on a separate machine
+([Validating on the stack](#validating-on-the-stack)); grading stays with the CLI. No tool accepts test
 content, a reference patch or a grading-remote credential: refs, SHAs, counts and digests
 only.
 
@@ -271,6 +274,52 @@ finishes making it current (unless a newer record already is), rather than answe
 `unchanged` with an outdated current record. Newer means a later `validated_at`. Of two
 records with the same time, the one with the greater `digest` counts as newer. That rule
 is fixed, so replaying either record never changes which one is current.
+
+### Validating on the stack
+
+`validate_bench` takes `benchmark_id`, optionally `task_id`, and `rerun` (false). For each
+graded task it answers with a `state`:
+
+| `state` | Meaning |
+|---|---|
+| `validated` | `ok` evidence of exactly this fixture is on record, whoever produced it. Nothing runs. |
+| `queued`, `running` | A machine is starting or at work. Call again in a minute or two. |
+| `failed` | The last run failed: `result.failing_gate` and `result.error` say how. Calling again repeats the answer; `rerun: true` starts it over (never a task that is `validated`). |
+| `not_started` | One call starts at most 20 runs; call again, without `rerun`, for the rest. A retry asked for with `rerun` is remembered. |
+
+`result` holds each gate (`fetch`, `isolation`, `patches` for a freeze commit, `base`,
+`reference`, `repeats`, `faults`) as `pass`, `fail` or `not_run`, the counts of every run, each
+fault's `semantics` (`base+fault` or `reference+fault`) and whether it was `caught`, and the
+`identity`. It holds counts, hashes and error names only: a freeze commit's files are a count
+and one digest, and a fault patch is its position in name order and its SHA-256. `faults` is
+`no_faults` when the fixture has none: an `ok`, as it is for the CLI, with sensitivity not
+checked. `failing_gate` is `runner` when the gates were never reached (`image_pull_failed`,
+`grading_credential_missing`, `runner_stopped`, ...).
+
+**Where it runs.** The server is a Lambda, with no container runtime, git or grading
+credential. It starts one build of the stack's CodeBuild project per fixture
+(`BenchValidatorProject`), passing a validation key and a run id. The build runs the CLI's own
+gate function (`nimbus.cli.bench_grading.validate_task`, 3 repeats, 10 minutes a run) and the
+hidden tests' command runs in the task's image with `--network none`, as an ordinary user, with
+only the workspace mounted. There is no fallback to running on the host: with no docker or no
+image the run fails. A fixture whose `grading` names another `network` or `podman` is refused
+(`network_not_none`, `runtime_not_docker`); validate that one with the CLI. Setting it up:
+[agent-jobs.md](agent-jobs.md#validating-hidden-tests-on-the-stack).
+
+**What it records.** An `ok` goes through the function behind `record_bench_validation`, under
+the same key, with `validated_by` `nimbus validate_bench` and the caller as `recorded_by`. The
+CLI's local record (`.validated.json`) is what `nimbus bench run` reads for a suite file; the
+stack's evidence is what `preflight_bench` and `dispatch_bench` read, and is authoritative for
+a stored bench. A failure records **no evidence**. It is kept only as the fixture's latest run
+(`VALIDATION#{key}` / `RUN`), which is where `preflight_bench` gets the failing gate it names in
+the `hidden_tests_not_validated` blocker.
+
+**One run per fixture.** The run is claimed with a conditional write on the validation key, so
+concurrent calls, and benches that share a fixture, start one. A build that dies without
+reporting is noticed on the next call (`runner_stopped`). No model is called, and the build's
+role cannot call one.
+
+### Recording grades and reading them
 
 **Recording grades** (`record_bench_grades`): `nimbus bench grade`'s record per job (`job`
 as `{stack}#{jobId}`, optionally its `cell`, and `hidden_tests` with `status`, counts,

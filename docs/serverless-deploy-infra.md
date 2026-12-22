@@ -498,6 +498,7 @@ for `Tracing: Active`:
 | `dynamodb:Query`, `GetItem`, `PutItem`, `UpdateItem`, `DeleteItem` | `EvalTable` |
 | `dynamodb:Query` | that table's `GSI1` |
 | `lambda:InvokeFunction` | the eval worker function (only when it is deployed) |
+| `codebuild:StartBuild`, `BatchGetBuilds` | the bench validator project (only when it is deployed) |
 | `ssm:PutParameter`, `GetParameter`, `DeleteParameter` | `parameter/nimbus/<stack>/mcp/*` (saved MCP servers' auth headers as `SecureString`; the worker gets `GetParameter` only) |
 
 Two differences from the worker's role are worth noting. The server **does**
@@ -677,6 +678,17 @@ the measurement.
   the first request after a deploy is painful. `AWS_LWA_ASYNC_INIT=true` is the
   adapter's own answer to this **[lwa]** and is not set — it changes init
   semantics and should be tried against a real cold start, not guessed at.
+
+**The bench validator (CodeBuild)**
+
+- **The build itself.** `bench_validator.sh` was run end to end against a real docker daemon
+  as root, with the packaged x86_64 artifact, on an ordinary Linux machine; not yet on
+  CodeBuild's `standard:7.0` image. What differs there is where python lives (under `/root`,
+  which the script opens) and who starts dockerd.
+- **Registry limits.** An anonymous pull from Docker Hub may be refused (429) from a shared
+  address. Pulls are retried for about three minutes, then the run fails `image_pull_failed`.
+- **The deploy role's grant** (`infra/deploy-role-policy.yaml`) is reasoned from the resource
+  types, not yet observed in a deploy.
 
 **Streaming through CloudFront**
 

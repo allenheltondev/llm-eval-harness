@@ -1,6 +1,6 @@
 .PHONY: dev dev-server dev-app lint lint-app lint-server test test-app test-server \
 	install install-app install-server validate-template e2e smoke smoke-agent-jobs \
-	package-eval-worker package-server deploy-backend deploy-frontend deploy set-updraft-key create-user grant-access revoke-access \
+	package-eval-worker package-bench-validator package-server deploy-backend deploy-frontend deploy deploy-role-policy set-updraft-key set-grading-credential create-user grant-access revoke-access \
 	destroy
 
 # CloudFormation stack the infra/ SAM template deploys into. Overriding this is
@@ -24,6 +24,9 @@ SAM_DEPLOY_ARGS ?= --stack-name $(STACK_NAME) \
 EVAL_WORKER_BUILD_DIR ?= $(CURDIR)/.build/eval-worker
 # Where scripts/package-server.sh stages and zips the FastAPI server artifact.
 SERVER_BUILD_DIR ?= $(CURDIR)/.build/server
+# Where the bench validator artifact goes: the eval worker's packaging, for x86_64.
+BENCH_VALIDATOR_BUILD_DIR ?= $(CURDIR)/.build/bench-validator
+BENCH_VALIDATOR_PLATFORM := x86_64-manylinux_2_28
 # Baked into the SPA at build time. "/" (not "") is deliberate: app/src/api/http.ts
 # treats a blank VITE_API_URL as unset and falls back to http://localhost:8000,
 # whereas "/" trims to "" and makes apiUrl() emit relative "/api/v1/..." paths --
@@ -155,6 +158,8 @@ smoke-agent-jobs:
 #   HISTORY_RETENTION_DAYS=365 make deploy-backend  # expire history after a year (default: keep forever)
 #   make deploy-backend ACCESS_GROUP_NAME=nimbus-team  # access group on the shared pool (default: the stack name)
 #   make deploy-backend INGEST_AGENT_JOBS=true  # store Updraft Job Finished events (the intended stack only; docs/agent-jobs.md)
+#   make deploy-backend BENCH_VALIDATION=true  # let validate_bench run hidden tests (CodeBuild; docs/agent-jobs.md);
+#       # a deploy without it takes the project away. Then `make set-grading-credential` (reads the token from stdin)
 #   make deploy-backend UPDRAFT_URL=https://updraft.example.com  # only for another Updraft than the well-known
 #       # https://updraft.readysetcloud.io, which every stack reaches by default (docs/agent-jobs.md);
 #       # either way, set its API key on the app's Settings screen, or `make set-updraft-key` (reads it from stdin)
@@ -168,6 +173,12 @@ smoke-agent-jobs:
 
 package-eval-worker:
 	EVAL_WORKER_BUILD_DIR=$(EVAL_WORKER_BUILD_DIR) ./scripts/package-eval-worker.sh
+
+# The same package for the CodeBuild machine that runs validate_bench: x86_64, so
+# that it pulls the platform most grading images are pinned for.
+package-bench-validator:
+	EVAL_WORKER_BUILD_DIR=$(BENCH_VALIDATOR_BUILD_DIR) \
+		EVAL_WORKER_PYTHON_PLATFORM=$(BENCH_VALIDATOR_PLATFORM) ./scripts/package-eval-worker.sh
 
 package-server:
 	SERVER_BUILD_DIR=$(SERVER_BUILD_DIR) ./scripts/package-server.sh
@@ -204,9 +215,17 @@ deploy-backend:
 	echo "deploy-backend: uploading $$SERVER_KEY and $$WORKER_KEY to s3://$$BUCKET"; \
 	aws s3 cp "$$SERVER_ZIP" "s3://$$BUCKET/$$SERVER_KEY" $(if $(DEPLOY_REGION),--region $(DEPLOY_REGION),); \
 	aws s3 cp "$$WORKER_ZIP" "s3://$$BUCKET/$$WORKER_KEY" $(if $(DEPLOY_REGION),--region $(DEPLOY_REGION),); \
+	VALIDATOR_KEY=""; \
+	if [ "$(BENCH_VALIDATION)" = "true" ]; then \
+		EVAL_WORKER_BUILD_DIR=$(BENCH_VALIDATOR_BUILD_DIR) \
+			EVAL_WORKER_PYTHON_PLATFORM=$(BENCH_VALIDATOR_PLATFORM) ./scripts/package-eval-worker.sh; \
+		. $(BENCH_VALIDATOR_BUILD_DIR)/artifact.env; VALIDATOR_KEY="$$ARTIFACT_KEY"; \
+		aws s3 cp "$$ARTIFACT_ZIP" "s3://$$BUCKET/$$VALIDATOR_KEY" $(if $(DEPLOY_REGION),--region $(DEPLOY_REGION),); \
+	fi; \
 	( cd infra && sam build && sam deploy $(SAM_DEPLOY_ARGS) --parameter-overrides \
 		"ServerArtifactKey=$$SERVER_KEY" \
 		"EvalWorkerArtifactKey=$$WORKER_KEY" \
+		"BenchValidatorArtifactKey=\"$$VALIDATOR_KEY\"" \
 		$${SERVER_MEMORY:+"ServerMemorySize=$$SERVER_MEMORY"} \
 		$${HISTORY_RETENTION_DAYS:+"HistoryRetentionDays=$$HISTORY_RETENTION_DAYS"} \
 		$${SPEND_LIMIT_USD:+"SpendLimitUsd=$$SPEND_LIMIT_USD"} \
@@ -226,6 +245,26 @@ deploy-backend:
 # make variable or argument, so it is in no command line (docs/agent-jobs.md).
 set-updraft-key:
 	@DEPLOY_REGION=$(DEPLOY_REGION) ./scripts/set-updraft-key.sh $(STACK_NAME)
+
+# Set or rotate the token the bench validator reads the grading remote with, from
+# stdin, as above.
+set-grading-credential:
+	@DEPLOY_REGION=$(DEPLOY_REGION) ./scripts/set-grading-credential.sh $(STACK_NAME)
+
+# Grant the CI deploy role what the bench validator needs (infra/deploy-role-policy.yaml).
+# Once per account, with an administrator's credentials -- never the deploy role's own,
+# which is why no workflow runs it. DEPLOY_ROLE is the name or ARN in AWS_DEPLOY_ROLE_ARN.
+#   make deploy-role-policy DEPLOY_ROLE=arn:aws:iam::123456789012:role/my-deploy-role
+deploy-role-policy:
+	@if [ -z "$(DEPLOY_ROLE)" ]; then \
+		echo "deploy-role-policy: DEPLOY_ROLE is required (the name or ARN in AWS_DEPLOY_ROLE_ARN)" >&2; \
+		exit 1; \
+	fi; \
+	aws cloudformation deploy --stack-name $(STACK_NAME)-deploy-role-policy \
+		$(if $(DEPLOY_REGION),--region $(DEPLOY_REGION),) \
+		--template-file infra/deploy-role-policy.yaml \
+		--capabilities CAPABILITY_NAMED_IAM --no-fail-on-empty-changeset \
+		--parameter-overrides "DeployRoleName=$(notdir $(DEPLOY_ROLE))" "AppStackName=$(STACK_NAME)"
 
 deploy-frontend:
 	@set -e; \

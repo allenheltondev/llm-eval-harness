@@ -168,6 +168,11 @@ class Settings(BaseSettings):
     #: app's Settings screen (nimbus.agentjobs.updraft_key). The template injects it.
     updraft_api_key_secret: str | None = None
 
+    #: The CodeBuild project that runs a bench's hidden-test validations
+    #: (nimbus.agentjobs.validation_runs): the server itself can run no container. Unset:
+    #: ``validate_bench`` can start none.
+    bench_validator_project: str | None = None
+
     # -- saved MCP servers (nimbus.mcp) ------------------------------------- #
     #: DynamoDB table holding saved MCP server definitions. Unset: they live in
     #: the local SQLite history file. The deployed template sets it (to the
@@ -258,6 +263,7 @@ class Settings(BaseSettings):
         "auth_required_group",
         "updraft_api_key",
         "updraft_api_key_secret",
+        "bench_validator_project",
     )
     @classmethod
     def _blank_key_is_unset(cls, value: str | None) -> str | None:

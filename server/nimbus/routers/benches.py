@@ -6,7 +6,8 @@ every cell dispatched. See :mod:`nimbus.agentjobs.benches` for the rules.
 
 A bench's grading evidence is recorded here too (``POST .../validations``, ``POST
 .../grades``; :mod:`nimbus.agentjobs.evidence`): a store write of evidence the grader
-produced elsewhere. No route runs a test or fetches the grading remote.
+produced elsewhere. No route runs a test or fetches the grading remote: ``POST
+.../validate`` starts the machine that does (:mod:`nimbus.agentjobs.validation_runs`).
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, Query, Request
+from pydantic import BaseModel, ConfigDict, Field
 
 from nimbus.agentjobs import fixtures
 from nimbus.agentjobs.benches import (
@@ -48,7 +50,14 @@ from nimbus.agentjobs.preflight import (
 from nimbus.agentjobs.store import AgentJobStore
 from nimbus.agentjobs.teams import require_runnable
 from nimbus.agentjobs.updraft_key import current_key
-from nimbus.agentjobs.validations import ValidationStore
+from nimbus.agentjobs.validation_runs import (
+    CodeBuildStarter,
+    RunStore,
+    Starter,
+    latest_failure,
+    request_validations,
+)
+from nimbus.agentjobs.validations import ValidationStore, is_ok
 from nimbus.config import Settings, get_settings
 from nimbus.errors import AppError, BadRequestError
 from nimbus.evals.ddb_reader import build_table
@@ -91,6 +100,18 @@ def get_validation_store(store: BenchStore = Depends(get_bench_store)) -> Valida
     return ValidationStore(store.table)
 
 
+def get_run_store(store: BenchStore = Depends(get_bench_store)) -> RunStore:
+    """The validations this stack ran, on the benches' own table."""
+    return RunStore(store.table)
+
+
+def get_validation_starter(settings: Settings = Depends(get_settings)) -> Starter | None:
+    """What starts a validation, when this stack has a machine for it."""
+    if not settings.bench_validator_project:
+        return None
+    return CodeBuildStarter(settings.bench_validator_project, settings.aws_region)
+
+
 def _view(
     bench: dict[str, Any], store: BenchStore, validations: ValidationStore | None = None
 ) -> dict[str, Any]:
@@ -108,14 +129,23 @@ def _view(
     return view
 
 
-def _records(bench: dict[str, Any], validations: ValidationStore) -> dict[str, Any]:
-    """Each graded task's validation key and whether it is validated."""
+def _records(bench: dict[str, Any], validations: ValidationStore, runs: RunStore) -> dict[str, Any]:
+    """Each graded task's validation key and whether it is validated; of one that is not,
+    how this stack's own run of it stands, if it had one."""
     keys = [
         key
         for task in bench["tasks"]
         if (key := fixtures.validation_key(bench["repository"], task, bench.get("grading")))
     ]
-    return task_validations(bench, validations.current_many(keys))
+    records = validations.current_many(keys)
+    found = task_validations(bench, records)
+    waiting = {key: latest_failure(runs.get(key)) for key in records if not is_ok(records[key])}
+    return {
+        task_id: {**entry, "validate_bench": waiting[entry["key"]]}
+        if waiting.get(entry["key"])
+        else entry
+        for task_id, entry in found.items()
+    }
 
 
 @router.get("/benchmark-catalog")
@@ -212,6 +242,7 @@ def _preflight(
     updraft: UpdraftClient,
     jobs: AgentJobStore | None,
     validations: ValidationStore,
+    runs: RunStore,
     done: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """The bench's preflight (:mod:`nimbus.agentjobs.preflight`). Reads only."""
@@ -221,7 +252,7 @@ def _preflight(
         catalog=_catalog(updraft, bench["repository"]),
         history=_history(jobs, list(bench["teams"])),
         max_cells=MAX_CELLS,
-        validations=_records(bench, validations),
+        validations=_records(bench, validations, runs),
     )
 
 
@@ -232,12 +263,13 @@ def preflight_bench(
     updraft: UpdraftClient = Depends(get_updraft),
     jobs: AgentJobStore | None = Depends(get_agent_job_store),
     validations: ValidationStore = Depends(get_validation_store),
+    runs: RunStore = Depends(get_run_store),
 ) -> dict[str, Any]:
     """What a dispatch now would send and may cost, and what Updraft would refuse. Writes
     nothing and dispatches nothing. A gated bench's blockers (an unvalidated fixture, an
     unusable pinned base, an unlabeled issue, a team that is not one agent when the bench
     requires that) are the cells dispatch will refuse."""
-    return _preflight(store.require(benchmark_id), store, updraft, jobs, validations)
+    return _preflight(store.require(benchmark_id), store, updraft, jobs, validations, runs)
 
 
 @router.get("/benchmark-cost-history")
@@ -261,6 +293,7 @@ def dispatch_bench(
     store: BenchStore = Depends(get_bench_store),
     updraft: UpdraftClient = Depends(get_updraft),
     validations: ValidationStore = Depends(get_validation_store),
+    runs: RunStore = Depends(get_run_store),
 ) -> dict[str, Any]:
     """Send the cells not yet dispatched, a batch at a time: call again with the same
     ``pass`` while ``remaining``; each cell is tried at most once in a pass. The cells the
@@ -285,7 +318,7 @@ def dispatch_bench(
         bench,
         done,
         catalog=catalog,
-        validations=_records(bench, validations),
+        validations=_records(bench, validations, runs),
     )
     return run_bench(
         bench,
@@ -320,6 +353,41 @@ def post_validation(
         body=body,
         recorded_by=recorder(getattr(request.state, "user", None)),
         recorded_for={"benchmark_id": benchmark_id},
+    )
+
+
+class ValidateBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    task_id: str | None = Field(default=None, min_length=1, max_length=64)
+    rerun: bool = False
+
+
+@router.post("/benches/{benchmark_id}/validate")
+def validate_bench(
+    benchmark_id: str,
+    request: Request,
+    body: ValidateBody | None = Body(None),
+    store: BenchStore = Depends(get_bench_store),
+    validations: ValidationStore = Depends(get_validation_store),
+    runs: RunStore = Depends(get_run_store),
+    starter: Starter | None = Depends(get_validation_starter),
+) -> dict[str, Any]:
+    """Validate the bench's hidden tests (or ``task_id``'s) on this stack: the gates of
+    ``nimbus bench validate``, on a machine started for each fixture that has no ``ok``
+    evidence yet. Answers at once with where each task stands; ask again to follow it. A
+    validated task runs nothing, one being validated is not started twice, and one that
+    failed says at which gate until ``rerun``. An ``ok`` is recorded as ``POST
+    .../validations`` records one; a failure records no evidence. Calls no model."""
+    body = body or ValidateBody()
+    return request_validations(
+        store.require(benchmark_id),
+        task_id=body.task_id,
+        rerun=body.rerun,
+        validations=validations,
+        runs=runs,
+        starter=starter,
+        requested_by=recorder(getattr(request.state, "user", None)),
     )
 
 

@@ -23,6 +23,8 @@ Grading evidence is recorded by ``bench:write`` tools too (:data:`EVIDENCE_TOOLS
 ``record_bench_validation`` and ``record_bench_grades`` store what ``nimbus bench
 validate`` / ``bench grade`` produced wherever they ran. They take refs, SHAs, counts and
 digests -- never test content, a patch or a grading-remote credential -- and run nothing.
+``validate_bench`` has the stack run the validation itself, on a machine of its own, and is
+answered in counts, hashes and error names (:mod:`nimbus.agentjobs.validation_runs`).
 """
 
 from __future__ import annotations
@@ -59,7 +61,11 @@ API = "/api/v1"
 #: Only ``bench:write`` reaches them.
 SPENDING_TOOLS: tuple[str, ...] = ("dispatch_bench",)
 #: The tools that write grading evidence a ranking rests on. Only ``bench:write`` too.
-EVIDENCE_TOOLS: tuple[str, ...] = ("record_bench_validation", "record_bench_grades")
+EVIDENCE_TOOLS: tuple[str, ...] = (
+    "validate_bench",
+    "record_bench_validation",
+    "record_bench_grades",
+)
 
 #: How long one MCP request may take in all: the Lambda behind CloudFront and API Gateway
 #: is cut off at about 30 seconds; this leaves room for the MCP exchange around the tool.
@@ -339,7 +345,8 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             "case directory of a freeze commit, in place of the refs): refs, SHAs and paths only, "
             "never test content; a partial fixture is refused naming what is missing, and a "
             "fixture never changes once added. A graded task is dispatched only once "
-            "record_bench_validation has an ok validation of exactly its fixture. If one is "
+            "validate_bench (or record_bench_validation) has an ok validation of exactly its "
+            "fixture. If one is "
             "refused, the ones before it are kept and the error says which. Dispatches nothing."
         ),
         annotations=WRITE,
@@ -474,8 +481,8 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
                 "tests not validated for exactly the task's fixture, a pinned base Updraft "
                 "cannot use, an issue without the team run label, a team Updraft has no "
                 "pool for or with no enabled agent, a team that is not one agent). "
-                "Fix the cause (for a validation: run nimbus bench validate and "
-                "record_bench_validation), then call this tool again with benchmark_id "
+                "Fix the cause (for a validation: validate_bench), then call this tool again "
+                "with benchmark_id "
                 f"{benchmark_id!r} and without pass_id. There is no override."
             )
         elif refused:
@@ -593,6 +600,77 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
     # Grading evidence
     # ----------------------------------------------------------------------- #
 
+    async def validate_bench(
+        benchmark_id: BenchmarkId,
+        task_id: Annotated[
+            str | None,
+            Field(
+                default=None,
+                min_length=1,
+                max_length=64,
+                description="Only this task (default: every task with hidden tests).",
+            ),
+        ] = None,
+        rerun: Annotated[
+            bool,
+            Field(
+                description="Start over the tasks whose last validation failed. Leave it out "
+                "to follow a validation: a call without it repeats none, except a retry already "
+                "asked for that did not fit in that call (not_started)."
+            ),
+        ] = False,
+    ) -> Any:
+        body: dict[str, Any] = {"rerun": rerun}
+        if task_id is not None:
+            body["task_id"] = task_id
+        answer = await backend.request(
+            "POST", _path("benches", benchmark_id, "validate"), json=body
+        )
+        counts = answer["counts"]
+        if counts.get("not_started"):
+            answer["next"] = (
+                f"{counts['not_started']} tasks were not started in this call: call this tool "
+                "again with the same arguments, without rerun. A retry asked for with rerun is "
+                "remembered for them."
+            )
+        elif counts.get("queued") or counts.get("running"):
+            answer["next"] = (
+                "Validations take minutes. Call this tool again in a minute or two, with the "
+                "same arguments and without rerun, until no task is queued or running."
+            )
+        elif counts.get("failed"):
+            answer["next"] = (
+                "Each failed task names its failing_gate and error. A fixture never changes: "
+                "one that is wrong needs a new freeze commit under a new task or bench. When "
+                "the cause was not the fixture (a credential, an image pull, a runner that "
+                "stopped), fix it and call this tool again with rerun true."
+            )
+        else:
+            answer["next"] = "Every task asked for is validated: call preflight_bench."
+        return answer
+
+    registrar.register(
+        "validate_bench",
+        validate_bench,
+        title="Validate a bench's hidden tests",
+        description=(
+            "Qualify a bench's hidden tests on this stack, with no CLI, docker or credential "
+            "of your own: for each graded task, on a machine started for it and in the task's "
+            "pinned image with no network, the gates of `nimbus bench validate`: the fixture "
+            "is not retrievable from the benchmark repository, a hidden test fails by "
+            "assertion on base, the reference passes exactly expected_total, both the same on "
+            "every repeat, and every fault is caught. Answers at once: each task is validated, "
+            "queued, running, failed (with failing_gate and error) or not_started; call again "
+            "to follow it. An ok is recorded as record_bench_validation records one, and "
+            "preflight_bench stops blocking the task; a failure records no evidence. A task "
+            "already validated for exactly its fixture runs nothing, and concurrent calls "
+            "start one run. Results are counts, hashes and error names, never test content. "
+            "Calls no model and dispatches nothing."
+        ),
+        annotations=WRITE,
+        requires=_requires_bench_stack,
+    )
+
     async def record_bench_validation(
         task_id: Annotated[str, Field(min_length=1, max_length=64, description="The task.")],
         evidence: Annotated[
@@ -639,8 +717,9 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
         record_bench_validation,
         title="Record a hidden-test validation",
         description=(
-            "Record the evidence `nimbus bench validate` produced for one graded task (it "
-            "runs outside the stack: this tool runs nothing and fetches nothing). The "
+            "Record the evidence `nimbus bench validate` produced elsewhere for one graded "
+            "task (this tool runs nothing and fetches nothing; validate_bench has the stack "
+            "run it instead). The "
             "evidence's identity must match the task's frozen fixture exactly, and an ok "
             "must hold together: isolated, a hidden test failing by assertion on base every "
             "repeat, the reference passing exactly expected_total with none skipped, every "

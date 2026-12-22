@@ -580,7 +580,9 @@ what has finished alone, marked `"observation_only": true` and never `complete`.
 
 Hidden tests are the benchmark's objective grade, and they are Nimbus's: Updraft never
 receives them ([Hidden tests](agent-jobs.md#hidden-tests)). They live in the suite's grading
-remote, and both commands run on this machine with your own git credentials.
+remote, and both commands run on this machine with your own git credentials. For a bench built
+on the stack, the `validate_bench` MCP tool runs the same `validate` gates there instead
+([Validating on the stack](mcp-server.md#validating-on-the-stack)).
 
 `nimbus bench validate --suite bench.yaml [--task ID] [--repeats N] [--timeout-seconds N]
 [--json]` qualifies every task with `hidden_tests` (or only `--task`, repeatable). Nothing is
