@@ -4,10 +4,9 @@ The report of a bench's results stays where every benchmark's is,
 ``GET /agent-jobs/benchmarks/{benchmark_id}``; it reads the stored bench, so it knows
 every cell dispatched. See :mod:`nimbus.agentjobs.benches` for the rules.
 
-A bench's grading evidence is recorded here too (``POST .../validations``, ``POST
-.../grades``; :mod:`nimbus.agentjobs.evidence`): a store write of evidence the grader
-produced elsewhere. No route runs a test or fetches the grading remote: ``POST
-.../validate`` starts the machine that does (:mod:`nimbus.agentjobs.validation_runs`).
+No route runs a hidden test: ``POST .../validate`` and ``POST .../grade`` start the machines
+that do, and record what those found (:mod:`nimbus.agentjobs.validation_runs`,
+:mod:`nimbus.agentjobs.grade_runs`). No route takes a validation or a grade from a caller.
 """
 
 from __future__ import annotations
@@ -37,7 +36,6 @@ from nimbus.agentjobs.evidence import (
     GradesBody,
     grading_definitions,
     record_grades,
-    record_validation,
     recorder,
     task_statuses,
 )
@@ -54,7 +52,6 @@ from nimbus.agentjobs.store import AgentJobStore
 from nimbus.agentjobs.teams import require_runnable
 from nimbus.agentjobs.updraft_key import current_key, require_owned
 from nimbus.agentjobs.validation_runs import (
-    CodeBuildStarter,
     MicrovmStarter,
     RunStore,
     Starter,
@@ -123,11 +120,9 @@ def get_validation_starter(settings: Settings = Depends(get_settings)) -> Starte
     image = settings.bench_validator_microvm_image
     role = settings.bench_validator_microvm_role
     log_group = settings.bench_validator_microvm_log_group
-    if image and role and log_group:
-        return MicrovmStarter(image, role, log_group, settings.aws_region)
-    if not settings.bench_validator_project:
+    if not (image and role and log_group):
         return None
-    return CodeBuildStarter(settings.bench_validator_project, settings.aws_region)
+    return MicrovmStarter(image, role, log_group, settings.aws_region)
 
 
 def _view(
@@ -350,30 +345,6 @@ def dispatch_bench(
     )
 
 
-@router.post("/benches/{benchmark_id}/validations")
-def post_validation(
-    benchmark_id: str,
-    request: Request,
-    body: dict[str, Any] = Body(...),
-    store: BenchStore = Depends(get_bench_store),
-    validations: ValidationStore = Depends(get_validation_store),
-) -> dict[str, Any]:
-    """Record one task's validation evidence (``nimbus bench validate --json``'s entry for
-    it, with when it ran and who ran it), held to the task's frozen fixture. Recording the
-    same evidence again changes nothing; a newer validation supersedes, and every one is
-    kept. Runs nothing."""
-    bench = store.require(benchmark_id)
-    return record_validation(
-        validations,
-        repository=bench["repository"],
-        default_grading=bench.get("grading"),
-        tasks=bench["tasks"],
-        body=body,
-        recorded_by=recorder(getattr(request.state, "user", None)),
-        recorded_for={"benchmark_id": benchmark_id},
-    )
-
-
 class ValidateBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -398,12 +369,12 @@ def validate_bench(
     runs: RunStore = Depends(get_run_store),
     starter: Starter | None = Depends(get_validation_starter),
 ) -> dict[str, Any]:
-    """Validate the bench's hidden tests (or ``task_id``'s) on this stack: the gates of
-    ``nimbus bench validate``, on a machine started for each fixture that has no ``ok``
+    """Validate the bench's hidden tests (or ``task_id``'s) on this stack, on a machine
+    started for each fixture that has no ``ok``
     evidence yet. Answers at once with where each task stands; ask again to follow it. A
     validated task runs nothing, one being validated is not started twice, and one that
-    failed says at which gate until ``rerun``. An ``ok`` is recorded as ``POST
-    .../validations`` records one; a failure records no evidence. Calls no model."""
+    failed says at which gate until ``rerun``. An ``ok`` is
+    recorded as evidence; a failure records no evidence. Calls no model."""
     body = body or ValidateBody()
     return request_validations(
         store.require(benchmark_id),
@@ -427,8 +398,8 @@ def grade_bench(
     starter: Starter | None = Depends(get_validation_starter),
     jobs: AgentJobStore | None = Depends(get_agent_job_store),
 ) -> dict[str, Any]:
-    """Grade the bench's finished jobs (or ``task_id``'s) by their hidden tests on this stack:
-    what ``nimbus bench grade`` does, on a MicroVM started for each job with no grade of its
+    """Grade the bench's finished jobs (or ``task_id``'s) by their hidden tests on this stack,
+    on a MicroVM started for each job with no grade of its
     head under its task's current validation. Answers at once with where each job stands, and
     records the grades that are ready; ask again to follow it. Replaces only a stale grade,
     and only for a ``regrade_reason``. Calls no model."""
@@ -456,7 +427,6 @@ def grade_bench(
                 grades=grades,
                 validations=validations,
                 recorded_by=by,
-                by_stack=True,
                 replaces={each["job"]: each["replaces"] for each in batch if "replaces" in each},
             )["results"]
         return results
@@ -479,32 +449,4 @@ def grade_bench(
         starter=starter,
         record=record,
         requested_by=by,
-    )
-
-
-@router.post("/benches/{benchmark_id}/grades")
-def post_grades(
-    benchmark_id: str,
-    body: GradesBody,
-    request: Request,
-    store: BenchStore = Depends(get_bench_store),
-    validations: ValidationStore = Depends(get_validation_store),
-    jobs: AgentJobStore | None = Depends(get_agent_job_store),
-) -> dict[str, Any]:
-    """Record jobs' hidden-test grades (``nimbus bench grade``'s shape), each held to its
-    job and its task's current fixture and validation. The same grade again is returned as
-    on record; a different grade of the same head and validation needs ``regrade`` and a
-    justification. A grader ``error`` is kept as an attempt, not a grade. Runs nothing."""
-    if jobs is None:
-        raise BenchesUnavailableError(
-            "Grades are stored in the deployed table; this server has none configured"
-        )
-    return record_grades(
-        benchmark_id=benchmark_id,
-        bench=store.require(benchmark_id),
-        body=body,
-        jobs=jobs,
-        grades=GradeStore(jobs.table, tenant=store.tenant),
-        validations=validations,
-        recorded_by=recorder(getattr(request.state, "user", None)),
     )

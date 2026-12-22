@@ -37,6 +37,10 @@ case "$2" in
     echo "$FAKE_HANDLER_OUT"; exit "${FAKE_HANDLER_CODE:-0}" ;;
   describe-stacks)
     echo "$FAKE_APP_URL_OUT"; exit "${FAKE_APP_URL_CODE:-0}" ;;
+  get-caller-identity)
+    echo "$FAKE_CALLER_OUT"; exit "${FAKE_CALLER_CODE:-0}" ;;
+  get-policy)
+    echo "$FAKE_POLICY_OUT"; exit "${FAKE_POLICY_CODE:-0}" ;;
 esac
 exit 99
 """
@@ -70,6 +74,8 @@ def aws(tmp_path):
         "FAKE_HANDLER_OUT": "nimbus.worker.lambda_app.handler",
         "FAKE_APP_URL_OUT": "https://d111.cloudfront.net",
         "FAKE_HEALTH_OUT": GROUP_ENFORCED,
+        "FAKE_CALLER_OUT": "arn:aws:sts::123456789012:assumed-role/deploy/ci",
+        "FAKE_POLICY_OUT": "{}",
     }
     env.pop("DEPLOY_REGION", None)
 
@@ -144,7 +150,7 @@ def test_the_region_is_passed_through_when_given(aws):
 
     assert result.returncode == 0, result.stderr
     aws_calls = [call for call in result.calls if call.startswith("aws ")]
-    assert len(aws_calls) == 3
+    assert len(aws_calls) == 5
     assert all("--region us-east-1" in call for call in aws_calls)
 
 
@@ -153,7 +159,8 @@ def test_a_server_that_enforces_the_access_group_may_deploy(aws):
 
     assert result.returncode == 0, result.stderr
     assert "enforces an access group; ok" in result.stdout
-    assert result.calls[-1].endswith("https://d111.cloudfront.net/api/v1/health")
+    (asked,) = [call for call in result.calls if call.startswith("curl ")]
+    assert asked.endswith("https://d111.cloudfront.net/api/v1/health")
 
 
 @pytest.mark.parametrize(
@@ -277,13 +284,27 @@ def test_a_dry_run_of_the_deploy_never_runs_it():
     assert "$(MAKE)" not in recipe and "BenchValidatorArtifactKey" in recipe
 
 
-@pytest.mark.parametrize("value", ["yes", "codebuild"])
-def test_deploy_backend_refuses_a_bench_validation_it_does_not_know(value):
-    """Taken for "off", it would remove the validator a stack has."""
-    done = subprocess.run(
-        ["make", "-C", str(SCRIPT.parent.parent), "deploy-backend", f"BENCH_VALIDATION={value}"],
-        capture_output=True,
-        text=True,
-        env={"PATH": "/usr/bin:/bin"},
-    )
-    assert done.returncode != 0 and "BENCH_VALIDATION must be" in done.stderr
+def test_an_account_with_the_deploy_role_policy_may_deploy(aws):
+    result = aws()
+    assert result.returncode == 0, result.stderr
+    boundary = "arn:aws:iam::123456789012:policy/llm-eval-harness-bench-validator-boundary"
+    assert [c for c in result.calls if "get-policy" in c] == [
+        f"aws iam get-policy --policy-arn {boundary}"
+    ]
+
+
+@pytest.mark.parametrize("error", ["NoSuchEntity", "AccessDenied"])
+def test_an_account_without_the_current_deploy_role_policy_is_told_to_apply_it(aws, error):
+    """Never applied, or applied before it granted the read that asks."""
+    said = f"An error occurred ({error}) when calling the GetPolicy operation"
+    result = aws(FAKE_POLICY_OUT=said, FAKE_POLICY_CODE="254")
+    assert result.returncode == 1
+    assert "make deploy-role-policy" in result.stderr and error in result.stderr
+
+
+@pytest.mark.parametrize("call", ["CALLER", "POLICY"])
+def test_an_account_it_cannot_read_stops_the_deploy(aws, call):
+    said = "An error occurred (Throttling): slow down"
+    result = aws(**{f"FAKE_{call}_OUT": said, f"FAKE_{call}_CODE": "254"})
+    assert result.returncode == 1 and "Throttling" in result.stderr
+    assert "make deploy-role-policy" not in result.stderr

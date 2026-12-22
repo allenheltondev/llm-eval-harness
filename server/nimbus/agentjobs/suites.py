@@ -10,8 +10,8 @@ of benchmarks are launched from::
 and, per task, its id, issue (with the title the catalog showed, for people), tags and a
 difficulty from :data:`DIFFICULTIES`. Tasks are kept in id order, so the same tasks are the
 same hash wherever they came from. A graded task also holds its grading fixture
-(:mod:`nimbus.agentjobs.fixtures`: base, hidden tests by ref and commit, reference, faults,
-its own grading), and the version may hold a default ``grading`` (remote and image) for
+(:mod:`nimbus.agentjobs.fixtures`: base, stored fixture, how its hidden tests run,
+its own grading), and the version may hold a default ``grading`` (an image) for
 its tasks: both are covered by the hash, so changing any fixture field is a new version. A
 version with no fixture hashes exactly as it always has.
 
@@ -142,9 +142,8 @@ def suite_task(raw: Any, grading: Mapping[str, Any] | None = None) -> dict[str, 
     if fixtures.missing_grading(fixture, grading):
         raise _problem(
             task_id,
-            "a task with a grading fixture needs grading (an image and, unless its "
-            "fixture is stored in Nimbus, a remote), its own or the "
-            "suite's; missing: grading",
+            "a task with a grading fixture needs grading (an image), its own or the suite's; "
+            "missing: grading",
         )
     return {
         "id": task_id,

@@ -1,9 +1,10 @@
-"""Validations: the evidence ``nimbus bench validate`` produced, recorded on the stack.
+"""Validations: the evidence ``validate_bench`` produced, recorded on the stack.
 
 A validation is keyed by its **validation identity** (:func:`nimbus.agentjobs.fixtures.key_of`):
-the repository, grading remote, hidden tests (ref, commit, paths, command, report, count),
-base, reference, faults and image it covered. Any bench or suite task whose fixture has that
-identity is validated by it; change one field and it is another identity, unvalidated::
+the repository, stored fixture, hidden tests (command, report, count), base and image it covered
+(of a fixture that was in a git repository, its remote, refs and commits). Any bench or suite
+task whose fixture has that identity is validated by it; change one field and it is another
+identity, unvalidated::
 
     pk  VALIDATION#{key}   sk  CURRENT          the record that decides (not an ``error``)
     pk  VALIDATION#{key}   sk  REC#{digest}     every distinct record, ``error`` ones included
@@ -11,11 +12,11 @@ identity is validated by it; change one field and it is another identity, unvali
 The same evidence is the same record (its ``digest``), so recording it again changes
 nothing. A later record of the same identity supersedes the current one (a validation that
 went ``flaky`` unvalidates the task); an ``error`` says nothing of the tests and is kept in
-the history only, as ``nimbus bench validate`` itself leaves the last result standing. A
+the history only, so the last result stands. A
 record older than the current one is kept in the history and supersedes nothing.
 
-The stack never runs a validation: execution stays wherever the CLI runs. Recording is a
-store write of evidence already checked for consistency
+Nothing here runs a validation: :mod:`nimbus.agentjobs.validation_runs` starts the machine
+that does. Recording is a store write of evidence already checked for consistency
 (:func:`nimbus.agentjobs.fixtures.validation_problems`).
 """
 

@@ -1,10 +1,10 @@
 """Hidden tests: the objective grade of a benchmark job, owned by Nimbus.
 
 A task's hidden tests are a test suite no entrant ever sees. Updraft runs the agents and
-reports what they did; it knows nothing of these tests. Nimbus keeps them (in a grading
-remote the benchmark repository's credentials cannot reach), checks them before a
-benchmark starts (``nimbus bench validate``) and runs them against each finished job's
-pull request head (``nimbus bench grade``). The result is a **grade**, stored beside the
+reports what they did; it knows nothing of these tests. Nimbus keeps them
+(:mod:`nimbus.agentjobs.fixture_store`), checks them before a benchmark starts
+(``validate_bench``) and runs them against each finished job's pull request head
+(``grade_bench``). The result is a **grade**, stored beside the
 job (:mod:`nimbus.agentjobs.grades`) and read by the report
 (:mod:`nimbus.agentjobs.benchmark`) as its primary metric.
 
@@ -26,16 +26,13 @@ from xml.etree import ElementTree
 from pydantic import BaseModel, ConfigDict, Field
 
 SHA = re.compile(r"^[0-9a-f]{40}$")
-_REF = re.compile(r"^refs/[A-Za-z0-9._/-]{1,240}$")
-#: Refs every clone of a repository receives: never a place for hidden tests.
-_VISIBLE_REF = re.compile(r"^refs/(heads|tags|pull)/")
 _SEGMENT = re.compile(r"^[A-Za-z0-9_@+=,.-]+$")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
-HIDDEN_KEYS = {"ref", "sha", "paths", "command", "report", "expected_total"}
-#: What a task whose fixture is a freeze commit's case directory (``fixture_source``) names
-#: instead: the commit and the files overlaid are the source's.
-SOURCED_KEYS = {"command", "report", "expected_total"}
+#: What names the hidden files is the task's stored fixture.
+HIDDEN_KEYS = {"command", "report", "expected_total"}
+#: What named them when they were in a git repository of their own.
+RETIRED_KEYS = {"ref", "sha", "paths"}
 #: Package managers that run a script their manifest defines, the subcommands that do,
 #: and the options that name the directory the manifest is in.
 _PACKAGE_MANAGERS = frozenset({"npm", "pnpm", "yarn"})
@@ -55,7 +52,6 @@ _INLINE = frozenset({"-c", "-m", "-e", "-p", "--eval", "--print"})
 #: Interpreter options whose value is the next word.
 _TAKES_VALUE = frozenset({"-X", "-W", "-r", "--require", "--import", "--loader"})
 _SHELL_BREAKS = frozenset({"&&", "||", ";", "|", "&", "(", ")"})
-MAX_PATHS = 50
 MAX_COMMAND_CHARS = 1000
 MAX_EXPECTED_TOTAL = 10_000_000
 
@@ -65,15 +61,6 @@ MAX_EXPECTED_TOTAL = 10_000_000
 Status = Literal["passed", "failed", "error", "not-run"]
 #: Exit codes that mean the command never ran as a test.
 NOT_RUN_CODES = frozenset({125, 126, 127})
-
-
-def ref_ok(ref: Any) -> bool:
-    """A full ref that is not a branch, tag or pull request head."""
-    if not isinstance(ref, str) or not _REF.match(ref) or _VISIBLE_REF.match(ref) or ".." in ref:
-        return False
-    return all(
-        part and not part.startswith(".") and not part.endswith(".lock") for part in ref.split("/")
-    )
 
 
 def path_ok(raw: Any) -> bool:
@@ -92,7 +79,7 @@ def path_ok(raw: Any) -> bool:
 
 def command_problems(command: str, paths: list[Any] | None, where: str) -> list[str]:
     """What the command starts from that the overlaid ``paths`` do not supply. With no
-    ``paths`` (a freeze commit's, read only when it is fetched) only a file that cannot be
+    ``paths`` (a stored fixture's, read only when it is run) only a file that cannot be
     told from the command is a problem."""
     problems = []
     for what, files in starts_from(command):
@@ -104,41 +91,21 @@ def command_problems(command: str, paths: list[Any] | None, where: str) -> list[
         elif paths is not None and not any(supplies(paths, file) for file in files):
             problems.append(
                 f"{where}: it runs {what}, which the checkout under test defines; "
-                f"add {files[0]} to paths so the hidden commit's own is the one run"
+                f"add {files[0]} to the hidden files so that theirs is the one run"
             )
     return problems
 
 
-def spec_problems(raw: Any, where: str, *, sourced: bool = False) -> list[str]:
-    """Everything wrong with a task's ``hidden_tests`` mapping. ``sourced``: the task names a
-    ``fixture_source`` or a ``stored_fixture``, which stands for ``ref``, ``sha`` and ``paths``."""
-    keys = SOURCED_KEYS if sourced else HIDDEN_KEYS
+def spec_problems(raw: Any, where: str) -> list[str]:
+    """Everything wrong with a task's ``hidden_tests`` mapping."""
     if not isinstance(raw, dict):
-        named = "" if sourced else "ref, sha, paths, "
-        return [f"{where}: expected a mapping of {named}command, report, expected_total"]
+        return [f"{where}: expected a mapping of command, report, expected_total"]
     problems = [
-        f"{where}.{key}: not with fixture_source or stored_fixture, which name the files"
-        if sourced and key in HIDDEN_KEYS
-        else f"{where}: unknown key {key!r} (expected: {', '.join(sorted(keys))})"
-        for key in sorted(set(raw) - keys, key=str)
+        f"{where}.{key}: no longer supported; stored_fixture names the files"
+        if key in RETIRED_KEYS
+        else f"{where}: unknown key {key!r} (expected: {', '.join(sorted(HIDDEN_KEYS))})"
+        for key in sorted(set(raw) - HIDDEN_KEYS, key=str)
     ]
-    if not sourced and not ref_ok(raw.get("ref")):
-        problems.append(
-            f"{where}.ref: expected a full ref outside refs/heads, refs/tags and refs/pull, "
-            "e.g. refs/nimbus/hidden/<task>-v1"
-        )
-    sha = raw.get("sha")
-    if not sourced and not (isinstance(sha, str) and SHA.match(sha)):
-        problems.append(f"{where}.sha: expected the full commit SHA the ref is frozen at")
-    paths = raw.get("paths")
-    if not sourced and (
-        not isinstance(paths, list)
-        or not 1 <= len(paths) <= MAX_PATHS
-        or not all(path_ok(path) for path in paths)
-    ):
-        problems.append(
-            f"{where}.paths: expected 1-{MAX_PATHS} relative paths to overlay from the ref"
-        )
     command = raw.get("command")
     if (
         not isinstance(command, str)
@@ -147,8 +114,8 @@ def spec_problems(raw: Any, where: str, *, sourced: bool = False) -> list[str]:
         or _CONTROL.search(command)
     ):
         problems.append(f"{where}.command: expected one shell command line")
-    elif sourced or isinstance(paths, list):
-        problems += command_problems(command, None if sourced else paths, f"{where}.command")
+    else:
+        problems += command_problems(command, None, f"{where}.command")
     report = raw.get("report")
     if not path_ok(report) or str(report).endswith("/"):
         problems.append(
@@ -182,7 +149,7 @@ def _clean(path: str) -> str:
 
 def supplies(paths: list[Any], file: str) -> bool:
     """Whether the overlaid ``paths`` bring ``file`` (a path from the checkout's root)
-    from the hidden commit: it is one of them, or lies under one."""
+    from the hidden files: it is one of them, or lies under one."""
     file = _clean(file)
     return any(
         isinstance(path, str) and (file == _clean(path) or file.startswith(_clean(path) + "/"))
@@ -218,7 +185,7 @@ def starts_from(command: str) -> list[tuple[str, tuple[str, ...] | None]]:
     file's possible paths from the checkout's root)``; ``None`` for the paths when the
     directory it runs in cannot be told.
 
-    The code under test owns every file the hidden commit does not overlay, so a command
+    The code under test owns every file the hidden files do not overlay, so a command
     that starts from one of them runs whatever the submission put there. Three kinds are
     found, each resolved against the directory the command is in by then (``cd web &&
     ...``), not the checkout's root:
@@ -299,17 +266,7 @@ def starts_from(command: str) -> list[tuple[str, tuple[str, ...] | None]]:
 
 def normalized(raw: dict[str, Any]) -> dict[str, Any]:
     """A checked ``hidden_tests`` mapping with only its own keys."""
-    if "ref" not in raw:  # a freeze commit's: checked as such (``sourced``)
-        return {key: raw[key] for key in ("command", "report", "expected_total")}
-    spec = {
-        "ref": raw["ref"],
-        "sha": raw["sha"],
-        "paths": list(raw["paths"]),
-        "command": raw["command"],
-        "report": raw["report"],
-        "expected_total": raw["expected_total"],
-    }
-    return spec
+    return {key: raw[key] for key in ("command", "report", "expected_total")}
 
 
 # --------------------------------------------------------------------------- #
@@ -477,7 +434,7 @@ def failed_a_test(run: Mapping[str, Any]) -> bool:
 
 
 class HiddenTestsGrade(BaseModel):
-    """One job's hidden-test result, as ``nimbus bench grade`` records it."""
+    """One job's hidden-test result, as ``grade_bench`` records it."""
 
     model_config = ConfigDict(extra="forbid")
 

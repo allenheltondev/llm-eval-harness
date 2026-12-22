@@ -1,14 +1,15 @@
 """``validate_bench``: a bench's hidden tests qualified by the stack (validation_runs).
 
-The benchmark repository and the grading remote are real git repositories, the tool is the
-real MCP tool over the real routes, and the machine is :func:`bench_validator.execute` itself
-on the same table. Only docker (a stand-in that runs the command here) and CodeBuild are not
-real.
+The benchmark repository is a real git repository, the tool is the
+real MCP tool over the real routes, and a machine is the real validator between the real
+broker's two answers, on the same table. Only S3, docker (a stand-in that runs the command
+here) and the MicroVM are not real.
 """
 
 # ruff: noqa: F811 - the `repos` fixture is imported, then named as a parameter
 from __future__ import annotations
 
+import io
 import json
 import stat
 import subprocess
@@ -22,8 +23,9 @@ from botocore.exceptions import ClientError
 
 from nimbus.agentjobs import fixtures, validation_runs
 from nimbus.agentjobs.benches import BenchStore, add_task, add_team, new_bench
+from nimbus.agentjobs.fixture_store import FixtureFiles, FixtureStore, fixture_id
+from nimbus.agentjobs.validation_broker import Broker
 from nimbus.agentjobs.validation_runs import (
-    CodeBuildStarter,
     MicrovmStarter,
     RunStore,
     ValidatorUnavailableError,
@@ -44,21 +46,17 @@ from nimbus.worker import bench_validator
 from tests.fake_table import FakeTable
 from tests.test_benches import FakeUpdraft, catalog
 from tests.test_cli_bench_grading import (
-    CASE,
     EITHER,
     EMIT,
-    FAULT_REF,
-    HIDDEN_REF,
-    REFERENCE_REF,
-    Repos,
-    freeze,
+    case,
+    file,
     repos,  # noqa: F401
 )
-from tests.test_grading_evidence import evidence, graded_task
+from tests.test_grading_evidence import FILES, GRADING, IMAGE, STORED, evidence, graded_task
 from tests.test_mcpserver_bench_dispatch import call, refused
 from tests.test_suites import make_app
 
-IMAGE = "node:22@sha256:" + "0" * 64
+BUCKET = "fixture-bucket"
 TOKEN = "github_pat_" + "a1" * 20
 NOW = datetime(2026, 12, 22, tzinfo=UTC)
 
@@ -76,13 +74,43 @@ exec /bin/sh -c "$last"
 """
 
 
+class S3:
+    def __init__(self) -> None:
+        self.objects: dict[str, bytes] = {}
+
+    def put_object(self, Bucket: str, Key: str, Body: bytes, ContentType: str) -> None:  # noqa: N803
+        assert Bucket == BUCKET
+        self.objects[Key] = Body
+
+    def get_object(self, Bucket: str, Key: str) -> dict[str, Any]:  # noqa: N803
+        assert Bucket == BUCKET
+        if Key not in self.objects:
+            raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
+        return {"Body": io.BytesIO(self.objects[Key])}
+
+
+def store(table: FakeTable, s3: S3, tenant: str = "default") -> FixtureStore:
+    return FixtureStore(table, FixtureFiles(BUCKET, "us-east-1", tenant=tenant, client=s3))
+
+
 class Machines:
-    """CodeBuild: the builds started, run when the test says so."""
+    """MicroVMs: the ones started, run when the test says so. Each is what its broker gives,
+    worked, and reported to it."""
 
-    host = validation_runs.CODEBUILD
+    host = validation_runs.MICROVM
 
-    def __init__(self, table: FakeTable) -> None:
+    def __init__(self, table: FakeTable, secret: Any = None, s3: S3 | None = None) -> None:
         self.table = table
+        #: Given none, every user has the usual fixture (``graded_task``'s) from the start.
+        self.s3, self.usual = s3 or S3(), s3 is None
+        self.broker = Broker(
+            table,
+            secret_id="grading",
+            region="us-east-1",
+            secrets=secret or Secrets({"token": TOKEN}),
+            bucket=BUCKET,
+            s3=self.s3,
+        )
         self.started: list[tuple[str, str]] = []
         self.tenants: list[str] = []
         self.tokens: list[str] = []
@@ -91,7 +119,9 @@ class Machines:
 
     def start(self, key: str, run_id: str, tenant: str, token: str) -> str:
         if self.refuse:
-            raise ClientError({"Error": {"Code": "AccountLimitExceededException"}}, "StartBuild")
+            raise ClientError({"Error": {"Code": "ServiceQuotaExceededException"}}, "RunMicrovm")
+        if self.usual:
+            FixtureFiles(BUCKET, "us-east-1", tenant=tenant, client=self.s3).write(STORED, FILES)
         self.started.append((key, run_id))
         self.tenants.append(tenant)
         self.tokens.append(token)
@@ -100,18 +130,36 @@ class Machines:
     def ended(self, build_id: str) -> bool:
         return build_id in self.gone
 
-    def run(self, index: int = -1) -> dict[str, Any] | None:
+    def report(self, index: int = -1, **changes: Any) -> dict[str, Any] | None:
+        """Carry out a run; the broker's answer to its report, or ``None`` if it was refused
+        its start."""
         key, run_id = self.started[index]
-        return bench_validator.execute(
-            self.table,
-            key,
-            run_id,
-            tenant=self.tenants[index],
-            secret_id="grading",
-            region="us-east-1",
-            build_id=f"validator:{run_id}",
-            secrets_client=Secrets({"token": TOKEN}),
-        )
+        ref = {
+            "tenant": self.tenants[index],
+            "key": key,
+            "run_id": run_id,
+            "token": self.tokens[index],
+        }
+        self.given = self.broker.handle({**ref, "action": "start"})
+        if not self.given["ok"]:
+            return None
+        # As it is on the wire.
+        run = json.loads(json.dumps(self.given["run"]))
+        self.reported = bench_validator.work(run, {}, lambda: None)
+        if changes:
+            self.reported["result"].update(changes)
+        return self.broker.handle({**ref, "action": "finish", "report": self.reported})
+
+    def run(self, index: int = -1) -> dict[str, Any] | None:
+        """Carry out a run; its outcome, or ``None`` if it was not its machine's to give."""
+        key, run_id = self.started[index]
+        runs = RunStore(self.table, tenant=self.tenants[index])
+        before = runs.get(key)
+        self.report(index)
+        run = runs.get(key)
+        if not before or before["state"] == "finished" or not run or run["run_id"] != run_id:
+            return None
+        return run.get("outcome")
 
 
 class Secrets:
@@ -161,45 +209,32 @@ def server(table, machines, monkeypatch):
     )
 
 
-def sourced(repos: Repos, sha: str, **overrides: Any) -> dict[str, Any]:
+def stored_task(base: str, found: str, **changes: Any) -> dict[str, Any]:
     return {
         "id": "t1",
         "issue": 17,
-        "base": repos.base,
-        "fixture_source": {"repo": str(repos.grading), "commit": sha, "case_path": CASE},
+        "base": base,
+        "stored_fixture": found,
         "hidden_tests": {
             "command": "sh hidden/check.sh",
             "report": "report.xml",
             "expected_total": 2,
         },
-        **overrides,
+        **changes,
     }
 
 
-def by_ref(repos: Repos, **overrides: Any) -> dict[str, Any]:
-    return {
-        "id": "t1",
-        "issue": 17,
-        "base": repos.base,
-        "reference": REFERENCE_REF,
-        "faults": [FAULT_REF],
-        "hidden_tests": {
-            "ref": HIDDEN_REF,
-            "sha": repos.hidden,
-            "paths": ["hidden/"],
-            "command": "sh hidden/check.sh",
-            "report": "report.xml",
-            "expected_total": 2,
-        },
-        **overrides,
-    }
+def kept(machines: Machines, tenant: str = "default", **files: str | None) -> str:
+    """Keep the usual case but for ``files``; its id. One that could not be stored is written
+    as it is: the gates do not take the store's word for it."""
+    given = case(**{path: None if text is None else file(text) for path, text in files.items()})
+    found = fixture_id(given)
+    FixtureFiles(BUCKET, "us-east-1", tenant=tenant, client=machines.s3).write(found, given)
+    return found
 
 
-async def make(
-    server, repos: Repos, *tasks: dict[str, Any], bench_id: str = "b1", **grading: Any
-) -> None:
-    grading = {"remote": str(repos.grading), "image": IMAGE, **grading}
-    spec = {"benchmark_id": bench_id, "workflow": "build", "grading": grading}
+async def make(server, *tasks: dict[str, Any], bench_id: str = "b1") -> None:
+    spec = {"benchmark_id": bench_id, "workflow": "build", "grading": GRADING}
     await call(server, "create_bench", spec)
     await call(server, "add_bench_team", {"benchmark_id": bench_id, "name": "flash"})
     await call(server, "add_bench_tasks", {"benchmark_id": bench_id, "tasks": list(tasks)})
@@ -226,11 +261,9 @@ def evidence_items(table: FakeTable) -> list[dict[str, Any]]:
 # --------------------------------------------------------------------------- #
 
 
-async def test_a_freeze_commit_task_is_validated_and_the_preflight_clears(
-    server, repos, table, machines, docker
-):
-    commit = freeze(repos)
-    await make(server, repos, sourced(repos, commit))
+async def test_a_task_is_validated_and_the_preflight_clears(server, repos, table, machines, docker):
+    found = kept(machines)
+    await make(server, stored_task(repos.base, found))
     before = await preflight(server)
     assert [b["code"] for b in before["blockers"]] == ["hidden_tests_not_validated"]
     assert "validate_bench" in before["blockers"][0]["message"]
@@ -247,7 +280,7 @@ async def test_a_freeze_commit_task_is_validated_and_the_preflight_clears(
     (task,) = done["tasks"]
     result = task["result"]
     assert task["state"] == "validated" and result["failing_gate"] is None
-    assert {gate: found["result"] for gate, found in result["gates"].items()} == {
+    assert {gate: said["result"] for gate, said in result["gates"].items()} == {
         gate: "pass" for gate in validation_runs.GATES
     }
     assert [r["failed"] for r in result["gates"]["base"]["runs"]] == [2, 2, 2]
@@ -263,10 +296,10 @@ async def test_a_freeze_commit_task_is_validated_and_the_preflight_clears(
         "checked": 1,
         "exposed": [],
     }
-    assert result["identity"]["fixture_source"]["commit"] == commit
+    assert result["identity"]["stored_fixture"] == found
     assert result["identity"]["files"]["count"] == 4
 
-    # The evidence is record_bench_validation's own: the key, the record, the recorder.
+    # The evidence: the key, the record, the recorder.
     bench = BenchStore(table).require("b1")
     key = fixtures.validation_key(bench["repository"], bench["tasks"][0], bench["grading"])
     record = ValidationStore(table).current(key)
@@ -289,7 +322,8 @@ async def test_a_freeze_commit_task_is_validated_and_the_preflight_clears(
 
     # Every test command ran in the pinned image, with no network and only the checkout.
     runs = [line.split() for line in docker.read_text().splitlines() if line.startswith("run ")]
-    assert len(runs) == 3 + 3 + 2
+    # Base, reference, each fault, and once more without the private files.
+    assert len(runs) == 3 + 3 + 2 + 1
     for line in runs:
         assert line[line.index("--network") + 1] == "none" and IMAGE in line
         assert line.count("--volume") == 1 and "--env" in line and line.count("--env") == 1
@@ -299,7 +333,7 @@ async def test_a_freeze_commit_task_is_validated_and_the_preflight_clears(
 async def test_no_answer_holds_test_content_a_file_name_or_the_credential(
     server, repos, table, machines
 ):
-    await make(server, repos, sourced(repos, freeze(repos)))
+    await make(server, stored_task(repos.base, kept(machines)))
     await validate(server)
     machines.run()
     text = json.dumps([await validate(server), await preflight(server)])
@@ -308,18 +342,6 @@ async def test_no_answer_holds_test_content_a_file_name_or_the_credential(
     # Not even on the run stored here.
     stored = [i for i in table.items if i["sk"] == validation_runs.RUN_SK]
     assert "whole.patch" not in json.dumps(stored) and TOKEN not in json.dumps(table.items)
-
-
-async def test_a_ref_based_task_is_validated_the_same_way(server, repos, table, machines):
-    await make(server, repos, by_ref(repos))
-    await validate(server, task_id="t1")
-    assert machines.run()["ok"] is True
-    (task,) = (await validate(server))["tasks"]
-    assert task["state"] == "validated" and "patches" not in task["result"]["gates"]
-    (fault,) = task["result"]["gates"]["faults"]["runs"]
-    assert fault["ref"] == FAULT_REF and fault["sha"] == repos.fault and fault["caught"]
-    assert task["result"]["reference_sha"] == repos.reference
-    assert (await preflight(server))["blockers"] == []
 
 
 # --------------------------------------------------------------------------- #
@@ -363,7 +385,7 @@ async def test_a_ref_based_task_is_validated_the_same_way(server, repos, table, 
 async def test_a_broken_fixture_names_its_gate_and_records_nothing(
     server, repos, table, machines, files, gate, error
 ):
-    await make(server, repos, sourced(repos, freeze(repos, **files)))
+    await make(server, stored_task(repos.base, kept(machines, **files)))
     await validate(server)
     outcome = machines.run()
     assert (outcome["ok"], outcome["failing_gate"], outcome["error"]) == (False, gate, error)
@@ -384,12 +406,13 @@ async def test_a_broken_fixture_names_its_gate_and_records_nothing(
 
 
 async def test_a_tenants_validation_is_run_and_recorded_as_its_own(server, repos, table, machines):
-    await make(server, repos, sourced(repos, freeze(repos)))
+    await make(server, stored_task(repos.base, kept(machines)))
     bench = BenchStore(table).require("b1")
     acme = {
         "validations": ValidationStore(table, tenant="acme"),
         "runs": RunStore(table, tenant="acme"),
     }
+    kept(machines, "acme")
     assert ask(table, machines, bench, **acme)["counts"] == {"queued": 1}
     assert machines.tenants == ["acme"]
     assert machines.run()["ok"] is True
@@ -401,36 +424,16 @@ async def test_a_tenants_validation_is_run_and_recorded_as_its_own(server, repos
     assert ask(table, machines, bench)["counts"] == {"queued": 1}
 
 
-async def test_a_fixture_an_entrant_could_fetch_fails_at_isolation(server, repos, table, machines):
-    commit = freeze(repos)
-    subprocess.run(
-        ["git", "-C", str(repos.bench), "fetch", "-q", str(repos.grading), f"{commit}:refs/x/leak"],
-        check=True,
-    )
-    await make(server, repos, sourced(repos, commit))
+async def test_a_missing_base_is_named(server, repos, machines):
+    await make(server, stored_task("c" * 40, kept(machines)))
     await validate(server)
-    assert machines.run()["failing_gate"] == "isolation"
-    (task,) = (await validate(server))["tasks"]
-    assert task["result"]["error"] == "exposed"
-    assert task["result"]["gates"]["isolation"]["exposed"] == [commit]
-    assert evidence_items(table) == []
-
-
-async def test_a_hidden_ref_that_moved_and_a_missing_base_are_told_apart(
-    server, repos, machines, monkeypatch
-):
-    moved = by_ref(repos)
-    repos.tests("true\n", HIDDEN_REF)
-    await make(server, repos, moved, by_ref(repos, id="t2", base="c" * 40))
-    await validate(server)
-    assert machines.run(0)["error"] == "hidden_ref_moved"
-    assert machines.run(1)["error"] == "base_not_fetchable"
+    assert machines.run()["error"] == "base_not_fetchable"
 
 
 async def test_rerun_starts_a_failed_task_over_and_leaves_a_validated_one(
     server, repos, machines, monkeypatch
 ):
-    await make(server, repos, sourced(repos, freeze(repos)))
+    await make(server, stored_task(repos.base, kept(machines)))
     await validate(server)
     monkeypatch.setenv("FAKE_DOCKER_PULL", "1")
     assert machines.run()["error"] == "image_pull_failed"
@@ -449,13 +452,13 @@ async def test_rerun_starts_a_failed_task_over_and_leaves_a_validated_one(
 # --------------------------------------------------------------------------- #
 
 
-async def test_another_freeze_commit_is_another_unvalidated_fixture(server, repos, table, machines):
-    await make(server, repos, sourced(repos, freeze(repos)))
+async def test_a_changed_file_is_another_unvalidated_fixture(server, repos, table, machines):
+    await make(server, stored_task(repos.base, kept(machines)))
     await validate(server)
     machines.run()
-    # The same tests frozen again with one more file: another commit, another identity.
-    moved = freeze(repos, **{"hidden/hidden/extra.txt": "more\n"})
-    await make(server, repos, sourced(repos, moved), bench_id="b2")
+    # The same tests with one more file: another id, another identity.
+    moved = kept(machines, **{"hidden/hidden/extra.txt": "more\n"})
+    await make(server, stored_task(repos.base, moved), bench_id="b2")
     assert [b["code"] for b in (await preflight(server, "b2"))["blockers"]] == [
         "hidden_tests_not_validated"
     ]
@@ -467,7 +470,7 @@ async def test_another_freeze_commit_is_another_unvalidated_fixture(server, repo
 
 
 async def test_validating_an_unchanged_task_again_runs_nothing(server, repos, table, machines):
-    await make(server, repos, sourced(repos, freeze(repos)))
+    await make(server, stored_task(repos.base, kept(machines)))
     await validate(server)
     machines.run()
     first, items = await validate(server), list(table.items)
@@ -475,27 +478,13 @@ async def test_validating_an_unchanged_task_again_runs_nothing(server, repos, ta
     assert len(machines.started) == 1
     # The same fixture on another bench is the same validation.
     task = BenchStore(table).require("b1")["tasks"][0]
-    await make(server, repos, {k: v for k, v in task.items() if k != "tags"}, bench_id="b2")
+    await make(server, {k: v for k, v in task.items() if k != "tags"}, bench_id="b2")
     assert (await validate(server, "b2"))["all_validated"] is True
     # A build delivered twice finds its run done.
     assert machines.run() is None and len(evidence_items(table)) == 2
 
 
-async def test_evidence_recorded_from_the_cli_needs_no_run(server, repos, machines):
-    from tests.test_grading_evidence import GRADING
-
-    await make(server, repos, graded_task(), **GRADING)
-    await call(
-        server,
-        "record_bench_validation",
-        {"benchmark_id": "b1", "task_id": "retry", "evidence": evidence()},
-    )
-    assert (await validate(server))["all_validated"] is True and machines.started == []
-
-
 def graded(*tasks: dict[str, Any], **grading: Any) -> dict[str, Any]:
-    from tests.test_grading_evidence import GRADING
-
     bench = new_bench(
         {"benchmark_id": "gb", "workflow": "build", "grading": {**GRADING, **grading}}, catalog()
     )
@@ -574,13 +563,13 @@ def test_a_run_whose_machine_is_gone_is_over_and_can_say_nothing_more(table, mac
 
 
 @pytest.mark.parametrize(
-    ("before", "after"), [("codebuild", "microvm"), ("microvm", "codebuild"), (None, "microvm")]
+    ("before", "after"), [("other", "microvm"), ("microvm", "other"), (None, "microvm")]
 )
 def test_a_run_left_on_the_other_host_is_neither_asked_about_nor_stuck(
     table, machines, monkeypatch, before, after
 ):
     runs = RunStore(table)
-    machines.host = before or "codebuild"
+    machines.host = before or "other"
     ask(table, machines)
     key, first = machines.started[0]
     assert runs.get(key)["host"] == machines.host
@@ -741,7 +730,7 @@ async def test_without_a_validator_the_tool_says_what_is_missing(server, repos, 
     app.dependency_overrides[benches.get_validation_starter] = lambda: None
     backend = InProcessBackend(app, local_grant(), "cid")
     bare = build_server(local_grant(), ServerDeps(Settings(), backend, "cid"))
-    await make(bare, repos, by_ref(repos), {"id": "docs", "issue": 17})
+    await make(bare, graded_task(), {"id": "docs", "issue": 17})
     assert "no bench validator" in await refused(bare, "validate_bench", {"benchmark_id": "b1"})
     for task_id, said in (("nope", "No task"), ("docs", "no grading fixture")):
         text = await refused(bare, "validate_bench", {"benchmark_id": "b1", "task_id": task_id})
@@ -761,21 +750,16 @@ def test_the_tool_takes_no_credential_and_no_evidence(server):
 # --------------------------------------------------------------------------- #
 
 
-def execute(table: FakeTable, machines: Machines, client: Any, **given: Any) -> Any:
+def execute(table: FakeTable, machines: Machines, client: Any = None) -> Any:
+    if client is not None:
+        machines.broker._secrets = client
     ask(table, machines, rerun=True)
-    key, run_id = machines.started[-1]
-    return bench_validator.execute(
-        table,
-        key,
-        run_id,
-        **{"secret_id": "s", "region": "us-east-1", "secrets_client": client, **given},
-    )
+    return machines.run()
 
 
 @pytest.mark.parametrize(
     ("client", "error"),
     [
-        (Secrets(None, "ResourceNotFoundException"), "grading_credential_missing"),
         (Secrets(None, "AccessDeniedException"), "grading_credential_unreadable"),
         (Secrets("plain"), "grading_credential_invalid"),
         (Secrets({"token": "x\nhost=evil.example.com"}), "grading_credential_invalid"),
@@ -784,7 +768,6 @@ def execute(table: FakeTable, machines: Machines, client: Any, **given: Any) -> 
 def test_a_credential_that_cannot_be_used_is_named_not_shown(table, machines, client, error):
     outcome = execute(table, machines, client)
     assert outcome["failing_gate"] == "runner" and outcome["error"] == error
-    assert execute(table, machines, client, secret_id=None)["error"] == "grading_credential_missing"
 
 
 def test_no_container_runtime_is_a_failure_never_a_run_on_the_host(
@@ -792,11 +775,10 @@ def test_no_container_runtime_is_a_failure_never_a_run_on_the_host(
 ):
     ran = monkeypatch.setattr
     ran(bench_validator.bench_grading, "validate_task", lambda *a, **k: pytest.fail("ran"))
-    good = Secrets({"token": TOKEN})
     monkeypatch.setenv("FAKE_DOCKER_DOWN", "1")
-    assert execute(table, machines, good)["error"] == "container_runtime_unavailable"
+    assert execute(table, machines)["error"] == "container_runtime_unavailable"
     monkeypatch.setenv("PATH", str(tmp_path / "empty"))
-    assert execute(table, machines, good)["error"] == "container_runtime_missing"
+    assert execute(table, machines)["error"] == "container_runtime_missing"
 
 
 def test_a_fixture_that_is_not_the_keys_is_not_run(table, machines):
@@ -811,7 +793,7 @@ def test_an_unexpected_failure_still_finishes_the_run(table, machines, monkeypat
         raise RuntimeError("secret detail")
 
     monkeypatch.setattr(bench_validator.bench_grading, "validate_task", broken)
-    assert execute(table, machines, Secrets({"token": TOKEN}))["error"] == "runner_failed"
+    assert execute(table, machines)["error"] == "runner_failed"
     assert "secret detail" not in json.dumps(table.items)
 
 
@@ -836,10 +818,11 @@ def test_the_credential_is_gone_before_the_fixtures_code_runs(
 
     monkeypatch.setattr(bench_validator.bench_grading, "_overlay_and_run", watched)
     monkeypatch.setattr(bench_validator.bench_grading, "repository_url", lambda _: str(repos.bench))
-    task = by_ref(repos)
-    grading = {"remote": str(repos.grading), "image": IMAGE}
-    key = bench_validator.fixtures.validation_key("acme/sandbox", task, grading)
-    run = {"key": key, "repository": "acme/sandbox", "task": task, "grading": grading}
+    given_files = case()
+    task = stored_task(repos.base, fixture_id(given_files))
+    key = bench_validator.fixtures.validation_key("acme/sandbox", task, GRADING)
+    run = {"key": key, "repository": "acme/sandbox", "task": task, "grading": GRADING}
+    run["fixture"] = given_files
     report = bench_validator.work(run, {}, forget)
     if given:
         assert report["result"]["ok"] is True and ran and not any(ran)
@@ -863,8 +846,9 @@ def test_a_microvms_validator_asks_root_for_gits_credential(monkeypatch):
 
 
 def test_the_token_answers_for_github_alone(tmp_path):
-    env = bench_validator.git_access(TOKEN, tmp_path)
-    assert stat.S_IMODE((tmp_path / "credential").stat().st_mode) == 0o600
+    said = tmp_path / "said"
+    said.write_text(bench_validator.answer(TOKEN))
+    env = bench_validator.git_config(tmp_path, f"cat '{said}'")
     assert TOKEN not in json.dumps(env) + (tmp_path / "gitconfig").read_text()
 
     def git(*args: str, given: str = "") -> str:
@@ -879,27 +863,6 @@ def test_the_token_answers_for_github_alone(tmp_path):
     refusal = asked.format("github.com").rstrip() + f"\nusername=x-access-token\npassword={TOKEN}\n"
     git("credential", "reject", given=refusal)
     assert TOKEN in git("credential", "fill", given=asked.format("github.com"))
-    for remote in ("git@github.com:o/g.git", "ssh://git@github.com/o/g.git"):
-        assert git("ls-remote", "--get-url", remote).strip() == "https://github.com/o/g.git"
-
-
-def test_main_runs_the_run_the_build_was_given(table, machines, monkeypatch):
-    ask(table, machines)
-    key, run_id = machines.started[0]
-    monkeypatch.setattr("nimbus.evals.ddb_reader.build_table", lambda name, region: table)
-    for name, value in {
-        "NIMBUS_AWS_REGION": "us-east-1",
-        "NIMBUS_EVAL_TABLE": "t",
-        "NIMBUS_VALIDATION_KEY": key,
-        "NIMBUS_VALIDATION_RUN": run_id,
-        "NIMBUS_VALIDATION_TENANT": "default",
-        "CODEBUILD_BUILD_ID": "validator:x",
-    }.items():
-        monkeypatch.setenv(name, value)
-    assert bench_validator.main() == 0
-    run = RunStore(table).get(key)
-    assert run["state"] == "finished" and run["build_id"] == "validator:x"
-    assert run["outcome"]["error"] == "grading_credential_missing"
 
 
 def test_importing_the_machine_brings_in_no_model_provider():
@@ -912,48 +875,6 @@ def test_importing_the_machine_brings_in_no_model_provider():
 
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
     assert done.stdout.strip() == "[]"
-
-
-# --------------------------------------------------------------------------- #
-# CodeBuild
-# --------------------------------------------------------------------------- #
-
-
-def test_a_build_is_named_a_key_a_run_and_a_tenant_and_nothing_else():
-    class Client:
-        builds: list[dict[str, Any]] = [{"buildStatus": "IN_PROGRESS"}]
-        calls: list[dict[str, Any]] = []
-
-        def start_build(self, **given: Any) -> dict[str, Any]:
-            self.calls.append(given)
-            return {"build": {"id": "p:1"}}
-
-        def batch_get_builds(self, ids: list[str]) -> dict[str, Any]:
-            return {"builds": self.builds}
-
-    client = Client()
-    starter = CodeBuildStarter("p", "us-east-1", client)
-    assert starter.start("k", "r", "acme", "secret") == "p:1"
-    (given,) = client.calls
-    assert "secret" not in json.dumps(given)  # a build's variables are there to read
-    assert given["projectName"] == "p" and given["idempotencyToken"] == "r"
-    assert {v["name"]: v["value"] for v in given["environmentVariablesOverride"]} == {
-        "NIMBUS_VALIDATION_KEY": "k",
-        "NIMBUS_VALIDATION_RUN": "r",
-        "NIMBUS_VALIDATION_TENANT": "acme",
-    }
-    assert starter.ended("p:1") is False
-    client.builds = [{"buildStatus": "FAILED"}]
-    assert starter.ended("p:1") is True
-    client.builds = []
-    assert starter.ended("p:1") is True
-    assert CodeBuildStarter("p", "us-east-1").client.meta.service_model.service_name == "codebuild"
-
-
-def test_the_starter_is_there_when_the_stack_names_a_project():
-    assert benches.get_validation_starter(Settings(bench_validator_project=" ")) is None
-    found = benches.get_validation_starter(Settings(bench_validator_project="p"))
-    assert isinstance(found, CodeBuildStarter)
 
 
 def test_a_microvm_is_given_its_run_its_token_and_no_way_in():
@@ -1008,15 +929,14 @@ def test_a_build_whose_state_cannot_be_read_is_left_alone(table, machines, monke
     ask(table, machines)
 
     def denied(build_id: str) -> bool:
-        raise ClientError({"Error": {"Code": "ThrottlingException"}}, "BatchGetBuilds")
+        raise ClientError({"Error": {"Code": "ThrottlingException"}}, "GetMicrovm")
 
     monkeypatch.setattr(machines, "ended", denied)
     assert ask(table, machines)["tasks"][0]["state"] == "queued"
 
 
 def test_an_ok_with_no_faults_says_sensitivity_was_not_checked():
-    task = graded_task(faults=None)
-    found = outcome_of(evidence(task))
+    found = outcome_of(evidence(faults=[]))
     assert found["ok"] is True and found["gates"]["faults"]["result"] == "no_faults"
 
 

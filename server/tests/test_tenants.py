@@ -121,7 +121,7 @@ async def test_one_tenants_benches_and_suites_are_not_there_for_another(app, own
             ("POST", "/benches/pilot/preflight", None),
             ("POST", "/benches/pilot/dispatch", {}),
             ("POST", "/benches/pilot/validate", {}),
-            ("POST", "/benches/pilot/validations", {}),
+            ("POST", "/benches/pilot/grade", {}),
             ("GET", "/suites/core", None),
             ("GET", "/suites/core/revisions/latest", None),
             ("GET", "/suites/core/revisions/1/runs", None),
@@ -183,14 +183,6 @@ async def test_jobs_follow_the_updraft_installation_that_ran_them(app, table):
         assert (await bob.get("/agent-jobs/updraft%23acmes")).status_code == 200
         for unseen in ("ours", "nobodys"):
             assert (await bob.get(f"/agent-jobs/updraft%23{unseen}")).status_code == 404
-
-
-async def test_grading_recorded_in_one_tenant_is_not_in_another(app, table):
-    body = {"tasks": [{"task_id": "t0", "validation": "a" * 64, "sha": "b" * 40}]}
-    async with caller(app, BOB) as bob:
-        answer = await bob.put("/agent-jobs/benchmarks/pilot/grading", json=body)
-        assert answer.status_code == 200, answer.text
-    assert {i["pk"] for i in table.items if "grading" in i} == {f"BENCHMARK#T#{BOB}#pilot"}
 
 
 async def test_a_sign_in_that_names_no_user_gets_nothing(app):

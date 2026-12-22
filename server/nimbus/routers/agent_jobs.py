@@ -1,7 +1,7 @@
 """``/agent-jobs``: finished Updraft jobs, and how their models compare.
 
-Read-only but for a benchmark's grades (``PUT .../grades``), which Nimbus measures itself
-(:mod:`nimbus.agentjobs.grades`).
+Read-only. A benchmark's grades, which Nimbus measures itself
+(:mod:`nimbus.agentjobs.grades`), are made through its bench.
 
 The jobs are written by the ingest Lambda (:mod:`nimbus.agentjobs.lambda_app`)
 into the shared table; a server without that table (``NIMBUS_EVAL_TABLE`` unset,
@@ -13,14 +13,13 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query
 
 from nimbus.agentjobs.benches import BenchStore, pinned_base, progress, tag_summary
-from nimbus.agentjobs.benchmark import BENCHMARK_ID as BENCHMARK_ID_PATTERN
 from nimbus.agentjobs.benchmark import MAX_TRIALS, benchmark_report, comparability, list_runs
 from nimbus.agentjobs.compare import DEFAULT_KIND, GroupBy, compare_jobs
-from nimbus.agentjobs.evidence import GradesBody, grading_definitions, record_grades, recorder
-from nimbus.agentjobs.grades import GradeStore, GradingRequest, attach
+from nimbus.agentjobs.evidence import grading_definitions
+from nimbus.agentjobs.grades import GradeStore, attach
 from nimbus.agentjobs.production import benchmark_context, production_comparison
 from nimbus.agentjobs.store import AgentJobStore
 from nimbus.agentjobs.validations import ValidationStore
@@ -256,7 +255,7 @@ def get_benchmark_report(
 ) -> dict[str, Any]:
     """A benchmark's arms, compared task by task (jobs finished in the window).
 
-    Each job carries the grade ``nimbus bench grade`` recorded for it, if any.
+    Each job carries the grade ``grade_bench`` recorded for it, if any.
 
     For a bench built in the app the stored bench says what was dispatched -- every arm,
     task and trial, pending until its job finishes -- and its tags group the tasks
@@ -315,56 +314,6 @@ def get_benchmark_report(
             "so some tasks may show as pending. Narrow it with since/until."
         )
     return report
-
-
-@router.put("/agent-jobs/benchmarks/{benchmark_id}/grades")
-def put_benchmark_grades(
-    benchmark_id: str,
-    body: GradesBody,
-    request: Request,
-    store: AgentJobStore | None = Depends(get_agent_job_store),
-    benches: BenchStore | None = Depends(get_optional_bench_store),
-    tenant: Tenant = Depends(get_tenant),
-) -> dict[str, Any]:
-    """Record the hidden-test grade of each named job of the benchmark (``nimbus bench
-    grade``), by the same rules and the same code as ``POST /benches/{id}/grades``
-    (:func:`nimbus.agentjobs.evidence.record_grades`): each held to its job and its task's
-    grading definition, the same grade again a no-op, a different one only as a justified
-    ``regrade``, a grader error kept aside as an attempt."""
-    if store is None:
-        raise AgentJobsUnavailableError(
-            "Grades are stored in the deployed table; this server has none configured"
-        )
-    if not BENCHMARK_ID_PATTERN.match(benchmark_id):
-        raise BadRequestError("Not a benchmark id", detail={"benchmark_id": benchmark_id})
-    return record_grades(
-        benchmark_id=benchmark_id,
-        bench=benches.get(benchmark_id) if benches is not None else None,
-        body=body,
-        jobs=store,
-        grades=GradeStore(store.table, tenant=tenant.id),
-        validations=ValidationStore(store.table, tenant=tenant.id),
-        recorded_by=recorder(getattr(request.state, "user", None)),
-    )
-
-
-@router.put("/agent-jobs/benchmarks/{benchmark_id}/grading")
-def put_benchmark_grading(
-    benchmark_id: str,
-    body: GradingRequest,
-    grades: GradeStore | None = Depends(get_grade_store),
-) -> dict[str, Any]:
-    """Record which tasks of the benchmark are graded by hidden tests, and the validation
-    each task's jobs are all held to (``nimbus bench run`` and ``bench grade``). From then
-    on the report's metric is the hidden tests, and a grade made under another validation
-    does not count."""
-    if grades is None:
-        raise AgentJobsUnavailableError(
-            "Grades are stored in the deployed table; this server has none configured"
-        )
-    if not BENCHMARK_ID_PATTERN.match(benchmark_id):
-        raise BadRequestError("Not a benchmark id", detail={"benchmark_id": benchmark_id})
-    return {"benchmark_id": benchmark_id, "tasks": grades.expect(benchmark_id, body.tasks)}
 
 
 @router.get("/agent-jobs/benchmarks/{benchmark_id}/production")

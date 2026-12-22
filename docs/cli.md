@@ -361,13 +361,13 @@ report ([`GET /agent-jobs/benchmarks/{benchmark_id}`](agent-jobs.md#benchmarks))
 
 ```bash
 nimbus bench init                          # write a commented starter bench.yaml
-nimbus bench validate --suite bench.yaml [--task ID]            # qualify the hidden tests; dispatches nothing
 nimbus bench run --suite bench.yaml        # dispatch, wait, report (the id is printed first)
 nimbus bench run --suite bench.yaml --no-wait                   # dispatch, print the id, return
 nimbus bench run --suite bench.yaml --benchmark-id <id>         # resume: safe to repeat
 nimbus bench run --suite bench.yaml --preflight                 # what would run and cost; dispatch nothing
 nimbus bench run --suite bench.yaml --yes                       # dispatch despite the preflight's warnings
-nimbus bench grade <benchmark-id> --suite bench.yaml            # run the hidden tests on each job's head
+nimbus bench validate <benchmark-id>       # a stored bench: qualify its hidden tests, on the stack
+nimbus bench grade <benchmark-id>          # a stored bench: run them on each job's head, on the stack
 nimbus bench report <benchmark-id> [--json]  # the paired report, any time later
 nimbus bench runs                          # recent benchmarks
 nimbus bench production <benchmark-id>     # its tier routes beside production outcomes
@@ -392,96 +392,12 @@ timeout_minutes: 180           # optional; how long `run` waits (default 180)
 trials: 3                      # optional; run every task x team this many times (1-20, default 1)
 ```
 
-A task may pin its starting commit and carry hidden tests (see [Hidden tests](#hidden-tests-nimbus-bench-validate-and-nimbus-bench-grade)):
+A task may pin its starting commit with `base`, the full commit SHA every team starts from; it
+is sent to Updraft as `baseSha` with the task's first request.
 
-```yaml
-grading:
-  remote: git@github.com:owner/benchmark-grading.git   # private; not the benchmark repository
-  image: node:22                 # the container the hidden tests run in
-  runtime: docker                # optional: docker (default) or podman
-  network: none                  # optional: the container's network (default none)
-  timeout_seconds: 600           # optional: the command's time limit, per run
-tasks:
-  - id: ogf-507
-    issue: 507
-    base: 3f9c2e...              # the full commit SHA every team starts from
-    reference: refs/nimbus/reference/ogf-507-v1   # a known-good solution, in the grading remote
-    faults: [refs/nimbus/fault/ogf-507-race]       # optional: broken solutions the tests must fail
-    hidden_tests:
-      ref: refs/nimbus/hidden/ogf-507-v1           # in the grading remote
-      sha: 8a41d0...                               # the commit the ref is frozen at
-      paths: [tests/hidden/]                       # overlaid from that commit
-      command: npx vitest run tests/hidden --reporter=junit --outputFile=hidden-report.xml
-      report: hidden-report.xml                    # the JUnit XML report the command writes
-      expected_total: 4                            # a pass needs exactly this many test cases
-```
-
-`report` and `expected_total` are required: a run is read from the report, never from what
-the command printed or how it exited. A `command` that runs a script the checkout defines
-(`npm test`, `npm run`, `pnpm`/`yarn run`, `make`) is refused unless the file defining it
-(`package.json`, `Makefile`) is among `paths`, so that the hidden commit's own is the one run:
-the manifest of the directory the command is in by then. `cd web && npm test`, `npm --prefix
-web test` and `make -C web` need `web/package.json` or `web/Makefile`; the root one does not
-count. A `command` that starts from a file of the checkout (`sh run-tests.sh`, `python
-tools/check.py`, `./run-tests`) is refused the same way, resolved against that directory,
-unless `paths` supplies that file. A `cd`, `--prefix` or `-C` that leaves the checkout or
-uses a variable cannot be resolved, and is refused when such a file follows it. `report` may sit in a subdirectory; if any directory of its path
-is a link in the checkout under test, the command is not run and the job is an `error`.
-
-#### Two fixture sources: refs or a freeze commit
-
-The task above names a ref for its hidden tests, its reference and each fault. A task may
-instead name one **freeze commit** of the grading repository, and its own directory in it:
-
-```yaml
-  - id: ogf-507
-    issue: 507
-    base: 3f9c2e...              # as above, required
-    fixture_source:
-      repo: git@github.com:owner/benchmark-grading.git   # a git URL, no credentials in it
-      commit: 5be1c7...          # the freeze commit's full SHA (never a branch name)
-      case_path: cases/ogf-507   # the case's directory in that commit
-    hidden_tests:                # no ref, sha or paths: the case directory supplies them
-      command: npx vitest run tests/hidden --reporter=junit --outputFile=hidden-report.xml
-      report: hidden-report.xml
-      expected_total: 4
-```
-
-```
-cases/ogf-507/
-  hidden/tests/hidden/race.test.ts   # overlaid as tests/hidden/race.test.ts
-  reference.patch                    # base -> known-good solution
-  faults/no-jitter.patch             # each a broken solution (optional, at most 20)
-```
-
-- **Hidden tests**: every file under `hidden/`, at its path below it. The rule that a
-  `command` starts only from hidden files is checked when the commit is read.
-- **Reference**: `base` with `reference.patch` applied.
-- **Faults**: each `faults/*.patch` may be incremental (a diff of the reference) or full (a
-  diff of `base`). `validate` tries each patch on both trees and uses the one it applies to,
-  recorded as the fault's `fault_semantics`: `base+fault` or `reference+fault`. One that
-  applies to both (say, it touches only files the reference does not) is ambiguous and is
-  refused, never guessed at: rewrite it so that it applies to one.
-- Patches are applied by `git apply`: whole, with exact context. One that does not apply
-  (`reference.patch` to `base`, or a fault to either tree), and an ambiguous fault, makes the task `patch_failed`,
-  naming the patch.
-- Any other file in the case directory is ignored, including one in `faults/` not named
-  `*.patch`. The number of faults run is in `validate`'s output.
-- `reference` and `faults` cannot be given with `fixture_source`. `repo` takes the place of
-  `grading.remote` for the task, so a suite may mix both kinds.
-
-| Use | When |
-|---|---|
-| `fixture_source` | Many cases frozen together: one push holds every hidden test, reference and fault, and one commit names them all. Fixtures that are written as patches. |
-| `ref`, `sha`, `reference`, `faults` | A few tasks, or tasks revised one at a time: a new ref for one changes no other task. Fixtures that already are commits, or that a patch cannot express. |
-
-Moving to another freeze commit unvalidates **every** task that names it, those whose files
-did not change included. To revise one case, point only that task at the new commit.
-
-`base` is sent to Updraft as `baseSha` with the task's first request; a task with
-`hidden_tests` must name it, because its tests were validated on that commit. `reference`,
-`faults`, `fixture_source` and `hidden_tests` never leave this machine's grading: Updraft and the stack are told
-a task's id, issue and tags only.
+A suite file carries no hidden tests: they run on the stack, for a bench built there
+([Hidden tests](#hidden-tests-nimbus-bench-validate-and-nimbus-bench-grade)). `hidden_tests`,
+`stored_fixture`, `fixture_source`, `reference`, `faults` and `grading` are refused, saying so.
 
 The whole file is checked before anything is dispatched: unknown keys, missing fields,
 duplicate task or team ids and ids outside `^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$` are all
@@ -579,52 +495,45 @@ what has finished alone, marked `"observation_only": true` and never `complete`.
 ### Hidden tests: `nimbus bench validate` and `nimbus bench grade`
 
 Hidden tests are the benchmark's objective grade, and they are Nimbus's: Updraft never
-receives them ([Hidden tests](agent-jobs.md#hidden-tests)). They live in the suite's grading
-remote, and both commands run on this machine with your own git credentials. For a bench built
-on the stack, the `validate_bench` MCP tool runs the same `validate` gates there instead
-([Validating on the stack](mcp-server.md#validating-on-the-stack)).
+receives them ([Hidden tests](agent-jobs.md#hidden-tests)). They are kept in Nimbus as a
+[stored fixture](agent-jobs.md#stored-fixtures), named by a task of a bench built on the
+stack, and run there. Neither command runs anything on this machine.
 
-`nimbus bench validate --suite bench.yaml [--task ID] [--repeats N] [--timeout-seconds N]
-[--json]` qualifies every task with `hidden_tests` (or only `--task`, repeatable). Nothing is
-dispatched. In a scratch repository that is removed afterwards, for each task:
+`nimbus bench validate BENCHMARK_ID [--task ID] [--rerun] [--json]` qualifies the bench's
+hidden tests, before any paid run. It is the MCP tool `validate_bench`
+([Validating on the stack](mcp-server.md#validating-on-the-stack)). For each task the stack:
 
-1. fetch `base` from `https://github.com/<repository>`, and the hidden ref, `reference` and
-   `faults` from `grading.remote`; the hidden ref must be at its pinned `sha`. With a
-   `fixture_source`, fetch its `commit` from its `repo` and hash each of the case's files;
-2. check that none of them can be fetched from the benchmark repository, by name or by commit
-   (with a `fixture_source`, that the freeze commit cannot), then apply the case's patches;
-3. check out `base`, check out exactly the hidden `paths` over it, run `command`: its report
-   must show a hidden test failing an assertion (`<failure>`), and that test must be one the
-   reference then runs. A command that only exits non-zero and leaves no report (a broken
-   install or build), or whose test cases errored before asserting (`<error>`: a collection
-   or setup error, such as a module-level import of code `base` does not have yet), proves no
-   hidden test ran, and is an `error`. Write the hidden tests so that they fail by assertion
-   on `base`;
-4. the same on `reference`: it must pass, its report holding exactly `expected_total` test
-   cases, all passed;
-5. repeat 3 and 4 `--repeats` times in all (default 3): the outcome, the counts and the test
-   cases must not change;
-6. the same on each fault: a test case the reference ran must fail an assertion.
-
-The command runs in `grading.image` (`<runtime> run --rm --network <network>`, only the
-checkout mounted, as your user); with no image it runs here, and `validate` says so.
+1. fetches `base` from the benchmark repository, and the fixture's files from Nimbus;
+2. checks that none of the hidden files is in the benchmark repository's history, then applies
+   the patches: `reference.patch` to `base`, and each fault to the one of `base` and the
+   reference it applies to (`base+fault` or `reference+fault`; both or neither fails);
+3. lays the hidden files over `base` and runs `command`: a hidden test must fail an assertion
+   (`<failure>`), and be one the reference then runs. A run that leaves no report, or whose
+   test cases errored before asserting (`<error>`: a collection or setup error, such as a
+   module-level import of code `base` does not have yet), proves nothing and is an `error`.
+   Write the hidden tests so that they fail by assertion on `base`;
+4. the same on the reference: exactly `expected_total` test cases, all passed;
+5. repeats 3 and 4, three times in all: the outcome, the counts and the test cases must not
+   change;
+6. the same on each fault: a test case the reference ran must fail an assertion;
+7. runs the reference without the files that are not in `base`: if the tests all still pass,
+   nothing was hidden.
 
 | Status | Meaning |
 |---|---|
-| `ok` | isolated; a hidden test fails on `base`, all pass on `reference`, every time; a hidden test fails on every fault |
+| `ok` | every gate passed |
 | `passes_on_base` | the hidden tests pass before the fix: they would pass anything |
 | `fails_on_reference` | the hidden tests fail on the known-good solution |
-| `no_reference` | fails on `base`, but the task names no `reference`: only half checked |
 | `flaky` | the outcome, the counts or the test cases changed between repeats |
 | `misses_fault` | the hidden tests pass a deliberately broken solution |
-| `patch_failed` | a `fixture_source`'s `reference.patch` or a `faults/*.patch` does not apply, or a fault patch applies to both trees (ambiguous); the detail names it |
-| `not_isolated` | no `grading.remote` or `fixture_source.repo`, or it is the benchmark repository itself |
-| `exposed` | the hidden ref, the reference, a fault or the freeze commit can be fetched from the benchmark repository |
-| `error` | a git step failed, the hidden ref is not at its pinned `sha`, the case directory is missing or has no `hidden/` files or `reference.patch`, the command could not run or timed out, its report could not be read, or a run on `base`, `reference` or a fault fell short without a hidden test failing (no report, another number of test cases, a non-zero exit with every case passed, test cases that errored instead of failing, a failure of a case the reference never ran) |
+| `patch_failed` | a patch does not apply, or a fault applies to both trees |
+| `exposed` | a hidden file can be fetched from the benchmark repository, or nothing is hidden |
+| `error` | a git step failed, the command could not run or timed out, its report could not be read, or a run fell short without a hidden test failing |
 
 A run is read from the JUnit XML report the command writes at `report` (pytest
-`--junitxml`, vitest `--reporter=junit`, jest-junit, go-junit-report, cargo-nextest). The
-report is removed before the command starts, so one the checkout already held is never read.
+`--junitxml`, vitest `--reporter=junit`, jest-junit, go-junit-report, cargo-nextest), never
+from what it printed or how it exited alone. The report is removed before the command starts,
+so one the checkout already held is never read.
 
 | Run | When |
 |---|---|
@@ -632,53 +541,27 @@ report is removed before the command starts, so one the checkout already held is
 | `failed` | the report holds a test case that failed an assertion; or, with a `reason`, the run fell short another way: `tests_errored` (cases errored before asserting, none failed), `no_report`, `exit_nonzero`, `tests_missing` (another count, or a skipped case), `tests_differ` (other test cases than the validated ones) |
 | `error` | the command timed out, could not start or was killed, its report is not readable JUnit XML, or the report's path leaves the checkout through a link (`unsafe_report_path`: the command is not run) |
 
-The command's output and exit code alone never make a pass: the submitted code runs in the
-same checkout and could print or exit as it likes.
+A `command` that runs a script the checkout defines (`npm test`, `npm run`, `pnpm`/`yarn run`,
+`make`) is refused unless the file defining it (`package.json`, `Makefile`) is one of the
+hidden files, so that theirs is the one run: the manifest of the directory the command is in
+by then. `cd web && npm test` needs `web/package.json`; the root one does not count. One that
+starts from a file of the checkout (`sh run-tests.sh`, `python tools/check.py`) is refused the
+same way. A `cd`, `--prefix` or `-C` that leaves the checkout or uses a variable cannot be
+resolved, and is refused when such a file follows it.
 
-It exits 0 only when every task checked is `ok`, and ends with `ready: N of M task(s)`.
-`--json` prints one `"type": "benchmark_validation"` document with each task's commits, runs,
-counts, isolation check and faults: the evidence record. Each task's entry also carries
-`identity`, everything its key covers; with `validated_at` and `validated_by` added, that
-entry is what `record_bench_validation` records for a bench or suite built on the stack
-([Grading evidence](mcp-server.md#grading-evidence)). An `ok` task is also recorded in
-`$XDG_DATA_HOME/nimbus/benchmarks/.validated.json`, with the digest of the test cases the
-reference ran, keyed by everything it covered (the repository, the grading remote, the hidden
-ref, commit, paths, command, report and expected count, the base, reference and faults, and
-the image). For a `fixture_source` that is its `repo`, `commit` and `case_path` in place of
-the remote, ref, commit, paths, reference and faults; `identity.files` also records the
-SHA-256 of every hidden file and patch, which `grade` checks again. That key is the task's **validation**: its grading definition. Change any of them and the task is
-unvalidated again; `bench run` then refuses it.
+`nimbus bench grade BENCHMARK_ID [--task ID] [--rerun] [--regrade-reason TEXT] [--after JOB]
+[--json]` runs the hidden tests on each finished job's pull request head. It is the MCP tool
+`grade_bench` ([Grading finished jobs on the stack](agent-jobs.md#grading-finished-jobs-on-the-stack)).
 
-`nimbus bench grade BENCHMARK_ID --suite bench.yaml [--task ID] [--regrade --justification TEXT] [--host]
-[--timeout-seconds N] [--since ISO] [--stack S] [--json]` grades the benchmark's finished
-jobs. For each trial of each task with `hidden_tests`, it fetches the job's pull request head
-from the benchmark repository and the hidden ref from the grading remote, overlays the hidden
-`paths`, and runs `command`. Then it records the grades on the stack
-(`PUT /agent-jobs/benchmarks/{id}/grades`), where `bench report` reads them. It first tells
-the stack the validation each task is graded under (`PUT .../grading`, as `bench run` does
-before dispatching): the report counts a grade only if it was made under that validation.
+Both answer at once with where each task or job stands: run the same command again to follow
+it, and, for `grade`, to record the grades that are ready. They exit 0 only when every task is
+validated or every job graded. `--rerun` starts over what failed.
 
-- A job already graded on the same head under the same validation is skipped; `--regrade`
-  grades it again. The stack keeps a grade on record unless the new one is the same: a
-  different one replaces it only with `--justification`, which `--regrade` requires (exit
-  2 without) and which is stored with the superseding grade. A grade the stack refuses is
-  named on stderr and in `--json`'s `refused`, and the command exits 1. Each grade carries
-  who graded (`graded_by`, `nimbus-cli:<login>`); grades go up 200 a request. A job with a
-  grader `error` is always tried again: the stack keeps the error as an attempt, not a
-  grade. Change the hidden
-  tests, their command, report, count or image, validate again, and every job of the task is
-  graded again: until all are, the report withholds the ranking.
-- A job that opened no pull request is recorded `not-run`, which counts as not passing. A
-  job whose pull request has no recorded head commit is an `error`: its final commit is
-  unknown, and the pull request's current head is not graded in its place.
-- Entrant code runs only in `grading.image`. With no image, `grade` refuses unless you pass
-  `--host`, which runs it on this machine unsandboxed.
-- It refuses a task whose hidden tests are not validated, exit 2.
-- Each job's result and the tail of its output are kept in
-  `$XDG_DATA_HOME/nimbus/benchmarks/<benchmark-id>.grades.json`. The output never leaves this
-  machine.
-- It exits 1 when any job could not be graded (`error`): such a job has no grade, and the
-  report withholds its ranking until every decided job has one.
+**Coming from a grading repository.** Earlier versions read fixtures from a private git
+repository (`grading.remote`, `fixture_source`, `reference`, `faults`), on this machine or the
+stack. That is gone. Results recorded then are still in the reports. To go on with such a
+task, `nimbus bench fixture push` its case directory (a freeze commit's is already laid out
+right) and build a new bench that names the id as `stored_fixture`.
 
 ### `nimbus bench calibrate` and `nimbus bench blind`
 
@@ -767,7 +650,7 @@ See [Benchmark vs production](agent-jobs.md#benchmark-vs-production) for what ea
 
 ### `nimbus bench fixture`
 
-Hidden tests kept in Nimbus instead of a grading remote
+A task's hidden tests, reference and faults, kept in Nimbus
 ([Stored fixtures](agent-jobs.md#stored-fixtures)):
 
 ```bash
@@ -778,8 +661,7 @@ nimbus bench fixture pull ID --to retry-copy          # a directory that does no
 
 `push` sends `hidden/`, `reference.patch` and `faults/*.patch` and ignores everything else in
 the directory; a symbolic link is refused. A bench on the stack names the id as
-`stored_fixture`. A local suite file cannot: `nimbus bench validate` and `grade` do not read
-them.
+`stored_fixture`; a local suite file cannot.
 
 ### `nimbus bench suite`
 

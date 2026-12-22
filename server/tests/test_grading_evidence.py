@@ -4,13 +4,12 @@ Fixtures are checked when stored; validation and grade evidence is held to the f
 to itself before it is stored; dispatch refuses the cells of a graded task with no ``ok``
 validation and pins every request of a task that names its base; the report ranks only
 once every decided job of a graded task is graded under its one current validation. A
-bench with none of this dispatches and reports exactly as before.
+bench with none of this dispatches and reports exactly as before. What was stored of a
+fixture in a git repository is still read, and never used again.
 """
 
 from __future__ import annotations
 
-import copy
-import hashlib
 import json
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
@@ -22,8 +21,9 @@ from fastapi import FastAPI
 
 from nimbus.agentjobs import fixtures
 from nimbus.agentjobs.benches import BenchStore, add_task, add_team, new_bench, run_bench
-from nimbus.agentjobs.evidence import GradesBody, record_grades
-from nimbus.agentjobs.grades import GradeStore, GradingRequest, JobGrade
+from nimbus.agentjobs.evidence import GradesBody, grading_definitions, record_grades
+from nimbus.agentjobs.fixture_store import checked_files, fixture_id, hashes
+from nimbus.agentjobs.grades import GRADING_PREFIX, GradeStore, JobGrade
 from nimbus.agentjobs.schemas import JobFinished
 from nimbus.agentjobs.store import AgentJobStore
 from nimbus.agentjobs.suites import SuiteStore, from_bench, suite_content, version_hash
@@ -35,26 +35,37 @@ from nimbus.routers import agent_jobs, benches, suites
 from tests.fake_table import FakeTable
 from tests.test_agentjobs_benchmark import bench_detail
 from tests.test_benches import FakeUpdraft, catalog
+from tests.test_cli_bench_grading import WHOLE, case, file
 
 REPOSITORY = "acme/sandbox"
 BASE = "b" * 40
-HIDDEN_SHA = "d" * 40
 REFERENCE_SHA = "e" * 40
 FAULT_SHA = "f" * 40
 DIGEST = "9" * 64
 IMAGE = "node:22@sha256:" + "0" * 64
+GRADING = {"image": IMAGE}
+#: Where fixtures once were.
 REMOTE = "git@github.com:acme/grading.git"
-GRADING = {"remote": REMOTE, "image": IMAGE}
+FAULT = "faults/race.patch"
+#: The fixture's files, and its id.
+FILES = checked_files(
+    case(
+        **{
+            "hidden/hidden/check.sh": None,
+            "hidden/tests/hidden/retry.test.ts": file("test\n"),
+            "faults/incremental.patch": None,
+            "faults/whole.patch": None,
+            FAULT: file(WHOLE),
+        }
+    )
+)
+STORED = fixture_id(FILES)
+HIDDEN_SHA = STORED[:40]
 HIDDEN = {
-    "ref": "refs/nimbus/hidden/retry-v1",
-    "sha": HIDDEN_SHA,
-    "paths": ["tests/hidden/"],
     "command": "npx vitest run tests/hidden --reporter=junit --outputFile=hidden-report.xml",
     "report": "hidden-report.xml",
     "expected_total": 4,
 }
-REFERENCE = "refs/nimbus/reference/retry-v1"
-FAULT = "refs/nimbus/fault/retry-race"
 HEADS = {"flash": "1" * 40, "sonnet": "2" * 40}
 
 
@@ -63,9 +74,8 @@ def graded_task(**overrides: Any) -> dict[str, Any]:
         "id": "retry",
         "issue": 17,
         "base": BASE,
-        "hidden_tests": copy.deepcopy(HIDDEN),
-        "reference": REFERENCE,
-        "faults": [FAULT],
+        "hidden_tests": dict(HIDDEN),
+        "stored_fixture": STORED,
     }
     task.update(overrides)
     return {key: value for key, value in task.items() if value is not None}
@@ -98,33 +108,32 @@ def run(status: str, **overrides: Any) -> dict[str, Any]:
     }
 
 
+def fault_run(status: str) -> dict[str, Any]:
+    return {"fault": FAULT, "sha": FAULT_SHA, "fault_semantics": "base+fault", **run(status)}
+
+
 def evidence(task: dict[str, Any] | None = None, **overrides: Any) -> dict[str, Any]:
-    """An ``ok`` validation of ``task``, as ``bench validate --json`` reports it, with when
-    it ran and who ran it."""
+    """An ``ok`` validation of ``task``, with when it ran and who ran it."""
     task = task or graded_task()
-    found = identity(task)
+    found = {**identity(task), "files": hashes(FILES)}
     body: dict[str, Any] = {
         "task_id": task["id"],
         "status": "ok",
         "ok": True,
         "key": fixtures.key_of(found),
         "identity": found,
-        "ref": task["hidden_tests"]["ref"],
-        "sha": task["hidden_tests"]["sha"],
+        "ref": f"stored:{STORED}/hidden",
+        "sha": HIDDEN_SHA,
         "base_sha": task["base"],
-        "reference": task.get("reference"),
+        "reference": "reference.patch",
         "reference_sha": REFERENCE_SHA,
         "expected_total": task["hidden_tests"]["expected_total"],
         "tests_digest": DIGEST,
         "image": IMAGE,
-        "isolation": {
-            "separate_remote": True,
-            "checked": [HIDDEN["ref"], HIDDEN_SHA, REFERENCE, REFERENCE_SHA, FAULT, FAULT_SHA],
-            "exposed": [],
-        },
+        "isolation": {"separate_remote": True, "checked": [STORED], "exposed": []},
         "base_runs": [run("failed") for _ in range(3)],
         "reference_runs": [run("passed") for _ in range(3)],
-        "faults": [{"fault": f, "sha": FAULT_SHA, **run("failed")} for f in task.get("faults", [])],
+        "faults": [fault_run("failed")],
         "error": None,
         "validated_at": "2026-12-20T10:00:00+00:00",
         "validated_by": "grader@laptop",
@@ -156,7 +165,7 @@ def graded_bench(**spec: Any) -> dict[str, Any]:
     ("drop", "missing"),
     [
         ("base", "base"),
-        ("reference", "reference"),
+        ("stored_fixture", "stored_fixture"),
         ("hidden_tests", "hidden_tests"),
     ],
 )
@@ -167,7 +176,7 @@ def test_a_partial_fixture_is_refused_naming_what_is_missing(drop, missing):
     assert raised.value.detail["task"] == "retry"
 
 
-def test_a_graded_task_needs_a_grading_remote_and_image_from_somewhere():
+def test_a_graded_task_needs_a_grading_image_from_somewhere():
     plain = new_bench({"benchmark_id": "gb", "workflow": "build"}, catalog())
     with pytest.raises(BadRequestError, match="missing: grading"):
         add_task(plain, graded_task())
@@ -178,35 +187,31 @@ def test_a_graded_task_needs_a_grading_remote_and_image_from_somewhere():
 
 def test_a_fixture_field_alone_still_makes_the_task_graded():
     b = new_bench({"benchmark_id": "gb", "workflow": "build", "grading": GRADING}, catalog())
-    with pytest.raises(BadRequestError, match="missing: base, hidden_tests, reference"):
-        add_task(b, {"id": "x", "issue": 17, "faults": [FAULT]})
+    with pytest.raises(BadRequestError, match="missing: base, hidden_tests"):
+        add_task(b, {"id": "x", "issue": 17, "stored_fixture": STORED})
 
 
 @pytest.mark.parametrize(
     ("grading", "message"),
     [
-        ({"remote": REMOTE, "image": "node:22"}, "pinned by digest"),
-        (
-            {"remote": "https://bot:ghp_secret@github.com/acme/grading", "image": IMAGE},
-            "credential",
-        ),
-        ({"remote": "https://ghp_secret@github.com/acme/grading", "image": IMAGE}, "credential"),
-        ({"remote": REMOTE, "image": IMAGE, "runtime": "lxc"}, "runtime"),
-        ({"remote": REMOTE, "image": IMAGE, "password": "x"}, "unknown key"),
+        ({"image": "node:22"}, "pinned by digest"),
+        ({"image": IMAGE, "runtime": "lxc"}, "runtime"),
+        ({"image": IMAGE, "password": "x"}, "unknown key"),
+        ({"image": IMAGE, "remote": REMOTE}, "remote: no longer supported.*fixture push"),
     ],
 )
-def test_grading_is_a_remote_without_credentials_and_a_pinned_image(grading, message):
+def test_grading_is_a_pinned_image(grading, message):
     with pytest.raises(BadRequestError, match=message):
         new_bench({"benchmark_id": "gb", "workflow": "build", "grading": grading}, catalog())
 
 
-def test_a_hidden_test_spec_follows_the_clis_rules():
+def test_a_hidden_test_spec_is_checked():
     b = new_bench({"benchmark_id": "gb", "workflow": "build", "grading": GRADING}, catalog())
     for bad, message in (
-        ({**HIDDEN, "command": "npm test"}, "package.json"),
+        ({**HIDDEN, "command": "cd .. && npm test"}, "cannot be told"),
         ({k: v for k, v in HIDDEN.items() if k != "report"}, "report"),
         ({k: v for k, v in HIDDEN.items() if k != "expected_total"}, "expected_total"),
-        ({**HIDDEN, "ref": "refs/heads/main"}, "ref"),
+        ({**HIDDEN, "ref": "refs/nimbus/x"}, "ref: no longer supported"),
     ):
         with pytest.raises(BadRequestError, match=message):
             add_task(b, graded_task(hidden_tests=bad))
@@ -239,8 +244,8 @@ def test_a_task_without_a_fixture_is_stored_exactly_as_before():
     assert "grading" not in b and "single_agent_teams" not in b
 
 
-def test_the_clis_validation_key_is_the_stacks():
-    """A validation the CLI keys is the one a stored task's fixture keys: one record."""
+def test_the_gates_validation_key_is_the_stacks():
+    """What the machine keys is what the stored task's fixture keys: one record."""
     suite = cli_bench.Suite(
         url="https://updraft.example.com",
         repository=REPOSITORY,
@@ -265,7 +270,7 @@ def test_a_suite_hash_covers_every_fixture_field():
     digest = version_hash(first)
     for changed in (
         suite_content(REPOSITORY, [graded_task(base="c" * 40)], GRADING),
-        suite_content(REPOSITORY, [graded_task(faults=[FAULT, "refs/nimbus/fault/x"])], GRADING),
+        suite_content(REPOSITORY, [graded_task(stored_fixture="5" * 64)], GRADING),
         suite_content(
             REPOSITORY, [graded_task(hidden_tests={**HIDDEN, "expected_total": 5})], GRADING
         ),
@@ -297,8 +302,8 @@ def fixtures_free_hash(content: dict[str, Any]) -> str:
 
 
 def test_a_suite_refuses_a_partial_fixture():
-    with pytest.raises(BadRequestError, match="missing: reference"):
-        suite_content(REPOSITORY, [graded_task(reference=None)], GRADING)
+    with pytest.raises(BadRequestError, match="missing: stored_fixture"):
+        suite_content(REPOSITORY, [graded_task(stored_fixture=None)], GRADING)
 
 
 def test_a_snapshot_and_a_launch_keep_the_fixture():
@@ -331,7 +336,7 @@ def test_ok_evidence_of_exactly_the_fixture_holds_together():
             lambda e: e["identity"]["hidden_tests"].update(command="pytest"),
             "identity.hidden_tests.command",
         ),
-        (lambda e: e["identity"].update(faults=[]), "identity.faults"),
+        (lambda e: e["identity"].update(stored_fixture="5" * 64), "identity.stored_fixture"),
         (
             lambda e: e["identity"]["sandbox"].update(image="node:23@sha256:" + "1" * 64),
             "identity.sandbox",
@@ -339,7 +344,7 @@ def test_ok_evidence_of_exactly_the_fixture_holds_together():
         (lambda e: e.update(key="0" * 64), "key"),
         (lambda e: e.update(expected_total=5), "expected_total"),
         (lambda e: e.update(ok=False), "ok"),
-        (lambda e: e["isolation"].update(exposed=[REFERENCE]), "isolation.exposed"),
+        (lambda e: e["isolation"].update(exposed=[HIDDEN_SHA]), "isolation.exposed"),
         (lambda e: e["isolation"].update(separate_remote=False), "isolation.separate_remote"),
         (lambda e: e.update(reference_sha=None), "reference_sha"),
         (lambda e: e.update(error="git fetch failed"), "error"),
@@ -378,7 +383,7 @@ def test_ok_needs_the_reference_to_pass_exactly_expected_total_with_none_skipped
 
 
 def test_ok_needs_every_fault_caught():
-    body = evidence(faults=[{"fault": FAULT, "sha": FAULT_SHA, **run("passed")}])
+    body = evidence(faults=[fault_run("passed")])
     assert any(p.startswith("faults[0]") for p in problems(body))
 
 
@@ -396,8 +401,7 @@ def test_a_status_must_match_its_evidence():
     assert problems(evidence(status="error", ok=False, error="git fetch failed")) == []
 
 
-def test_the_clis_own_json_entry_is_accepted_as_evidence():
-    """What ``bench validate --json`` prints for a task is the record, as it is."""
+def test_what_the_gates_report_is_accepted_as_evidence():
     suite = cli_bench.Suite(
         url="https://updraft.example.com",
         repository=REPOSITORY,
@@ -411,7 +415,10 @@ def test_the_clis_own_json_entry_is_accepted_as_evidence():
     result = {
         **{k: raw[k] for k in raw if k not in ("validated_at", "validated_by")},
         "key": bench_grading.validation_key(suite, suite.tasks[0]),
-        "identity": bench_grading.validation_identity(suite, suite.tasks[0]),
+        "identity": {
+            **bench_grading.validation_identity(suite, suite.tasks[0]),
+            "files": hashes(FILES),
+        },
         "base_runs": [{**r, "output_tail": "..."} for r in raw["base_runs"]],
         "reference_runs": [{**r, "output_tail": "..."} for r in raw["reference_runs"]],
         "faults": [{**f, "output_tail": "..."} for f in raw["faults"]],
@@ -424,80 +431,6 @@ def test_the_clis_own_json_entry_is_accepted_as_evidence():
     assert problems(entry) == []
 
 
-# --------------------------------------------------------------------------- #
-# Freeze commits (``fixture_source``)
-# --------------------------------------------------------------------------- #
-
-COMMIT = "7" * 40
-SOURCE = {"repo": REMOTE, "commit": COMMIT, "case_path": "cases/retry"}
-
-
-def sourced_task(**overrides: Any) -> dict[str, Any]:
-    sub = {key: HIDDEN[key] for key in ("command", "report", "expected_total")}
-    return graded_task(
-        **{
-            "hidden_tests": sub,
-            "reference": None,
-            "faults": None,
-            "fixture_source": dict(SOURCE),
-            **overrides,
-        }
-    )
-
-
-def sourced_evidence(**overrides: Any) -> dict[str, Any]:
-    task = sourced_task()
-    found = identity(task)
-    found["files"] = {
-        "hidden/tests/hidden/retry.test.ts": "1" * 64,
-        "reference.patch": "2" * 64,
-        "faults/race.patch": "3" * 64,
-    }
-    fault = {"fault": "faults/race.patch", "sha": FAULT_SHA, "fault_semantics": "base+fault"}
-    return evidence(
-        **{
-            "key": key(task),
-            "identity": found,
-            "ref": f"{COMMIT}:cases/retry/hidden",
-            "sha": COMMIT,
-            "reference": "reference.patch",
-            "faults": [{**fault, **run("failed")}],
-            "isolation": {"separate_remote": True, "checked": [COMMIT], "exposed": []},
-            **overrides,
-        }
-    )
-
-
-def test_a_ref_fixtures_key_is_what_it_always_was():
-    """Validations on record before ``fixture_source`` existed must still be found."""
-    assert set(identity()) == {
-        "repository",
-        "remote",
-        "hidden_tests",
-        "base",
-        "reference",
-        "faults",
-        "sandbox",
-    }
-    canonical = json.dumps(identity(), sort_keys=True).encode()
-    assert key() == hashlib.sha256(canonical).hexdigest()
-
-
-def test_freeze_commit_evidence_is_held_to_the_fixture_and_keyed_without_its_files():
-    body = sourced_evidence()
-    assert problems(body, sourced_task()) == []
-    assert fixtures.key_of(body["identity"]) == key(sourced_task())
-
-
-@pytest.mark.parametrize("field", ["commit", "case_path", "repo"])
-def test_evidence_of_another_freeze_commit_or_case_is_refused(field):
-    other = {"commit": "8" * 40, "case_path": "cases/other", "repo": REMOTE + "x"}[field]
-    task = sourced_task(fixture_source={**SOURCE, field: other})
-    assert key(task) != key(sourced_task())
-    found = problems(sourced_evidence(), task)
-    assert any(p.startswith(f"identity.fixture_source.{field}:") for p in found), found
-
-
 @pytest.mark.parametrize(
     ("change", "problem"),
     [
@@ -505,39 +438,104 @@ def test_evidence_of_another_freeze_commit_or_case_is_refused(field):
         (lambda e: e["identity"]["files"].update({"case.yaml": "1" * 64}), "case.yaml"),
         (lambda e: e["identity"]["files"].update({"reference.patch": "x"}), "expected a SHA-256"),
         (lambda e: e["identity"]["files"].update({"faults/b.patch": "1" * 64}), "faults: ran"),
-        (lambda e: e.update(sha=HIDDEN_SHA), "sha:"),
+        (lambda e: e.update(sha="d" * 40), "sha:"),
         (lambda e: e["faults"][0].pop("fault_semantics"), "faults[0].fault_semantics"),
         (lambda e: e.update(status="patch_failed", ok=False), "patch_failed names the patch"),
     ],
 )
-def test_each_freeze_commit_inconsistency_is_refused(change, problem):
-    body = sourced_evidence()
+def test_evidence_is_held_to_the_fixtures_files(change, problem):
+    body = evidence()
+    # The files are no part of the key: the fixture's id stands for them.
+    assert problems(body) == [] and fixtures.key_of(body["identity"]) == key()
     change(body)
-    found = problems(body, sourced_task())
+    found = problems(body)
     assert any(problem in p for p in found), found
 
 
-def test_ref_evidence_is_no_evidence_of_a_freeze_commit_fixture():
-    assert any(p.startswith("identity:") for p in problems(evidence(), sourced_task()))
-    assert any(p.startswith("identity:") for p in problems(sourced_evidence()))
+# --------------------------------------------------------------------------- #
+# Fixtures that were in a git repository
+# --------------------------------------------------------------------------- #
+
+OLD_GRADING = {"remote": REMOTE, "image": IMAGE}
+OLD_KINDS: dict[str, dict[str, Any]] = {
+    "ref": {
+        "hidden_tests": {
+            **HIDDEN,
+            "ref": "refs/nimbus/hidden/retry-v1",
+            "sha": "d" * 40,
+            "paths": ["tests/hidden/"],
+        },
+        "reference": "refs/nimbus/reference/retry-v1",
+        "faults": ["refs/nimbus/fault/retry-race"],
+    },
+    "freeze": {
+        "hidden_tests": dict(HIDDEN),
+        "fixture_source": {"repo": REMOTE, "commit": "7" * 40, "case_path": "cases/retry"},
+    },
+}
+#: Their keys, as they were when these fixtures were in use: what is on record is under them.
+OLD_KEYS = {
+    "ref": "dfc57b1e577de3fa0f91de37ed54068222fccac4cae949aa6cbc7babf79d463b",
+    "freeze": "59f5b335497fa5b1ab408c5437ac9adb6dd4c32c3e7e1d24ec5c7bd2eef050d6",
+}
 
 
-def test_a_bench_and_a_suite_take_a_freeze_commit_fixture():
+def old_bench(kind: str) -> dict[str, Any]:
+    """A bench as it was stored then; none can be made now."""
+    task = {**graded_task(stored_fixture=None), **OLD_KINDS[kind], "tags": []}
+    return {**graded_bench(), "grading": dict(OLD_GRADING), "tasks": [task]}
+
+
+@pytest.mark.parametrize("kind", OLD_KINDS)
+def test_an_old_fixtures_key_is_what_it_always_was(kind):
+    bench = old_bench(kind)
+    assert fixtures.validation_key(REPOSITORY, bench["tasks"][0], OLD_GRADING) == OLD_KEYS[kind]
+
+
+@pytest.mark.parametrize("kind", OLD_KINDS)
+def test_nothing_new_names_a_fixture_in_a_git_repository(kind):
     empty = new_bench({"benchmark_id": "gb", "workflow": "build", "grading": GRADING}, catalog())
-    b = add_task(empty, sourced_task(fixture_source={**SOURCE, "case_path": "cases/retry/"}))
-    assert b["tasks"][0]["fixture_source"] == SOURCE
-    assert from_bench(b)["tasks"][0]["fixture_source"] == SOURCE
-    assert add_task(b, sourced_task(tags=["ui"]))["tasks"][0]["tags"] == ["ui"]
-    with pytest.raises(ConflictError, match="never changes"):
-        add_task(b, sourced_task(fixture_source={**SOURCE, "commit": "8" * 40}))
-    for bad, message in (
-        ({"reference": REFERENCE}, "reference: not with fixture_source"),
-        ({"hidden_tests": None}, "missing: hidden_tests"),
-        ({"hidden_tests": HIDDEN}, "hidden_tests.sha: not with fixture_source"),
-        ({"fixture_source": {**SOURCE, "repo": "https://x@github.com/a/b"}}, "credentials"),
-    ):
-        with pytest.raises(BadRequestError, match=message):
-            add_task(empty, sourced_task(**bad))
+    old = {**graded_task(stored_fixture=None), **OLD_KINDS[kind]}
+    with pytest.raises(BadRequestError, match="no longer supported.*nimbus bench fixture push"):
+        add_task(empty, old)
+    with pytest.raises(BadRequestError, match="no longer supported"):
+        suite_content(REPOSITORY, [old], GRADING)
+    # Nor can an old bench be saved as a new suite.
+    with pytest.raises(BadRequestError, match="no longer supported"):
+        from_bench(old_bench(kind))
+
+
+@pytest.mark.parametrize("kind", OLD_KINDS)
+async def test_an_old_bench_is_read_as_before_and_never_used_again(client, app_and_table, kind):
+    _, table, updraft = app_and_table
+    BenchStore(table).create(old_bench(kind))
+    old_key = OLD_KEYS[kind]
+    sha = "d" * 40 if kind == "ref" else "7" * 40
+    # Its evidence and grades, as they were recorded.
+    record(ValidationStore(table), evidence(key=old_key, sha=sha))
+    flash, sonnet = put_job(table, "flash"), put_job(table, "sonnet")
+    for job, team, status in ((flash, "flash", "passed"), (sonnet, "sonnet", "failed")):
+        grade = JobGrade.model_validate(grade_of(job, team, status, validation=old_key, sha=sha))
+        GradeStore(table).record("gb", grade, recorded_by="then")
+    before = json.dumps(table.items)
+
+    read = (await client.get("/api/v1/benches/gb")).json()
+    assert read["tasks"][0]["validation"]["validated"] is True
+    report = (await client.get("/api/v1/agent-jobs/benchmarks/gb")).json()
+    (task,) = report["tasks"]
+    assert task["results"]["flash"]["hidden_tests_passed"] is True
+    assert task["results"]["sonnet"]["hidden_tests_passed"] is False
+    assert report["grading"]["ungraded_jobs"] == report["grading"]["stale_jobs"] == []
+
+    checked = (await client.post("/api/v1/benches/gb/preflight")).json()
+    (blocker,) = [b for b in checked["blockers"] if b["code"] == fixtures.FIXTURE_RETIRED]
+    assert checked["ready"] is False and "nimbus bench fixture push" in blocker["message"]
+    sent = (await client.post("/api/v1/benches/gb/dispatch", json={})).json()
+    assert sent["sent"] == [] and updraft.posts() == []
+    assert sent["blocked"][0]["reasons"][0]["code"] == fixtures.FIXTURE_RETIRED
+    for route in ("validations", "grades"):
+        assert (await client.post(f"/api/v1/benches/gb/{route}", json={})).status_code == 404
+    assert json.dumps(table.items) == before
 
 
 # --------------------------------------------------------------------------- #
@@ -696,7 +694,7 @@ def grade_of(job: str, team: str, status: str = "passed", **overrides: Any) -> d
         "sha": HIDDEN_SHA,
         **({"head_sha": HEADS[team]} if status in ("passed", "failed") else {}),
         "validation": key(),
-        "tests_digest": DIGEST if counts else None,
+        "tests_digest": DIGEST,
         "graded_at": "2026-12-21T12:00:00+00:00",
         "graded_by": "grader@laptop",
         **overrides,
@@ -732,8 +730,7 @@ def submit(stores: dict[str, Any], grades: list[dict[str, Any]], **body: Any) ->
 
 def test_a_grade_needs_an_ok_validation_of_the_current_fixture(stores):
     job = put_job(stores["table"], "flash")
-    with pytest.raises(BadRequestError, match="no ok validation"):
-        submit(stores, [grade_of(job, "flash")])
+    assert submit(stores, [grade_of(job, "flash")])["counts"] == {"refused": 1}
     record(stores["validations"], evidence())
     assert submit(stores, [grade_of(job, "flash")])["counts"] == {"recorded": 1}
 
@@ -741,7 +738,6 @@ def test_a_grade_needs_an_ok_validation_of_the_current_fixture(stores):
 @pytest.mark.parametrize(
     ("overrides", "field"),
     [
-        ({"validation": "a" * 64}, "hidden_tests.validation"),
         ({"sha": "c" * 40}, "hidden_tests.sha"),
         ({"head_sha": "3" * 40}, "hidden_tests.head_sha"),
         ({"passed": 3, "total": 3}, "hidden_tests.passed/total"),
@@ -827,51 +823,30 @@ def test_a_pass_must_run_exactly_the_validated_test_cases(stores):
     job = put_job(stores["table"], "flash")
     # The same count of other test cases is not a pass of these hidden tests.
     other = grade_of(job, "flash", tests_digest="8" * 64)
-    with pytest.raises(BadRequestError) as refused:
-        submit(stores, [other])
-    assert any("tests_digest" in p for p in refused.value.detail["problems"])
-    missing = grade_of(job, "flash")
-    del missing["hidden_tests"]["tests_digest"]
-    with pytest.raises(BadRequestError, match="Nothing was recorded"):
-        submit(stores, [missing])
+    missing = grade_of(job, "flash", tests_digest=None)
+    for grade in (other, missing):
+        assert submit(stores, [grade])["counts"] == {"refused": 1}
+    assert stores["grades"].of("gb") == {}
     assert submit(stores, [grade_of(job, "flash")])["counts"] == {"recorded": 1}
 
 
-def test_a_pass_under_a_cli_definition_is_held_to_its_recorded_digest():
-    table = FakeTable()
-    grades, jobs = GradeStore(table), AgentJobStore(table)
-    job = put_job(table, "flash", benchmark="cb")
-    grades.expect(
-        "cb",
-        GradingRequest.model_validate(
-            {
-                "tasks": [
-                    {
-                        "task_id": "retry",
-                        "validation": key(),
-                        "sha": HIDDEN_SHA,
-                        "expected_total": 4,
-                        "tests_digest": DIGEST,
-                    }
-                ]
-            }
-        ).tasks,
+def test_a_benchmark_the_cli_once_graded_still_reads_its_recorded_definition(stores):
+    """It has no bench here: what its grades are held to is what the CLI had recorded."""
+    definition = {"validation": "a" * 64, "sha": "d" * 40, "expected_total": 4}
+    stores["table"].put_item(
+        Item={
+            "pk": "BENCHMARK#cb",
+            "sk": f"{GRADING_PREFIX}retry",
+            "grading": json.dumps(definition),
+        }
     )
-
-    def send(grade: dict[str, Any]) -> dict[str, Any]:
-        return record_grades(
-            benchmark_id="cb",
-            bench=None,
-            body=GradesBody.model_validate({"grades": [grade]}),
-            jobs=jobs,
-            grades=grades,
-            validations=ValidationStore(table),
-            recorded_by="tester",
-        )
-
-    with pytest.raises(BadRequestError):
-        send(grade_of(job, "flash", tests_digest="8" * 64))
-    assert send(grade_of(job, "flash"))["counts"] == {"recorded": 1}
+    found = grading_definitions("cb", None, stores["grades"], stores["validations"])
+    assert found["retry"] == {
+        **definition,
+        "tests_digest": None,
+        "source": "recorded",
+        "validated": True,
+    }
 
 
 def test_a_grader_error_is_an_attempt_and_the_job_stays_ungraded(stores):
@@ -932,6 +907,17 @@ async def client(app_and_table) -> AsyncIterator[httpx.AsyncClient]:
         yield c
 
 
+def record_grades_of(table: FakeTable, *found: dict[str, Any], **body: Any) -> None:
+    """As ``grade_bench`` does with what its machines reported."""
+    stores = {
+        "bench": BenchStore(table).require("gb"),
+        "jobs": AgentJobStore(table),
+        "grades": GradeStore(table),
+        "validations": ValidationStore(table),
+    }
+    assert "refused" not in submit(stores, list(found), **body)["counts"]
+
+
 async def build(client: httpx.AsyncClient, **spec: Any) -> None:
     made = await client.post(
         "/api/v1/benches",
@@ -949,7 +935,7 @@ async def build(client: httpx.AsyncClient, **spec: Any) -> None:
 async def test_an_unvalidated_task_is_refused_at_dispatch_and_the_rest_still_go(
     client, app_and_table
 ):
-    _, _, updraft = app_and_table
+    _, table, updraft = app_and_table
     await build(client)
     bench = (await client.get("/api/v1/benches/gb")).json()
     statuses = {t["id"]: t.get("validation") for t in bench["tasks"]}
@@ -970,11 +956,7 @@ async def test_an_unvalidated_task_is_refused_at_dispatch_and_the_rest_still_go(
     assert all(b["tags"]["taskId"] == "docs" for b in updraft.posts())
 
     # Recorded, the task is validated and its cells go, from the pinned base.
-    recorded = await client.post(
-        "/api/v1/benches/gb/validations", json={"task_id": "retry", "evidence": evidence()}
-    )
-    assert recorded.status_code == 200, recorded.text
-    assert recorded.json()["validation"]["validated"] is True
+    record(ValidationStore(table), evidence())
     bench = (await client.get("/api/v1/benches/gb")).json()
     assert bench["tasks"][0]["validation"]["validated"] is True
     sent = (await client.post("/api/v1/benches/gb/dispatch", json={})).json()
@@ -982,34 +964,23 @@ async def test_an_unvalidated_task_is_refused_at_dispatch_and_the_rest_still_go(
     assert [b["baseSha"] for b in updraft.posts() if b["tags"]["taskId"] == "retry"] == [BASE]
 
 
-async def test_evidence_that_does_not_match_the_fixture_is_refused_over_the_route(client):
-    await build(client)
-    body = evidence()
-    body["identity"]["base"] = "c" * 40
-    body["key"] = fixtures.key_of(body["identity"])
-    refused = await client.post(
-        "/api/v1/benches/gb/validations", json={"task_id": "retry", "evidence": body}
-    )
-    assert refused.status_code == 400
-    assert any(p.startswith("identity.base") for p in refused.json()["error"]["detail"]["problems"])
-    ungraded = await client.post(
-        "/api/v1/benches/gb/validations", json={"task_id": "docs", "evidence": evidence()}
-    )
-    assert ungraded.status_code == 400 and "no grading fixture" in ungraded.text
-
-
-async def test_a_suite_records_a_validation_any_bench_of_that_fixture_shares(client):
+async def test_a_suite_keeps_the_fixture_and_its_validation(client, app_and_table):
+    _, table, _ = app_and_table
     await build(client)
     saved = await client.post("/api/v1/suites", json={"suite_id": "core", "bench": "gb"})
     assert saved.status_code == 201, saved.text
     assert saved.json()["grading"] == GRADING
-    recorded = await client.post(
-        "/api/v1/suites/core/revisions/latest/validations",
-        json={"task_id": "retry", "evidence": evidence()},
+    record(ValidationStore(table), evidence())
+    refused = await client.post("/api/v1/suites/core/revisions/latest/validations", json={})
+    assert refused.status_code in (404, 405)
+    launched = await client.post(
+        "/api/v1/suites/core/revisions/latest/launch",
+        json={"benchmark_id": "again", "workflow": "build", "teams": ["flash"]},
     )
-    assert recorded.status_code == 200, recorded.text
-    bench = (await client.get("/api/v1/benches/gb")).json()
-    assert bench["tasks"][0]["validation"]["validated"] is True
+    assert launched.status_code == 201, launched.text
+    bench = (await client.get("/api/v1/benches/again")).json()
+    (kept,) = [t for t in bench["tasks"] if t["id"] == "retry"]
+    assert kept["stored_fixture"] == STORED and kept["validation"]["validated"] is True
 
 
 async def test_single_agent_teams_are_enforced_when_the_bench_requires_them(client, app_and_table):
@@ -1101,11 +1072,10 @@ async def test_preflight_says_loudly_when_a_bench_is_ungated(client):
     assert checked["ready"] is True
 
 
-async def test_a_gated_bench_names_its_tasks_without_hidden_tests(client):
+async def test_a_gated_bench_names_its_tasks_without_hidden_tests(client, app_and_table):
+    _, table, _ = app_and_table
     await build(client)
-    await client.post(
-        "/api/v1/benches/gb/validations", json={"task_id": "retry", "evidence": evidence()}
-    )
+    record(ValidationStore(table), evidence())
     checked = (await client.post("/api/v1/benches/gb/preflight")).json()
     assert checked["grading"]["gated"] is True
     codes = [w["code"] for w in checked["warnings"]]
@@ -1122,9 +1092,7 @@ async def test_a_gated_bench_names_its_tasks_without_hidden_tests(client):
 async def test_the_ranking_waits_until_every_decided_job_is_graded(client, app_and_table):
     _, table, _ = app_and_table
     await build(client)
-    await client.post(
-        "/api/v1/benches/gb/validations", json={"task_id": "retry", "evidence": evidence()}
-    )
+    record(ValidationStore(table), evidence())
     flash = put_job(table, "flash")
     sonnet = put_job(table, "sonnet")
     report = (await client.get("/api/v1/agent-jobs/benchmarks/gb")).json()
@@ -1133,17 +1101,12 @@ async def test_the_ranking_waits_until_every_decided_job_is_graded(client, app_a
     assert report["grading"]["required_tasks"] == ["retry"]
     assert any("no hidden-test grade" in i for i in report["grading_issues"])
 
-    graded = await client.post(
-        "/api/v1/benches/gb/grades", json={"grades": [grade_of(flash, "flash")]}
-    )
-    assert graded.status_code == 200, graded.text
+    record_grades_of(table, grade_of(flash, "flash"))
     report = (await client.get("/api/v1/agent-jobs/benchmarks/gb")).json()
     assert [j["job"] for j in report["grading"]["ungraded_jobs"]] == [sonnet]
     assert report["ranking_eligible"] is False
 
-    await client.post(
-        "/api/v1/benches/gb/grades", json={"grades": [grade_of(sonnet, "sonnet", "failed")]}
-    )
+    record_grades_of(table, grade_of(sonnet, "sonnet", "failed"))
     report = (await client.get("/api/v1/agent-jobs/benchmarks/gb")).json()
     assert report["grading"]["ungraded_jobs"] == [] and report["grading"]["stale_jobs"] == []
     assert not any("hidden-test grade" in i for i in report["grading_issues"])
@@ -1157,15 +1120,9 @@ async def test_grades_stop_counting_once_their_fixture_loses_its_ok_validation(
 ):
     _, table, _ = app_and_table
     await build(client)
-    await client.post(
-        "/api/v1/benches/gb/validations", json={"task_id": "retry", "evidence": evidence()}
-    )
+    record(ValidationStore(table), evidence())
     flash, sonnet = put_job(table, "flash"), put_job(table, "sonnet")
-    graded = await client.post(
-        "/api/v1/benches/gb/grades",
-        json={"grades": [grade_of(flash, "flash"), grade_of(sonnet, "sonnet", "failed")]},
-    )
-    assert graded.status_code == 200, graded.text
+    record_grades_of(table, grade_of(flash, "flash"), grade_of(sonnet, "sonnet", "failed"))
     report = (await client.get("/api/v1/agent-jobs/benchmarks/gb")).json()
     assert "invalidated_tasks" not in report["grading"]
     retry = next(t for t in report["tasks"] if t["task_id"] == "retry")
@@ -1199,14 +1156,9 @@ async def test_a_pass_of_other_test_cases_than_the_current_validation_is_stale(
 ):
     _, table, _ = app_and_table
     await build(client)
-    await client.post(
-        "/api/v1/benches/gb/validations", json={"task_id": "retry", "evidence": evidence()}
-    )
+    record(ValidationStore(table), evidence())
     flash, sonnet = put_job(table, "flash"), put_job(table, "sonnet")
-    await client.post(
-        "/api/v1/benches/gb/grades",
-        json={"grades": [grade_of(flash, "flash"), grade_of(sonnet, "sonnet", "failed")]},
-    )
+    record_grades_of(table, grade_of(flash, "flash"), grade_of(sonnet, "sonnet", "failed"))
     # A newer ok validation of the same fixture (same key, same count) saw other cases.
     other = "8" * 64
     record(
@@ -1226,15 +1178,12 @@ async def test_a_pass_of_other_test_cases_than_the_current_validation_is_stale(
     assert report["ranking_eligible"] is False
 
     # Graded again against the cases on record now, the pass counts again.
-    regraded = await client.post(
-        "/api/v1/benches/gb/grades",
-        json={
-            "grades": [grade_of(flash, "flash", tests_digest=other)],
-            "regrade": True,
-            "justification": "the hidden tests' cases changed under the same fixture",
-        },
+    record_grades_of(
+        table,
+        grade_of(flash, "flash", tests_digest=other),
+        regrade=True,
+        justification="the hidden tests' cases changed under the same fixture",
     )
-    assert regraded.status_code == 200, regraded.text
     report = (await client.get("/api/v1/agent-jobs/benchmarks/gb")).json()
     retry = next(t for t in report["tasks"] if t["task_id"] == "retry")
     assert retry["results"]["flash"]["hidden_tests_passed"] is True

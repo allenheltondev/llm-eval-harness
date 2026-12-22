@@ -1,12 +1,13 @@
 """What a validation's machine may have, and what it may say: the broker.
 
-Every user's hidden tests run on a machine of the same role, so on a MicroVM
-(:mod:`nimbus.worker.microvm`) that role can do nothing but call this function
+Every user's hidden tests run on a machine of the same role, so that role
+(a MicroVM's, :mod:`nimbus.worker.microvm`) can do nothing but call this function
 (``BenchValidatorBroker`` in the template) and write logs. The machine names its run and
 presents the one-time token it was started with (:mod:`.validation_runs` keeps only the
 hash), and gets
 
-- ``start``: its run's fixture (a stored one with its files) and the grading credential, once.
+- ``start``: its run's fixture with its files and, where the stack has one, the GitHub credential
+  a private benchmark repository is read with, once.
   A run that is no longer queued is served nothing, so what escapes a sandbox later can ask
   for nothing;
 - ``finish``: what it found, recorded for the run's own user. The evidence is held to the
@@ -15,9 +16,6 @@ hash), and gets
 - ``terminate``: an end to its own microVM, the one the server recorded.
 
 An unknown run, a wrong token and a run that is over are refused alike, without a reason.
-
-A CodeBuild machine calls :func:`begin` and :func:`finish` in its own process: its role still
-reaches the table and the credential itself.
 """
 
 from __future__ import annotations
@@ -56,7 +54,7 @@ TOKEN = re.compile(r"^[A-Za-z0-9_.-]{20,1000}$")
 #: Every error a machine may name. It is answered over MCP, so any other is not repeated.
 ERRORS = frozenset(
     {
-        # The machine's own (nimbus.worker), a CodeBuild one's reading of the secret included.
+        # The machine's own (nimbus.worker), and the broker's reading of the secret.
         "broker_unreachable",
         "container_runtime_missing",
         "container_runtime_unavailable",
@@ -76,18 +74,14 @@ ERRORS = frozenset(
         "case_file_name_invalid",
         "case_files_changed",
         "case_file_not_regular",
-        "case_path_missing",
         "command_not_from_hidden_files",
         "could_not_run",
         "fault_applies_to_neither_tree",
-        "freeze_commit_invalid",
         "git_failed",
         "git_timed_out",
         "head_moved",
         "head_not_fetchable",
         "hidden_files_missing",
-        "hidden_path_missing",
-        "hidden_ref_moved",
         "no_hidden_test_failed",
         "nothing_hidden",
         "patch_does_not_apply",
@@ -123,7 +117,7 @@ class RunnerError(Exception):
 
 
 def grading_token(secret_id: str | None, region: str, client: Any | None = None) -> str:
-    """The grading credential from the stack's secret: ``{"token": "..."}``."""
+    """The benchmark repository's credential from the stack's secret: ``{"token": "..."}``."""
     if not secret_id:
         raise RunnerError("grading_credential_missing")
     if client is None:
@@ -153,14 +147,9 @@ def grading_token(secret_id: str | None, region: str, client: Any | None = None)
 # --------------------------------------------------------------------------- #
 
 
-def begin(
-    runs: RunStore, key: str, run_id: str, build_id: str | None = None
-) -> dict[str, Any] | None:
+def begin(runs: RunStore, key: str, run_id: str) -> dict[str, Any] | None:
     """Take a queued run; ``None`` when it is not there to take."""
-    started = {"state": RUNNING, "started_at": datetime.now(UTC).isoformat()}
-    if build_id:
-        started["build_id"] = build_id
-    return runs.advance(key, run_id, **started)
+    return runs.advance(key, run_id, state=RUNNING, started_at=datetime.now(UTC).isoformat())
 
 
 def finish(
@@ -178,7 +167,7 @@ def finish(
     is not taken at its word. The first report the run accepts is the only one: an ``ok``'s
     evidence is bound to the run before it is recorded (:meth:`RunStore.complete`), so a second
     call, at the same moment or after a failure halfway, records that same evidence or none.
-    ``files`` is a stored fixture's hashes."""
+    ``files`` is the stored fixture's hashes."""
     runs = RunStore(table, tenant=tenant)
     now = datetime.now(UTC).isoformat()
     outcome, evidence = _outcome(run, report, now, files)
@@ -240,10 +229,8 @@ def _outcome(
             body={"task_id": run["task"]["id"], "evidence": entry},
         )
         problems = _unaccountable(evidence, run["task"])
-        # A stored fixture's files are known here; a run that ended early may have read none.
-        if run["task"].get("stored_fixture") and (
-            evidence.identity["files"] != files and (evidence.ok or evidence.identity["files"])
-        ):
+        # The fixture's files are known here; a run that ended early may have read none.
+        if evidence.identity["files"] != files and (evidence.ok or evidence.identity["files"]):
             problems.append("files")
         found = evidence.model_dump(exclude_none=True)
         if len(json.dumps(found)) > MAX_EVIDENCE:
@@ -262,7 +249,6 @@ def _unaccountable(evidence: fixtures.ValidationEvidence, task: Mapping[str, Any
     run's own fixture already has. The evidence has been held to the fixture's identity, which
     leaves what the machine alone reports."""
     problems = []
-    cased = fixtures.cased(task)
     for run in (*evidence.base_runs, *evidence.reference_runs, *evidence.faults):
         if run.reason is not None and run.reason not in REASONS:
             problems.append("reason")
@@ -272,25 +258,16 @@ def _unaccountable(evidence: fixtures.ValidationEvidence, task: Mapping[str, Any
         if abs(run.exit_code or 0) > MAX_COUNT or (run.duration_ms or 0) > MAX_DURATION_MS:
             problems.append("exit_code or duration_ms")
     # Faults run in the order they are named, up to the one that ended the run.
-    if cased:
-        files = evidence.identity["files"]
-        faults = fixtures.fault_files(files)
-        stored = task.get("stored_fixture")
-        refs = {stored, *files.values()} if stored else {task["fixture_source"]["commit"]}
-    else:
-        faults = list(task.get("faults") or [])
-        hidden = task["hidden_tests"]
-        refs = {hidden["ref"], hidden["sha"], task.get("reference"), *faults}
+    files = evidence.identity["files"]
+    faults = fixtures.fault_files(files)
+    refs = {task["stored_fixture"], *files.values()}
     if [fault.fault for fault in evidence.faults] != faults[: len(evidence.faults)]:
         problems.append("faults")
-    if any((fault.fault_semantics is not None) != cased for fault in evidence.faults):
+    if any(fault.fault_semantics is None for fault in evidence.faults):
         problems.append("fault_semantics")
     if evidence.isolation:
         named = {*evidence.isolation.checked, *evidence.isolation.exposed}
-        # A ref's commit is the machine's to resolve.
-        if any(
-            name not in refs and (cased or not hidden_tests.SHA.fullmatch(name)) for name in named
-        ):
+        if named - refs:
             problems.append("isolation")
     return problems
 
@@ -367,19 +344,20 @@ class Broker:
             return REFUSED
         names = (*GIVEN, *GIVEN_TO_GRADE) if taken.get("kind") == "grade" else GIVEN
         given = {name: taken[name] for name in names}
-        stored = bool(taken["task"].get("stored_fixture"))
         credential: str | None = None
         try:
-            if stored:
-                given["fixture"] = self._files(tenant, taken)
-                if given["fixture"] is None:
-                    raise RunnerError("stored_fixture_missing")
-            credential = grading_token(self._secret_id, self._region, self._secrets)
+            given["fixture"] = self._files(tenant, taken)
+            if given["fixture"] is None:
+                raise RunnerError("stored_fixture_missing")
+            try:
+                credential = grading_token(self._secret_id, self._region, self._secrets)
+            except RunnerError as exc:
+                # Only a private benchmark repository needs one.
+                if str(exc) != "grading_credential_missing":
+                    raise
         except RunnerError as exc:
-            # A stored fixture needs one only for a private benchmark repository.
-            if not (stored and str(exc) == "grading_credential_missing"):
-                finish(self._table, tenant, taken, {"error": str(exc)})
-                return REFUSED
+            finish(self._table, tenant, taken, {"error": str(exc)})
+            return REFUSED
         return {"ok": True, "run": given, "credential": credential}
 
     def _finish(

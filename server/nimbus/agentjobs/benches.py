@@ -37,7 +37,7 @@ back, and a refusal never replaces a cell whose job was dispatched.
 
 A task may carry a **grading fixture** (:mod:`nimbus.agentjobs.fixtures`): its base, where
 its hidden tests live and run, and their ref and commit -- never their content. A bench may
-name a default ``grading`` (remote and image) its tasks share. A graded task is dispatched
+name a default ``grading`` (an image) its tasks share. A graded task is dispatched
 only once a validation of exactly its fixture is on record (``ok``); the route works out
 which cells are blocked and :func:`run_bench` skips them (``blocked``), sending the rest.
 
@@ -288,9 +288,8 @@ def checked_fixture(
         raise BadRequestError(str(exc), detail={"task": task_id, "problems": exc.problems}) from exc
     if fixtures.missing_grading(found, default):
         problem = (
-            f"{where}: a task with a grading fixture needs grading (an image and, unless "
-            "its fixture is stored in Nimbus, a remote), its own "
-            "or the benchmark's; missing: grading"
+            f"{where}: a task with a grading fixture needs grading (an image), its own or the "
+            "benchmark's; missing: grading"
         )
         raise BadRequestError(problem, detail={"task": task_id, "problems": [problem]})
     return found

@@ -75,7 +75,7 @@ def recorded_cells(benchmark_id: str) -> dict[str, dict[str, Any]]:
 async def run_preflight(
     suite: bench.Suite, benchmark_id: str, args: argparse.Namespace
 ) -> dict[str, Any]:
-    checked = checks.preflight(
+    return checks.preflight(
         bench.as_bench(suite, benchmark_id),
         recorded_cells(benchmark_id),
         catalog=await fetch_catalog(suite),
@@ -83,43 +83,6 @@ async def run_preflight(
         max_cells=bench.MAX_CELLS,
         pinned=bench.recorded_runs(bench.load_manifest(benchmark_id) or {}),
     )
-    return with_grading(checked, suite, args.suite)
-
-
-def with_grading(checked: dict[str, Any], suite: bench.Suite, suite_path: Any) -> dict[str, Any]:
-    """The preflight with what Nimbus itself requires of a graded task: hidden tests
-    qualified by ``bench validate`` for exactly what the file names (a blocker), and a
-    warning for tasks that will have no objective grade at all."""
-    from nimbus.cli import bench_grading
-
-    graded = bench_grading.graded_tasks(suite)
-    unvalidated = bench_grading.unvalidated_tasks(suite)
-    if unvalidated:
-        checked["blockers"].append(
-            {
-                "code": "hidden_tests_not_validated",
-                "message": f"Hidden tests not validated for {len(unvalidated)} task(s) "
-                f"({', '.join(unvalidated)}): nimbus bench validate --suite {suite_path}",
-                "subjects": sorted(unvalidated),
-            }
-        )
-        checked["ready"] = False
-    ungraded = sorted(task["id"] for task in suite.tasks if task not in graded)
-    if graded and ungraded:
-        checked["warnings"].append(
-            {
-                "code": "tasks_without_hidden_tests",
-                "message": f"{len(ungraded)} task(s) have no hidden_tests and will have no "
-                f"objective grade ({', '.join(ungraded)}): no quality ranking",
-                "subjects": ungraded,
-            }
-        )
-    checked["grading"] = {
-        "tasks_with_hidden_tests": len(graded),
-        "validated": len(graded) - len(unvalidated),
-        "tasks": len(suite.tasks),
-    }
-    return checked
 
 
 def _usd(value: float | None) -> str:
@@ -159,12 +122,6 @@ def preflight_lines(result: dict[str, Any]) -> list[str]:
             f"|   total: unknown ({_usd(total['known_cost_usd'])} known; no cost history for "
             + ", ".join(total["unknown_teams"])
             + ")"
-        )
-    grading = result.get("grading") or {}
-    if grading.get("tasks_with_hidden_tests"):
-        lines.append(
-            f"|   hidden tests: {grading['validated']} of {grading['tasks']} task(s) ready "
-            f"({grading['tasks_with_hidden_tests']} with hidden_tests)"
         )
     lines += [f"| blocker: {issue['message']}" for issue in result["blockers"]]
     lines += [f"| warning: {issue['message']}" for issue in result["warnings"]]

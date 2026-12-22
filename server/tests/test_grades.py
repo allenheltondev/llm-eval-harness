@@ -3,11 +3,12 @@ read by the report as its primary metric."""
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from nimbus.agentjobs import benchmark as bench
 from nimbus.agentjobs import hidden_tests
-from nimbus.agentjobs.grades import GradeStore, GradingRequest, JobGrade, attach
+from nimbus.agentjobs.grades import GRADING_PREFIX, GradeStore, JobGrade, attach
 from tests.fake_table import FakeTable
 from tests.test_agentjobs_benchmark import (  # noqa: F401 - fixtures
     WINDOW,
@@ -319,234 +320,65 @@ def test_a_pull_request_with_no_recorded_head_is_unknown_not_a_failure():
     assert any("no hidden-test grade" in issue for issue in report["grading_issues"])
 
 
-def test_the_grading_of_each_task_is_kept_and_replaced_per_task():
-    store = GradeStore(FakeTable())
-    assert store.expected("run-1") == {}
-    first = GradingRequest.model_validate(
-        {
-            "tasks": [
-                {"task_id": "c1", "validation": V1, "sha": HIDDEN_SHA},
-                {"task_id": "c2", "validation": V1, "sha": HIDDEN_SHA},
-            ]
-        }
-    )
-    store.expect("run-1", first.tasks)
-    again = GradingRequest.model_validate(
-        {"tasks": [{"task_id": "c2", "validation": V2, "sha": HIDDEN_SHA}]}
-    )
-    assert store.expect("run-1", again.tasks) == {
-        "c1": {"validation": V1, "sha": HIDDEN_SHA},
-        "c2": {"validation": V2, "sha": HIDDEN_SHA},
-    }
-    assert store.expected("run-1")["c2"]["validation"] == V2
-    assert store.expected("run-2") == {} and store.of("run-1") == {}
+def expected_of(table: FakeTable, **tasks: str) -> None:  # noqa: F811
+    """What ``bench run`` recorded of a suite file's tasks when files had hidden tests."""
+    for case, validation in tasks.items():
+        grading = json.dumps({"validation": validation, "sha": HIDDEN_SHA})
+        item = {"pk": "BENCHMARK#run-1", "sk": GRADING_PREFIX + case, "grading": grading}
+        table.put_item(Item=item)
+
+
+def test_the_grading_recorded_of_each_task_is_still_read():
     fake = FakeTable()
-    fake.put_item(Item={"pk": "BENCHMARK#run-1", "sk": "GRADING#c1", "grading": "[1]"})
-    assert GradeStore(fake).expected("run-1") == {}
-
-
-def test_gradings_of_different_tasks_recorded_at_once_do_not_lose_each_other():
-    """`bench grade --task c1` beside `--task c2`: each writes its own task's item and
-    nothing else, so neither needs to have seen the other's write to keep it."""
-    shared = FakeTable()
-    one, two = GradeStore(shared), GradeStore(shared)
-
-    def task(task_id, validation):
-        return GradingRequest.model_validate(
-            {"tasks": [{"task_id": task_id, "validation": validation, "sha": HIDDEN_SHA}]}
-        ).tasks
-
-    # Both writers see the table as it was before either wrote (a stale read).
-    stale = FakeTable()
-    one._table, two._table = WritesTo(shared, reads=stale), WritesTo(shared, reads=stale)
-    one.expect("run-1", task("c1", V1))
-    two.expect("run-1", task("c2", V2))
-    assert GradeStore(shared).expected("run-1") == {
+    store = GradeStore(fake)
+    assert store.expected("run-1") == {}
+    expected_of(fake, c1=V1, c2=V2)
+    before = fake.consistent_reads
+    assert store.expected("run-1") == {
         "c1": {"validation": V1, "sha": HIDDEN_SHA},
         "c2": {"validation": V2, "sha": HIDDEN_SHA},
     }
-    assert sorted(item["sk"] for item in shared.items) == ["GRADING#c1", "GRADING#c2"]
-    # And the expectation is read strongly consistent, never from a lagging replica.
-    before = shared.consistent_reads
-    GradeStore(shared).expected("run-1")
-    assert shared.consistent_reads == before + 1
-
-
-class WritesTo:
-    """A table whose writes land but whose reads are answered from an older copy."""
-
-    def __init__(self, writes, *, reads):
-        self._table, self._reads = writes, reads
-
-    def put_item(self, **kwargs):
-        return self._table.put_item(**kwargs)
-
-    def query(self, **kwargs):
-        return self._reads.query(**kwargs)
-
-    def get_item(self, **kwargs):
-        return self._reads.get_item(**kwargs)
+    assert fake.consistent_reads == before + 1
+    assert store.expected("run-2") == {} and store.of("run-1") == {}
+    broken = FakeTable()
+    broken.put_item(Item={"pk": "BENCHMARK#run-1", "sk": "GRADING#c1", "grading": "[1]"})
+    assert GradeStore(broken).expected("run-1") == {}
 
 
 # --------------------------------------------------------------------------- #
 # The API
 # --------------------------------------------------------------------------- #
 
-GRADING = "/api/v1/agent-jobs/benchmarks/run-1/grading"
-
-
-async def test_the_api_records_which_tasks_are_graded_before_any_grade(client, table):  # noqa: F811
-    seed(table, "c1", "flash", pr=pr("flash"))
-    seed(table, "c1", "baseline", pr=pr("baseline"))
-    task = {"task_id": "c1", "validation": V1, "sha": HIDDEN_SHA}
-    recorded = await client.put(GRADING, json={"tasks": [task]})
-    assert recorded.status_code == 200
-    assert recorded.json() == {
-        "benchmark_id": "run-1",
-        "tasks": {"c1": {"validation": V1, "sha": HIDDEN_SHA}},
-    }
-    report = (await client.get(REPORT, params=WINDOW)).json()
-    assert report["primary_metric"] == "hidden_test_pass_rate"
-    assert report["grading"]["required_tasks"] == ["c1"]
-    assert report["ranking_eligible"] is False
-
-    for body in (
-        {"tasks": []},
-        {"tasks": [{**task, "validation": "short"}]},
-        {"tasks": [{**task, "task_id": "no spaces"}]},
-        {"tasks": [{**task, "command": "sh hidden/check.sh"}]},
-    ):
-        assert (await client.put(GRADING, json=body)).status_code == 422
-    bad_id = await client.put("/api/v1/agent-jobs/benchmarks/-nope/grading", json={"tasks": [task]})
-    assert bad_id.status_code == 400
-
-
-GRADES = "/api/v1/agent-jobs/benchmarks/run-1/grades"
 REPORT = "/api/v1/agent-jobs/benchmarks/run-1"
 
 
-async def test_the_api_records_grades_and_the_report_reads_them(client, table):  # noqa: F811
+async def test_the_report_reads_the_grades_recorded_of_a_suite_files_run(client, table):  # noqa: F811
     seed(table, "c1", "flash", pr=pr("flash"))
     seed(table, "c1", "baseline", pr=pr("baseline"))
     before = (await client.get(REPORT, params=WINDOW)).json()
     assert before["primary_metric"] != "hidden_test_pass_rate"
-    flash = before["tasks"][0]["results"]["flash"]["id"]
-    baseline = before["tasks"][0]["results"]["baseline"]["id"]
+    results = before["tasks"][0]["results"]
 
-    task = {"task_id": "c1", "validation": V1, "sha": HIDDEN_SHA, "expected_total": 4}
-    assert (await client.put(GRADING, json={"tasks": [task]})).status_code == 200
-    more = {"validation": V1, "graded_by": "nimbus-cli:test"}
-    body = {
-        "grades": [
-            {
-                "job": flash,
-                "hidden_tests": grade("passed", "flash", passed=4, failed=0, total=4, **more),
-            },
-            {
-                "job": baseline,
-                "hidden_tests": grade("failed", "baseline", passed=3, failed=1, total=4, **more),
-            },
-        ]
-    }
-    recorded = await client.put(GRADES, json=body)
-    assert recorded.status_code == 200
-    assert recorded.json()["recorded"] == 2
-    assert recorded.json()["counts"] == {"recorded": 2}
+    expected_of(table, c1=V1)
+    ungraded = (await client.get(REPORT, params=WINDOW)).json()
+    assert ungraded["primary_metric"] == "hidden_test_pass_rate"
+    assert ungraded["grading"]["required_tasks"] == ["c1"]
+    assert ungraded["ranking_eligible"] is False
 
-    after = (await client.get(REPORT, params=WINDOW)).json()
-    assert after["primary_metric"] == "hidden_test_pass_rate"
-    results = after["tasks"][0]["results"]
+    more = {"validation": V1, "graded_by": "nimbus-cli:test", "total": 4}
+    passed = grade("passed", "flash", passed=4, failed=0, **more)
+    failed = grade("failed", "baseline", passed=3, failed=1, **more)
+    record(GradeStore(table), "run-1", results["flash"]["id"], passed)
+    record(GradeStore(table), "run-1", results["baseline"]["id"], failed)
+    results = (await client.get(REPORT, params=WINDOW)).json()["tasks"][0]["results"]
     assert results["flash"]["hidden_tests_passed"] is True
     assert results["baseline"]["hidden_tests"]["failed"] == 1
     # A redelivered event rewrites the job's item and leaves its grade alone.
     seed(table, "c1", "flash", pr=pr("flash"))
     again = (await client.get(REPORT, params=WINDOW)).json()
     assert again["tasks"][0]["results"]["flash"]["hidden_tests_passed"] is True
-    # The comparison of benchmarks reads the same graded jobs.
-    compared = await client.get(
-        "/api/v1/agent-jobs/benchmark-comparison",
-        params={**WINDOW, "benchmark": ["run-1", "run-2"]},
-    )
-    assert compared.status_code in (200, 404)
 
 
-async def test_the_api_refuses_malformed_grades(client):  # noqa: F811
-    good = {"job": "updraft-prod#j1", "hidden_tests": grade("passed", "flash")}
-    for body in (
-        {"grades": []},
-        {"grades": [{**good, "job": "no-stack"}]},
-        {"grades": [{**good, "hidden_tests": {**good["hidden_tests"], "status": "great"}}]},
-        {"grades": [{**good, "hidden_tests": {**good["hidden_tests"], "output": "secret"}}]},
-        {"grades": [good], "extra": 1},
-    ):
-        assert (await client.put(GRADES, json=body)).status_code == 422
-    bad_id = await client.put("/api/v1/agent-jobs/benchmarks/-nope/grades", json={"grades": [good]})
-    assert bad_id.status_code == 400
-
-
-async def test_a_server_without_the_table_records_no_grades():
-    import httpx
-    from fastapi import FastAPI
-
-    from nimbus.errors import register_exception_handlers
-    from nimbus.routers import agent_jobs
-
-    application = FastAPI()
-    register_exception_handlers(application)
-    application.include_router(agent_jobs.router, prefix="/api/v1")
-    application.dependency_overrides[agent_jobs.get_agent_job_store] = lambda: None
-    transport = httpx.ASGITransport(app=application)
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
-        good = {"job": "updraft-prod#j1", "hidden_tests": grade("passed", "flash")}
-        refused = await ac.put(GRADES, json={"grades": [good]})
-        task = {"task_id": "c1", "validation": V1, "sha": HIDDEN_SHA}
-        unrecorded = await ac.put(GRADING, json={"tasks": [task]})
-    assert refused.status_code == 400
-    assert refused.json()["error"]["code"] == "agent_jobs_unavailable"
-    assert unrecorded.status_code == 400
-    assert unrecorded.json()["error"]["code"] == "agent_jobs_unavailable"
-
-
-async def test_the_cli_route_holds_grades_to_the_same_rules(client, table):  # noqa: F811
-    """``PUT .../grades`` (``nimbus bench grade``) is no back door: it writes through the
-    same checks as ``record_bench_grades``."""
-    seed(table, "c1", "flash", pr=pr("flash"))
-    flash = (await client.get(REPORT, params=WINDOW)).json()["tasks"][0]["results"]["flash"]["id"]
-    more = {"validation": V1, "graded_by": "nimbus-cli:test"}
-    failed = {"job": flash, "hidden_tests": grade("failed", "flash", failed=1, total=4, **more)}
-    failed["hidden_tests"]["passed"] = 3
-
-    # No grading definition on record: nothing to hold the grade to, so nothing is written.
-    refused = await client.put(GRADES, json={"grades": [failed]})
-    assert refused.status_code == 400
-    assert "no grading definition" in str(refused.json())
-
-    task = {"task_id": "c1", "validation": V1, "sha": HIDDEN_SHA, "expected_total": 4}
-    await client.put(GRADING, json={"tasks": [task]})
-    # Who graded is required; counts must agree with the outcome and expected_total.
-    anonymous = {**failed, "hidden_tests": {**failed["hidden_tests"], "graded_by": None}}
-    assert (await client.put(GRADES, json={"grades": [anonymous]})).status_code == 400
-    lying = {**failed, "hidden_tests": {**failed["hidden_tests"], "status": "passed"}}
-    assert (await client.put(GRADES, json={"grades": [lying]})).status_code == 400
-    stale = {**failed, "hidden_tests": {**failed["hidden_tests"], "validation": V2}}
-    assert (await client.put(GRADES, json={"grades": [stale]})).status_code == 400
-
-    first = await client.put(GRADES, json={"grades": [failed]})
-    assert first.json()["counts"] == {"recorded": 1}
-    again = await client.put(GRADES, json={"grades": [failed]})
-    assert again.json()["counts"] == {"unchanged": 1}
-
-    passed = {
-        "job": flash,
-        "hidden_tests": grade("passed", "flash", passed=4, failed=0, total=4, **more),
-    }
-    replaced = await client.put(GRADES, json={"grades": [passed]})
-    assert replaced.json()["counts"] == {"refused": 1}
-    unjustified = await client.put(GRADES, json={"grades": [passed], "regrade": True})
-    assert unjustified.status_code == 400
-    justified = await client.put(
-        GRADES, json={"grades": [passed], "regrade": True, "justification": "runner was down"}
-    )
-    assert justified.json()["counts"] == {"regraded": 1}
-    history = GradeStore(table).history("run-1", flash)
-    assert any((h.get("regrade") or {}).get("justification") == "runner was down" for h in history)
+async def test_no_route_takes_a_grade(client):  # noqa: F811
+    for route in ("grades", "grading"):
+        assert (await client.put(f"{REPORT}/{route}", json={})).status_code in (404, 405)

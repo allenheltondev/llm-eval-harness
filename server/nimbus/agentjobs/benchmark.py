@@ -34,7 +34,7 @@ job yet -- or whose only job was retried and the retry has not finished -- is ``
   with no blocker and every acceptance criterion met. Any one of those known to have
   failed makes it ``False``; otherwise it is unknown (``None``).
 
-**Hidden tests** are Nimbus's own, objective grade. ``nimbus bench grade`` runs a task's
+**Hidden tests** are Nimbus's own, objective grade. ``grade_bench`` runs a task's
 hidden tests (:mod:`nimbus.agentjobs.hidden_tests`) against each job's pull request head
 and stores the result beside the bench; the router attaches it to the job as ``grade``.
 A trial ``hidden_tests_passed`` when its grade says so for the job's own head; a job that
@@ -1120,7 +1120,8 @@ def _grading_issues(
             issues.append(
                 f"{len(stale)} decided job(s) were graded under another grading definition "
                 "than their task's (the hidden tests, their command or their image changed, "
-                "or only some were graded again): grade them again with `nimbus bench grade`. "
+                "or only some were graded again): grade them again with grade_bench or "
+                "`nimbus bench grade`. "
                 "No quality ranking."
             )
         if len(needed) > len(stale):

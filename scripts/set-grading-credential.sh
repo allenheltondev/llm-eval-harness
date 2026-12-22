@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 #
-# Sets (or rotates) the GitHub token a stack's bench validator reads the grading
-# remote with (validate_bench; docs/agent-jobs.md): from stdin, through a 0600 file, never on
+# Sets (or rotates) the GitHub token a stack's bench validator reads a
+# private benchmark repository with (validate_bench, grade_bench; docs/agent-jobs.md): from stdin, through a 0600 file, never on
 # a command line.
 #
-# Use a fine-grained token with read-only Contents on exactly two repositories: the
-# grading repository and the benchmark repository.
+# Use a fine-grained token with read-only Contents on the benchmark repository
+# alone. A public one needs no token.
 #
 # Usage: scripts/set-grading-credential.sh STACK_NAME   (honours DEPLOY_REGION)
 #        printf '%s' "$TOKEN" | scripts/set-grading-credential.sh STACK_NAME
