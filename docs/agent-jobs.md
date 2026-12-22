@@ -463,7 +463,8 @@ The isolation gate looks through the benchmark repository with that token, so wi
 entrant's access. A machine's log (CloudWatch, 30 days)
 carries a failure's full message, which may name a file of the case, never a command's output.
 Images are pulled without registry credentials, on x86_64: a private image, or one pinned to an
-arm64-only digest, cannot be used. How it behaves:
+arm64-only digest, cannot be used. The benchmark repositories' images:
+[Grading images](grading-images.md). How it behaves:
 [Validating on the stack](mcp-server.md#validating-on-the-stack).
 
 What this does not do:

@@ -141,7 +141,7 @@ find /node_modules/@kad -mindepth 1 ! -type l 2>/dev/null
 find / -xdev -path /usr/local/lib/node_modules/npm -prune -o \\( -name 'vitest.hidden*' \
   -o -name 'test_hidden*' -o -name .npmrc -o -name .netrc -o -name .git-credentials \
   -o -name reference.patch -o -name 'nimbus*' \\) -print 2>/dev/null
-true
+echo searched
 """
 
 
@@ -209,14 +209,16 @@ def checks(environment: str, image: str, packed: bytes, sandbox: bool) -> bool:
         from nimbus.worker.microvm import images
 
         root = str(images.location(image) / "root")
-        command = ["bwrap", "--unshare-all", "--ro-bind", root, "/", "/bin/sh", "-c", CONTENTS]
+        command = ["bwrap", "--unshare-all", "--ro-bind", root, "/", "--dev", "/dev"]
+        command += ["/bin/sh", "-c", CONTENTS]
     else:
         command = ["docker", "run", "--rm", "--network", "none", "--entrypoint", "/bin/sh"]
         command += [image, "-c", CONTENTS]
     listed = subprocess.run(command, capture_output=True, text=True, check=False)
     held = listed.stdout.split()
-    detail = held or listed.stderr[-300:]
-    return all([*results, check("contents", listed.returncode == 0 and not held, detail)])
+    # The last word of a search that ran; anything on stderr, and it did not.
+    clean = listed.returncode == 0 and held == ["searched"] and not listed.stderr
+    return all([*results, check("contents", clean, listed.stderr[-300:] or held)])
 
 
 def main() -> int:

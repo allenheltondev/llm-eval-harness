@@ -45,7 +45,17 @@ jobs:
         run: |
           set -euo pipefail
           echo "$GITHUB_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-          docker push "$IMAGE:$TAG"
+          docker push "$IMAGE:$TAG" | tee push.log
           docker logout ghcr.io
-          digest="$(docker buildx imagetools inspect "$IMAGE:$TAG" --format '{{.Manifest.Digest}}')"
-          echo "PIN $IMAGE@$digest" | tee -a "$GITHUB_STEP_SUMMARY"
+          digest="$(sed -n 's/.*digest: \(sha256:[0-9a-f]\{64\}\) .*/\1/p' push.log)"
+          test -n "$digest"
+          # As the validator pulls it, without credentials. A new package takes a moment.
+          for wait in 5 15 30 0; do
+            if docker buildx imagetools inspect "$IMAGE@$digest" > /dev/null; then
+              echo "PIN $IMAGE@$digest" | tee -a "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep "$wait"
+          done
+          echo "::error::$IMAGE@$digest cannot be pulled anonymously: make the package public"
+          exit 1
