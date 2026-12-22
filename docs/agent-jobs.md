@@ -333,6 +333,11 @@ What this does not do:
   objective for agents that do not know a grader exists, which is what a benchmark run is;
   it is not proof against a submission built to defeat it, and the container protects the
   host, not the result.
+- **The command sees one case, not the grading repository.** Each run gets a new repository
+  holding only the tree under test and this task's hidden files. The reference, the faults and
+  other cases are fetched elsewhere, never mounted, and removed before entrant code runs. With
+  `--host` that code still runs as you, with your files and git credentials: use an image for
+  code you do not trust.
 - **The paths the hidden tests occupy are overwritten, nothing else.** Runner configuration
   the hidden commit does not supply (a `vitest.config`, a `conftest.py`, the lockfile) is the
   submission's, and the runner loads it. List it among `paths` to grade every head with the

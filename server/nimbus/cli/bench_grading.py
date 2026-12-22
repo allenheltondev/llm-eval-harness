@@ -32,6 +32,12 @@ from what it printed or how it exited: the code under test runs in the same chec
 report is removed before the command starts, and a pass must hold the very test cases the
 reference ran (their digest is kept with the validation).
 
+Fixtures and the code under test are never in one repository. Everything is fetched into a
+*store*; each run gets a new *workspace*, a repository of its own holding only the tree under
+test and this task's hidden files (:func:`_workspace`). The command sees the workspace alone:
+not the reference, the faults, another case of the freeze commit, or a hidden commit's other
+files, even in ``.git``.
+
 An ``ok`` task is recorded beside the benchmark records, for exactly what was checked.
 ``bench run`` dispatches no task whose hidden tests have no such record.
 
@@ -93,6 +99,8 @@ VALIDATED_FILE_NAME = ".validated.json"
 
 _BASE = "refs/nimbus-grading/base"
 _TESTS = "refs/nimbus-grading/tests"
+#: Only the files overlaid, as a commit of their own: all a workspace gets of the fixtures.
+_HIDDEN = "refs/nimbus-grading/hidden"
 _REFERENCE = "refs/nimbus-grading/reference"
 _HEAD = "refs/nimbus-grading/head"
 _FAULT = "refs/nimbus-grading/fault-{}"
@@ -406,8 +414,28 @@ def run_command(
     }
 
 
+def _workspace(store: Path, ref: str) -> Path:
+    """A new repository, for one run, with ``ref`` of the store checked out and the hidden
+    files over it. Only those two trees are copied, without their history: nothing else the
+    store fetched is in it, nor where the store is. The caller removes it."""
+    workspace = Path(tempfile.mkdtemp(prefix="nimbus-bench-workspace-"))
+    try:
+        _git(workspace, "init", "-q")
+        _git(
+            workspace,
+            *("fetch", "--no-tags", "--depth=1", "--quiet", "--no-write-fetch-head"),
+            *(store.as_uri(), f"+{ref}:{_HEAD}", f"+{_HIDDEN}:{_HIDDEN}"),
+        )
+        _git(workspace, "checkout", "-q", "-f", "--detach", _HEAD)
+        _git(workspace, "checkout", "-q", _HIDDEN, "--", ".")
+    except BaseException:
+        shutil.rmtree(workspace, ignore_errors=True)
+        raise
+    return workspace
+
+
 def _overlay_and_run(
-    scratch: Path,
+    store: Path,
     ref: str,
     hidden: dict[str, Any],
     timeout_seconds: float,
@@ -417,19 +445,20 @@ def _overlay_and_run(
     known: frozenset[str] | None = None,
     seen: dict[str, frozenset[str]] | None = None,
 ) -> dict[str, Any]:
-    """A clean checkout of ``ref``, exactly the hidden paths over it, then the command."""
-    _git(scratch, "checkout", "-q", "-f", "--detach", ref)
-    _git(scratch, "clean", "-q", "-f", "-d", "-x")
-    _git(scratch, "checkout", "-q", hidden["sha"], "--", *hidden["paths"])
-    return run_command(
-        hidden,
-        scratch,
-        timeout_seconds,
-        tests_digest=tests_digest,
-        known=known,
-        seen=seen,
-        sandbox=sandbox,
-    )
+    """The command in a new workspace of ``ref`` with exactly the hidden files over it."""
+    workspace = _workspace(store, ref)
+    try:
+        return run_command(
+            hidden,
+            workspace,
+            timeout_seconds,
+            tests_digest=tests_digest,
+            known=known,
+            seen=seen,
+            sandbox=sandbox,
+        )
+    finally:
+        shutil.rmtree(workspace, ignore_errors=True)
 
 
 def _why_error(run: dict[str, Any], where: str, timeout_seconds: float) -> str:
@@ -499,11 +528,11 @@ def _apply_fault(scratch: Path, source: dict[str, str], patch: str, ref: str) ->
 
 def _fetch_tests(
     scratch: Path, suite: bench.Suite, task: dict[str, Any]
-) -> tuple[dict[str, Any], dict[str, str] | None]:
-    """The task's hidden tests from the grading remote, as what :func:`_overlay_and_run`
-    overlays: the hidden ref's ``paths``, checked against its pinned commit; or everything
-    under a freeze commit's ``hidden/``, with the hash of each file of the case (``None``
-    for a ref)."""
+) -> dict[str, str] | None:
+    """Fetch the task's hidden tests from the grading remote into the store, and commit what
+    a workspace overlays, alone, as ``_HIDDEN``: the hidden ref's ``paths``, checked against
+    its pinned commit; or everything under a freeze commit's ``hidden/``. Returns the hash of
+    each file of the case (``None`` for a ref)."""
     hidden = task["hidden_tests"]
     source = task.get("fixture_source")
     if source:
@@ -513,12 +542,27 @@ def _fetch_tests(
         if problems:
             raise _StepError("; ".join(problems))
         # `hidden/` is itself a tree of the checkout's shape: its root goes over the root.
-        return {**hidden, "sha": f"{_TESTS}:{source['case_path']}/hidden", "paths": ["."]}, files
+        _commit_hidden(scratch, f"{_TESTS}:{source['case_path']}/hidden")
+        return files
     _fetch(scratch, grading_remote(suite), f"+{hidden['ref']}:{_TESTS}")
     at = _commit(scratch, _TESTS)
     if at != hidden["sha"]:
         raise _StepError(f"{hidden['ref']} is at {at[:12]}, not the pinned {hidden['sha'][:12]}")
-    return hidden, None
+    _git(scratch, "read-tree", "--empty")
+    for path in hidden["paths"]:
+        listed = _git_bytes(scratch, "ls-tree", "-r", "-z", hidden["sha"], "--", path)
+        if not listed:
+            raise _StepError(f"hidden_tests.paths: {path} is not in {hidden['sha'][:12]}")
+        added = _run_git(scratch, "update-index", "-z", "--index-info", stdin=listed)
+        if added.returncode != 0:
+            raise _StepError(f"hidden_tests.paths: {path} could not be read")
+    _commit_hidden(scratch, _git(scratch, "write-tree"))
+    return None
+
+
+def _commit_hidden(scratch: Path, tree: str) -> None:
+    sha = _git(scratch, "commit-tree", tree, "-m", "hidden", env=_PATCH_ENV)
+    _git(scratch, "update-ref", _HIDDEN, sha)
 
 
 # --------------------------------------------------------------------------- #
@@ -645,7 +689,7 @@ def validate_task(
     try:
         _git(scratch, "init", "-q")
         _fetch(scratch, repository_url(suite.repository), f"+{task['base']}:{_BASE}")
-        hidden, files = _fetch_tests(scratch, suite, task)
+        files = _fetch_tests(scratch, suite, task)
         reference = result["reference"]
         fault_names = task.get("faults") or []
         if files is not None:
@@ -1001,10 +1045,12 @@ def grade_head(
     tests_digest: str | None = None,
     files: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """One job's hidden tests over its pull request head, in a scratch repository. A pass
-    must hold the test cases the validation's reference ran (``tests_digest``). ``files``
-    are the hashes a freeze commit's case was validated with: it must still have them."""
+    """One job's hidden tests over its pull request head, in a workspace of its own; what was
+    fetched to make it is removed before the entrant's code runs. A pass must hold the test
+    cases the validation's reference ran (``tests_digest``). ``files`` are the hashes a freeze
+    commit's case was validated with: it must still have them."""
     scratch = Path(tempfile.mkdtemp(prefix="nimbus-bench-grade-"))
+    workspace: Path | None = None
     try:
         _git(scratch, "init", "-q")
         url = repository_url(suite.repository)
@@ -1016,10 +1062,18 @@ def grade_head(
             _fetch(scratch, url, f"+refs/pull/{pull_request}/head:{_HEAD}")
         if _commit(scratch, _HEAD) != head_sha:
             raise _StepError("the pull request moved after the job finished")
-        hidden, found = _fetch_tests(scratch, suite, task)
-        if found != files:
+        if _fetch_tests(scratch, suite, task) != files:
             raise _StepError("the case's files are not the ones validated (their hashes differ)")
-        run = _overlay_and_run(scratch, _HEAD, hidden, timeout_seconds, sandbox, tests_digest)
+        workspace = _workspace(scratch, _HEAD)
+        # With --host nothing else keeps the entrant's code from reading it.
+        shutil.rmtree(scratch)
+        run = run_command(
+            task["hidden_tests"],
+            workspace,
+            timeout_seconds,
+            tests_digest=tests_digest,
+            sandbox=sandbox,
+        )
         if run["status"] == "error":
             run["error"] = _why_error(run, "the job's head", timeout_seconds)
         return run
@@ -1027,6 +1081,8 @@ def grade_head(
         return {"status": "error", "error": str(exc), "output_tail": ""}
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
+        if workspace is not None:
+            shutil.rmtree(workspace, ignore_errors=True)
 
 
 def grades_path(benchmark_id: str) -> Path:

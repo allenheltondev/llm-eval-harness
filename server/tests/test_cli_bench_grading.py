@@ -13,6 +13,7 @@ import json
 import os
 import stat
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -1428,7 +1429,9 @@ def freeze(repos: Repos, **files: str | None) -> str:
     }
     git(repos.grading, "checkout", "-q", "--orphan", "freeze")
     git(repos.grading, "rm", "-rfq", "--ignore-unmatch", ".")
-    kept = {f"{CASE}/{path}": text for path, text in case.items() if text is not None}
+    kept = {
+        os.path.normpath(f"{CASE}/{path}"): text for path, text in case.items() if text is not None
+    }
     sha = commit(repos.grading, kept, "freeze")
     git(repos.grading, "checkout", "-q", "--detach")
     git(repos.grading, "branch", "-qD", "freeze")
@@ -1603,6 +1606,58 @@ class TestFreezeCommit:
         assert {grade["sha"] for grade in grades} == {sha}
         assert {grade["validation"] for grade in grades} == {key_of(path)}
         assert gradings(world)[0]["tasks"][0]["sha"] == sha
+
+    @pytest.mark.parametrize("source", ["freeze", "ref"])
+    def test_entrant_code_can_read_no_fixture_but_its_own_hidden_files(
+        self, repos, world, write, runtime, tmp_path, monkeypatch, source
+    ):
+        """The entrant's code dumps every file and git object it is given, the container's
+        one mount, and lists the temporary directory beside it (what --host would show)."""
+        temporary = tmp_path / "tmp"
+        temporary.mkdir()
+        monkeypatch.setattr(tempfile, "tempdir", str(temporary))
+        dump = tmp_path / "dump"
+        probed = CHECK + "if [ -f probe.sh ]; then sh probe.sh; fi\n"
+        if source == "freeze":
+            sha = freeze(
+                repos,
+                **{
+                    "hidden/hidden/check.sh": probed,
+                    "../t2/hidden/other.sh": "SENTINEL-OTHER-CASE\n",
+                    "reference.patch": "SENTINEL-REFERENCE\n" + REFERENCE_PATCH,
+                    "faults/whole.patch": "SENTINEL-FAULT\n" + WHOLE,
+                },
+            )
+            spec = sourced(repos, sha)
+        else:
+            sha = repos.tests(probed, HIDDEN_REF, {"unlisted.sh": "SENTINEL-UNLISTED\n"})
+            spec = repos.suite()
+            spec["tasks"][0]["hidden_tests"]["sha"] = sha
+        spec["grading"] = {"remote": str(repos.grading), "image": "node:22"}
+        path = write(spec)
+        assert check(path).code == 0
+        probe = (
+            f"{{ git cat-file --batch-all-objects --batch; find . -type f -exec cat {{}} +; "
+            f"git for-each-ref; ls {temporary}; }} > {dump} 2>&1\n"
+        )
+        head = repos.head("first\nsecond\n", 7, {"probe.sh": probe})
+        world.reports = [report_of({"flash": [trial("j1", head, 7)]})]
+        runtime.write_text("", encoding="utf-8")
+        result = cli("bench", "grade", "b1", "--suite", path, "--json")
+        assert result.code == 0, result.err
+        assert json.loads(result.out)["grades"][0]["status"] == "passed"
+
+        # The one mount is the workspace, and all of it was dumped.
+        words = runtime.read_text(encoding="utf-8").split()
+        assert words.count("--volume") == 1
+        mounted = words[words.index("--volume") + 1].removesuffix(":/work")
+        assert Path(mounted).name.startswith("nimbus-bench-workspace-")
+        seen = dump.read_bytes().decode(errors="replace")
+        assert "probe.sh" in seen and 'classname="hidden"' in seen  # its own hidden file
+        assert "SENTINEL" not in seen
+        assert sha not in seen and str(repos.grading) not in seen
+        assert "nimbus-bench-grade-" not in seen
+        assert list(temporary.iterdir()) == []
 
     def test_files_other_than_the_validated_ones_grade_nothing(self, repos, world, write):
         path = write(sourced(repos, freeze(repos)))
