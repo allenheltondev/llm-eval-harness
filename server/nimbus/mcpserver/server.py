@@ -144,9 +144,14 @@ class NimbusServer:
     ) -> None:
         if name in self.areas:
             raise ValueError(f"MCP tool {name!r} is registered twice")
-        self.tools.add_tool(
+        tool = self.tools.add_tool(
             fn, name=name, title=title, description=description, annotations=annotations
         )
+        # A refusal names the argument at fault and never quotes what was sent: it may be a
+        # hidden test, and this check runs before the tool's own body.
+        arguments = tool.fn_metadata.arg_model
+        arguments.model_config["hide_input_in_errors"] = True
+        arguments.model_rebuild(force=True)
         self.areas[name] = area
 
     def list_tools(self) -> list[Tool]:

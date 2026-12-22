@@ -191,8 +191,8 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
         description=(
             "The grading fixtures (hidden tests, reference and faults) you keep in Nimbus, "
             "newest first: id, label, counts and size, never a file's name or content. A bench "
-            "task names one as stored_fixture. They are uploaded, and read back, with "
-            "`nimbus bench fixture` alone."
+            "task names one as stored_fixture. upload_bench_fixture adds one; only "
+            "`nimbus bench fixture pull` reads one back."
         ),
         annotations=READ,
         requires=deployed_table,

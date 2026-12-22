@@ -17,8 +17,8 @@ and what may be said of them (counts, sizes, when and by whom) is an item on the
 
 Content leaves by two ways only: to the user whose it is, signed in themselves
 (``GET /fixtures/{id}/content``), and to the machine that validates a task of theirs, by the
-broker (:mod:`.validation_broker`). No list, error, log line or MCP answer holds a file's
-name or content.
+broker (:mod:`.validation_broker`). No list, log line or MCP answer holds a file's content,
+and only an upload's own answer or refusal names its files.
 """
 
 from __future__ import annotations
