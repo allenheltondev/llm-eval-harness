@@ -35,6 +35,7 @@ from typing import Any
 from nimbus.agentjobs import fixtures, hidden_tests
 from nimbus.agentjobs.evidence import checked_evidence
 from nimbus.agentjobs.fixture_store import FixtureFiles, hashes
+from nimbus.agentjobs.grade_runs import graded_outcome
 from nimbus.agentjobs.validation_runs import (
     FINISHED,
     GATES,
@@ -73,6 +74,7 @@ ERRORS = frozenset(
         "ambiguous_fault_patch",
         "base_not_fetchable",
         "case_file_name_invalid",
+        "case_files_changed",
         "case_file_not_regular",
         "case_path_missing",
         "command_not_from_hidden_files",
@@ -81,6 +83,8 @@ ERRORS = frozenset(
         "freeze_commit_invalid",
         "git_failed",
         "git_timed_out",
+        "head_moved",
+        "head_not_fetchable",
         "hidden_files_missing",
         "hidden_path_missing",
         "hidden_ref_moved",
@@ -105,6 +109,8 @@ MAX_DURATION_MS = 24 * 60 * 60 * 1000
 MAX_EVIDENCE = 200_000
 #: What of a run its machine is given.
 GIVEN = ("run_id", "key", "repository", "task", "grading")
+#: And of one that grades a job (:mod:`nimbus.agentjobs.grade_runs`).
+GIVEN_TO_GRADE = ("kind", "validation", "tests_digest", "files", "head_sha", "pull_request")
 
 REFUSED = {"ok": False, "error": "refused"}
 BAD_REQUEST = {"ok": False, "error": "bad_request"}
@@ -167,11 +173,12 @@ def finish(
     """Settle a run on what its machine reported. Returns the run's outcome, or ``None`` when
     it is no longer the identity's run and nothing it says counts.
 
-    ``report`` is ``{"error": name}``, or ``{"result": bench validate's entry, "failure":
-    {"gate", "error"}}``, and is not taken at its word. The first report the run accepts is
-    the only one: an ``ok``'s evidence is bound to the run before it is recorded
-    (:meth:`RunStore.complete`), so a second call, at the same moment or after a failure
-    halfway, records that same evidence or none. ``files`` is a stored fixture's hashes."""
+    ``report`` is ``{"error": name}``, ``{"result": bench validate's entry, "failure":
+    {"gate", "error"}}`` or, of a run that grades a job, ``{"grade": what its tests did}``, and
+    is not taken at its word. The first report the run accepts is the only one: an ``ok``'s
+    evidence is bound to the run before it is recorded (:meth:`RunStore.complete`), so a second
+    call, at the same moment or after a failure halfway, records that same evidence or none.
+    ``files`` is a stored fixture's hashes."""
     runs = RunStore(table, tenant=tenant)
     now = datetime.now(UTC).isoformat()
     outcome, evidence = _outcome(run, report, now, files)
@@ -196,7 +203,17 @@ def _outcome(
     files: Mapping[str, str] | None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """What is kept of a report: the outcome and, of an ``ok``, the evidence to record."""
-    result = report.get("result")
+    if run.get("kind") == "grade" and isinstance(report.get("grade"), Mapping):
+        graded = graded_outcome(
+            run,
+            report["grade"],
+            datetime.fromisoformat(now),
+            reasons=REASONS,
+            max_count=MAX_COUNT,
+            max_duration_ms=MAX_DURATION_MS,
+        )
+        return graded, None
+    result = report.get("result") if run.get("kind") != "grade" else None
     if not isinstance(result, Mapping):
         return failed_outcome(RUNNER, _name(report.get("error"), "runner_failed")), None
     status = result.get("status")
@@ -348,7 +365,8 @@ class Broker:
         taken = begin(RunStore(self._table, tenant=tenant), run["key"], run["run_id"])
         if taken is None:
             return REFUSED
-        given = {name: taken[name] for name in GIVEN}
+        names = (*GIVEN, *GIVEN_TO_GRADE) if taken.get("kind") == "grade" else GIVEN
+        given = {name: taken[name] for name in names}
         stored = bool(taken["task"].get("stored_fixture"))
         credential: str | None = None
         try:
@@ -372,7 +390,7 @@ class Broker:
             return BAD_REQUEST
         if run["state"] == FINISHED:
             return {"ok": True}  # said again: the answer to the first was lost
-        if run["state"] != RUNNING and "result" in report:
+        if run["state"] != RUNNING and "error" not in report:
             return REFUSED  # it was never given anything to find a result with
         try:
             files = self._files(tenant, run) if "result" in report else None

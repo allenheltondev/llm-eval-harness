@@ -63,6 +63,7 @@ SPENDING_TOOLS: tuple[str, ...] = ("dispatch_bench",)
 #: The tools that write grading evidence a ranking rests on. Only ``bench:write`` too.
 EVIDENCE_TOOLS: tuple[str, ...] = (
     "validate_bench",
+    "grade_bench",
     "record_bench_validation",
     "record_bench_grades",
 )
@@ -673,6 +674,111 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             "already validated for exactly its fixture runs nothing, and concurrent calls "
             "start one run. Results are counts, hashes and error names, never test content. "
             "Calls no model and dispatches nothing."
+        ),
+        annotations=WRITE,
+        requires=_requires_bench_stack,
+    )
+
+    async def grade_bench(
+        benchmark_id: BenchmarkId,
+        task_id: Annotated[
+            str | None,
+            Field(
+                default=None,
+                min_length=1,
+                max_length=64,
+                description="Only this task's jobs (default: every task with hidden tests).",
+            ),
+        ] = None,
+        rerun: Annotated[
+            bool,
+            Field(
+                description="Start over the jobs whose last grading failed. Leave it out to "
+                "follow a grading."
+            ),
+        ] = False,
+        regrade_reason: Annotated[
+            str | None,
+            Field(
+                default=None,
+                min_length=1,
+                max_length=2000,
+                description="Grade the stale jobs again, and why; stored with each new grade. "
+                "Only when the user asks for it: it replaces grades on record (their history is "
+                "kept). Other grades are never replaced.",
+            ),
+        ] = None,
+        after: Annotated[
+            str | None,
+            Field(
+                default=None,
+                min_length=1,
+                max_length=512,
+                description="The last answer's next_after, to look into the jobs beyond it.",
+            ),
+        ] = None,
+    ) -> Any:
+        body: dict[str, Any] = {"rerun": rerun}
+        if regrade_reason is not None:
+            body["regrade_reason"] = regrade_reason
+        if after is not None:
+            body["after"] = after
+        if task_id is not None:
+            body["task_id"] = task_id
+        answer = await backend.request("POST", _path("benches", benchmark_id, "grade"), json=body)
+        counts = answer["counts"]
+        if not answer["jobs"]:
+            answer["next"] = "No job of these tasks has finished yet: call this again when one has."
+        elif counts.get("queued") or counts.get("running") or counts.get("not_started"):
+            answer["next"] = (
+                "Grading takes minutes, and a grade is recorded only when this tool is called "
+                "after it is ready. Call it again in a minute or two, with the same arguments, "
+                "until no job is queued, running or not_started"
+                + (" (without rerun)." if not counts.get("not_started") else ".")
+            )
+        elif answer.get("next_after"):
+            answer["next"] = (
+                "Nothing here is waiting on a machine, but there are jobs this call did not look "
+                "into: call it again with after set to next_after."
+            )
+        elif counts.get("not_validated"):
+            answer["next"] = "Some tasks have no ok validation: call validate_bench, then this."
+        elif counts.get("failed"):
+            answer["next"] = (
+                "Each failed job names its error and has no grade. When its cause is fixed (a "
+                "credential, an image pull, a runner that stopped), call this again with rerun "
+                "true."
+            )
+        elif counts.get("stale"):
+            answer["next"] = (
+                "The stale jobs passed other test cases than their task's validation now names, "
+                "and the report does not count them. Ask the user whether to grade them again; "
+                "if so, call this with a regrade_reason."
+            )
+        elif counts.get("not_looked_into"):
+            answer["next"] = (
+                "That was the last of the jobs. The ones before after are as the earlier calls "
+                "said: once those are graded, or their failures are accounted for, call "
+                "get_bench_report."
+            )
+        else:
+            answer["next"] = "Every finished job is graded: call get_bench_report."
+        return answer
+
+    registrar.register(
+        "grade_bench",
+        grade_bench,
+        title="Grade a bench's finished jobs",
+        description=(
+            "Run each finished job's code against its task's hidden tests on this stack, with "
+            "no CLI, docker or credential of your own: what `nimbus bench grade` does, on a "
+            "MicroVM per job, in the task's pinned image with no network. Answers at once: each "
+            "job is graded (with its grade), queued, running, failed (with error), not_started, "
+            "not_validated, or stale (it passed other test cases than the validation now names); "
+            "call again to follow it and to record the grades that are ready. "
+            "A job that left no pull request is graded not-run. A grade on record is replaced "
+            "only when stale and a regrade_reason is given. The answer holds statuses and "
+            "counts, never test content. Calls no model and dispatches nothing."
         ),
         annotations=WRITE,
         requires=_requires_bench_stack,

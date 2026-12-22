@@ -406,7 +406,7 @@ def sandbox_problem(sandbox: Mapping[str, Any] | None) -> str | None:
     return None if sandbox["network"] == "none" else "network_not_none"
 
 
-def _new_run(
+def new_run(
     bench: Mapping[str, Any],
     task: Mapping[str, Any],
     key: str,
@@ -442,7 +442,7 @@ def _abandoned(run: Mapping[str, Any], now: datetime) -> bool:
     )
 
 
-def _settled(
+def settled(
     run: dict[str, Any] | None,
     runs: RunStore,
     starter: Starter | None,
@@ -550,7 +550,7 @@ def request_validations(
     graded = [task for task in tasks if task["id"] in keys]
     # Each run is read before its evidence: a run finishes only after recording it.
     found = {
-        task["id"]: _settled(runs.get(keys[task["id"]]), runs, starter, now, rerun)
+        task["id"]: settled(runs.get(keys[task["id"]]), runs, starter, now, rerun)
         for task in graded
     }
     views: dict[str, dict[str, Any]] = {}
@@ -593,7 +593,7 @@ def request_validations(
         mine = (
             {**run, RETRY: True}
             if full and run
-            else _new_run(bench, task, key, requested_by, now, starter.host, token)
+            else new_run(bench, task, key, requested_by, now, starter.host, token)
         )
 
         def claim(
@@ -611,7 +611,7 @@ def request_validations(
             continue
         if claimed:
             started += 1
-            stored = _start(mine, runs, starter, now, token)
+            stored = hand_over(mine, runs, starter, now, token)
         assert stored is not None
         # Read again: another call's run may have started and finished, and its evidence been
         # recorded, since this call looked.
@@ -630,7 +630,7 @@ def request_validations(
     }
 
 
-def _start(
+def hand_over(
     run: dict[str, Any], runs: RunStore, starter: Starter, now: datetime, token: str
 ) -> dict[str, Any] | None:
     """Hand a claimed run to a machine."""

@@ -33,12 +33,15 @@ from nimbus.agentjobs.benches import (
     run_bench,
 )
 from nimbus.agentjobs.evidence import (
+    MAX_JUSTIFICATION,
     GradesBody,
+    grading_definitions,
     record_grades,
     record_validation,
     recorder,
     task_statuses,
 )
+from nimbus.agentjobs.grade_runs import request_grades
 from nimbus.agentjobs.grades import GradeStore
 from nimbus.agentjobs.preflight import (
     HISTORY_DAYS,
@@ -62,7 +65,11 @@ from nimbus.agentjobs.validations import ValidationStore, is_ok
 from nimbus.config import Settings, get_settings
 from nimbus.errors import AppError, BadRequestError
 from nimbus.evals.ddb_reader import build_table
-from nimbus.routers.agent_jobs import AgentJobsUnavailableError, get_agent_job_store
+from nimbus.routers.agent_jobs import (
+    MAX_WINDOW_DAYS,
+    AgentJobsUnavailableError,
+    get_agent_job_store,
+)
 from nimbus.tenants import Tenant, get_tenant
 
 router = APIRouter(tags=["benches"])
@@ -374,6 +381,13 @@ class ValidateBody(BaseModel):
     rerun: bool = False
 
 
+class GradeBody(ValidateBody):
+    regrade_reason: str | None = Field(
+        default=None, min_length=1, max_length=MAX_JUSTIFICATION, pattern=r"\S"
+    )
+    after: str | None = Field(default=None, min_length=1, max_length=512)
+
+
 @router.post("/benches/{benchmark_id}/validate")
 def validate_bench(
     benchmark_id: str,
@@ -399,6 +413,72 @@ def validate_bench(
         runs=runs,
         starter=starter,
         requested_by=recorder(getattr(request.state, "user", None)),
+    )
+
+
+@router.post("/benches/{benchmark_id}/grade")
+def grade_bench(
+    benchmark_id: str,
+    request: Request,
+    body: GradeBody | None = Body(None),
+    store: BenchStore = Depends(get_bench_store),
+    validations: ValidationStore = Depends(get_validation_store),
+    runs: RunStore = Depends(get_run_store),
+    starter: Starter | None = Depends(get_validation_starter),
+    jobs: AgentJobStore | None = Depends(get_agent_job_store),
+) -> dict[str, Any]:
+    """Grade the bench's finished jobs (or ``task_id``'s) by their hidden tests on this stack:
+    what ``nimbus bench grade`` does, on a MicroVM started for each job with no grade of its
+    head under its task's current validation. Answers at once with where each job stands, and
+    records the grades that are ready; ask again to follow it. Replaces only a stale grade,
+    and only for a ``regrade_reason``. Calls no model."""
+    body = body or GradeBody()
+    if jobs is None:
+        raise BenchesUnavailableError(
+            "Jobs are stored in the deployed table; this server has none configured"
+        )
+    bench = store.require(benchmark_id)
+    grades = GradeStore(jobs.table, tenant=store.tenant)
+    by = recorder(getattr(request.state, "user", None))
+
+    def record(entries: list[dict[str, Any]], reason: str | None) -> list[dict[str, Any]]:
+        results: list[dict[str, Any]] = []
+        for at in range(0, len(entries), fixtures.MAX_GRADES_PER_REQUEST):
+            batch = entries[at : at + fixtures.MAX_GRADES_PER_REQUEST]
+            given = [{k: v for k, v in each.items() if k != "replaces"} for each in batch]
+            results += record_grades(
+                benchmark_id=benchmark_id,
+                bench=bench,
+                body=GradesBody.model_validate(
+                    {"grades": given, "regrade": reason is not None, "justification": reason}
+                ),
+                jobs=jobs,
+                grades=grades,
+                validations=validations,
+                recorded_by=by,
+                by_stack=True,
+                replaces={each["job"]: each["replaces"] for each in batch if "replaces" in each},
+            )["results"]
+        return results
+
+    until = datetime.now(UTC)
+    # As the report reads them: from the bench's creation, with a day of slack.
+    created = datetime.fromisoformat(bench["created_at"]) - timedelta(days=1)
+    since = max(created, until - timedelta(days=MAX_WINDOW_DAYS))
+    return request_grades(
+        bench,
+        task_id=body.task_id,
+        rerun=body.rerun,
+        regrade_reason=body.regrade_reason,
+        after=body.after,
+        jobs=jobs.of_benchmark(benchmark_id, since, until),
+        grades=grades.of(benchmark_id),
+        definitions=grading_definitions(benchmark_id, bench, grades, validations),
+        validations=validations,
+        runs=runs,
+        starter=starter,
+        record=record,
+        requested_by=by,
     )
 
 

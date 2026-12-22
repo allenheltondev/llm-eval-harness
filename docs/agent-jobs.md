@@ -336,6 +336,7 @@ A task's hidden tests are a test suite no entrant sees. They are Nimbus's, start
 | Qualify (stored benches) | `validate_bench` (MCP), `POST /benches/{id}/validate` | The same gates by the same code, on a machine the stack starts (CodeBuild, or a MicroVM). See [below](#validating-hidden-tests-on-the-stack). |
 | Dispatch | `nimbus bench run` | Refuses a task whose hidden tests have no `ok` record. Records on the stack which tasks are graded and under which validation (`PUT /agent-jobs/benchmarks/{id}/grading`: task ids, validation keys and the hidden commit, nothing of the tests), and dispatches nothing if that fails. Sends Updraft the issue and the `base` commit, nothing else. |
 | Grade | `nimbus bench grade`, after the jobs finish | Each job's pull request head, the hidden paths over it, the command, in the suite's container image. The run is read from its JUnit report and held to the test cases the reference ran. |
+| Grade (stored benches) | `grade_bench` (MCP), `POST /benches/{id}/grade` | The same grading by the same code, on a MicroVM per job. See [below](#grading-finished-jobs-on-the-stack). |
 | Record | `PUT /agent-jobs/benchmarks/{id}/grades` | One grade per job: `{status, reason, passed, failed, total, sha, head_sha, validation, tests_digest, duration_ms, graded_at, graded_by}`, stored beside the bench (`BENCHMARK#{id}` / `GRADE#{stack}#{jobId}`), up to 200 a request. Held to the same rules as `record_bench_grades`, by the same code: each to its job and the task's recorded definition; the same grade again changes nothing; a different one is refused per job unless the body has `regrade: true` and a `justification`, kept with the superseding grade in the job's history; a grader `error` is kept as an attempt, never a grade. The commands' output stays on the grading machine. |
 | Record (stored benches) | `POST /benches/{id}/validations`, `POST /suites/{id}/revisions/{rev}/validations`, `POST /benches/{id}/grades` | The same evidence recorded for a bench or suite built on the stack (the `record_bench_validation` and `record_bench_grades` MCP tools): held to the task's frozen grading fixture, idempotent, history kept, nothing run. See [Grading evidence](mcp-server.md#grading-evidence). |
 | Report | `GET /agent-jobs/benchmarks/{id}` | `hidden_tests`, `hidden_tests_passed` and `head_sha` on every trial; `hidden_test_pass_rate` per arm, tag, tier and input size; the `hidden_tests` pair; for a graded benchmark, `grading.ungraded_jobs` and `grading.stale_jobs`. For a stored bench, each graded task is held to the validation of its fixture and each pinned task to its `base`; a task whose fixture's current validation is not `ok` counts no grade and is in `grading.invalidated_tasks`. |
@@ -387,8 +388,36 @@ another id, so a fixture no validation covers. At most 3.5 MB in all.
   hidden file is in `base` fails as `nothing_hidden`. So does one whose tests all pass on the
   reference without the files that are not in `base`: another file beside a public test hides
   nothing, whether the fixture holds that test or the command finds it in the repository.
-- **Grading: not yet.** Nothing grades a job by a stored fixture so far, so preflight blocks
-  dispatching such a task with `stored_fixture_not_gradable`, validated or not.
+- **Grading.** By `grade_bench` only ([below](#grading-finished-jobs-on-the-stack)): the CLI
+  does not read stored fixtures, and a grade recorded by hand is refused.
+
+### Grading finished jobs on the stack
+
+`grade_bench` (`POST /benches/{id}/grade`) grades a stored bench's finished jobs with no CLI:
+each job whose task is validated, and which has no grade of its head under that validation,
+gets a MicroVM of its own. It fetches the job's pull request head, lays the hidden files over
+it and runs the command in the task's pinned image with no network, as `nimbus bench grade`
+does. It works for every kind of fixture. It needs `BENCH_VALIDATION=microvm`: a CodeBuild
+machine's role reaches more than one run, and this runs entrants' code.
+
+The call answers at once with each job as `graded`, `queued`, `running`, `failed` (with an
+`error`), `not_started` or `not_validated`. **A grade that is ready is recorded by the next
+call**, not by the machine, so call it until none is queued or running. At most 20 machines
+start per call. A job that left no pull request is graded `not-run` without one. A failed
+grading is no grade, and starts over only with `rerun`.
+
+A grade on record is replaced in one case only. A pass is `stale` when a newer validation of the
+same fixture recorded other test cases, and the report does not count it. With a
+`regrade_reason` such jobs are graded again; the reason and the old grade stay in the history.
+Only the stale grade it was chosen for is replaced, never one recorded meanwhile. A result whose
+task was validated anew before it was recorded is dropped (`validation_changed`): call again.
+
+Every job of the bench is counted, however many the stack holds. One call looks into 500 without
+a grade and lists as many; the rest are `not_looked_into`, and `next_after`, passed as `after`,
+goes on from there. `all_graded` is true only when every finished job is graded.
+
+The machine is believed only for a status, a known reason and counts, which must agree with the
+validated test count; the head, validation and test digest in the grade are the run's own.
 
 ### Validating hidden tests on the stack
 

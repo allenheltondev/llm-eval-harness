@@ -468,15 +468,12 @@ async def validated(server, machines: Vms, **changes: Any) -> dict[str, Any]:
     return done["tasks"][0]
 
 
-async def test_a_stored_fixture_is_validated_and_only_grading_still_blocks(
+async def test_a_stored_fixture_is_validated_and_the_preflight_clears(
     server, repos, table, s3, machines, docker
 ):
     found = await make(server, repos, table, s3)
     before = await call(server, "preflight_bench", {"benchmark_id": "b1"})
-    assert sorted(b["code"] for b in before["blockers"]) == [
-        "hidden_tests_not_validated",
-        "stored_fixture_not_gradable",
-    ]
+    assert [b["code"] for b in before["blockers"]] == ["hidden_tests_not_validated"]
 
     task = await validated(server, machines)
     assert task["state"] == "validated", task
@@ -493,7 +490,7 @@ async def test_a_stored_fixture_is_validated_and_only_grading_still_blocks(
     assert "hidden/hidden/check.sh" not in json.dumps(task)
 
     after = await call(server, "preflight_bench", {"benchmark_id": "b1"})
-    assert [b["code"] for b in after["blockers"]] == ["stored_fixture_not_gradable"]
+    assert after["blockers"] == [] and after["ready"] is True
     runs = [line for line in docker.read_text().splitlines() if line.startswith("run ")]
     assert len(runs) == 9 and all("--network none" in line for line in runs)
 
@@ -693,15 +690,6 @@ async def test_a_build_machine_is_refused_a_stored_fixture(server, repos, table,
     finally:
         machines.host = validation_runs.MICROVM
     assert "stored_fixture_needs_microvm" in answer and machines.started == []
-
-
-async def test_nothing_is_dispatched_by_a_fixture_no_job_can_be_graded_by(
-    server, repos, table, s3, machines
-):
-    await make(server, repos, table, s3)
-    await validated(server, machines)
-    sent = await call(server, "dispatch_bench", {"benchmark_id": "b1"})
-    assert sent["sent"] == [] and "stored_fixture_not_gradable" in json.dumps(sent["blocked"])
 
 
 async def test_a_bad_id_is_refused_by_the_tool(server, repos, table, s3):
