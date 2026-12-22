@@ -4,9 +4,9 @@ A tenant is one user, and its id is their Cognito ``sub``, as in the other apps 
 shared pool. It comes from the verified token, or the user an MCP key acts as, and never
 from anything a request says.
 
-The owner. What a stack stored before it had tenants belongs to no ``sub``, and keeps the
-keys it had. ``NIMBUS_OWNER_SUB`` names the user it is all for: they are the ``default``
-tenant. Until it is set everyone is, sharing one set of benches as they did before.
+Where nobody signs in (a local server) there is nobody to tell apart: everything is the
+``default`` tenant's. What a deployed stack stored before it had tenants has those same keys,
+and is no user's until ``scripts/move_benches_to_user.py`` makes it one's.
 
 Keys. The default tenant's have no tenant in them; any other's do::
 
@@ -21,10 +21,10 @@ tenant's id it could otherwise spell another tenant's key.
 Updraft's jobs arrive naming the installation that ran them, not a user. One item,
 ``pk TENANTS, sk META``, says whose each installation is: a user's from when they save a key
 of it that Updraft accepts (:func:`nimbus.agentjobs.updraft_key.claim`). They see its jobs,
-and the default tenant sees those of the installations nobody has claimed. By the same rule
-a key only starts jobs while its installation is the caller's: another's would be reported
-to someone else. An installation is its id alone: Updraft's are GitHub App installations,
-whose ids no two share.
+and nobody sees those of an installation no user has claimed. By the same rule a key only
+starts jobs while its installation is the caller's: another's would be reported to someone
+else. An installation is its id alone: Updraft's are GitHub App installations, whose ids no
+two share.
 """
 
 from __future__ import annotations
@@ -72,7 +72,7 @@ class Tenant:
     """The tenant a request is for."""
 
     id: str = DEFAULT_TENANT
-    #: The Updraft installations it claimed; of the default tenant, those others did.
+    #: The Updraft installations it claimed. The default tenant has every one.
     installations: frozenset[str] = field(default_factory=frozenset)
 
     @property
@@ -80,11 +80,8 @@ class Tenant:
         return self.id == DEFAULT_TENANT
 
     def owns(self, installation: str | None) -> bool:
-        """Whether an Updraft installation is this tenant's. One that cannot be told
-        (``None``) is the default tenant's while nobody has claimed any."""
-        if installation is None:
-            return self.is_default and not self.installations
-        return (installation in self.installations) != self.is_default
+        """Whether an Updraft installation, ``None`` when it cannot be told, is this tenant's."""
+        return self.is_default or installation in self.installations
 
     def sees_job(self, job: Mapping[str, Any]) -> bool:
         """Whether a stored job (by Updraft's ``tenant_id``) is this tenant's."""
@@ -106,8 +103,6 @@ class InstallationClaims:
 
     def tenant(self, tenant_id: str) -> Tenant:
         claims, _ = self._read()
-        if tenant_id == DEFAULT_TENANT:
-            return Tenant(DEFAULT_TENANT, frozenset(claims))
         return Tenant(tenant_id, frozenset(i for i, sub in claims.items() if sub == tenant_id))
 
     def claim(self, installation: str, tenant_id: str) -> None:
@@ -145,13 +140,11 @@ def installation_claims(settings: Settings) -> InstallationClaims:
 
 
 def tenant_of(settings: Settings, sub: str | None) -> Tenant:
-    """The tenant of the user ``sub``; the default one where there is nobody to tell apart:
-    no owner named, no sign-in, or no table (a local server)."""
-    if not settings.eval_table or not settings.owner_sub or sub is None:
+    """The tenant of the user ``sub``; the default one where there is no sign-in or no table
+    (a local server)."""
+    if not settings.eval_table or sub is None:
         return Tenant()
     sub = sub.lower()
-    if sub == settings.owner_sub.lower():
-        return installation_claims(settings).tenant(DEFAULT_TENANT)
     if sub == DEFAULT_TENANT or not TENANT_ID.fullmatch(sub):
         raise ForbiddenError("This sign-in names no user, so it has no tenant")
     return installation_claims(settings).tenant(sub)

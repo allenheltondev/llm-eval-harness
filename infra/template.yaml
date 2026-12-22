@@ -102,8 +102,7 @@ Parameters:
       calls Updraft's benchmark routes there -- the catalog, dispatch and
       validations -- with this installation's API key, so the Benchmarks tab can
       build and run benchmarks (docs/agent-jobs.md). The key lives in
-      UpdraftApiKeySecret, set after the deploy from the app's Settings screen
-      (or `make set-updraft-key`, which reads it from stdin) -- never a
+      Secrets Manager, set by each user on the app's Settings screen -- never a
       parameter, which would put it on deploy command lines. With no key the
       tab only reads.
 
@@ -213,13 +212,6 @@ Parameters:
       readysetcloud/rsc-core publishes in this account and region; anyone can
       hold an account there, so access to this stack is the AccessGroupName
       group, not the account.
-  OwnerSub:
-    Type: String
-    Default: ''
-    AllowedPattern: '[A-Za-z0-9-]{0,64}'
-    Description: >-
-      The Cognito `sub` of the user who keeps the benches stored before each user had
-      their own. Empty, everyone granted this stack shares one set of benches.
   AccessGroupName:
     Type: String
     Default: ''
@@ -272,7 +264,6 @@ Conditions:
   # Groups live in the shared pool, so their names are shared by every stack
   # that uses it: without an explicit name, the stack's own (unique per account
   # and region) is the group's.
-  HasOwnerSub: !Not [!Equals [!Ref OwnerSub, '']]
   HasAccessGroupName: !Not [!Equals [!Ref AccessGroupName, '']]
   # No limit unless one is given; an unset variable is what "uncapped" means.
   HasSpendLimit: !Not [!Equals [!Ref SpendLimitUsd, '']]
@@ -586,11 +577,9 @@ Resources:
       Threshold: 0
       ComparisonOperator: GreaterThanThreshold
       TreatMissingData: notBreaching
-  # This installation's Updraft API key (#105), as {"apiKey": "..."}. Created
-  # empty -- no SecretString, so no deploy ever writes (or overwrites) it; the
-  # app's Settings screen sets and rotates it (PutSecretValue, a new version),
-  # as does `make set-updraft-key` from stdin, and only the server reads it.
-  # Under the AWS-managed aws/secretsmanager key, so there is no key to grant.
+  # The one Updraft API key a stack had before each user had their own. Nothing
+  # reads it but scripts/move_benches_to_user.py, which copies it to its user;
+  # it stays until every stack has been moved.
   UpdraftApiKeySecret:
     Type: AWS::SecretsManager::Secret
     Condition: DeployServer
@@ -851,9 +840,7 @@ Resources:
           # secret its API key is kept in (set from the app's Settings screen).
           # Updraft's well-known URL unless the stack names another (UpdraftUrl).
           NIMBUS_UPDRAFT_URL: !If [HasUpdraftUrl, !Ref UpdraftUrl, 'https://updraft.readysetcloud.io']
-          NIMBUS_UPDRAFT_API_KEY_SECRET: !Ref UpdraftApiKeySecret
-          # Whose everything stored before tenants is, and where other users' keys are.
-          NIMBUS_OWNER_SUB: !If [HasOwnerSub, !Ref OwnerSub, !Ref AWS::NoValue]
+          # Where each user's Updraft API key is, one secret each.
           NIMBUS_TENANT_SECRET_PREFIX: !Sub /nimbus/${AWS::StackName}/tenant
           # Where validate_bench runs hidden tests; unset, it can start none.
           NIMBUS_BENCH_VALIDATOR_PROJECT: !If
@@ -965,14 +952,7 @@ Resources:
                 - ssm:GetParameter
                 - ssm:DeleteParameter
               Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/nimbus/${AWS::StackName}/mcp/*
-            # This installation's Updraft API key: read to call Updraft, written
-            # when it is set or rotated from the app's Settings screen.
-            - Effect: Allow
-              Action:
-                - secretsmanager:GetSecretValue
-                - secretsmanager:PutSecretValue
-              Resource: !Ref UpdraftApiKeySecret
-            # Every other user's own key, in a secret made when they first save one.
+            # Each user's Updraft API key, in a secret made when they first save one.
             - Effect: Allow
               Action:
                 - secretsmanager:CreateSecret
@@ -1373,8 +1353,8 @@ Outputs:
   UpdraftApiKeySecretArn:
     Condition: DeployServer
     Description: >
-      The secret holding this installation's Updraft API key; `make
-      set-updraft-key` writes it (the key read from stdin).
+      The secret with the Updraft API key from before each user had their own
+      (scripts/move_benches_to_user.py).
     Value: !Ref UpdraftApiKeySecret
   GradingCredentialSecretArn:
     Condition: DeployServer

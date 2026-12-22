@@ -1,11 +1,10 @@
-"""This installation's Updraft API key: where it is kept, and which one is current.
+"""A user's Updraft API key: where it is kept, and which one is current.
 
-A deployed stack keeps the key in one Secrets Manager secret (the template's
-``UpdraftApiKeySecret``, named by ``NIMBUS_UPDRAFT_API_KEY_SECRET``), stored as
-``{"apiKey": "..."}``. The deploy may seed it (the ``UpdraftApiKey`` parameter); the app's
-Settings screen sets and rotates it (``PUT /settings/updraft/api-key``) as a new version of
-the same secret. It is write-only: nothing reads it back but the client that sends it, and
-the most of it ever shown is :func:`nimbus.agentjobs.updraft.key_prefix`.
+A deployed stack keeps each user's key in a Secrets Manager secret of their own
+(:func:`key_store`), stored as ``{"apiKey": "..."}``. The app's Settings screen sets and
+rotates it (``PUT /settings/updraft/api-key``). It is write-only: nothing reads it back but
+the client that sends it, and the most of it ever shown is
+:func:`nimbus.agentjobs.updraft.key_prefix`.
 
 ``NIMBUS_UPDRAFT_API_KEY`` set on the server wins over the secret (a local server has no
 secret); a key from the environment cannot be changed from the app.
@@ -59,7 +58,7 @@ class StoredKey:
 
 
 SOURCE_NAMES: dict[KeySource, str] = {
-    "secret": "the stack's secret (set it again on the Settings screen)",
+    "secret": "your secret (set it again on the Settings screen)",
     "environment": "NIMBUS_UPDRAFT_API_KEY",
 }
 
@@ -214,11 +213,9 @@ def claim(settings: Settings, tenant: Tenant, api_key: str, verify: Callable[[],
     """Make the installation of a key the tenant is saving theirs, so its jobs are.
 
     ``verify`` asks Updraft whether it accepts the key, and raises if not: the installation
-    is only as good as the key naming it, and anyone can write a key. The default tenant
-    claims none: it has those nobody else did, so its own installation is not to be claimed.
+    is only as good as the key naming it, and anyone can write a key.
     """
     if tenant.is_default:
-        require_owned(api_key, tenant)
         return
     installation = contract.installation_of(api_key)
     if installation in tenant.installations:
@@ -228,20 +225,14 @@ def claim(settings: Settings, tenant: Tenant, api_key: str, verify: Callable[[],
             "This Updraft API key does not say which installation it is for: issue a new one",
             detail={"installation": None},
         )
-    owners = current_key(settings)
-    if owners and contract.installation_of(owners.api_key) in (installation, None):
-        raise contract.UpdraftInstallationError(
-            "This stack's owner already uses that Updraft installation",
-            detail={"installation": installation},
-        )
     verify()
     installation_claims(settings).claim(installation, tenant.id)
 
 
 def current_key(settings: Settings, tenant: str = DEFAULT_TENANT) -> StoredKey | None:
     """The key this server sends for the tenant: the environment's, else the secret's, else
-    none. The environment's and the stack's own secret are the default tenant's: another
-    tenant with no key of its own has none, never that one."""
+    none. The environment's is the default tenant's: a user with no key of their own has
+    none, never that one."""
     if settings.updraft_api_key and tenant == DEFAULT_TENANT:
         return StoredKey(settings.updraft_api_key, "environment")
     store = key_store(settings, tenant)

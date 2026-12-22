@@ -5,8 +5,8 @@ at, how it authenticates, and the API key -- set and rotated here, write-only. T
 never returned, logged or put in an error; the most of it shown is its prefix
 (:func:`nimbus.agentjobs.updraft.key_prefix`) and when it was set.
 
-Like every route but ``/health`` this is behind the stack's sign-in and access group. The
-stack's own key is its owner's; anyone else sets their own (:mod:`nimbus.tenants`).
+Like every route but ``/health`` this is behind the stack's sign-in and access group. Each
+user sets their own key (:mod:`nimbus.tenants`).
 """
 
 from __future__ import annotations
