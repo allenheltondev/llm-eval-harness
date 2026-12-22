@@ -240,7 +240,8 @@ def record_grades(
     validation only as a justified regrade, history kept, errors kept aside). A batch with
     any grade that does not hold together is refused whole, each problem named by job and
     field. ``by_stack``: they come from the stack's own runs (``grade_bench``), the only ones
-    that read a stored fixture; anyone else's grade by one is refused."""
+    that read a stored fixture; anyone else's grade by one is refused. Their regrades
+    replace only a stale grade."""
     if body.regrade and not (body.justification or "").strip():
         raise BadRequestError("regrade needs a written justification, stored with the grade")
     definitions = grading_definitions(benchmark_id, bench, grades, validations)
@@ -319,6 +320,7 @@ def record_grades(
             recorded_by=recorded_by,
             regrade=body.regrade,
             justification=body.justification,
+            stale_only=by_stack,
         )
         for entry in body.grades
     ]

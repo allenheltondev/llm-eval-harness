@@ -26,6 +26,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from nimbus.agentjobs import fixtures
+from nimbus.agentjobs.grades import stale_pass
 from nimbus.agentjobs.hidden_tests import HiddenTestsGrade
 from nimbus.agentjobs.validation_runs import (
     ACTIVE,
@@ -75,13 +76,6 @@ def _current(grade: Mapping[str, Any] | None, head: str | None, validation: str)
     )
 
 
-def _stale(grade: Mapping[str, Any], definition: Mapping[str, Any]) -> bool:
-    """Whether a current grade is a pass of other test cases than the fixture's validation now
-    names, which the report does not count either (:mod:`.benchmark`)."""
-    digest = definition["tests_digest"]
-    return bool(digest) and grade["status"] == "passed" and grade.get("tests_digest") != digest
-
-
 def request_grades(
     bench: Mapping[str, Any],
     *,
@@ -105,8 +99,9 @@ def request_grades(
     task's current validation is answered from it. One whose grading ended is recorded now; one
     whose grading failed is answered with that failure until ``rerun`` starts it over.
 
-    A grade on record is replaced only when it is stale (:func:`_stale`) and ``regrade_reason``
-    says why; the reason is kept by the run, and stored with the new grade.
+    A grade on record is replaced only when it is stale (:func:`.grades.stale_pass`), still so
+    when the new one is written, and ``regrade_reason`` says why; the reason is kept by the run,
+    and stored with the new grade.
 
     One call looks into :data:`MAX_LOOKED_INTO` jobs with no grade, from the one that follows
     ``after``. The others are counted ``not_looked_into`` and ``next_after`` is where to go on;
@@ -149,7 +144,7 @@ def request_grades(
         if definition["validated"] and _current(stored, head, definition["validation"]):
             assert stored is not None
             view["grade"] = dict(stored)
-            if not _stale(stored, definition):
+            if not stale_pass(stored, definition["tests_digest"]):
                 view["state"] = "graded"
                 continue
             view["stale_because"] = "tests_digest"

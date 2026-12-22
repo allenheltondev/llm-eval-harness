@@ -321,6 +321,56 @@ async def test_a_pass_of_other_test_cases_is_stale_until_graded_again_for_a_reas
     assert json.dumps(table.items) == items
 
 
+@pytest.mark.parametrize("seen", ["before", "during"])
+async def test_a_regrade_never_replaces_a_grade_recorded_since_it_was_chosen(
+    server, repos, table, ready, monkeypatch, seen
+):
+    """The stale grade is chosen from one read; by the write a valid one may be there."""
+    good = job(table, repos, FIXED)
+    valid = (await graded(server, ready))[good]["grade"]
+    (item,) = [i for i in table.items if i["sk"] == GRADE_PREFIX + good]
+    fresh = json.dumps({"hidden_tests": {**valid, "graded_by": "someone else"}})
+    item["grade"] = json.dumps({"hidden_tests": {**valid, "tests_digest": "0" * 64}})
+    table.items[:] = [
+        i for i in table.items if i["sk"] != validation_runs.RUN_SK or '"grade"' not in i["run"]
+    ]
+    await grade(server, regrade_reason="validated again")
+    monkeypatch.setattr(
+        bench_validator, "work", lambda *_: {"grade": {"status": "failed", "reason": "no_report"}}
+    )
+    ready.run()
+
+    if seen == "before":
+        original = GradeStore.of
+
+        def of(self, benchmark_id):
+            stale = original(self, benchmark_id)
+            item["grade"] = fresh
+            return stale
+
+        monkeypatch.setattr(GradeStore, "of", of)
+    else:
+        original_current = GradeStore.current
+
+        def current(self, *given):
+            read = original_current(self, *given)
+            item["grade"] = fresh
+            return read
+
+        monkeypatch.setattr(GradeStore, "current", current)
+    (found,) = [i for i in table.items if i["sk"] == GRADE_PREFIX + good]
+    assert found is item
+    asked = (await grade(server))["jobs"][0]
+    monkeypatch.undo()
+    assert item["grade"] == fresh
+    assert "regrade" not in GradeStore(table).history("b1", good)[-1]
+    if seen == "before":
+        assert asked["state"] == "graded" and asked["grade"]["graded_by"] == "someone else"
+    # Lost the race at the write itself: the next call answers what is on record.
+    done = (await grade(server))["jobs"][0]
+    assert done["state"] == "graded" and done["grade"]["graded_by"] == "someone else"
+
+
 async def test_two_calls_at_once_start_one_machine(server, repos, table, ready, monkeypatch):
     job(table, repos, FIXED)
     original = RunStore.change
