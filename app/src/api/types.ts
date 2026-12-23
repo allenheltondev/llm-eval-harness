@@ -659,6 +659,148 @@ export interface ModelComparison {
   categories?: ComparisonCategory[]
 }
 
+/** One case outcome in compatible history (`evals/optimize_history.py`). */
+export interface OptimizeCaseOutcome {
+  id: string
+  outcome: 'passed' | 'failed' | 'error' | 'missing'
+  status: string | null
+  score: number | null
+  scores: Array<number | null>
+  repeats: SuiteCaseRepeat[]
+  run_ids: string[]
+}
+
+/** `GET /evaluations/optimize-history` — compatible suite history (#115). */
+export interface OptimizeHistoryPreview {
+  source: {
+    suite_name: string
+    definition_fingerprint: string
+    case_ids: string[]
+    pass_threshold: number
+    rubric_fingerprint: string
+    canonical_evaluation_id: string | null
+  } | null
+  window: { since: string | null; until: string | null }
+  compatible: Array<{
+    evaluation_id: string
+    ts: string
+    arm: string
+    status: string
+    repeats: number
+    cases: OptimizeCaseOutcome[]
+    counts: Record<'passed' | 'failed' | 'error' | 'missing', number>
+  }>
+  exclusions: Array<{
+    evaluation_id: string | null
+    reason: string
+    message: string
+    detail?: { changed_cases?: string[] }
+  }>
+  arms: Array<{ arm: string; evaluations: string[]; count: number }>
+  paired?: {
+    reference_arm: string
+    candidate_arm: string
+    reference_evaluations: string[]
+    candidate_evaluations: string[]
+    cases: Array<{
+      id: string
+      reference: Array<OptimizeCaseOutcome & { evaluation_id: string }>
+      candidate: Array<OptimizeCaseOutcome & { evaluation_id: string }>
+      paired: boolean
+    }>
+    paired_cases: number
+  }
+  truncated: boolean
+}
+
+export interface OptimizeHistoryParams {
+  suite_name: string
+  since?: string
+  until?: string
+  reference_arm?: string
+  candidate_arm?: string
+  execution?: 'cloud'
+}
+
+/** Totals recomputed from the fixture data (`evals/optimize_workflow_fixture.py`, #121). */
+export interface OptimizeWorkflowTotals {
+  selected_ids: string[]
+  training_regressions: number
+  heldout_regressions: number
+  heldout_detected: number
+  heldout_missed: number
+  full_suite_cases: number
+}
+
+/** One budget point on the optimizer workflow curve (#121). */
+export interface OptimizeWorkflowCurvePoint {
+  max_cases: number
+  selected_ids: string[]
+  feasible: boolean
+  training_detected: number
+  training_total: number
+  heldout_detected: number
+  heldout_missed: number
+}
+
+/** The versioned download format (#121): `kind` + `version` identify it. */
+export interface OptimizeWorkflowExport {
+  kind: 'nimbus-optimizer-workflow-export'
+  version: 1
+  selected_ids: string[]
+  constraints: {
+    max_cases: number
+    pinned_ids: string[]
+    required_tags: string[]
+  }
+  split_at: string
+  totals: OptimizeWorkflowTotals
+}
+
+/** `GET /evaluations/optimize-workflow` — the full workflow verification (#121). */
+export interface OptimizeWorkflowVerification {
+  totals: OptimizeWorkflowTotals
+  expected: OptimizeWorkflowTotals
+  checks: {
+    totals_match_expected: boolean
+    redundant_pair_present: boolean
+    flaky_present: boolean
+    protected_tag_present: boolean
+    holdout_unique_present: boolean
+    constraints_feasible: boolean
+    no_live_providers: boolean
+  }
+  curve: OptimizeWorkflowCurvePoint[]
+  missed: {
+    training_regression_ids: string[]
+    heldout_regression_ids: string[]
+    missed_case_ids: string[]
+  }
+  export: OptimizeWorkflowExport
+  infeasible_example: {
+    max_cases: number
+    pinned_ids: string[]
+    required_tags: string[]
+    feasible: boolean
+    reason: string
+  }
+  missing_data_example: {
+    case_id: string
+    cost_usd: number | null
+    reason: string
+  }
+}
+
+/** `POST /evaluations/optimize-workflow/reopen` — drift report for an export (#121). */
+export interface OptimizeWorkflowReopen {
+  stale: boolean
+  reasons: Array<'missing_cases' | 'lost_required_tags' | 'selection_changed'>
+  selected_ids: string[]
+  refreshed_selected_ids: string[]
+  missing_case_ids: string[]
+  lost_required_tags: string[]
+}
+
 /** Local determinism metrics merged with the judge's metrics (`evals/metrics.py`). */
 export interface EvaluationMetrics {
   runs_analyzed?: number
@@ -1598,8 +1740,6 @@ export interface CatalogAgent {
   adapter: string
   model: string
   effort?: string
-  /** Only in `pools`; absent means enabled. */
-  enabled?: boolean
 }
 
 /**
@@ -1615,10 +1755,8 @@ export interface BenchmarkCatalog {
   issues?: { number: number; title: string }[]
   issuesTruncated?: boolean
   repositories?: { repository: string }[]
-  /** The teams (pools with an enabled agent) a team run can name, with those agents. */
-  teams?: { name: string; agents?: CatalogAgent[] }[]
-  /** Every pool with every agent, `enabled` or not; absent from an older Updraft. */
-  pools?: { name: string; agents: CatalogAgent[] }[]
+  /** The teams (pools) a team run can name. */
+  teams?: { name: string }[]
 }
 
 export interface BenchTask {
@@ -1669,8 +1807,6 @@ export interface BenchCellResult {
   trial: number | null
   status: number | null
   disposition: string | null
-  /** Updraft's own words for a refusal, and whether only a new benchmark helps. */
-  message?: string | null
   job_id?: string | null
   base_sha?: string | null
 }
@@ -1701,8 +1837,6 @@ export interface BenchTeamEstimate {
 export interface BenchPreflight {
   benchmark_id: string
   ready: boolean
-  /** The Updraft config version checked; `null` when its catalog could not be read. */
-  config_version?: number | null
   cells: {
     total: number
     dispatched: number
@@ -1728,25 +1862,14 @@ export interface BenchPreflight {
   warnings: BenchPreflightIssue[]
 }
 
-/** A cell that was not sent, and why: its team has no enabled agent, for one. */
-export interface BenchBlockedCell {
-  task_id: string
-  team: string
-  trial: number
-  reasons: { code: string; message: string }[]
-}
-
 export interface BenchDispatchResult {
   benchmark_id: string
   sent: BenchCellResult[]
   refused: BenchCellResult[]
   remaining: number
-  /** Cells waiting for an unanswered trial of their task to name its base, or that another
-   *  dispatch is sending: settled in a later pass. */
+  /** Cells waiting for an unanswered trial of their task to name its base: sent in a later pass. */
   held: number
   total: number
-  /** Cells Nimbus did not send, the same ones on every call of a pass; absent with none. */
-  blocked?: BenchBlockedCell[]
 }
 
 /* -------------------------------------------------------------------------- */

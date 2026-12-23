@@ -38,7 +38,11 @@ const PREINSTALLED_CHROMIUM = '/opt/pw-browsers/chromium'
  */
 export default defineConfig({
   testDir: './e2e',
-  testMatch: '**/*.pw.ts',
+  // Both the long-standing `*.pw.ts` specs and the `*.spec.ts` specs requested
+  // by issue specs (e.g. e2e/optimize-workflow.spec.ts, #121) run here. The
+  // matching `e2e/**` exclude in vitest.config.ts keeps Vitest from sweeping
+  // the `.spec.ts` files up into the unit-test run.
+  testMatch: ['**/*.pw.ts', '**/*.spec.ts'],
   fullyParallel: false,
   workers: 1,
   forbidOnly: !!process.env.CI,

@@ -45,6 +45,11 @@ import type {
   McpServerUpdate,
   McpTestResult,
   ModelComparison,
+  OptimizeHistoryParams,
+  OptimizeHistoryPreview,
+  OptimizeWorkflowExport,
+  OptimizeWorkflowReopen,
+  OptimizeWorkflowVerification,
   ModelListResponse,
   Page,
   RunDetail,
@@ -234,6 +239,43 @@ const evaluations = {
   ): Promise<ModelComparison> =>
     http.get<ModelComparison>('/evaluations/compare', {
       query: { ids, baseline: options.baseline },
+      signal: options.signal
+    }),
+
+  /**
+   * `GET /evaluations/optimize-history` — the compatible history of one suite
+   * for optimization, with exclusion reasons and optional paired arms (#115).
+   */
+  optimizeHistory: (
+    params: OptimizeHistoryParams,
+    options: CallOptions = {}
+  ): Promise<OptimizeHistoryPreview> =>
+    http.get<OptimizeHistoryPreview>('/evaluations/optimize-history', {
+      query: { ...params },
+      signal: options.signal
+    }),
+
+  /**
+   * `GET /evaluations/optimize-workflow` — the full optimizer workflow
+   * verified against the deterministic fixture: totals, checks, curve,
+   * missed cases, the export and the infeasible/missing-data examples (#121).
+   * Pure and deterministic; no stored history and no live providers.
+   */
+  optimizeWorkflow: (options: CallOptions = {}): Promise<OptimizeWorkflowVerification> =>
+    http.get<OptimizeWorkflowVerification>('/evaluations/optimize-workflow', {
+      signal: options.signal
+    }),
+
+  /**
+   * `POST /evaluations/optimize-workflow/reopen` — reopen a downloaded export
+   * against the fixture and report drift (stale, reasons, refreshed selection)
+   * so the UI can offer a refresh (#121). A malformed export is a 400.
+   */
+  optimizeWorkflowReopen: (
+    export_: OptimizeWorkflowExport,
+    options: CallOptions = {}
+  ): Promise<OptimizeWorkflowReopen> =>
+    http.post<OptimizeWorkflowReopen>('/evaluations/optimize-workflow/reopen', export_, {
       signal: options.signal
     }),
 
