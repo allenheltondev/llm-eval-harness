@@ -873,15 +873,19 @@ class BenchStore:
         }
 
     def without_superseded(self, jobs: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
-        """``jobs``, of any benchmarks or none, without those a retry superseded."""
+        """``jobs``, of any benchmarks or none, without those a retry superseded. Only a job on
+        its bench's source is one: another stack's can have the same id."""
+
+        def key(job: Mapping[str, Any]) -> tuple[Any, Any, Any]:
+            return (job.get("tags") or {}).get("benchmark_id"), job.get("stack"), job.get("job_id")
+
         jobs = list(jobs)
-        named = {(job.get("tags") or {}).get("benchmark_id") for job in jobs} - {None}
-        gone = {(name, job_id) for name in named for job_id in self.superseded_jobs(name)}
-        return [
-            job
-            for job in jobs
-            if ((job.get("tags") or {}).get("benchmark_id"), job.get("job_id")) not in gone
-        ]
+        gone = {
+            (name, self.source(name), job_id)
+            for name in {key(job)[0] for job in jobs} - {None}
+            for job_id in self.superseded_jobs(name)
+        }
+        return [job for job in jobs if key(job) not in gone]
 
     def put_sync(self, benchmark_id: str, job_id: str, result: Mapping[str, Any]) -> None:
         """Record what asking Updraft about a dispatched job found, in place of the last."""

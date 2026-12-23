@@ -482,3 +482,26 @@ async def test_no_benchs_estimate_counts_a_job_superseded_in_another(server, app
     assert await estimates() == [(2, 1.0)] * 2
     await retry(server, **one())
     assert await estimates() == [(1, 2.0)] * 2
+
+
+async def test_another_stacks_job_with_a_superseded_ones_id_still_counts(server, app, table):
+    """Updraft derives the same id for a run key and team on every stack."""
+    await dispatch(server)
+    capped(table)
+    finish(table, "mistral", stack="another", telemetry={"costUsd": 2.0})
+    backend = InProcessBackend(app, local_grant(), "cid")
+
+    async def counted() -> list[int]:
+        found = []
+        for stack in ({}, {"stack": STACK}, {"stack": "another"}):
+            query = {"include_benchmarks": True, **stack}
+            compared = await backend.request("GET", "/api/v1/agent-jobs/compare", query=query)
+            found.append(sum(arm["jobs"] for arm in compared["arms"]))
+        known = await backend.request(
+            "GET", "/api/v1/benchmark-cost-history", query={"team": "mistral"}
+        )
+        return [*found, known["teams"]["mistral"]["jobs"]]
+
+    assert await counted() == [2, 1, 1, 2]
+    assert (await retry(server, **one()))["cells"][0]["state"] == "superseded"
+    assert await counted() == [1, 0, 1, 1]
