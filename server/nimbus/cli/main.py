@@ -52,6 +52,7 @@ from nimbus.cli import (
 from nimbus.cli.commands import EXIT_CANCELLED, EXIT_FAILED
 from nimbus.config import Settings
 from nimbus.errors import AppError
+from nimbus.evals import optimize_export
 from nimbus.evals.judge import DEFAULT_JUDGE_MODEL_ID
 from nimbus.providers import PROVIDERS
 from nimbus.store.db import init_db
@@ -73,6 +74,7 @@ COMMANDS: dict[str, Command] = {
     "mcp": mcp_commands.mcp,
     "keys": keys_commands.keys,
     "bench": bench.bench,
+    "optimize": optimize_export.optimize,
     "runs": commands.runs,
     "show": commands.show,
     "promote": commands.promote,
@@ -617,6 +619,8 @@ def build_parser() -> argparse.ArgumentParser:
     bench_runs.add_argument("--until", help="only benchmarks finishing before this ISO time")
     bench_runs.add_argument("--stack", help=stack_help)
     bench_suite.add_parser(bench_actions, output)
+
+    optimize_export.add_parser(subparsers, output)
 
     compare = subparsers.add_parser(
         "compare",
