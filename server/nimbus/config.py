@@ -178,6 +178,8 @@ class Settings(BaseSettings):
     bench_validator_microvm_image: str | None = None
     bench_validator_microvm_role: str | None = None
     bench_validator_microvm_log_group: str | None = None
+    #: How often one cell of a bench may be retried (nimbus.agentjobs.retries).
+    bench_max_cell_retries: int = Field(default=3, ge=0, le=20)
     #: The bucket users' grading fixtures are kept in (nimbus.agentjobs.fixture_store).
     fixture_bucket: str | None = None
 

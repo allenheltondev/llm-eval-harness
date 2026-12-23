@@ -24,6 +24,11 @@ reviewer (the review steps' agent and model) match.
 ``excluded``, under that reason, and never counted either way. A task/arm with no stored
 job yet -- or whose only job was retried and the retry has not finished -- is ``pending``.
 
+**Retries.** A job a retry superseded (:mod:`nimbus.agentjobs.retries`) is no outcome at
+all: the caller leaves it out of ``jobs`` and names it in ``superseded``, and it is only
+listed, as the trial's ``superseded_jobs``. The trial is its latest attempt's, ``pending``
+until that finishes.
+
 **Grading** uses what the event already carries:
 
 * the review: ``quality.acceptance`` (met when every mandatory criterion is),
@@ -143,6 +148,9 @@ TIER_FIELDS = (
     "pending",
     "small_sample",
 )
+
+#: What a superseded job's record keeps for the retry itself, not for the report.
+PRIVATE_RETRY_FIELDS = ("idempotency_key",)
 
 #: One trial of a task/arm: its result and the job behind it (``None`` pending).
 Trial = tuple[dict[str, Any], Mapping[str, Any] | None]
@@ -348,6 +356,8 @@ def _pending() -> dict[str, Any]:
         "rounds": None,
         "cost_usd": None,
         "duration_ms": None,
+        "retries": 0,
+        "superseded_jobs": [],
     }
 
 
@@ -430,6 +440,9 @@ def task_result(job: Mapping[str, Any] | None, validation: str | None = None) ->
         "rounds": loop.get("rounds"),
         "cost_usd": (job.get("telemetry") or {}).get("cost_usd"),
         "duration_ms": _duration_ms(job),
+        # Set by the report for a trial that was retried.
+        "retries": 0,
+        "superseded_jobs": [],
     }
 
 
@@ -461,6 +474,11 @@ def cell_result(trials: Cell) -> dict[str, Any]:
     return {
         **head,
         "trials": results,
+        # Every trial's: the jobs retries superseded, which count in nothing above.
+        "retries": sum(r["retries"] for r in results),
+        "superseded_jobs": [
+            {**entry, "trial": r["trial"]} for r in results for entry in r["superseded_jobs"]
+        ],
         "passes": passes,
         "decided": len(decided),
         "pass_rate": passes / len(decided) if decided else None,
@@ -1214,6 +1232,7 @@ def benchmark_report(
     trials: int | None = None,
     grading: Mapping[str, Mapping[str, Any]] | None = None,
     pinned_bases: Mapping[str, str] | None = None,
+    superseded: Mapping[tuple[str, str, int], list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Group a benchmark's jobs by their tags and compare its arms task by task.
 
@@ -1231,6 +1250,8 @@ def benchmark_report(
             another validation is unknown, not a result.
         pinned_bases: The base commit each task pins, by task id: every job of the task
             must have run it (:func:`task_ran`).
+        superseded: The jobs retries superseded, none of them in ``jobs``, by
+            ``(task id, arm, trial)``: listed with their trial, and counted in nothing.
 
     Raises:
         InvalidBenchmarkIdError: An ``arms``/``tasks`` entry is not a benchmark id.
@@ -1301,7 +1322,22 @@ def benchmark_report(
                     ):
                         result["hidden_tests_passed"] = None
                         result["hidden_tests_stale"] = "tests_digest"
+        for arm, cell in row.items():
+            for trial, (result, _) in enumerate(cell, 1):
+                replaced = (superseded or {}).get((task_id, arm, trial)) or []
+                result["retries"] = len(replaced)
+                result["superseded_jobs"] = [
+                    {k: v for k, v in entry.items() if k not in PRIVATE_RETRY_FIELDS}
+                    for entry in replaced
+                ]
         table.append(row)
+    replaced_jobs = [
+        entry
+        for row in table
+        for cell in row.values()
+        for result, _ in cell
+        for entry in result["superseded_jobs"]
+    ]
     required = [task_id in expected for task_id in task_ids]
 
     pins = pinned_bases or {}
@@ -1420,12 +1456,30 @@ def benchmark_report(
         ),
         "pairs": pairs,
         "pending": pending,
+        "superseded_jobs": len(replaced_jobs),
         "complete": bool(table) and pending == 0,
         "warnings": issues
         + _ran_warnings(task_ids, ran)
         + _warnings(summary, pairs, pending, duplicates, unlabelled, bool(table), trial_count)
-        + _tier_warnings(task_ids, assessed, current_jobs),
+        + _tier_warnings(task_ids, assessed, current_jobs)
+        + _retry_warnings(replaced_jobs),
     }
+
+
+def _retry_warnings(replaced: list[dict[str, Any]]) -> list[str]:
+    if not replaced:
+        return []
+    forced = sum(1 for entry in replaced if entry.get("forced"))
+    return [
+        f"{len(replaced)} job(s) were superseded by a retry and count in no rate, pair or "
+        "ranking: see each result's superseded_jobs for which, and why."
+        + (
+            f" {forced} of them had succeeded or been graded and were replaced by force: a "
+            "result chosen again after it was seen is not an independent trial."
+            if forced
+            else ""
+        )
+    ]
 
 
 def _ran_warnings(task_ids: list[str], ran: list[Mapping[str, Any]]) -> list[str]:

@@ -19,9 +19,13 @@ The one tool that makes Updraft spend is ``bench:write``: it is the only scope t
 reaches it (:data:`SPENDING_TOOLS`). The Updraft key is the stack's configuration, read
 by the route; no tool takes it.
 
+``retry_bench_cell`` sends nothing: it supersedes finished jobs, so that the next
+:func:`dispatch_bench` sends their cells again. It decides which jobs a ranking counts, so it is
+listed with the tools that write evidence.
+
 Grading evidence is written by two ``bench:write`` tools (:data:`EVIDENCE_TOOLS`):
-``validate_bench`` and ``grade_bench`` have the stack run the hidden tests itself, on machines
-of its own, and answer in counts, hashes and error names, never test content
+``validate_bench`` and ``grade_bench``, which have the stack run the hidden tests itself, on
+machines of its own, and answer in counts, hashes and error names, never test content
 (:mod:`nimbus.agentjobs.validation_runs`, :mod:`nimbus.agentjobs.grade_runs`).
 """
 
@@ -41,6 +45,7 @@ from nimbus.agentjobs import updraft as contract
 from nimbus.agentjobs.benches import DISPATCH_BUDGET_SECONDS
 from nimbus.agentjobs.benchmark import MAX_TRIALS
 from nimbus.agentjobs.fixture_store import hashes
+from nimbus.agentjobs.retries import MAX_CELLS_PER_RETRY
 from nimbus.mcpserver.shared import (
     READ,
     WRITE,
@@ -59,8 +64,9 @@ API = "/api/v1"
 #: The tools that can make Updraft run something that costs money: a benchmark job.
 #: Only ``bench:write`` reaches them.
 SPENDING_TOOLS: tuple[str, ...] = ("dispatch_bench",)
-#: The tools that write grading evidence a ranking rests on. Only ``bench:write`` too.
-EVIDENCE_TOOLS: tuple[str, ...] = ("validate_bench", "grade_bench")
+#: The tools that write the evidence a ranking rests on, or choose which jobs it counts. Only
+#: ``bench:write`` too.
+EVIDENCE_TOOLS: tuple[str, ...] = ("validate_bench", "grade_bench", "retry_bench_cell")
 
 #: How long one MCP request may take in all: the Lambda behind CloudFront and API Gateway
 #: is cut off at about 30 seconds; this leaves room for the MCP exchange around the tool.
@@ -173,6 +179,16 @@ class BenchTask(BaseModel):
         description="The id of the task's fixture kept in Nimbus: its hidden tests, reference "
         "and faults (list_bench_fixtures).",
     )
+
+
+class CellRef(BaseModel):
+    """One cell of a bench."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    task_id: str = Field(min_length=1, max_length=64, description="The task's id.")
+    team: str = Field(min_length=1, max_length=64, description="The team (the report's arm).")
+    trial: int = Field(ge=1, le=MAX_TRIALS, description="The trial, from 1.")
 
 
 class FixtureFile(BaseModel):
@@ -554,6 +570,100 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             "Updraft rejects this stack's API key or its scope, dispatching cannot work until "
             "an admin sets a valid key under Settings: tell the user, do not retry. The "
             "Updraft key is never an argument."
+        ),
+        annotations=WRITE,
+        requires=_requires_bench_stack,
+    )
+
+    async def retry_bench_cell(
+        benchmark_id: BenchmarkId,
+        reason: Annotated[
+            str,
+            Field(
+                min_length=1,
+                max_length=2000,
+                description="Why these jobs say nothing of their agent; kept with each and shown "
+                "in the report.",
+            ),
+        ],
+        task_id: Annotated[
+            str | None,
+            Field(default=None, min_length=1, max_length=64, description="One cell: its task."),
+        ] = None,
+        team: Annotated[
+            str | None,
+            Field(default=None, min_length=1, max_length=64, description="One cell: its team."),
+        ] = None,
+        trial: Annotated[
+            int | None,
+            Field(default=None, ge=1, le=MAX_TRIALS, description="One cell: its trial, from 1."),
+        ] = None,
+        cells: Annotated[
+            list[CellRef] | None,
+            Field(
+                default=None,
+                min_length=1,
+                max_length=MAX_CELLS_PER_RETRY,
+                description="Several cells at once, in place of task_id, team and trial.",
+            ),
+        ] = None,
+        force: Annotated[
+            bool,
+            Field(
+                description="Also replace a job that was graded, or that succeeded with a "
+                "submission. Only when the user asks for exactly that: the report shows it."
+            ),
+        ] = False,
+        idempotency_key: IdempotencyKey = None,
+    ) -> Any:
+        one = (task_id, team, trial)
+        if cells is not None and any(part is not None for part in one):
+            raise ToolError("Give either task_id, team and trial, or cells, not both")
+        if cells is None and any(part is None for part in one):
+            raise ToolError("Name the cell with all of task_id, team and trial, or give cells")
+        named = (
+            [cell.model_dump() for cell in cells]
+            if cells is not None
+            else [{"task_id": task_id, "team": team, "trial": trial}]
+        )
+        answer = await backend.request(
+            "POST",
+            _path("benches", benchmark_id, "retry"),
+            json={"cells": named, "reason": reason, "force": force},
+            idempotency_key=idempotency_key,
+        )
+        counts = answer["counts"]
+        steps = []
+        if counts["refused"]:
+            steps.append(
+                f"{counts['refused']} cells were not retried: each one's code and message say why."
+            )
+        if counts["superseded"] or counts["already_requested"]:
+            steps.append(
+                "Nothing was dispatched. Call preflight_bench, show the user the cells and cost, "
+                f"then call dispatch_bench with benchmark_id {benchmark_id!r}, without pass_id, "
+                "and without idempotency_key or with a new one: it sends the retried cells that "
+                "are still to go, with any others the bench has not sent."
+            )
+        answer["next"] = " ".join(steps)
+        return answer
+
+    registrar.register(
+        "retry_bench_cell",
+        retry_bench_cell,
+        title="Retry cells of a bench",
+        description=(
+            "Set aside the finished job of one cell (task_id, team, trial) or of several "
+            "(cells), so that the next dispatch_bench sends exactly those cells again as new "
+            "jobs. For a job the infrastructure failed, such as a provider's usage cap that "
+            "stopped it after seconds at no cost, not for a result one would rather not have: "
+            "ask the user which cells, and why. The old job is superseded, with the reason and "
+            "time: get_bench_report keeps listing it (superseded_jobs) and counts it in no "
+            "rate, pair or ranking. Only a job that failed or left no submission is retried; one "
+            "graded, or that succeeded, needs force. Each cell has a limited number of retries "
+            "(max_retries). Answers per cell: superseded, already_requested or refused, with "
+            "why. Repeating a request is safe: a cell whose retry is still to be sent, or is "
+            "running, is left as it is. Dispatches nothing itself."
         ),
         annotations=WRITE,
         requires=_requires_bench_stack,

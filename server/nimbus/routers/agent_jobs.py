@@ -131,11 +131,15 @@ def compare_agent_jobs(
     include_routed: bool = False,
     include_benchmarks: bool = False,
     store: AgentJobStore | None = Depends(get_agent_job_store),
+    benches: BenchStore | None = Depends(get_optional_bench_store),
 ) -> dict[str, Any]:
-    """Compare the models of jobs finished in a window (default: the last 30 days)."""
+    """Compare the models of jobs finished in a window (default: the last 30 days). A
+    benchmark's job that a retry superseded is no result, and never counts."""
     store = _require(store)
     start, end = _window(since, until)
     jobs, truncated = store.between(start, end)
+    if include_benchmarks and benches is not None:
+        jobs = benches.without_superseded(jobs)
     comparison = compare_jobs(
         jobs,
         group_by=group_by,
@@ -278,7 +282,8 @@ def get_benchmark_report(
     start, end = _window(since, until)
     jobs, truncated = store.between(start, end)
     if bench is not None:
-        # Another Updraft stack's jobs with the same ids are not this bench's.
+        # Another Updraft stack's jobs with the same ids are not this bench's, and those a
+        # retry superseded count in nothing: the report lists them apart.
         known = Dispatches.load(bench, benches)
         jobs = known.own(jobs)
     if grades is not None:
@@ -304,6 +309,7 @@ def get_benchmark_report(
         stack=stack,
         grading=expected,
         pinned_bases=pinned,
+        superseded=known.superseded if bench is not None else None,
         arms=list(bench["teams"]) if described else arm,
         tasks=[t["id"] for t in bench["tasks"]] if described else task,
         trials=bench["trials"] if described else trials,

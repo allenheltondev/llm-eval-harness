@@ -225,6 +225,8 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             "grading.stale_jobs name the jobs it waits on. ingestion names each dispatched job "
             "with no result here and why (still running, no Job Finished event came, or one "
             "could not be read) with what asking Updraft last found; sync_bench asks it. "
+            "Each result has retries and superseded_jobs: the jobs retry_bench_cell set aside, "
+            "with why and when, which count in nothing; the cell is its latest job. "
             "A bench built in the app knows its whole grid; for another benchmark name arms/tasks."
         ),
         annotations=READ,
