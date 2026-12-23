@@ -1,4 +1,4 @@
-"""Request models for ``POST /api/v1/evaluations``."""
+"""Request models for ``POST /api/v1/evaluations`` and the optimize endpoints."""
 
 from __future__ import annotations
 
@@ -535,3 +535,40 @@ class EvaluationRequest(BaseModel):
             assert self.suite is not None
             return self.suite.planned_runs
         return len(self.run_ids)
+
+
+class OptimizeSelectionCandidate(BaseModel):
+    """One selectable case for ``POST /evaluations/optimize-selection`` (#117).
+
+    ``detections`` are the comparison ids of the historical regressions the
+    case catches, from case reliability (#116). An absent ``cost_usd`` or
+    ``runtime_s`` means unknown, never free.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    id: str
+    tags: list[str] | None = None
+    category: str | None = None
+    cost_usd: float | None = None
+    runtime_s: float | None = None
+    detections: list[str] = Field(default_factory=list)
+
+
+class OptimizeSelectionRequest(BaseModel):
+    """Body of ``POST /evaluations/optimize-selection``: candidates plus limits.
+
+    Every set limit is enforced together; unset limits (``None``) constrain
+    nothing. ``pinned_ids`` and ``required_tags`` are protected coverage and
+    are never silently dropped -- a request that cannot honor them answers
+    ``feasible: False`` with the reasons.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    candidates: list[OptimizeSelectionCandidate] = Field(default_factory=list)
+    max_cases: int | None = None
+    max_cost_usd: float | None = None
+    max_runtime_s: float | None = None
+    pinned_ids: list[str] = Field(default_factory=list)
+    required_tags: list[str] = Field(default_factory=list)
