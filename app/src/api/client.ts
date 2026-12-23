@@ -47,6 +47,8 @@ import type {
   ModelComparison,
   OptimizeHistoryParams,
   OptimizeHistoryPreview,
+  OptimizeSelectionRequest,
+  OptimizeSelectionResult,
   ModelListResponse,
   Page,
   RunDetail,
@@ -249,6 +251,19 @@ const evaluations = {
   ): Promise<OptimizeHistoryPreview> =>
     http.get<OptimizeHistoryPreview>('/evaluations/optimize-history', {
       query: { ...params },
+      signal: options.signal
+    }),
+
+  /**
+   * `POST /evaluations/optimize-selection` — budgeted case selection with
+   * combined limits, pinned cases and required tags (#117). The server
+   * decides the selection and explains every selected and omitted case.
+   */
+  optimizeSelection: (
+    body: OptimizeSelectionRequest,
+    options: CallOptions = {}
+  ): Promise<OptimizeSelectionResult> =>
+    http.post<OptimizeSelectionResult>('/evaluations/optimize-selection', body, {
       signal: options.signal
     }),
 

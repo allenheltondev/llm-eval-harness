@@ -722,6 +722,65 @@ export interface OptimizeHistoryParams {
   execution?: 'cloud'
 }
 
+/** One candidate case for budgeted selection (`evals/optimize_selection.py`, #117). */
+export interface OptimizeSelectionCandidate {
+  id: string
+  tags?: string[] | null
+  category?: string | null
+  cost_usd?: number | null
+  runtime_s?: number | null
+  detections: string[]
+}
+
+/** Body of `POST /evaluations/optimize-selection` (#117). */
+export interface OptimizeSelectionRequest {
+  candidates: OptimizeSelectionCandidate[]
+  max_cases?: number | null
+  max_cost_usd?: number | null
+  max_runtime_s?: number | null
+  pinned_ids?: string[]
+  required_tags?: string[]
+}
+
+/** `POST /evaluations/optimize-selection` — budgeted case selection (#117). */
+export interface OptimizeSelectionResult {
+  feasible: boolean
+  selected_ids: string[]
+  selected: Array<{
+    id: string
+    reason: string
+    tags: string[]
+    cost_usd: number | null
+    runtime_s: number | null
+    detections?: string[]
+    covers_tags?: string[]
+    new_detections?: string[]
+  }>
+  omitted: Array<{ id: string; reason: string; limit?: string }>
+  reasons: Array<{ code: string; message: string; [key: string]: unknown }>
+  constraints: {
+    max_cases: number | null
+    max_cost_usd: number | null
+    max_runtime_s: number | null
+    pinned_ids: string[]
+    required_tags: string[]
+  }
+  totals: {
+    cases: number
+    cost_usd: number | null
+    runtime_s: number | null
+    unknown_cost_count: number
+    unknown_runtime_count: number
+    detections: number
+    detection_ids: string[]
+  }
+  covered_tags: string[]
+  heuristic: string
+  required_tag_coverage?: Record<string, string[]>
+  uncovered_required_tags?: string[]
+  ignored?: Array<{ index: number; reason: string }>
+}
+
 /** Local determinism metrics merged with the judge's metrics (`evals/metrics.py`). */
 export interface EvaluationMetrics {
   runs_analyzed?: number

@@ -58,7 +58,7 @@ from nimbus.errors import (
     NotFoundError,
     UpstreamError,
 )
-from nimbus.evals import admission, optimize_history
+from nimbus.evals import admission, optimize_history, optimize_selection
 from nimbus.evals import cloud as evals_cloud
 from nimbus.evals import compare as evals_compare
 from nimbus.evals import engine as evals_engine
@@ -73,7 +73,7 @@ from nimbus.evals.cloud import (
 from nimbus.evals.ddb_reader import EvalTable
 from nimbus.evals.events import EvalCompleteEvent
 from nimbus.evals.judge import JudgeFactory, get_judge_factory
-from nimbus.evals.schemas import EvaluationRequest
+from nimbus.evals.schemas import EvaluationRequest, OptimizeSelectionRequest
 from nimbus.mcp import client as mcp_client
 from nimbus.mcp.store import build_mcp_store
 from nimbus.schemas.runs import EvaluationDetail, Page, RunDetail, RunSummary
@@ -484,6 +484,29 @@ def optimize_history_preview(
     )
     preview["truncated"] = truncated
     return preview
+
+
+# Declared before ``/evaluations/{evaluation_id}``, like ``optimize-history`` above.
+@router.post("/evaluations/optimize-selection")
+def optimize_selection_preview(payload: OptimizeSelectionRequest):
+    """Preview a budgeted case selection for suite optimization (#117).
+
+    Pure proxy to
+    :func:`nimbus.evals.optimize_selection.select_budgeted_cases`: the body
+    carries the candidate cases (with their historical cost, runtime and
+    detections) and the constraints -- combined limits, pinned cases, required
+    tags -- and the answer names every selected and omitted case with its
+    reason, the totals, and a refusal with reasons when the constraints cannot
+    be honored. Constraints are echoed unchanged, never dropped.
+    """
+    return optimize_selection.select_budgeted_cases(
+        [candidate.model_dump() for candidate in payload.candidates],
+        max_cases=payload.max_cases,
+        max_cost_usd=payload.max_cost_usd,
+        max_runtime_s=payload.max_runtime_s,
+        pinned_ids=payload.pinned_ids,
+        required_tags=payload.required_tags,
+    )
 
 
 @router.get("/evaluations/{evaluation_id}", response_model=EvaluationDetail)
