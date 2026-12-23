@@ -26,6 +26,7 @@ import {
 import type { BenchmarkReport, BenchmarkTaskRan } from '../../api'
 import { selectBaseline, useBenchmarkStore } from '../../stores'
 import { BenchEditor, NewBenchForm } from './BenchBuilder'
+import CompareAttemptsCard from './CompareAttemptsCard'
 import ProductionCard from './ProductionCard'
 import { SuitesPanel } from './SuitesPanel'
 import {
@@ -318,6 +319,7 @@ function Report({ report, baseline }: { report: BenchmarkReport; baseline: strin
       ) : (
         <Charts report={report} rows={rows} families={families} baseline={baseline} label={label} />
       )}
+      <CompareAttemptsCard report={report} />
     </>
   )
 }

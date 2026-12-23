@@ -9,6 +9,8 @@
 import { http } from './http'
 import { getNdjson, streamNdjson, type StreamOptions } from './stream'
 import type {
+  AttemptComparison,
+  CompareAttemptsRequest,
   BenchCreate,
   BenchDispatchResult,
   BenchmarkCatalog,
@@ -516,6 +518,24 @@ const mcpKeys = {
 }
 
 /* -------------------------------------------------------------------------- */
+/* Trajectory comparison (#122)                                                */
+/* -------------------------------------------------------------------------- */
+
+const trajectories = {
+  /**
+   * `POST /trajectories/compare` -> the two attempts side by side, the flags
+   * that limit the pair, and what the pair can honestly support. 403
+   * `trajectory_restricted` when the viewer may not see one side; 400
+   * `agent_jobs_unavailable` on a server with no job table.
+   */
+  compare: (
+    body: CompareAttemptsRequest,
+    options: CallOptions = {}
+  ): Promise<AttemptComparison> =>
+    http.post<AttemptComparison>('/trajectories/compare', body, { signal: options.signal })
+}
+
+/* -------------------------------------------------------------------------- */
 
 /** `GET /health` — never raises server-side. */
 const health = (options: CallOptions = {}): Promise<HealthResponse> =>
@@ -533,7 +553,8 @@ export const api = {
   benchmarks,
   benches,
   suites,
-  settings
+  settings,
+  trajectories
 }
 
 export type Api = typeof api

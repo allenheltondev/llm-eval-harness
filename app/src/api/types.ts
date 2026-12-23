@@ -1874,3 +1874,141 @@ export interface MintedMcpKey {
   key: string
   info: McpKey
 }
+
+/* -------------------------------------------------------------------------- */
+/* Trajectory comparison (#122)                                                */
+/* -------------------------------------------------------------------------- */
+
+/** The two attempt sources `POST /trajectories/compare` reads. */
+export type AttemptSource = 'native_run' | 'updraft_job'
+
+/** One attempt, by the id its store serves it under (a run id or `{stack}#{jobId}`). */
+export interface AttemptRef {
+  source: AttemptSource
+  id: string
+}
+
+/** `POST /trajectories/compare`: the two attempts to compare. */
+export interface CompareAttemptsRequest {
+  left: AttemptRef
+  right: AttemptRef
+}
+
+/** How much evidence an attempt recorded, most to least informative. */
+export type EvidenceLevel = 'detailed' | 'step_summary' | 'aggregate' | 'identity_only'
+
+/** What the pair's task identity and starting revision were verified by. */
+export type ComparisonFlagCode =
+  | 'same_attempt'
+  | 'different_task'
+  | 'unverifiable_task'
+  | 'different_starting_revision'
+  | 'unverifiable_starting_revision'
+  | 'mixed_evidence_levels'
+  | 'outcome_unresolved'
+
+export interface AttemptIdentity {
+  attempt_id: string | null
+  task_id: string | null
+  benchmark_id: string | null
+  /** The model id (native run) or the team/arm tag (Updraft job). */
+  arm: string | null
+  /** 1-based for an Updraft job; a native run records no trial. */
+  trial: number | null
+  repository: string | null
+  issue: number | null
+  kind: string | null
+}
+
+/**
+ * One recorded step of an attempt. Native runs carry `name`/`input`/`output`/
+ * `duration_ms`/`error` (the tool call); Updraft jobs carry `kind`/`agent`/
+ * `adapter`/`model`/`effort`/`model_source`/`usage`/`outcome`/
+ * `verification_passed`/`publication`/`review`. Fields a source does not
+ * record are absent, and each step names its own missing fields.
+ */
+export interface AttemptStep {
+  /** `tool_use_id` (native) or `run_id` (Updraft). */
+  source_id: string | null
+  credited: boolean
+  missing_fields: string[]
+  name?: string | null
+  input?: unknown
+  output?: unknown
+  duration_ms?: number | null
+  error?: unknown
+  kind?: string | null
+  agent?: string | null
+  adapter?: string | null
+  model?: string | null
+  effort?: string | null
+  model_source?: string | null
+  usage?: Record<string, unknown> | null
+  outcome?: string | null
+  verification_passed?: boolean | null
+  publication?: string | null
+  review?: unknown
+}
+
+/** The step the attempt's work is credited to (Updraft jobs only). */
+export interface CreditedStep {
+  index: number
+  source_id: string | null
+  kind: string | null
+  agent: string | null
+  model: string | null
+  effort: string | null
+}
+
+/** The attempt's outcome, as its source recorded it, plus the resolved class. */
+export interface AttemptOutcome {
+  status: string | null
+  outcome_class: 'success' | 'failure' | 'unresolved'
+  /** Native runs: the recorded error. */
+  error?: unknown
+  /** Updraft jobs: the runner's outcome and whether verification passed. */
+  outcome?: string | null
+  verification_passed?: boolean | null
+}
+
+/** One side of a comparison, normalized by its own source's rules. */
+export interface Attempt {
+  source: AttemptSource
+  evidence_level: EvidenceLevel
+  identity: AttemptIdentity
+  /** The commit the attempt started from; a native run records none. */
+  starting_revision: string | null
+  task_fingerprint: string | null
+  /** `prompt` for a native run's prompts, `issue` for an Updraft job's issue. */
+  task_fingerprint_kind: 'prompt' | 'issue' | null
+  outcome: AttemptOutcome
+  credited_step: CreditedStep | null
+  steps: AttemptStep[]
+  /** Metrics (native) or telemetry (Updraft); `null` when none were recorded. */
+  usage: Record<string, unknown> | null
+  missing_fields: string[]
+}
+
+export interface ComparisonFlag {
+  code: ComparisonFlagCode
+  severity: 'error' | 'warning'
+  message: string
+}
+
+/** What the pair can honestly support; refusal is exactly `level: 'none'`. */
+export interface PairedConclusion {
+  level: 'detailed' | 'outcome_only' | 'none'
+  allowed: boolean
+  reasons: string[]
+}
+
+/**
+ * `POST /trajectories/compare`: the two attempts side by side, the flags that
+ * limit the pair, and the paired conclusion. This document is itself the JSON
+ * export (round-trip identical).
+ */
+export interface AttemptComparison {
+  attempts: [Attempt, Attempt]
+  flags: ComparisonFlag[]
+  paired_conclusion: PairedConclusion
+}

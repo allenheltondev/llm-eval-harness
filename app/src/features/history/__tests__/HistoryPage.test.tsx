@@ -16,6 +16,7 @@ import type { RunDetail, RunSummary } from '../../../api'
 
 const exportAllMock = vi.fn()
 const runsListMock = vi.fn()
+const trajectoriesCompareMock = vi.fn()
 
 vi.mock('../../../api', async importOriginal => {
   const actual = await importOriginal<typeof import('../../../api')>()
@@ -23,7 +24,8 @@ vi.mock('../../../api', async importOriginal => {
     ...actual,
     api: {
       ...actual.api,
-      runs: { ...actual.api.runs, exportAll: exportAllMock, list: runsListMock }
+      runs: { ...actual.api.runs, exportAll: exportAllMock, list: runsListMock },
+      trajectories: { compare: trajectoriesCompareMock }
     }
   }
 })
@@ -82,6 +84,7 @@ const getRunDetail = vi.fn().mockResolvedValue(null)
 beforeEach(() => {
   exportAllMock.mockReset()
   runsListMock.mockReset()
+  trajectoriesCompareMock.mockReset()
   runsListMock.mockResolvedValue({ items: [], next_cursor: null })
   setFilters.mockClear()
   loadFirstPage.mockClear()
@@ -402,6 +405,102 @@ describe('HistoryPage: compare', () => {
     const compareView = screen.getByTestId('compare-view')
     const runDetails = within(compareView).getAllByTestId('run-detail-view')
     expect(runDetails.map(el => el.getAttribute('data-run-id'))).toEqual(['r2', 'r3'])
+  })
+
+  it('compare attempts loads the trajectory comparison for the two checked runs (#122)', async () => {
+    trajectoriesCompareMock.mockResolvedValue({
+      attempts: [
+        {
+          source: 'native_run',
+          evidence_level: 'detailed',
+          identity: {
+            attempt_id: 'r1',
+            task_id: null,
+            benchmark_id: null,
+            arm: 'anthropic.claude-3-sonnet',
+            trial: null,
+            repository: null,
+            issue: null,
+            kind: null
+          },
+          starting_revision: null,
+          task_fingerprint: null,
+          task_fingerprint_kind: null,
+          outcome: { status: 'completed', outcome_class: 'success' },
+          credited_step: null,
+          steps: [],
+          usage: null,
+          missing_fields: []
+        },
+        {
+          source: 'native_run',
+          evidence_level: 'detailed',
+          identity: {
+            attempt_id: 'r2',
+            task_id: null,
+            benchmark_id: null,
+            arm: 'amazon.nova-pro-v1:0',
+            trial: null,
+            repository: null,
+            issue: null,
+            kind: null
+          },
+          starting_revision: null,
+          task_fingerprint: null,
+          task_fingerprint_kind: null,
+          outcome: { status: 'error', outcome_class: 'failure' },
+          credited_step: null,
+          steps: [],
+          usage: null,
+          missing_fields: []
+        }
+      ],
+      flags: [],
+      paired_conclusion: { level: 'detailed', allowed: true, reasons: [] }
+    })
+    render(<HistoryPage />)
+    const checkboxes = screen.getAllByTestId('history-compare-checkbox')
+    fireEvent.click(checkboxes[0])
+    fireEvent.click(checkboxes[1])
+
+    // The run-detail compare is the default; the attempts action switches to it.
+    expect(screen.getByTestId('compare-view')).toBeInTheDocument()
+    expect(trajectoriesCompareMock).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByTestId('history-compare-attempts-btn'))
+
+    expect(await screen.findByTestId('attempt-compare-view')).toBeInTheDocument()
+    expect(trajectoriesCompareMock).toHaveBeenCalledWith({
+      left: { source: 'native_run', id: 'r1' },
+      right: { source: 'native_run', id: 'r2' }
+    })
+    expect(screen.queryByTestId('compare-view')).not.toBeInTheDocument()
+    expect(screen.getByTestId('paired-conclusion-level')).toHaveTextContent(
+      'Detailed comparison allowed'
+    )
+
+    // Closing the attempts panel returns to the run-detail compare.
+    fireEvent.click(screen.getByTestId('attempt-compare-close-btn'))
+    expect(screen.getByTestId('compare-view')).toBeInTheDocument()
+    expect(screen.queryByTestId('attempt-compare-view')).not.toBeInTheDocument()
+  })
+
+  it('compare attempts surfaces the server refusal when a run is not the viewer’s (#122)', async () => {
+    const { ApiError } = await import('../../../api')
+    trajectoriesCompareMock.mockRejectedValue(
+      new ApiError('The left attempt is not available to you', {
+        code: 'trajectory_restricted',
+        status: 403
+      })
+    )
+    render(<HistoryPage />)
+    const checkboxes = screen.getAllByTestId('history-compare-checkbox')
+    fireEvent.click(checkboxes[0])
+    fireEvent.click(checkboxes[1])
+    fireEvent.click(screen.getByTestId('history-compare-attempts-btn'))
+
+    expect(await screen.findByTestId('attempt-compare-error')).toHaveTextContent(
+      'The left attempt is not available to you'
+    )
   })
 })
 

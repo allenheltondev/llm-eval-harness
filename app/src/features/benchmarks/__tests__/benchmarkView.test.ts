@@ -6,6 +6,7 @@ import {
   armRows,
   basisText,
   cellStatus,
+  compareAttemptOptions,
   duration,
   familySlots,
   frontier,
@@ -543,5 +544,75 @@ describe('ranLabel', () => {
     })
     expect(ranLabel(ran({ status: 'pending' }))).toMatchObject({ text: 'pending', tone: 'muted' })
     expect(shortSha(null)).toBe('—')
+  })
+})
+
+describe('compareAttemptOptions (#122)', () => {
+  it('offers every trial with a job ref, labelled by case, arm and trial', () => {
+    const options = compareAttemptOptions(
+      report({
+        arms: ['a', 'b'],
+        tasks: [
+          {
+            task_id: 't-1',
+            ran: ran(),
+            results: {
+              a: {
+                outcome: 'success',
+                id: 'stack#job-1',
+                trial: 1,
+                trials: [
+                  { outcome: 'success', id: 'stack#job-1', trial: 1 },
+                  { outcome: 'failure', id: 'stack#job-2', trial: 2 }
+                ]
+              },
+              b: { outcome: 'success', id: 'stack#job-3' }
+            }
+          }
+        ]
+      })
+    )
+    expect(options).toEqual([
+      { ref: { source: 'updraft_job', id: 'stack#job-1' }, label: 't-1 · a · trial 1' },
+      { ref: { source: 'updraft_job', id: 'stack#job-2' }, label: 't-1 · a · trial 2' },
+      { ref: { source: 'updraft_job', id: 'stack#job-3' }, label: 't-1 · b · trial 1' }
+    ])
+  })
+
+  it('skips cells and trials without a job ref, and numbers an untagged trial by position', () => {
+    const options = compareAttemptOptions(
+      report({
+        arms: ['a', 'b'],
+        tasks: [
+          {
+            task_id: 't-1',
+            ran: ran(),
+            results: {
+              // No cell at all for arm b; arm a's single trial has no id.
+              a: { outcome: 'pending' }
+            }
+          },
+          {
+            task_id: 't-2',
+            ran: ran(),
+            results: {
+              a: {
+                outcome: 'success',
+                trials: [{ outcome: 'success' }, { outcome: 'failure', id: 'stack#job-9' }]
+              },
+              b: { outcome: 'success', id: 'stack#job-10', trial: 3 }
+            }
+          }
+        ]
+      })
+    )
+    expect(options).toEqual([
+      { ref: { source: 'updraft_job', id: 'stack#job-9' }, label: 't-2 · a · trial 2' },
+      { ref: { source: 'updraft_job', id: 'stack#job-10' }, label: 't-2 · b · trial 3' }
+    ])
+  })
+
+  it('offers nothing when no trial carries a job ref', () => {
+    expect(compareAttemptOptions(report())).toEqual([])
   })
 })
