@@ -70,6 +70,7 @@ from nimbus.routers.agent_jobs import (
     MAX_WINDOW_DAYS,
     AgentJobsUnavailableError,
     get_agent_job_store,
+    get_optional_bench_store,
 )
 from nimbus.tenants import Tenant, get_tenant
 
@@ -250,15 +251,16 @@ def post_task(
 
 
 def _history(
-    jobs: AgentJobStore | None, teams: list[str], without: set[str] | None = None
+    jobs: AgentJobStore | None, teams: list[str], benches: BenchStore | None
 ) -> dict[str, Any]:
     """The teams' cost and duration per job over the last :data:`HISTORY_DAYS` days, but for
-    the jobs ``without``; none known on a server without stored jobs."""
+    those a retry superseded in any benchmark (one that never ran would make a team look
+    cheap); none known on a server without stored jobs."""
     if jobs is None:
         return team_history([], teams)
     now = datetime.now(UTC)
     found, _ = jobs.between(now - timedelta(days=HISTORY_DAYS), now)
-    return team_history((j for j in found if j.get("job_id") not in (without or ())), teams)
+    return team_history(benches.without_superseded(found) if benches else found, teams)
 
 
 def _catalog(updraft: UpdraftClient, repository: str) -> dict[str, Any] | None:
@@ -282,8 +284,7 @@ def _preflight(
         bench,
         store.records(bench["benchmark_id"]) if done is None else done,
         catalog=_catalog(updraft, bench["repository"]),
-        # A job that never ran would make the cells look cheap.
-        history=_history(jobs, list(bench["teams"]), store.superseded_jobs(bench["benchmark_id"])),
+        history=_history(jobs, list(bench["teams"]), store),
         max_cells=MAX_CELLS,
         validations=_records(bench, validations, runs),
     )
@@ -309,6 +310,7 @@ def preflight_bench(
 def cost_history(
     team: list[str] = Query(default_factory=list),
     jobs: AgentJobStore | None = Depends(get_agent_job_store),
+    benches: BenchStore | None = Depends(get_optional_bench_store),
 ) -> dict[str, Any]:
     """Each team's cost and duration per job, from the stored jobs of the last
     :data:`HISTORY_DAYS` days (``nimbus bench run``'s preflight)."""
@@ -316,7 +318,7 @@ def cost_history(
         raise AgentJobsUnavailableError(
             "Agent jobs are stored in the deployed table; this server has none configured"
         )
-    return {"history_days": HISTORY_DAYS, "teams": _history(jobs, team)}
+    return {"history_days": HISTORY_DAYS, "teams": _history(jobs, team, benches)}
 
 
 @router.post("/benches/{benchmark_id}/dispatch")

@@ -34,8 +34,8 @@ from nimbus.agentjobs.benches import (
     retry_key,
     superseded,
 )
-from nimbus.agentjobs.benchmark import arm_of, task_result
-from nimbus.agentjobs.dispatches import Dispatches
+from nimbus.agentjobs.benchmark import task_result
+from nimbus.agentjobs.dispatches import Dispatches, cell_of, dispatched_chain
 
 #: The most cells one request names.
 MAX_CELLS_PER_RETRY = 100
@@ -88,9 +88,7 @@ def request_retries(
     known = Dispatches(bench, done, benches.syncs(benchmark_id), benches.source(benchmark_id))
     finished: dict[Cell, list[dict[str, Any]]] = {}
     for job in known.verified(jobs):
-        tags = job.get("tags") or {}
-        cell = (tags.get("task_id"), arm_of(job), tags.get("trial") or 1)
-        finished.setdefault(cell, []).append(job)
+        finished.setdefault(cell_of(job), []).append(job)
     grid = {(task["id"], team, trial) for task, team, trial in cells(bench)}
 
     def one(cell: Cell) -> dict[str, Any]:
@@ -119,10 +117,10 @@ def request_retries(
         if idempotency_key and any(e.get("idempotency_key") == idempotency_key for e in before):
             return standing(len(before))
         sent = done.get(cell_key(*cell)) or {}
-        found = finished.get(cell, [])
-        # A job Updraft itself retried is that retry's to answer for.
-        current = [job for job in found if not job.get("retried_as")]
-        over = bool(current) and sent.get("job_id") in {job.get("job_id") for job in found}
+        # The job it was dispatched as, and those Updraft itself retried that as: the last
+        # answers for the cell. Any other job with the cell's tags says nothing of it.
+        found = dispatched_chain(finished.get(cell, []), sent.get("job_id"), known.source)
+        over = bool(found) and not found[-1].get("retried_as")
         if not dispatched(sent) or not over:
             if before:
                 return standing(len(before))
@@ -137,7 +135,7 @@ def request_retries(
             )
         if len(before) >= limit:
             return refuse("retry_limit", f"It was retried {len(before)} times; the most is {limit}")
-        job = current[-1]
+        job = found[-1]
         state = job_state(job)
         if state in (GRADED, SUCCEEDED) and not force:
             return refuse(

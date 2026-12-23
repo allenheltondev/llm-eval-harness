@@ -20,10 +20,31 @@ from datetime import datetime
 from typing import Any
 
 from nimbus.agentjobs.benches import BenchStore, cell_key, cells, dispatched, superseded
+from nimbus.agentjobs.benchmark import arm_of
 from nimbus.errors import BadRequestError, ConflictError
+
+
+def cell_of(job: Mapping[str, Any]) -> tuple[Any, Any, int]:
+    """The ``(task id, team, trial)`` a job's tags name."""
+    tags = job.get("tags") or {}
+    return tags.get("task_id"), arm_of(job), tags.get("trial") or 1
+
 
 #: What asking about a job found while it was still going (:mod:`nimbus.agentjobs.sync`).
 RUNNING = "running"
+
+
+def dispatched_chain(
+    jobs: Iterable[Mapping[str, Any]], job_id: str | None, stack: str | None
+) -> list[dict[str, Any]]:
+    """The stored job a cell was dispatched as on ``stack`` and those Updraft retried it as
+    (``retried_as``), in that order. Another job with the cell's tags is not one of them."""
+    known = {job.get("job_id"): dict(job) for job in jobs if job.get("stack") == stack}
+    chain: list[dict[str, Any]] = []
+    while job_id is not None and (job := known.pop(job_id, None)) is not None:
+        chain.append(job)
+        job_id = job.get("retried_as")
+    return chain
 
 
 class Dispatches:
@@ -67,13 +88,16 @@ class Dispatches:
 
     def own(self, jobs: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
         """``jobs`` without those that have a dispatched job's id and are another stack's, or
-        that a retry superseded.
+        that a retry superseded. A retried cell has only its latest dispatch's
+        (:func:`dispatched_chain`): any other job with its tags would stand in for one that is
+        still to finish.
 
         While the source is unknown a job is taken for the dispatched one, which is good
         enough to show and not to grade (:meth:`verified`), unless several stacks have the
         id, or Updraft said the dispatched one was still running after this one had
         finished."""
         jobs = [dict(job) for job in jobs if job.get("job_id") not in self._superseded_ids]
+        jobs = self._latest_dispatches(jobs)
         if self.source is not None:
             return [
                 job
@@ -89,6 +113,25 @@ class Dispatches:
             for job in jobs
             if (job_id := job.get("job_id")) not in found
             or (len(found[job_id]) == 1 and not self._outran(job))
+        ]
+
+    def _latest_dispatches(self, jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not self.superseded:
+            return jobs
+        current = {(task, team, trial): sent.get("job_id") for task, team, trial, sent in self.sent}
+        of_cell: dict[Any, list[dict[str, Any]]] = {}
+        for job in jobs:
+            of_cell.setdefault(cell_of(job), []).append(job)
+        kept = {
+            cell: {j["job_id"] for j in dispatched_chain(mine, current.get(cell), self.source)}
+            for cell, mine in of_cell.items()
+            if cell in self.superseded
+        }
+        return [
+            job
+            for job in jobs
+            if (cell := cell_of(job)) not in kept
+            or (job.get("job_id") in kept[cell] and job.get("stack") == self.source)
         ]
 
     def stacks(self, jobs: Iterable[Mapping[str, Any]]) -> list[str]:

@@ -66,7 +66,7 @@ import json
 import re
 import secrets
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from typing import Any
@@ -871,6 +871,17 @@ class BenchStore:
             for entry in retried.get("superseded") or []
             for job_id in entry["job_ids"]
         }
+
+    def without_superseded(self, jobs: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+        """``jobs``, of any benchmarks or none, without those a retry superseded."""
+        jobs = list(jobs)
+        named = {(job.get("tags") or {}).get("benchmark_id") for job in jobs} - {None}
+        gone = {(name, job_id) for name in named for job_id in self.superseded_jobs(name)}
+        return [
+            job
+            for job in jobs
+            if ((job.get("tags") or {}).get("benchmark_id"), job.get("job_id")) not in gone
+        ]
 
     def put_sync(self, benchmark_id: str, job_id: str, result: Mapping[str, Any]) -> None:
         """Record what asking Updraft about a dispatched job found, in place of the last."""

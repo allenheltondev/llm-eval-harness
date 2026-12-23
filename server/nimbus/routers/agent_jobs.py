@@ -139,13 +139,7 @@ def compare_agent_jobs(
     start, end = _window(since, until)
     jobs, truncated = store.between(start, end)
     if include_benchmarks and benches is not None:
-        named = {(job.get("tags") or {}).get("benchmark_id") for job in jobs} - {None}
-        superseded = {(name, job) for name in named for job in benches.superseded_jobs(name)}
-        jobs = [
-            job
-            for job in jobs
-            if ((job.get("tags") or {}).get("benchmark_id"), job.get("job_id")) not in superseded
-        ]
+        jobs = benches.without_superseded(jobs)
     comparison = compare_jobs(
         jobs,
         group_by=group_by,

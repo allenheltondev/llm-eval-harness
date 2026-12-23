@@ -86,7 +86,19 @@ def job_id(run_key: str, team: str) -> str:
     return f"job_{run_key}:{team}"
 
 
-def finish(table, team: str, *, task="retry", trial=1, attempt=0, ok=True, pr=True, **more: Any):
+def finish(
+    table,
+    team: str,
+    *,
+    task="retry",
+    trial=1,
+    attempt=0,
+    ok=True,
+    pr=True,
+    stack=STACK,
+    job=None,
+    **more: Any,
+):
     """Updraft's ``Job Finished`` event of a cell's job; returns the job's id in the API."""
     key = f"pilot:{task}:{trial}" + (f":retry{attempt}" if attempt else "")
     body = bench_detail(
@@ -94,8 +106,8 @@ def finish(table, team: str, *, task="retry", trial=1, attempt=0, ok=True, pr=Tr
         team,
         run="pilot",
         ok=ok,
-        stack=STACK,
-        jobId=job_id(key, team),
+        stack=stack,
+        jobId=job or job_id(key, team),
         tags={"benchmarkId": "pilot", "taskId": task, "team": team, "trial": trial},
         finishedAt=(datetime.now(UTC) - timedelta(minutes=9 - attempt)).isoformat(),
         **more,
@@ -104,7 +116,7 @@ def finish(table, team: str, *, task="retry", trial=1, attempt=0, ok=True, pr=Tr
     if pr:
         body["pr"] = {"url": "https://github.com/a/b/pull/3", "number": 3, "headSha": SHA}
     AgentJobStore(table).put(JobFinished.model_validate(body))
-    return f"{STACK}#{body['jobId']}"
+    return f"{stack}#{body['jobId']}"
 
 
 def capped(table, team="mistral", **more: Any) -> str:
@@ -416,3 +428,57 @@ async def test_a_bench_from_before_team_runs_is_refused_whole(server, table):
 def test_job_state_reads_an_unattributable_job_as_failed():
     job = {"outcome": "cancelled", "pr": {"number": 3}}
     assert retries.job_state(job) == "failed"
+
+
+@pytest.mark.parametrize("stray", [{"job": "stray"}, {"job": "stray", "stack": "another"}])
+async def test_another_job_with_the_cells_tags_decides_nothing(server, table, stray):
+    """Tagged the same, and finished later than the one dispatched, whichever way it went."""
+    await dispatch(server)
+    grade(table, finish(table, "mistral"), "passed")
+    capped(table, attempt=5, **stray)
+    capped(table, team="sonnet")
+    finish(table, "sonnet", attempt=5, **stray)
+    answer = await retry(server, cells=[one(), one("sonnet")])
+    kept, gone = answer["cells"]
+    assert (kept["state"], kept["code"]) == ("refused", "graded")
+    assert gone["state"] == "superseded"
+    assert gone["superseded_job"]["job_ids"] == [job_id("pilot:retry:1", "sonnet")]
+    # Nor does it stand in for the retry's own job.
+    assert cell(await report(server), "sonnet")["trials"][0]["outcome"] == "pending"
+    await dispatch(server)
+    finish(table, "sonnet", attempt=1)
+    done = cell(await report(server), "sonnet")["trials"][0]
+    assert done["job_id"] == job_id("pilot:retry:1:retry1", "sonnet")
+
+
+async def test_a_job_updraft_retried_itself_is_answered_for_by_that_retry(server, table):
+    await dispatch(server)
+    capped(table, retriedAs="again")
+    assert (await retry(server, **one()))["cells"][0]["code"] == "not_finished"
+    capped(table, job="again")
+    gone = (await retry(server, **one()))["cells"][0]["superseded_job"]
+    assert gone["job_id"] == "again"
+    assert gone["job_ids"] == [job_id("pilot:retry:1", "mistral"), "again"]
+
+
+async def test_no_benchs_estimate_counts_a_job_superseded_in_another(server, app, table):
+    await dispatch(server)
+    capped(table)
+    finish(table, "mistral", trial=2, telemetry={"costUsd": 2.0})
+    BenchStore(table).create(stored_bench("other", teams=TEAMS))
+    backend = InProcessBackend(app, local_grant(), "cid")
+
+    async def estimates() -> list[tuple[int, float]]:
+        plan = await call(server, "preflight_bench", {"benchmark_id": "other"})
+        known = await backend.request(
+            "GET", "/api/v1/benchmark-cost-history", query={"team": "mistral"}
+        )
+        there, cli = plan["estimates"]["per_team"]["mistral"], known["teams"]["mistral"]
+        return [
+            (there["coverage"]["jobs"], there["mean_cost_usd"]),
+            (cli["jobs"], cli["mean_cost_usd"]),
+        ]
+
+    assert await estimates() == [(2, 1.0)] * 2
+    await retry(server, **one())
+    assert await estimates() == [(1, 2.0)] * 2
