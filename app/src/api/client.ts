@@ -45,7 +45,9 @@ import type {
   McpServerUpdate,
   McpTestResult,
   ModelComparison,
+  OptimizeExportResult,
   OptimizeHistoryParams,
+  OptimizeRecheckResult,
   OptimizeHistoryPreview,
   ModelListResponse,
   Page,
@@ -249,6 +251,28 @@ const evaluations = {
   ): Promise<OptimizeHistoryPreview> =>
     http.get<OptimizeHistoryPreview>('/evaluations/optimize-history', {
       query: { ...params },
+      signal: options.signal
+    }),
+
+  /** `POST /evaluations/optimize-export`: smoke suite plus versioned report (#120). */
+  optimizeExport: (
+    body: {
+      suite: Record<string, unknown>
+      selected_ids: string[]
+      constraints?: Record<string, unknown>
+    },
+    options: CallOptions = {}
+  ): Promise<OptimizeExportResult> =>
+    http.post<OptimizeExportResult>('/evaluations/optimize-export', body, {
+      signal: options.signal
+    }),
+
+  /** `POST /evaluations/optimize-recheck`: drift of a saved report (#120). */
+  optimizeRecheck: (
+    body: { report: unknown; suite: Record<string, unknown>; required_tags?: string[] },
+    options: CallOptions = {}
+  ): Promise<OptimizeRecheckResult> =>
+    http.post<OptimizeRecheckResult>('/evaluations/optimize-recheck', body, {
       signal: options.signal
     }),
 

@@ -53,6 +53,7 @@ from nimbus.engine.model_factory import ModelFactory, build_model
 from nimbus.engine.runner import execute_run
 from nimbus.engine.schemas import RunRequest
 from nimbus.errors import (
+    BadRequestError,
     ConflictError,
     InternalError,
     NotFoundError,
@@ -63,6 +64,7 @@ from nimbus.evals import cloud as evals_cloud
 from nimbus.evals import compare as evals_compare
 from nimbus.evals import engine as evals_engine
 from nimbus.evals import jobs as evals_jobs
+from nimbus.evals import optimize_export as optimize_export_module
 from nimbus.evals.cloud import (
     EvalWriterFactory,
     Invoker,
@@ -428,6 +430,47 @@ def compare_evaluations(
 
 #: How much history one optimize preview reads before it says it truncated.
 MAX_OPTIMIZE_HISTORY = 500
+
+
+def _optimize_body(body: dict, *keys: str) -> dict:
+    if not isinstance(body, dict) or any(k not in body for k in keys):
+        raise BadRequestError(
+            f"body needs {', '.join(keys)}", code="malformed_request"
+        )
+    return body
+
+
+@router.post("/evaluations/optimize-export")
+def optimize_export(body: dict):
+    """Build a smoke suite and its optimization report from a suite and a selection (#120).
+
+    Nothing is stored and the source suite is not changed; the client downloads both.
+    """
+    body = _optimize_body(body, "suite", "selected_ids")
+    try:
+        return optimize_export_module.export_smoke_suite(
+            body["suite"],
+            body["selected_ids"],
+            constraints=body.get("constraints"),
+            source_evaluation_ids=body.get("source_evaluation_ids"),
+        )
+    except optimize_export_module.OptimizeExportError as exc:
+        raise BadRequestError(str(exc), code=exc.code) from None
+
+
+@router.post("/evaluations/optimize-recheck")
+def optimize_recheck(body: dict):
+    """Check a saved optimization report against the current suite for drift (#120)."""
+    body = _optimize_body(body, "report", "suite")
+    try:
+        return optimize_export_module.recheck_optimization_report(
+            body["report"],
+            body["suite"],
+            new_comparisons=body.get("new_comparisons") or (),
+            required_tags=body.get("required_tags"),
+        )
+    except optimize_export_module.OptimizeExportError as exc:
+        raise BadRequestError(str(exc), code=exc.code) from None
 
 
 # Declared before ``/evaluations/{evaluation_id}``, like ``compare`` above.

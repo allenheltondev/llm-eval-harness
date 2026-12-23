@@ -1937,3 +1937,39 @@ export interface MintedMcpKey {
   key: string
   info: McpKey
 }
+
+/** `POST /evaluations/optimize-export`: a smoke suite and its separate report (#120). */
+export interface OptimizeExportResult {
+  suite: Record<string, unknown>
+  report: OptimizationReport
+}
+
+export interface OptimizationReport {
+  version: number
+  kind: 'nimbus-optimization-report'
+  created_at: string
+  source: {
+    name: string | null
+    fingerprint: string
+    case_fingerprints: Record<string, string>
+  }
+  selected_case_ids: string[]
+  covered_tags: string[]
+  constraints: Record<string, unknown>
+  source_evaluation_ids: string[]
+}
+
+/** `POST /evaluations/optimize-recheck`. */
+export interface OptimizeRecheckResult {
+  stale: boolean
+  refresh_offered: boolean
+  reasons: string[]
+  drift: {
+    changed_cases: string[]
+    missing_cases: string[]
+    lost_tag_coverage: string[]
+    newly_missed_regressions: string[]
+    missing_source_configuration: string[]
+  }
+  selected_case_ids: string[]
+}
