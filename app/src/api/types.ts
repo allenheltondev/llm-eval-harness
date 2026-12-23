@@ -722,6 +722,72 @@ export interface OptimizeHistoryParams {
   execution?: 'cloud'
 }
 
+/** `GET /evaluations/optimize-workflow` — the deterministic workflow fixture (#121). */
+export interface OptimizeWorkflowVerification {
+  totals: OptimizeWorkflowTotals
+  expected: OptimizeWorkflowTotals
+  checks: {
+    totals_match_expected: boolean
+    redundant_pair_present: boolean
+    flaky_present: boolean
+    protected_tag_present: boolean
+    holdout_unique_present: boolean
+    constraints_feasible: boolean
+    no_live_providers: boolean
+  }
+  curve: OptimizeWorkflowCurvePoint[]
+  missed: {
+    training_regression_ids: string[]
+    heldout_regression_ids: string[]
+    missed_case_ids: string[]
+  }
+  export: OptimizeWorkflowExport
+  infeasible_example: {
+    max_cases: number
+    pinned_ids: string[]
+    required_tags: string[]
+    feasible: boolean
+    reason: string
+  }
+  missing_data_example: {
+    case_id: string
+    cost_usd: number | null
+    reason: string
+  }
+}
+
+export interface OptimizeWorkflowTotals {
+  selected_ids: string[]
+  training_regressions: number
+  heldout_regressions: number
+  heldout_detected: number
+  heldout_missed: number
+  full_suite_cases: number
+}
+
+export interface OptimizeWorkflowCurvePoint {
+  max_cases: number
+  selected_ids: string[]
+  feasible: boolean
+  training_detected: number
+  training_total: number
+  heldout_detected: number
+  heldout_missed: number
+}
+
+export interface OptimizeWorkflowExport {
+  kind: 'nimbus-optimizer-workflow-export'
+  version: 1
+  selected_ids: string[]
+  constraints: {
+    max_cases: number
+    pinned_ids: string[]
+    required_tags: string[]
+  }
+  split_at: string
+  totals: OptimizeWorkflowTotals
+}
+
 /** Local determinism metrics merged with the judge's metrics (`evals/metrics.py`). */
 export interface EvaluationMetrics {
   runs_analyzed?: number

@@ -47,6 +47,7 @@ import type {
   ModelComparison,
   OptimizeHistoryParams,
   OptimizeHistoryPreview,
+  OptimizeWorkflowVerification,
   ModelListResponse,
   Page,
   RunDetail,
@@ -249,6 +250,15 @@ const evaluations = {
   ): Promise<OptimizeHistoryPreview> =>
     http.get<OptimizeHistoryPreview>('/evaluations/optimize-history', {
       query: { ...params },
+      signal: options.signal
+    }),
+
+  /**
+   * `GET /evaluations/optimize-workflow` — the deterministic optimizer-workflow
+   * fixture and its verification (#121). Pure: no history read, no provider call.
+   */
+  optimizeWorkflow: (options: CallOptions = {}): Promise<OptimizeWorkflowVerification> =>
+    http.get<OptimizeWorkflowVerification>('/evaluations/optimize-workflow', {
       signal: options.signal
     }),
 

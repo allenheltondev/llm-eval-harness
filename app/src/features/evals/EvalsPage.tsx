@@ -31,6 +31,7 @@ import EvaluationDetailView, { sourceLabel } from './EvaluationDetailView'
 import EvaluationTags from './EvaluationTags'
 import ModelComparisonView from './ModelComparisonView'
 import OptimizePanel from './OptimizePanel'
+import OptimizeWorkflowPanel from './OptimizeWorkflowPanel'
 import { useEvalStore } from '../../stores'
 import { api } from '../../api'
 import type { EvaluationDetail, EvaluationListParams, EvaluationStatus } from '../../api'
@@ -285,6 +286,8 @@ export default function EvalsPage({
         ]}
         execution={cloudFilter ? 'cloud' : undefined}
       />
+
+      <OptimizeWorkflowPanel />
 
       <Card role="region" aria-labelledby="eval-list-heading">
         <CardHeader className="flex flex-wrap items-center justify-between gap-3">

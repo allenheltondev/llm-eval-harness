@@ -58,7 +58,7 @@ from nimbus.errors import (
     NotFoundError,
     UpstreamError,
 )
-from nimbus.evals import admission, optimize_history
+from nimbus.evals import admission, optimize_history, optimize_workflow_fixture
 from nimbus.evals import cloud as evals_cloud
 from nimbus.evals import compare as evals_compare
 from nimbus.evals import engine as evals_engine
@@ -484,6 +484,19 @@ def optimize_history_preview(
     )
     preview["truncated"] = truncated
     return preview
+
+
+# Declared before ``/evaluations/{evaluation_id}``, like ``optimize-history`` above.
+@router.get("/evaluations/optimize-workflow")
+def optimize_workflow_verification():
+    """The deterministic optimizer-workflow fixture and its verification (#121).
+
+    Pure and deterministic: no stored history is read and no provider is
+    called. Returns the disclosure fixture's recomputed totals, checks, curve,
+    missed cases, export payload, and the infeasible/missing-data examples --
+    the same numbers the UI walkthrough and the E2E spec assert.
+    """
+    return optimize_workflow_fixture.verify_optimizer_workflow()
 
 
 @router.get("/evaluations/{evaluation_id}", response_model=EvaluationDetail)
