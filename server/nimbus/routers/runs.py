@@ -53,12 +53,13 @@ from nimbus.engine.model_factory import ModelFactory, build_model
 from nimbus.engine.runner import execute_run
 from nimbus.engine.schemas import RunRequest
 from nimbus.errors import (
+    BadRequestError,
     ConflictError,
     InternalError,
     NotFoundError,
     UpstreamError,
 )
-from nimbus.evals import admission, optimize_history
+from nimbus.evals import admission, optimize_history, optimize_selection
 from nimbus.evals import cloud as evals_cloud
 from nimbus.evals import compare as evals_compare
 from nimbus.evals import engine as evals_engine
@@ -73,7 +74,7 @@ from nimbus.evals.cloud import (
 from nimbus.evals.ddb_reader import EvalTable
 from nimbus.evals.events import EvalCompleteEvent
 from nimbus.evals.judge import JudgeFactory, get_judge_factory
-from nimbus.evals.schemas import EvaluationRequest
+from nimbus.evals.schemas import EvaluationRequest, OptimizeSelectionRequest
 from nimbus.mcp import client as mcp_client
 from nimbus.mcp.store import build_mcp_store
 from nimbus.schemas.runs import EvaluationDetail, Page, RunDetail, RunSummary
@@ -484,6 +485,30 @@ def optimize_history_preview(
     )
     preview["truncated"] = truncated
     return preview
+
+
+# Declared before ``/evaluations/{evaluation_id}``, like the previews above.
+@router.post("/evaluations/optimize-selection")
+def optimize_selection_preview(request: OptimizeSelectionRequest):
+    """Select suite cases within combined budgets, protecting pins and tags (#117).
+
+    Pure: the candidates (with their historical detections from #116) and the
+    constraints come in the request body, and the selection comes back with a
+    reason for every selected and omitted case. A request that cannot be
+    honored as asked answers ``feasible: False`` with the refusal reasons and
+    the constraints echoed unchanged; malformed input is a 400.
+    """
+    try:
+        return optimize_selection.select_budgeted_cases(
+            [candidate.model_dump() for candidate in request.candidates],
+            max_cases=request.max_cases,
+            max_cost_usd=request.max_cost_usd,
+            max_runtime_s=request.max_runtime_s,
+            pinned_ids=request.pinned_ids,
+            required_tags=request.required_tags,
+        )
+    except ValueError as error:
+        raise BadRequestError(str(error)) from error
 
 
 @router.get("/evaluations/{evaluation_id}", response_model=EvaluationDetail)
