@@ -58,7 +58,7 @@ from nimbus.errors import (
     NotFoundError,
     UpstreamError,
 )
-from nimbus.evals import admission
+from nimbus.evals import admission, optimize_history, optimize_selection
 from nimbus.evals import cloud as evals_cloud
 from nimbus.evals import compare as evals_compare
 from nimbus.evals import engine as evals_engine
@@ -73,10 +73,11 @@ from nimbus.evals.cloud import (
 from nimbus.evals.ddb_reader import EvalTable
 from nimbus.evals.events import EvalCompleteEvent
 from nimbus.evals.judge import JudgeFactory, get_judge_factory
-from nimbus.evals.schemas import EvaluationRequest
+from nimbus.evals.schemas import EvaluationRequest, OptimizeSelectionRequest
 from nimbus.mcp import client as mcp_client
 from nimbus.mcp.store import build_mcp_store
 from nimbus.schemas.runs import EvaluationDetail, Page, RunDetail, RunSummary
+from nimbus.spend import principal_from_claims
 from nimbus.store import history
 from nimbus.store.repo import HistoryRepo, get_history_repo, get_repo
 
@@ -423,6 +424,89 @@ def compare_evaluations(
     """
     loaded = [_load_evaluation(evaluation_id, repo, table).model_dump() for evaluation_id in ids]
     return evals_compare.build_comparison(loaded, baseline=baseline)
+
+
+#: How much history one optimize preview reads before it says it truncated.
+MAX_OPTIMIZE_HISTORY = 500
+
+
+# Declared before ``/evaluations/{evaluation_id}``, like ``compare`` above.
+@router.get("/evaluations/optimize-history")
+def optimize_history_preview(
+    suite_name: str,
+    since: datetime | None = None,
+    until: datetime | None = None,
+    reference_arm: str | None = None,
+    candidate_arm: str | None = None,
+    execution: str | None = None,
+    repo: HistoryRepo = Depends(get_repo),
+    table: EvalTable | None = Depends(get_eval_table),
+    claims: dict | None = Depends(get_claims),
+):
+    """Preview the compatible history of one suite for optimization (#115).
+
+    Reads stored suite evaluations in the window (either lane, never mixed)
+    and selects those whose case definitions, rubric and pass threshold match
+    the suite's latest completed run, with a reason for every exclusion.
+    Naming both arms adds their paired per-case outcomes. History recorded by
+    another signed-in user is excluded as restricted, without detail.
+    """
+    loaded: list[dict] = []
+    cursor: str | None = None
+    truncated = False
+    while True:
+        if execution == "cloud":
+            page = evals_cloud.list_evaluations(
+                evals_cloud.require_table(table), kind="suite", cursor=cursor, limit=100
+            )
+            items, cursor = page.items, page.next_cursor
+            loaded.extend(item.model_dump() for item in items)
+        else:
+            records, cursor = repo.list_evaluations(kind="suite", cursor=cursor, limit=100)
+            loaded.extend(
+                EvaluationDetail.model_validate(record).model_dump() for record in records
+            )
+        if len(loaded) >= MAX_OPTIMIZE_HISTORY:
+            truncated = cursor is not None
+            loaded = loaded[:MAX_OPTIMIZE_HISTORY]
+            break
+        if cursor is None:
+            break
+    principal = principal_from_claims(claims)
+    preview = optimize_history.select_compatible_history(
+        loaded,
+        suite_name=suite_name,
+        since=since,
+        until=until,
+        reference_arm=reference_arm,
+        candidate_arm=candidate_arm,
+        viewer_user=principal.user if principal else None,
+    )
+    preview["truncated"] = truncated
+    return preview
+
+
+# Declared before ``/evaluations/{evaluation_id}``, like ``optimize-history`` above.
+@router.post("/evaluations/optimize-selection")
+def optimize_selection_preview(payload: OptimizeSelectionRequest):
+    """Preview a budgeted case selection for suite optimization (#117).
+
+    Pure proxy to
+    :func:`nimbus.evals.optimize_selection.select_budgeted_cases`: the body
+    carries the candidate cases (with their historical cost, runtime and
+    detections) and the constraints -- combined limits, pinned cases, required
+    tags -- and the answer names every selected and omitted case with its
+    reason, the totals, and a refusal with reasons when the constraints cannot
+    be honored. Constraints are echoed unchanged, never dropped.
+    """
+    return optimize_selection.select_budgeted_cases(
+        [candidate.model_dump() for candidate in payload.candidates],
+        max_cases=payload.max_cases,
+        max_cost_usd=payload.max_cost_usd,
+        max_runtime_s=payload.max_runtime_s,
+        pinned_ids=payload.pinned_ids,
+        required_tags=payload.required_tags,
+    )
 
 
 @router.get("/evaluations/{evaluation_id}", response_model=EvaluationDetail)

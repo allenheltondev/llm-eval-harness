@@ -1,4 +1,4 @@
-"""Request models for ``POST /api/v1/evaluations``."""
+"""Request models for ``POST /api/v1/evaluations`` and the optimize previews."""
 
 from __future__ import annotations
 
@@ -535,3 +535,41 @@ class EvaluationRequest(BaseModel):
             assert self.suite is not None
             return self.suite.planned_runs
         return len(self.run_ids)
+
+
+class OptimizeSelectionCandidate(BaseModel):
+    """One candidate case for budgeted selection (#117).
+
+    Mirrors the dict :func:`nimbus.evals.optimize_selection.select_budgeted_cases`
+    takes: what history says about the case -- its tags (``category`` labels it
+    when ``tags`` is absent), mean cost and runtime (``None`` when never
+    priced), and the comparison ids of the regressions it catches.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    id: str
+    tags: list[str] | None = None
+    category: str | None = None
+    cost_usd: float | None = None
+    runtime_s: float | None = None
+    detections: list[str] = Field(default_factory=list)
+
+
+class OptimizeSelectionRequest(BaseModel):
+    """Body of ``POST /api/v1/evaluations/optimize-selection`` (#117).
+
+    The candidates plus the constraints: combined limits (case count, estimated
+    spend, serial runtime), pinned cases and required tags. All set limits are
+    enforced together; constraints that cannot be honored are refused with
+    reasons, never dropped.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    candidates: list[OptimizeSelectionCandidate]
+    max_cases: int | None = None
+    max_cost_usd: float | None = None
+    max_runtime_s: float | None = None
+    pinned_ids: list[str] = Field(default_factory=list)
+    required_tags: list[str] = Field(default_factory=list)
