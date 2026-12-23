@@ -52,6 +52,7 @@ from nimbus.cli import (
 from nimbus.cli.commands import EXIT_CANCELLED, EXIT_FAILED
 from nimbus.config import Settings
 from nimbus.errors import AppError
+from nimbus.evals import optimize_export
 from nimbus.evals.judge import DEFAULT_JUDGE_MODEL_ID
 from nimbus.providers import PROVIDERS
 from nimbus.store.db import init_db
@@ -73,6 +74,7 @@ COMMANDS: dict[str, Command] = {
     "mcp": mcp_commands.mcp,
     "keys": keys_commands.keys,
     "bench": bench.bench,
+    "optimize": optimize_export.optimize,
     "runs": commands.runs,
     "show": commands.show,
     "promote": commands.promote,
@@ -453,6 +455,37 @@ def build_parser() -> argparse.ArgumentParser:
     mcp_test.add_argument("id", help="the server's id")
 
     keys_commands.add_parser(subparsers, output)
+
+    optimize = subparsers.add_parser(
+        "optimize",
+        parents=[output],
+        help="export a smoke suite and check its report for drift",
+    )
+    optimize_actions = optimize.add_subparsers(
+        dest="optimize_command", metavar="ACTION", required=True
+    )
+    opt_export = optimize_actions.add_parser(
+        "export", parents=[output], help="write a smoke suite and a separate optimization report"
+    )
+    opt_export.add_argument("suite", type=Path, help="the source suite file (never modified)")
+    opt_export.add_argument("--case", action="append", required=True, metavar="ID",
+                            help="a case to keep (repeatable)")
+    opt_export.add_argument("--out", type=Path, required=True, help="where to write the smoke suite")
+    opt_export.add_argument("--report", type=Path, required=True, help="where to write the report")
+    opt_export.add_argument("--required-tag", action="append", metavar="TAG",
+                            help="a tag the selection must keep covering (repeatable)")
+    opt_export.add_argument("--evaluation", action="append", metavar="ID",
+                            help="a source evaluation id to record (repeatable)")
+    opt_export.add_argument("--force", action="store_true", help="replace existing output files")
+    opt_recheck = optimize_actions.add_parser(
+        "recheck", parents=[output], help="check a report against the current suite; exit 1 if stale"
+    )
+    opt_recheck.add_argument("report", type=Path, help="the optimization report file")
+    opt_recheck.add_argument("suite", type=Path, help="the current suite file")
+    opt_recheck.add_argument("--history", type=Path,
+                             help="JSON/YAML list of new comparisons {id, reference, candidate}")
+    opt_recheck.add_argument("--required-tag", action="append", metavar="TAG",
+                             help="override the report's required tags (repeatable)")
 
     bench_parser = subparsers.add_parser(
         "bench",
