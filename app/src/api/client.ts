@@ -45,6 +45,9 @@ import type {
   McpServerUpdate,
   McpTestResult,
   ModelComparison,
+  OptimizeHistoryParams,
+  OptimizeHistoryPreview,
+  OptimizeWorkflowVerification,
   ModelListResponse,
   Page,
   RunDetail,
@@ -234,6 +237,28 @@ const evaluations = {
   ): Promise<ModelComparison> =>
     http.get<ModelComparison>('/evaluations/compare', {
       query: { ids, baseline: options.baseline },
+      signal: options.signal
+    }),
+
+  /**
+   * `GET /evaluations/optimize-history` — the compatible history of one suite
+   * for optimization, with exclusion reasons and optional paired arms (#115).
+   */
+  optimizeHistory: (
+    params: OptimizeHistoryParams,
+    options: CallOptions = {}
+  ): Promise<OptimizeHistoryPreview> =>
+    http.get<OptimizeHistoryPreview>('/evaluations/optimize-history', {
+      query: { ...params },
+      signal: options.signal
+    }),
+
+  /**
+   * `GET /evaluations/optimize-workflow` — the deterministic optimizer-workflow
+   * fixture and its verification (#121). Pure: no history read, no provider call.
+   */
+  optimizeWorkflow: (options: CallOptions = {}): Promise<OptimizeWorkflowVerification> =>
+    http.get<OptimizeWorkflowVerification>('/evaluations/optimize-workflow', {
       signal: options.signal
     }),
 
