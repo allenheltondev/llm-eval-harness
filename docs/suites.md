@@ -734,6 +734,21 @@ judge's reasoning, assertion details and error messages would push past that,
 they are cut shorter — dropped entirely (`null`) if need be — and the result
 carries `truncated: true`. A text cut short ends in `…`.
 
+## Optimizing a suite from its history
+
+**Optimize** in the Evals tab previews which past evaluations of a named suite
+are *compatible* with it — the same case definitions (matched by case id, so
+reordering changes nothing), the same rubric and judge, and the same pass
+threshold — within a date window. The latest completed run of the suite in the
+window states the definition; everything else is listed as excluded with its
+reason (a changed case, a different rubric or threshold, an unfinished or
+out-of-window run, or history recorded by another user, which is reported
+without detail). Picking a reference and a candidate arm pairs their per-case
+outcomes; repeats stay inside their own evaluation and are never pooled, and
+a missing result, an error and a failure are kept distinct. The same selection
+is `GET /api/v1/evaluations/optimize-history?suite_name=…` (with `since`,
+`until`, `reference_arm`, `candidate_arm` and `execution=cloud` as needed).
+
 ## Not built yet
 
 - **Launching suites from the web UI.** A suite evaluation already appears in
