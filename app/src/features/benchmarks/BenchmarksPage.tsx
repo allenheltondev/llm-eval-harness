@@ -27,6 +27,7 @@ import type { BenchmarkReport, BenchmarkTaskRan } from '../../api'
 import { selectBaseline, useBenchmarkStore } from '../../stores'
 import { BenchEditor, NewBenchForm } from './BenchBuilder'
 import ProductionCard from './ProductionCard'
+import AttemptCompareNote from '../../components/AttemptCompareNote'
 import { SuitesPanel } from './SuitesPanel'
 import {
   armRows,
@@ -869,6 +870,7 @@ function TasksCard({ report }: { report: BenchmarkReport }) {
             task: the commit its jobs started from, or why its arms do not compare.
           </p>
         </div>
+        <AttemptCompareNote where="benchmarks" />
         <StatusLegend statuses={shown} />
         {partial && (
           <p className="text-xs text-muted-foreground">

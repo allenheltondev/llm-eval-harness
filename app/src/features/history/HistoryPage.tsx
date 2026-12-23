@@ -34,6 +34,7 @@ import {
   type HistoryFilters
 } from '../../stores'
 import CompareView from './CompareView'
+import AttemptCompareNote from '../../components/AttemptCompareNote'
 import RunDetailView from './RunDetailView'
 
 const STATUS_OPTIONS = ['completed', 'error', 'cancelled']
@@ -526,6 +527,7 @@ export default function HistoryPage({ runId = null, onSelectRun }: HistoryPagePr
             <h2 id="history-heading" className="card-title">
               Run history
             </h2>
+            <AttemptCompareNote where="history" />
             <div className="flex flex-wrap items-center gap-3">
               {/* A lone inline toggle: the package's Field stacks its label
                   above the control, which does not suit a toolbar checkbox. */}
