@@ -722,6 +722,60 @@ export interface OptimizeHistoryParams {
   execution?: 'cloud'
 }
 
+/** One candidate case for budgeted selection (`evals/optimize_selection.py`, #117). */
+export interface OptimizeSelectionCandidate {
+  id: string
+  tags?: string[] | null
+  category?: string | null
+  cost_usd?: number | null
+  runtime_s?: number | null
+  detections?: string[]
+}
+
+/** `POST /evaluations/optimize-selection` — budgeted selection with protected coverage (#117). */
+export interface OptimizeSelectionResult {
+  feasible: boolean
+  selected_ids: string[]
+  selected: Array<{
+    id: string
+    reason: string
+    tags: string[]
+    cost_usd: number | null
+    runtime_s: number | null
+    covers?: string[]
+    new_detections?: string[]
+  }>
+  omitted: Array<{ id: string; reason: string }>
+  reasons: Array<{ code: string; message: string; [key: string]: unknown }>
+  constraints: {
+    max_cases: number | null
+    max_cost_usd: number | null
+    max_runtime_s: number | null
+    pinned_ids: string[]
+    required_tags: string[]
+  }
+  totals: {
+    cases: number
+    cost_usd: number | null
+    runtime_s: number | null
+    unknown_cost_count: number
+    unknown_runtime_count: number
+    detections: number
+    omitted: number
+  }
+  covered_tags: string[]
+  heuristic: string
+}
+
+export interface OptimizeSelectionParams {
+  candidates: OptimizeSelectionCandidate[]
+  max_cases?: number | null
+  max_cost_usd?: number | null
+  max_runtime_s?: number | null
+  pinned_ids?: string[]
+  required_tags?: string[]
+}
+
 /** Local determinism metrics merged with the judge's metrics (`evals/metrics.py`). */
 export interface EvaluationMetrics {
   runs_analyzed?: number

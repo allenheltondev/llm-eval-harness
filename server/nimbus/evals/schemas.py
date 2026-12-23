@@ -535,3 +535,41 @@ class EvaluationRequest(BaseModel):
             assert self.suite is not None
             return self.suite.planned_runs
         return len(self.run_ids)
+
+
+class OptimizeSelectionCandidate(BaseModel):
+    """One candidate case for budgeted selection (#117).
+
+    Mirrors the candidate dict :func:`nimbus.evals.optimize_selection.select_budgeted_cases`
+    takes: the case id, its tags (``category`` is the fallback label, as in
+    #116), the per-run cost/runtime estimates (``None`` = unknown), and the
+    historical regressions it catches (comparison ids from #116).
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    id: str
+    tags: list[str] | None = None
+    category: str | None = None
+    cost_usd: float | None = None
+    runtime_s: float | None = None
+    detections: list[str] = Field(default_factory=list)
+
+
+class OptimizeSelectionRequest(BaseModel):
+    """Body of ``POST /api/v1/evaluations/optimize-selection`` (#117).
+
+    The candidates come from the caller (#116's reliability analysis); the
+    limits, pins and required tags are enforced together by
+    :func:`nimbus.evals.optimize_selection.select_budgeted_cases`. Unknown
+    fields are ignored, like ``EvaluationRequest``.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    candidates: list[OptimizeSelectionCandidate] = Field(default_factory=list)
+    max_cases: int | None = None
+    max_cost_usd: float | None = None
+    max_runtime_s: float | None = None
+    pinned_ids: list[str] = Field(default_factory=list)
+    required_tags: list[str] = Field(default_factory=list)
