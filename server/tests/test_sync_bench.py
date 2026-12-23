@@ -9,7 +9,10 @@ from typing import Any
 import httpx
 import pytest
 
-from nimbus.agentjobs.benches import BenchStore, UpdraftClient
+from nimbus.agentjobs.benches import BenchStore, UpdraftClient, cell_key
+from nimbus.agentjobs.benchmark import MAX_CELLS
+from nimbus.agentjobs.ingestion import ingestion
+from nimbus.agentjobs.schemas import JobFinished
 from nimbus.agentjobs.store import AgentJobStore
 from nimbus.agentjobs.sync import sync_jobs
 from nimbus.agentjobs.updraft import UpdraftInstallationError
@@ -241,7 +244,7 @@ async def test_a_sync_out_of_time_leaves_the_rest_for_the_next(sent, updraft, ta
 
     def once() -> dict[str, Any]:
         jobs = AgentJobStore(table)
-        return sync_jobs(bench, store, [], jobs, updraft.client(), budget=2.0)
+        return sync_jobs(bench, store, [], jobs, updraft.client(), budget=2.0)[0]
 
     assert counts(once()) == {"asked": 2, "running": 2, "not_asked": 1}
     once()
@@ -260,3 +263,141 @@ async def test_a_task_the_bench_does_not_have_is_refused(server, sent, updraft):
         server, "sync_bench", {"benchmark_id": "b1", "task_id": "t9"}
     )
     assert counts(await sync(server, task_id="t1"))["asked"] == 3
+
+
+class LaggingTable(FakeTable):
+    """A table whose index, as DynamoDB's may, has yet to show what was put since ``behind``."""
+
+    behind: int | None = None
+
+    def query(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        if self.behind is None or kwargs.get("IndexName") is None:
+            return super().query(*args, **kwargs)
+        shown = FakeTable()
+        shown.items = self.items[: self.behind]
+        return shown.query(*args, **kwargs)
+
+
+class TestBeforeTheIndexShowsWhatWasStored:
+    @pytest.fixture
+    def table(self) -> LaggingTable:
+        return LaggingTable()
+
+    async def test_a_sync_does_not_wait_for_a_job_it_just_stored(
+        self, server, sent, updraft, table
+    ):
+        table.behind = len(table.items)
+        updraft.finish("codex")
+        answer = await sync(server)
+        assert answer["stored"] == 1
+        assert {e["job_id"] for e in answer["ingestion"]["waiting"]} == {"j-flash", "j-kiro"}
+        # The report has only the index to read: it says the job is on its way, not lost.
+        found = (await report(server))["ingestion"]
+        why = {e["job_id"]: e["reason"] for e in found["waiting"]}
+        assert why["j-codex"] == "just_stored"
+        assert found["needs_attention"] is False
+
+    async def test_grade_bench_grades_the_jobs_it_just_stored(
+        self, server, sent, repos, updraft, table
+    ):
+        table.behind = len(table.items)
+        updraft.finish("codex", head=repos.head("first\nsecond\n", 34))
+        updraft.finish("flash")
+        before = len(sent.started)
+        answer = await call(server, "grade_bench", {"benchmark_id": "b1"})
+        states = {job["job"].partition("#")[2]: job["state"] for job in answer["jobs"]}
+        assert states == {"j-codex": "queued", "j-flash": "graded"}
+        assert len(sent.started) == before + 1
+
+
+def put(table: FakeTable, team: str, stack: str, **more: Any) -> None:
+    job = JobFinished.model_validate(event(team, head=None, stack=stack, **more)["detail"])
+    AgentJobStore(table).put(job)
+
+
+async def test_another_stacks_job_of_the_same_id_is_not_this_dispatchs(
+    server, sent, updraft, table
+):
+    put(table, "codex", "updraft-staging", outcome="failed", updraftOutcome="failed")
+    # Updraft says ours is running, so what is here is not it.
+    answer = await sync(server)
+    assert counts(answer) == {"asked": 3, "running": 3}
+    assert "j-codex" in {e["job_id"] for e in answer["ingestion"]["waiting"]}
+    assert cells(await report(server))["codex"]["outcome"] == "pending"
+    graded = await call(server, "grade_bench", {"benchmark_id": "b1"})
+    assert graded["jobs"] == []
+
+    updraft.finish("codex", stack="updraft-cloud")
+    answer = await sync(server)
+    assert answer["stored"] == 1
+    assert "j-codex" not in {e["job_id"] for e in answer["ingestion"]["waiting"]}
+    codex = cells(await report(server))["codex"]
+    assert (codex["outcome"], len(codex["trials"])) == ("success", 1)
+    graded = await call(server, "grade_bench", {"benchmark_id": "b1"})
+    assert [job["job"] for job in graded["jobs"]] == ["updraft-cloud#j-codex"]
+
+
+async def test_two_stacks_jobs_of_one_id_count_as_neither_until_updraft_says(
+    server, sent, updraft, table
+):
+    for stack in ("updraft-staging", "updraft-cloud"):
+        put(table, "codex", stack)
+    assert cells(await report(server))["codex"]["outcome"] == "pending"
+    updraft.finish("codex", stack="updraft-cloud")
+    await sync(server)
+    assert cells(await report(server))["codex"]["outcome"] == "success"
+
+
+async def test_one_answer_tells_the_stack_of_the_benchs_other_jobs(server, sent, updraft, table):
+    for team in ("flash", "codex", "kiro"):
+        put(table, team, "updraft-cloud")
+        updraft.finish(team, stack="updraft-cloud")
+    assert counts(await sync(server)) == {"asked": 1, "stored": 1}
+    assert counts(await sync(server)) == {}
+
+
+async def test_an_updraft_the_job_was_not_dispatched_to_changes_nothing(
+    server, sent, updraft, table
+):
+    BenchStore(table).put_sync("b1", "j-codex", {"state": "running", "stack": "updraft-cloud"})
+    updraft.finish("codex", stack="updraft-staging")
+    answer = await sync(server)
+    (codex,) = [e for e in answer["ingestion"]["waiting"] if e["job_id"] == "j-codex"]
+    assert "not the one the job was dispatched to" in codex["last_sync"]["error"]
+    assert codex["last_sync"]["stack"] == "updraft-cloud"
+    assert AgentJobStore(table).page(limit=10)[0] == []
+
+
+def test_a_large_pending_grid_is_explained_in_a_few_reads():
+    class Counting(FakeTable):
+        reads = 0
+
+        def query(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            self.reads += 1
+            return super().query(*args, **kwargs)
+
+        def get_item(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            self.reads += 1
+            return super().get_item(*args, **kwargs)
+
+    tasks, teams = [f"t{n}" for n in range(MAX_CELLS // 8)], [f"a{n}" for n in range(8)]
+    bench = {
+        "benchmark_id": "b1",
+        "tasks": [{"id": task} for task in tasks],
+        "teams": teams,
+        "trials": 1,
+    }
+    done = {
+        cell_key(task, team, 1): {"status": 202, "job_id": f"j-{task}-{team}"}
+        for task in tasks
+        for team in teams
+    }
+    table = Counting()
+    store = AgentJobStore(table)
+    store.put_rejection(f"j-{tasks[-1]}-a7", "42", "bad", stack="updraft-cloud")
+    found = ingestion(bench, done, [], store)
+    assert table.reads <= 3
+    assert found["dispatched"] == found["waiting_total"] == MAX_CELLS
+    # Named first, though it is the grid's last, and the rest only counted.
+    assert found["waiting"][0]["reason"] == "event_rejected"
+    assert len(found["waiting"]) == 100

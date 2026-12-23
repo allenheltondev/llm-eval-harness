@@ -31,9 +31,11 @@ from nimbus.store import ddb_items
 from nimbus.store.ddb_items import GSI1_INDEX_NAME, GSI1_PK, GSI1_SK, META_SK
 
 AGENTJOB_PARTITION = "AGENTJOB"
-#: An event that could not be stored: ``pk AGENTJOB#REJECTED#{jobId}``, never in a listing.
+#: The events that could not be stored: one partition, read whole, never in a listing.
 #: Under the jobs' prefix, the only keys the ingest function may write.
-REJECTED_SK = "REJECTED"
+REJECTED_PARTITION = "AGENTJOB#REJECTED"
+#: The most of them one read takes: some 1 MB pages, so a bounded part of a request.
+MAX_REJECTIONS = 5000
 REJECTED_TTL_SECONDS = 90 * 24 * 60 * 60
 #: Page size while walking a time range for a comparison.
 SCAN_PAGE_SIZE = 200
@@ -50,8 +52,8 @@ def job_key(stack: str, job_id: str) -> str:
     return f"{AGENTJOB_PARTITION}#{stack}#{job_id}"
 
 
-def rejected_key(job_id: str) -> dict[str, str]:
-    return {"pk": f"{AGENTJOB_PARTITION}#{REJECTED_SK}#{job_id}", "sk": REJECTED_SK}
+def rejected_key(stack: str | None, job_id: str) -> dict[str, str]:
+    return {"pk": REJECTED_PARTITION, "sk": job_ref(stack or "", job_id)}
 
 
 def job_ref(stack: str, job_id: str) -> str:
@@ -192,14 +194,22 @@ class AgentJobStore:
         return item
 
     def put_rejection(
-        self, job_id: str, tenant_id: str, error: str, *, at: datetime | None = None
+        self,
+        job_id: str,
+        tenant_id: str,
+        error: str,
+        *,
+        stack: str | None = None,
+        at: datetime | None = None,
     ) -> None:
         """Record that an event of a job came and could not be read, and why (field names and
         error types, never the event's values)."""
         at = at or datetime.now(UTC)
         self._table.put_item(
             Item={
-                **rejected_key(job_id),
+                **rejected_key(stack, job_id),
+                "job_id": job_id,
+                "stack": stack,
                 "tenant_id": tenant_id,
                 "error": error[:1000],
                 "rejected_at": at.astimezone(UTC).isoformat(),
@@ -207,16 +217,32 @@ class AgentJobStore:
             }
         )
 
-    def rejection(self, job_id: str) -> dict[str, Any] | None:
-        """Why the job's last unreadable event was rejected, and when; ``None`` with none."""
-        item = self._table.get_item(Key=rejected_key(job_id)).get("Item")
-        if not item or not self._sees(item):
-            return None
-        return {"error": item["error"], "rejected_at": item["rejected_at"]}
+    def rejections(self) -> dict[str, list[dict[str, Any]]]:
+        """Why jobs' last unreadable events were rejected, and when, by job id: one per stack
+        that sent one. One read for all of them, however many jobs are asked after."""
+        found: dict[str, list[dict[str, Any]]] = {}
+        query: dict[str, Any] = {"KeyConditionExpression": Key("pk").eq(REJECTED_PARTITION)}
+        read = 0
+        while read < MAX_REJECTIONS:
+            response = self._table.query(**query, Limit=MAX_REJECTIONS - read)
+            items = response.get("Items", [])
+            read += len(items)
+            for item in items:
+                if self._sees(item):
+                    found.setdefault(item["job_id"], []).append(
+                        {key: item.get(key) for key in ("stack", "error", "rejected_at")}
+                    )
+            if not response.get("LastEvaluatedKey"):
+                break
+            query["ExclusiveStartKey"] = response["LastEvaluatedKey"]
+        return found
 
     def get(self, ref: str) -> dict[str, Any] | None:
         """One job by its ``{stack}#{jobId}`` id, or ``None``."""
-        response = self._table.get_item(Key={"pk": f"{AGENTJOB_PARTITION}#{ref}", "sk": META_SK})
+        # Consistent: a grading reads the jobs its own request has just stored.
+        response = self._table.get_item(
+            Key={"pk": f"{AGENTJOB_PARTITION}#{ref}", "sk": META_SK}, ConsistentRead=True
+        )
         item = response.get("Item")
         return record_of(item) if item and self._sees(item) else None
 

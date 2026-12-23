@@ -31,6 +31,7 @@ from nimbus.agentjobs.benches import (
     progress,
     run_bench,
 )
+from nimbus.agentjobs.dispatches import Dispatches
 from nimbus.agentjobs.evidence import (
     MAX_JUSTIFICATION,
     GradesBody,
@@ -50,7 +51,7 @@ from nimbus.agentjobs.preflight import (
     team_history,
 )
 from nimbus.agentjobs.store import AgentJobStore
-from nimbus.agentjobs.sync import GRADE_SYNC_BUDGET_SECONDS, sync_jobs
+from nimbus.agentjobs.sync import GRADE_SYNC_BUDGET_SECONDS, sync_jobs, with_stored
 from nimbus.agentjobs.teams import require_runnable
 from nimbus.agentjobs.updraft_key import current_key, require_owned
 from nimbus.agentjobs.validation_runs import (
@@ -445,11 +446,12 @@ def sync_bench(
     jobs = _require_jobs(jobs)
     bench = store.require(benchmark_id)
     _require_task(bench, task_id)
-    answer = sync_jobs(bench, store, _stored_jobs(bench, jobs), jobs, updraft, task_id=task_id)
+    known = _stored_jobs(bench, jobs)
+    answer, fetched = sync_jobs(bench, store, known, jobs, updraft, task_id=task_id)
     answer["ingestion"] = ingestion(
         bench,
         store.cells(benchmark_id),
-        _stored_jobs(bench, jobs),
+        with_stored(known, fetched),
         jobs,
         syncs=store.syncs(benchmark_id),
         installations=tenant.installations,
@@ -507,7 +509,7 @@ def grade_bench(
     if isinstance(updraft, AppError):
         synced: dict[str, Any] = {"asked": 0, "stored": 0, "error": updraft.message}
     else:
-        synced = sync_jobs(
+        synced, fetched = sync_jobs(
             bench,
             store,
             finished,
@@ -516,8 +518,9 @@ def grade_bench(
             task_id=body.task_id,
             budget=GRADE_SYNC_BUDGET_SECONDS,
         )
-        if synced["stored"]:
-            finished = _stored_jobs(bench, jobs)
+        finished = with_stored(finished, fetched)
+    done, syncs = store.cells(benchmark_id), store.syncs(benchmark_id)
+    finished = Dispatches(bench, done, syncs).own(finished)
     answer = request_grades(
         bench,
         task_id=body.task_id,
@@ -536,10 +539,10 @@ def grade_bench(
     answer["sync"] = synced
     answer["ingestion"] = ingestion(
         bench,
-        store.cells(benchmark_id),
+        done,
         finished,
         jobs,
-        syncs=store.syncs(benchmark_id),
+        syncs=syncs,
         installations=tenant.installations,
         task_id=body.task_id,
     )

@@ -18,9 +18,10 @@ from fastapi import APIRouter, Depends, Query
 from nimbus.agentjobs.benches import BenchStore, pinned_base, progress, tag_summary
 from nimbus.agentjobs.benchmark import MAX_TRIALS, benchmark_report, comparability, list_runs
 from nimbus.agentjobs.compare import DEFAULT_KIND, GroupBy, compare_jobs
+from nimbus.agentjobs.dispatches import Dispatches
 from nimbus.agentjobs.evidence import grading_definitions
 from nimbus.agentjobs.grades import GradeStore, attach
-from nimbus.agentjobs.ingestion import ingestion, needs_attention
+from nimbus.agentjobs.ingestion import ingestion
 from nimbus.agentjobs.production import benchmark_context, production_comparison
 from nimbus.agentjobs.store import AgentJobStore
 from nimbus.agentjobs.validations import ValidationStore
@@ -276,6 +277,10 @@ def get_benchmark_report(
         since = max(created, latest_start)
     start, end = _window(since, until)
     jobs, truncated = store.between(start, end)
+    if bench is not None:
+        # Another Updraft stack's jobs with the same ids are not this bench's.
+        done, syncs = benches.cells(benchmark_id), benches.syncs(benchmark_id)
+        jobs = Dispatches(bench, done, syncs).own(jobs)
     if grades is not None:
         jobs = attach(jobs, grades.of(benchmark_id))
     described = bench is not None and not (arm or task or trials)
@@ -314,13 +319,13 @@ def get_benchmark_report(
             jobs = store.of_benchmark(benchmark_id, max(created, oldest), now)
         report["ingestion"] = ingestion(
             bench,
-            benches.cells(benchmark_id),
+            done,
             jobs,
             store,
-            syncs=benches.syncs(benchmark_id),
+            syncs=syncs,
             installations=tenant.installations,
         )
-        if needs_attention(report["ingestion"]):
+        if report["ingestion"].get("needs_attention"):
             report["warnings"].append(report["ingestion"]["message"])
         report["tags"] = tag_summary(report, {t["id"]: t.get("tags") or [] for t in bench["tasks"]})
     # A benchmark nothing has reported and nobody described is not one this server knows.
@@ -386,6 +391,8 @@ def compare_benchmark_with_production(
         if job.get("finished_at") and start <= datetime.fromisoformat(job["finished_at"]) <= end
     ]
     bench = benches.get(benchmark_id) if benches is not None else None
+    if bench is not None:
+        jobs = Dispatches(bench, benches.cells(benchmark_id), benches.syncs(benchmark_id)).own(jobs)
     comparison = production_comparison(
         report,
         production,

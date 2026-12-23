@@ -781,15 +781,18 @@ class BenchStore:
             **self._results(benchmark_id, RUN_PREFIX),
         }
 
-    def put_sync(self, benchmark_id: str, job_id: str, result: Mapping[str, Any]) -> None:
-        """Record what asking Updraft about a dispatched job found, in place of the last."""
+    def put_sync(self, benchmark_id: str, job_id: str, result: Mapping[str, Any]) -> dict[str, Any]:
+        """Record what asking Updraft about a dispatched job found, in place of the last;
+        returns what is on record."""
+        record = {**result, "at": _now()}
         self._table.put_item(
             Item={
                 "pk": self._pk(benchmark_id),
                 "sk": f"{SYNC_PREFIX}{job_id}",
-                "result": ddb_items.dump_json({**result, "at": _now()}),
+                "result": ddb_items.dump_json(record),
             }
         )
+        return record
 
     def syncs(self, benchmark_id: str) -> dict[str, dict[str, Any]]:
         """What asking about each dispatched job last found, by job id."""

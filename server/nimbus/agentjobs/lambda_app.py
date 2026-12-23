@@ -93,7 +93,9 @@ def record_rejection(event: dict[str, Any], store: AgentJobStore, error: str) ->
             isinstance(each, str) and _IDENTITY.fullmatch(each) for each in (job_id, tenant)
         ):
             return
-        store.put_rejection(job_id, tenant, error)
+        stack = detail.get("stack")
+        known = isinstance(stack, str) and _IDENTITY.fullmatch(stack)
+        store.put_rejection(job_id, tenant, error, stack=stack if known else None)
     except Exception as exc:  # noqa: BLE001 - never in place of the rejection
         logger.warning(json.dumps({"rejection_not_recorded": type(exc).__name__}))
 

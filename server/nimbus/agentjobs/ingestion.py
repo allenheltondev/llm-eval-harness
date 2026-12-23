@@ -19,15 +19,21 @@ from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from nimbus.agentjobs.benches import cell_key, cells, dispatched
+from nimbus.agentjobs.dispatches import RUNNING, Dispatches
 from nimbus.agentjobs.store import AgentJobStore
-from nimbus.agentjobs.sync import RUNNING
+from nimbus.agentjobs.sync import STORED
 
 #: Why a job is waited for: Updraft said it is running when last asked, no event of it came, or
-#: one did and could not be read.
+#: one did and could not be read. ``just_stored``: it was fetched, and the listing has yet to
+#: show it.
 STILL_RUNNING = "running"
+JUST_STORED = "just_stored"
 NO_EVENT = "no_event"
 EVENT_REJECTED = "event_rejected"
+#: The most waiting jobs named in one answer; the rest are counted.
+MAX_WAITING_SHOWN = 100
+#: Which are named first.
+_URGENCY = (EVENT_REJECTED, NO_EVENT, STILL_RUNNING, JUST_STORED)
 #: A dispatch is recorded once Updraft has answered, so a job may finish just before.
 REPLAY_SLACK = timedelta(hours=1)
 #: The longest window Updraft replays, and how long it keeps a finished job's summary.
@@ -49,17 +55,21 @@ def ingestion(
     """Where the bench's dispatched jobs (or ``task_id``'s) stand here.
 
     ``done`` is the bench's cells on record (:meth:`.benches.BenchStore.cells`), ``jobs`` all
-    of its stored jobs, ``syncs`` what asking about each last found
+    of its stored jobs (another Updraft stack's with the same ids do not count:
+    :class:`.dispatches.Dispatches`), ``syncs`` what asking about each last found
     (:meth:`.benches.BenchStore.syncs`), and ``installations`` the caller's, to name in what
     to do."""
     now = now or datetime.now(UTC)
-    stored = {job.get("job_id") for job in jobs}
+    known = Dispatches(bench, done, syncs or {})
+    stored = {job.get("job_id") for job in known.own(jobs)}
     sent = [
-        (task["id"], team, trial, result)
-        for task, team, trial in cells(bench)
-        if task_id in (None, task["id"])
-        and dispatched(result := done.get(cell_key(task["id"], team, trial)) or {})
+        (task, team, trial, result)
+        for task, team, trial, result in known.sent
+        if task_id in (None, task)
     ]
+    # One read for the whole grid, and none when nothing is waited for.
+    late = any(result.get("job_id") not in stored for *_, result in sent)
+    rejections = store.rejections() if late else {}
     waiting: list[dict[str, Any]] = []
     for task, team, trial, result in sent:
         job_id = result.get("job_id")
@@ -73,21 +83,35 @@ def ingestion(
             "dispatched_at": result.get("at"),
             "reason": NO_EVENT,
             # What asking Updraft last found: ``at``, ``state`` and ``error``; null when never.
-            "last_sync": dict(asked) if (asked := (syncs or {}).get(str(job_id))) else None,
+            "last_sync": dict(asked) if (asked := known.syncs.get(str(job_id))) else None,
         }
-        if asked and asked.get("state") == RUNNING:
+        state = (asked or {}).get("state")
+        stack = known.stack(str(job_id))
+        rejected = [
+            each
+            for each in rejections.get(str(job_id), ())
+            if stack is None or each["stack"] in (None, stack)
+        ]
+        if state == STORED:
+            entry["reason"] = JUST_STORED
+        elif rejected:
+            last = max(rejected, key=lambda each: each["rejected_at"])
+            entry.update(
+                reason=EVENT_REJECTED, error=last["error"], rejected_at=last["rejected_at"]
+            )
+        elif state == RUNNING:
             entry["reason"] = STILL_RUNNING
-        rejected = store.rejection(str(job_id)) if job_id else None
-        if rejected is not None:
-            entry.update(reason=EVENT_REJECTED, **rejected)
         waiting.append(entry)
     answer: dict[str, Any] = {
         "dispatched": len(sent),
         "received": len(sent) - len(waiting),
-        "waiting": waiting,
+        "waiting": sorted(waiting, key=lambda each: _URGENCY.index(each["reason"]))[
+            :MAX_WAITING_SHOWN
+        ],
     }
     if not waiting:
         return answer
+    answer["waiting_total"] = len(waiting)
     # Of any repository, bench or none: whether events reach this stack at all.
     newest, _ = store.page(limit=100)
     last = newest[0] if newest else None
@@ -95,25 +119,24 @@ def ingestion(
         {key: last.get(key) for key in ("id", "finished_at", "received_at")} if last else None
     )
     answer["message"] = _message(waiting, last is not None)
+    # Whether what is waited for looks lost, rather than still on its way.
+    lost = [each for each in waiting if each["reason"] in (NO_EVENT, EVENT_REJECTED)]
+    answer["needs_attention"] = bool(lost) and (
+        last is None or any(e["reason"] == EVENT_REJECTED or e["last_sync"] for e in lost)
+    )
     if any(entry["reason"] == NO_EVENT for entry in waiting):
         answer["if_finished_in_updraft"] = _remedy(waiting, sorted(installations), now)
     return answer
 
 
-def needs_attention(found: Mapping[str, Any]) -> bool:
-    """Whether what is waited for looks lost, rather than still running."""
-    waiting = [entry for entry in found["waiting"] if entry["reason"] != STILL_RUNNING]
-    return bool(waiting) and (
-        found["last_job_received"] is None
-        or any(entry["reason"] == EVENT_REJECTED or entry["last_sync"] for entry in waiting)
-    )
-
-
 def _message(waiting: list[dict[str, Any]], any_received: bool) -> str:
     rejected = [entry for entry in waiting if entry["reason"] == EVENT_REJECTED]
     running = [entry for entry in waiting if entry["reason"] == STILL_RUNNING]
-    silent = len(waiting) - len(rejected) - len(running)
+    fetched = [entry for entry in waiting if entry["reason"] == JUST_STORED]
+    silent = len(waiting) - len(rejected) - len(running) - len(fetched)
     parts = []
+    if fetched:
+        parts.append(f"{len(fetched)} job(s) were just fetched and show in a moment.")
     if running:
         parts.append(f"{len(running)} dispatched job(s) were still running when last asked about.")
     if silent:

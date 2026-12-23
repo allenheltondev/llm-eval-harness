@@ -61,7 +61,8 @@ async def sync(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         for each in waiting
     ]
     _print(args, answer, rows, ["WAITING FOR", "TASK", "TEAM", "TRIAL", "REASON", "ERROR"], out)
-    _write(err, f"| {answer['stored']} job(s) stored, {len(waiting)} still waited for\n")
+    total = answer["ingestion"].get("waiting_total", len(waiting))
+    _write(err, f"| {answer['stored']} job(s) stored, {total} still waited for\n")
     if answer["error"]:
         _write(err, f"| Updraft could not be asked: {answer['error']}\n")
     return EXIT_FAILED if waiting else EXIT_OK

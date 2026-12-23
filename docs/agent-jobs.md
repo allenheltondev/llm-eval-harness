@@ -90,7 +90,10 @@ which needs `team-runs:read`), and store each finished one exactly as its event 
 background, and it works whether or not the events are on. Updraft keeps a job 30 days.
 
 An answer is stored only when it is the job that cell was dispatched as: its id and tags match,
-and its installation is the caller's. The sync's answer counts the jobs `asked` about: `stored`,
+and its installation is the caller's. Two Updraft stacks that ran the same bench made jobs with
+the same ids, so the answer's stack is kept too: only that stack's jobs then count as the
+bench's, in its report and its grading. A job already here is asked about once, until the
+bench's stack is known. The sync's answer counts the jobs `asked` about: `stored`,
 `running`, `not_found` and `failed`. `not_asked` are those there was no time for (call again), and
 `error` is set when no job could be asked about: the key, no answer, or an Updraft from before
 the route.
@@ -101,7 +104,8 @@ is known of the dispatched jobs with no result here:
 | Field | Meaning |
 |---|---|
 | `dispatched`, `received` | How many of the bench's jobs were started, and how many are on record here. |
-| `waiting[]` | Each of the others: task, team, trial, `job_id`, `dispatched_at`, `reason` and `last_sync` (`at`, `state`, `error`: what asking about it last found; `null` if never asked). `running`: Updraft said so when last asked. `no_event`: no event came, so it is still running or Updraft did not send it. `event_rejected`: one came and could not be read, with the `error` (field names, never values) and `rejected_at`. |
+| `waiting[]`, `waiting_total` | The others, at most 100 of them, those that need attention first, and how many there are: task, team, trial, `job_id`, `dispatched_at`, `reason` and `last_sync` (`at`, `state`, `error`: what asking about it last found; `null` if never asked). `running`: Updraft said so when last asked. `no_event`: no event came, so it is still running or Updraft did not send it. `event_rejected`: one came and could not be read, with the `error` (field names, never values) and `rejected_at`. `just_stored`: it was fetched, and the listing shows it in a moment. |
+| `needs_attention` | Whether some of them look lost, rather than still on their way. |
 | `last_job_received` | The newest finished job of the caller's installations, of any repository. `null` means none is on record, which is what events being off looks like. |
 | `if_finished_in_updraft` | The two admin calls below, filled in with the installation and window. |
 
