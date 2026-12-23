@@ -8,7 +8,12 @@ export default defineConfig({
     globals: true,
     setupFiles: ['./vitest.setup.ts'],
     css: true,
-    exclude: ['node_modules/**', 'dist/**'],
+    // `e2e/**` holds the Playwright specs (both `*.pw.ts` and the `*.spec.ts`
+    // files issue specs request, e.g. optimize-workflow.spec.ts #121); the
+    // `.spec.ts` suffix would otherwise match Vitest's default include glob and
+    // fail there (no `@playwright/test` runtime). Playwright's own testMatch
+    // picks them up instead.
+    exclude: ['node_modules/**', 'dist/**', 'e2e/**'],
     coverage: {
       provider: 'v8',
       include: ['src/**'],

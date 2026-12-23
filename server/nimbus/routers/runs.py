@@ -41,8 +41,9 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Iterator
 from contextlib import aclosing
 from datetime import datetime
+from typing import Any
 
-from fastapi import APIRouter, Depends, Query, Request, Response
+from fastapi import APIRouter, Body, Depends, Query, Request, Response
 from fastapi import status as http_status
 from fastapi.responses import StreamingResponse
 
@@ -53,12 +54,13 @@ from nimbus.engine.model_factory import ModelFactory, build_model
 from nimbus.engine.runner import execute_run
 from nimbus.engine.schemas import RunRequest
 from nimbus.errors import (
+    BadRequestError,
     ConflictError,
     InternalError,
     NotFoundError,
     UpstreamError,
 )
-from nimbus.evals import admission, optimize_history
+from nimbus.evals import admission, optimize_history, optimize_workflow_fixture
 from nimbus.evals import cloud as evals_cloud
 from nimbus.evals import compare as evals_compare
 from nimbus.evals import engine as evals_engine
@@ -484,6 +486,34 @@ def optimize_history_preview(
     )
     preview["truncated"] = truncated
     return preview
+
+
+# Declared before ``/evaluations/{evaluation_id}``, like the routes above.
+@router.get("/evaluations/optimize-workflow")
+def optimize_workflow_verification() -> dict[str, Any]:
+    """Verify the full optimizer workflow against the deterministic fixture (#121).
+
+    Pure and deterministic: the fixture is built in process (no stored history,
+    no live providers), so this answers the same totals, checks, curve, missed
+    cases, export and infeasible/missing-data examples on every call. It is the
+    server half of the browser walkthrough in ``docs/optimize-workflow.md``.
+    """
+    return optimize_workflow_fixture.verify_optimizer_workflow()
+
+
+@router.post("/evaluations/optimize-workflow/reopen")
+def optimize_workflow_reopen(export: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    """Reopen a downloaded optimizer-workflow export against the fixture (#121).
+
+    The body is the export JSON produced by
+    :func:`nimbus.evals.optimize_workflow_fixture.export_optimizer_selection`.
+    A malformed export answers ``400``; a well-formed one reports staleness and
+    the refreshed selection, so the UI can offer a refresh.
+    """
+    try:
+        return optimize_workflow_fixture.reopen_optimizer_export(export)
+    except ValueError as error:
+        raise BadRequestError(str(error), code="malformed_optimize_export") from error
 
 
 @router.get("/evaluations/{evaluation_id}", response_model=EvaluationDetail)
