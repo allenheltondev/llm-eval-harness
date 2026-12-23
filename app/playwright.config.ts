@@ -38,7 +38,7 @@ const PREINSTALLED_CHROMIUM = '/opt/pw-browsers/chromium'
  */
 export default defineConfig({
   testDir: './e2e',
-  testMatch: '**/*.pw.ts',
+  testMatch: ['**/*.pw.ts', '**/optimize-workflow.spec.ts'],
   fullyParallel: false,
   workers: 1,
   forbidOnly: !!process.env.CI,
