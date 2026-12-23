@@ -45,6 +45,10 @@ import type {
   McpServerUpdate,
   McpTestResult,
   ModelComparison,
+  OptimizeHistoryParams,
+  OptimizeHistoryPreview,
+  OptimizeSelectionParams,
+  OptimizeSelectionResult,
   ModelListResponse,
   Page,
   RunDetail,
@@ -234,6 +238,33 @@ const evaluations = {
   ): Promise<ModelComparison> =>
     http.get<ModelComparison>('/evaluations/compare', {
       query: { ids, baseline: options.baseline },
+      signal: options.signal
+    }),
+
+  /**
+   * `GET /evaluations/optimize-history` — the compatible history of one suite
+   * for optimization, with exclusion reasons and optional paired arms (#115).
+   */
+  optimizeHistory: (
+    params: OptimizeHistoryParams,
+    options: CallOptions = {}
+  ): Promise<OptimizeHistoryPreview> =>
+    http.get<OptimizeHistoryPreview>('/evaluations/optimize-history', {
+      query: { ...params },
+      signal: options.signal
+    }),
+
+  /**
+   * `POST /evaluations/optimize-selection` — a budgeted subset of cases with
+   * protected coverage: case-count, spend and serial-runtime limits enforced
+   * together, pinned cases and required tags first, then greedy distinct
+   * detections (#117). The server explains every omission and refusal.
+   */
+  optimizeSelection: (
+    params: OptimizeSelectionParams,
+    options: CallOptions = {}
+  ): Promise<OptimizeSelectionResult> =>
+    http.post<OptimizeSelectionResult>('/evaluations/optimize-selection', params, {
       signal: options.signal
     }),
 
