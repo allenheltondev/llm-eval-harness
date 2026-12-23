@@ -724,8 +724,28 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             answer["next"] = "There was no time for the not_asked jobs: call this again."
         elif answer["ingestion"]["waiting"]:
             answer["next"] = answer["ingestion"]["message"]
-        else:
+        elif not answer["ingestion"].get("unverified_note"):
             answer["next"] = "Every dispatched job is on record: call grade_bench."
+        if note := answer["ingestion"].get("unverified_note"):
+            answer["next"] = f"{answer['next']} {note}" if answer.get("next") else note
+        return answer
+
+    async def confirm_bench_source(
+        benchmark_id: BenchmarkId,
+        stack: Annotated[
+            str,
+            Field(
+                min_length=1,
+                max_length=128,
+                description="The Updraft stack, one of ingestion's unverified_stacks, as the "
+                "user named it.",
+            ),
+        ],
+    ) -> Any:
+        answer = await backend.request(
+            "POST", _path("benches", benchmark_id, "source"), json={"stack": stack}
+        )
+        answer["next"] = "Call grade_bench."
         return answer
 
     async def grade_bench(
@@ -814,7 +834,7 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             )
         else:
             answer["next"] = "Every finished job is graded: call get_bench_report."
-        if answer["ingestion"].get("unverified"):
+        if answer["ingestion"].get("unverified_note"):
             answer["next"] += " " + answer["ingestion"]["unverified_note"]
             if answer["sync"].get("error"):
                 answer["next"] += f" Updraft could not be asked: {answer['sync']['error']}."
@@ -840,6 +860,21 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             "ingestion naming what is still missing and why. Only jobs this bench dispatched, "
             "and only what Updraft itself answers. Calls no model and dispatches nothing; "
             "grade_bench does the same before it grades."
+        ),
+        annotations=WRITE,
+        requires=_requires_bench_stack,
+    )
+    registrar.register(
+        "confirm_bench_source",
+        confirm_bench_source,
+        title="Confirm which Updraft stack a bench ran on",
+        description=(
+            "Record the Updraft stack a bench was dispatched to, so that its jobs on record can "
+            "be graded. Only when ingestion says unverified and sync_bench cannot settle it, as "
+            "for jobs older than the 30 days Updraft keeps them, and only with the stack the "
+            "user names: never choose it yourself, even when there is one. It cannot be changed "
+            "afterwards. Takes no result: the stack must be one that sent stored jobs of this "
+            "bench's dispatches."
         ),
         annotations=WRITE,
         requires=_requires_bench_stack,

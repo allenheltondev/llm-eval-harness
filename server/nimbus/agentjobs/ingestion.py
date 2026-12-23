@@ -56,6 +56,7 @@ def ingestion(
     Updraft stack's with the same ids do not count), and ``installations`` the caller's, to
     name in what to do."""
     now = now or datetime.now(UTC)
+    jobs = list(jobs)
     stored = {job.get("job_id") for job in known.own(jobs)}
     sent = [
         (task, team, trial, result)
@@ -104,12 +105,15 @@ def ingestion(
         ],
     }
     unverified = len(sent) - len(waiting) if known.source is None else 0
-    if unverified:
+    if known.source is None and (stacks := known.stacks(jobs)):
         answer["unverified"] = unverified
+        answer["unverified_stacks"] = stacks
         answer["unverified_note"] = (
-            f"{unverified} job(s) on record here have the ids of dispatched ones, and Updraft has "
-            "not yet confirmed that they are this bench's and not another Updraft stack's. They "
-            "are shown, and graded once it has: sync_bench and grade_bench ask it."
+            "Jobs on record here have the ids of dispatched ones, and it is not yet confirmed "
+            "that they are this bench's and not another Updraft stack's, so they are not graded. "
+            "sync_bench and grade_bench ask Updraft. When it cannot say (it keeps a job 30 "
+            "days), ask the user which stack this bench was dispatched to, and call "
+            f"confirm_bench_source with it. Those that sent such jobs: {', '.join(stacks)}."
         )
     if not waiting:
         return answer

@@ -31,7 +31,7 @@ from nimbus.agentjobs.benches import (
     progress,
     run_bench,
 )
-from nimbus.agentjobs.dispatches import Dispatches
+from nimbus.agentjobs.dispatches import Dispatches, confirm_source
 from nimbus.agentjobs.evidence import (
     MAX_JUSTIFICATION,
     GradesBody,
@@ -374,6 +374,12 @@ class SyncBody(BaseModel):
     task_id: str | None = Field(default=None, min_length=1, max_length=64)
 
 
+class SourceBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    stack: str = Field(min_length=1, max_length=128)
+
+
 class GradeBody(ValidateBody):
     regrade_reason: str | None = Field(
         default=None, min_length=1, max_length=MAX_JUSTIFICATION, pattern=r"\S"
@@ -456,6 +462,24 @@ def sync_bench(
         task_id=task_id,
     )
     return answer
+
+
+@router.post("/benches/{benchmark_id}/source")
+def confirm_bench_source(
+    benchmark_id: str,
+    request: Request,
+    body: SourceBody,
+    store: BenchStore = Depends(get_bench_store),
+    jobs: AgentJobStore | None = Depends(get_agent_job_store),
+) -> dict[str, Any]:
+    """Confirm which Updraft stack the bench was dispatched to, where Updraft cannot say: its
+    jobs came as events and Updraft no longer has them. Only a stack that sent stored jobs of
+    the bench's dispatches is taken, and a source on record is never replaced. Asks Updraft
+    nothing."""
+    jobs = _require_jobs(jobs)
+    bench = store.require(benchmark_id)
+    by = recorder(getattr(request.state, "user", None))
+    return confirm_source(bench, store, _stored_jobs(bench, jobs), body.stack, by)
 
 
 @router.post("/benches/{benchmark_id}/grade")

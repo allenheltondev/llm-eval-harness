@@ -89,6 +89,7 @@ CELL_PREFIX = "CELL#"
 SYNC_PREFIX = "SYNC#"
 #: Which Updraft stack the bench's jobs are on (:mod:`nimbus.agentjobs.dispatches`).
 SOURCE_SK = "SOURCE"
+STACK_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 RUN_PREFIX = "RUN#"
 #: A run's record: sent with nothing accepted that Nimbus knows of, or accepted.
 ATTEMPTED = "attempted"
@@ -580,6 +581,8 @@ class UpdraftClient:
                     "message": answer.get("message") if answer.get("disposition") else None,
                     "team": answer.get("team"),
                     "base_sha": answer.get("baseSha"),
+                    # Only a newer Updraft says which stack it is.
+                    **({"stack": stack} if _is_stack(stack := answer.get("stack")) else {}),
                     "runs": [
                         {
                             "team": run.get("team"),
@@ -800,11 +803,18 @@ class BenchStore:
         ).get("Item")
         return item["stack"] if item else None
 
-    def claim_source(self, benchmark_id: str, stack: str) -> str:
-        """Record the bench's source unless it has one; returns the one on record."""
+    def claim_source(self, benchmark_id: str, stack: str, *, by: str | None = None) -> str:
+        """Record the bench's source unless it has one; returns the one on record. ``by`` is
+        who confirmed it, when Updraft itself did not."""
         try:
             self._table.put_item(
-                Item={"pk": self._pk(benchmark_id), "sk": SOURCE_SK, "stack": stack, "at": _now()},
+                Item={
+                    "pk": self._pk(benchmark_id),
+                    "sk": SOURCE_SK,
+                    "stack": stack,
+                    "at": _now(),
+                    **({"confirmed_by": by} if by else {}),
+                },
                 ConditionExpression=Attr("pk").not_exists(),
             )
         except ClientError as exc:
@@ -937,6 +947,11 @@ class BenchStore:
             kept = ddb_items.parse_json((stored or {}).get("result"), default={}) or {}
             return {k: v for k, v in kept.items() if k not in ("transport", "at")}
         return dict(result)
+
+
+def _is_stack(value: Any) -> bool:
+    """Whether an answer names the Updraft stack it is from, as its jobs' events do."""
+    return isinstance(value, str) and bool(STACK_PATTERN.fullmatch(value))
 
 
 def _condition_failed(exc: ClientError) -> bool:
@@ -1252,6 +1267,17 @@ def run_bench(
                     full.append(run.get("reason"))
         if answer.get("status") == 200:
             store.start_run(bench["benchmark_id"], run_key, record, answer.get("base_sha"))
+        #: Set when the jobs just started are on another stack than the bench's others.
+        elsewhere: str | None = None
+        if (stack := answer.get("stack")) and any(
+            dispatched(run) for run in answer.get("runs") or []
+        ):
+            source = store.claim_source(bench["benchmark_id"], stack)
+            if source != stack:
+                elsewhere = (
+                    f"Dispatched to the Updraft stack {stack}, but this bench's jobs are on "
+                    f"{source}: this job's result will not count"
+                )
         free = fresh and nothing_started(answer)
         #: Sent before with no answer known: what is refused now says nothing of that.
         lost = not fresh and record.get("state") == ATTEMPTED
@@ -1294,6 +1320,7 @@ def run_bench(
                     "job_id": run.get("job_id"),
                     "base_sha": answer.get("base_sha"),
                     **({"reason": run["reason"]} if run.get("reason") else {}),
+                    **({"message": elsewhere} if elsewhere and dispatched(run) else {}),
                 }
             else:
                 result = {

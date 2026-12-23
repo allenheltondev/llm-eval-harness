@@ -368,6 +368,7 @@ nimbus bench run --suite bench.yaml --preflight                 # what would run
 nimbus bench run --suite bench.yaml --yes                       # dispatch despite the preflight's warnings
 nimbus bench validate <benchmark-id>       # a stored bench: qualify its hidden tests, on the stack
 nimbus bench sync <benchmark-id>           # a stored bench: fetch its finished jobs from Updraft
+nimbus bench source <benchmark-id> <stack> # a stored bench: confirm the Updraft stack it ran on
 nimbus bench grade <benchmark-id>          # a stored bench: run them on each job's head, on the stack
 nimbus bench report <benchmark-id> [--json]  # the paired report, any time later
 nimbus bench runs                          # recent benchmarks
@@ -553,7 +554,10 @@ resolved, and is refused when such a file follows it.
 `nimbus bench sync BENCHMARK_ID [--task ID] [--json]` fetches the dispatched jobs that finished
 in Updraft and have no result on the stack ([A dispatched job that stays
 pending](agent-jobs.md#a-dispatched-job-that-stays-pending)). It exits 0 only when none is
-still waited for. `grade` does the same first.
+still waited for and those on record can be graded. `grade` does the same first.
+
+`nimbus bench source BENCHMARK_ID STACK` confirms which Updraft stack the bench was dispatched to,
+for jobs on record that Updraft no longer has. It cannot be changed afterwards.
 
 `nimbus bench grade BENCHMARK_ID [--task ID] [--rerun] [--regrade-reason TEXT] [--after JOB]
 [--json]` runs the hidden tests on each finished job's pull request head. It is the MCP tool

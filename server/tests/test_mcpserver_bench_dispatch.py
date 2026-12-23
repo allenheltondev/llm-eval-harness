@@ -134,6 +134,7 @@ def test_every_tool_is_bench_write_but_the_preflight():
         "launch_bench_suite",
         "validate_bench",
         "sync_bench",
+        "confirm_bench_source",
         "grade_bench",
     }
     assert bench_dispatch.SPENDING_TOOLS == ("dispatch_bench",)

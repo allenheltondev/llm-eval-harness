@@ -91,10 +91,17 @@ background, and it works whether or not the events are on. Updraft keeps a job 3
 
 An answer is stored only when it is the job that cell was dispatched as: its id and tags match,
 and its installation is the caller's. Two Updraft stacks that ran the same bench made jobs with
-the same ids, so the stack of the first finished job Updraft answers with is recorded as the
-bench's source, for good. From then on only that stack's jobs count as the bench's, and an answer
-from another is refused. Until then a job that came as an event is shown in the report and
-counted as `unverified` in `ingestion`, and `grade_bench` does not grade it. The sync's answer counts the jobs `asked` about: `stored`,
+the same ids, so a bench has one source stack, recorded once, for good: the one the dispatch's
+answer names, when Updraft names it, else the one of the first finished job Updraft answers with.
+From then on only that stack's jobs count as the bench's, and an answer from another is refused.
+
+Until then a job that came as an event is shown in the report and counted as `unverified` in
+`ingestion`, and `grade_bench` does not grade it. For jobs Updraft no longer has, the user can
+name the stack: `confirm_bench_source` (MCP), `POST /benches/{id}/source` with `{"stack": ...}`,
+or `nimbus bench source`. It takes no result, only one of `ingestion`'s `unverified_stacks`: those
+that sent the stored jobs of this bench's dispatches.
+
+The sync's answer counts the jobs `asked` about: `stored`,
 `running`, `not_found` and `failed`. `not_asked` are those there was no time for (call again), and
 `error` is set when no job could be asked about: the key, no answer, or an Updraft from before
 the route.

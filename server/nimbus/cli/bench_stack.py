@@ -44,7 +44,7 @@ async def validate(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
 
 
 async def sync(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
-    """Exit 0 only when every dispatched job is on record on the stack."""
+    """Exit 0 only when every dispatched job is on record on the stack, and can be graded."""
     body = {"task_id": args.task} if args.task else {}
     async with report_api(args, err) as api:
         answer = await api.post(f"/benches/{quote(args.benchmark_id, safe='')}/sync", body)
@@ -65,7 +65,27 @@ async def sync(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     _write(err, f"| {answer['stored']} job(s) stored, {total} still waited for\n")
     if answer["error"]:
         _write(err, f"| Updraft could not be asked: {answer['error']}\n")
-    return EXIT_FAILED if waiting else EXIT_OK
+    unverified = answer["ingestion"].get("unverified_stacks")
+    if unverified:
+        _write(err, _unverified(args, unverified))
+    return EXIT_FAILED if waiting or unverified else EXIT_OK
+
+
+def _unverified(args: argparse.Namespace, stacks: list[str]) -> str:
+    return (
+        "| jobs on record are not confirmed to be this bench's, and are not graded. If Updraft no "
+        f"longer has them: nimbus bench source {args.benchmark_id} STACK, with the Updraft stack "
+        f"it was dispatched to ({', '.join(stacks)})\n"
+    )
+
+
+async def source(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
+    async with report_api(args, err) as api:
+        path = f"/benches/{quote(args.benchmark_id, safe='')}/source"
+        answer = await api.post(path, {"stack": args.stack})
+    rows = [[answer["source"], str(answer["gradable"])]]
+    _print(args, answer, rows, ["SOURCE", "JOBS TO GRADE"], out)
+    return EXIT_OK
 
 
 async def grade(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
@@ -93,6 +113,9 @@ async def grade(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         _write(err, f"| more jobs: --after {answer['next_after']}\n")
     if (answer.get("ingestion") or {}).get("waiting"):
         _write(err, f"| {answer['ingestion']['message']}\n")
+    unverified = (answer.get("ingestion") or {}).get("unverified_stacks")
+    if unverified:
+        _write(err, _unverified(args, unverified))
     if not answer["all_graded"]:
         _write(err, "| run it again to follow the rest\n")
     return EXIT_OK if answer["all_graded"] else EXIT_FAILED
@@ -116,6 +139,13 @@ def add_parsers(actions: Any, output: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("benchmark_id", metavar="BENCHMARK_ID", help="the bench's id")
     parser.add_argument("--task", metavar="ID", help="only this task (default: every one)")
+    parser = actions.add_parser(
+        "source",
+        parents=[output],
+        help="confirm which Updraft stack a stored bench ran on, when Updraft cannot say",
+    )
+    parser.add_argument("benchmark_id", metavar="BENCHMARK_ID", help="the bench's id")
+    parser.add_argument("stack", metavar="STACK", help="the Updraft stack it was dispatched to")
     for name, what in (
         ("validate", "qualify a stored bench's hidden tests on the stack; dispatches nothing"),
         ("grade", "run a stored bench's hidden tests on each finished job, on the stack"),

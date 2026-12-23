@@ -464,3 +464,53 @@ def test_a_sync_of_a_large_grid_stays_within_its_budget():
     answer, _ = sync_jobs(bench, Benches(), [], store, Jobs().client(), budget=0.0)  # type: ignore[arg-type]
     assert answer["not_asked"] == MAX_CELLS
     assert time.process_time() - started < 1.5
+
+
+async def confirm(server, stack: str) -> dict[str, Any]:
+    return await call(server, "confirm_bench_source", {"benchmark_id": "b1", "stack": stack})
+
+
+async def test_retained_events_updraft_no_longer_has_are_graded_once_confirmed(
+    server, sent, updraft, table
+):
+    teams = ("flash", "codex", "kiro")
+    for team in teams:
+        put(table, team, "updraft-cloud")
+    updraft.answers = {f"j-{team}": GONE for team in teams}
+    synced = await sync(server)
+    # Nothing is waited for, and it is not complete either.
+    assert synced["ingestion"]["waiting"] == [] and synced["ingestion"]["unverified"] == 3
+    assert "Every dispatched job is on record" not in synced["next"]
+    assert "confirm_bench_source" in synced["next"] and "updraft-cloud" in synced["next"]
+    assert (await call(server, "grade_bench", {"benchmark_id": "b1"}))["jobs"] == []
+
+    # Only a stack that sent such jobs is taken.
+    wrong = {"benchmark_id": "b1", "stack": "updraft-staging"}
+    await refused(server, "confirm_bench_source", wrong)
+    assert BenchStore(table).source("b1") is None
+    answer = await confirm(server, "updraft-cloud")
+    assert (answer["source"], answer["gradable"]) == ("updraft-cloud", 3)
+    graded = await call(server, "grade_bench", {"benchmark_id": "b1"})
+    assert [job["state"] for job in graded["jobs"]] == ["graded"] * 3
+    assert "unverified" not in graded["ingestion"]
+    # And never replaced; the same answer again changes nothing.
+    await confirm(server, "updraft-cloud")
+    await refused(server, "confirm_bench_source", wrong)
+    assert BenchStore(table).source("b1") == "updraft-cloud"
+
+
+async def test_a_user_settles_which_of_two_stacks_a_retained_bench_ran_on(
+    server, sent, updraft, table
+):
+    for stack in ("updraft-staging", "updraft-cloud"):
+        put(table, "codex", stack)
+    updraft.answers = {f"j-{team}": GONE for team in ("flash", "codex", "kiro")}
+    synced = await sync(server)
+    assert synced["ingestion"]["unverified_stacks"] == ["updraft-cloud", "updraft-staging"]
+    await confirm(server, "updraft-cloud")
+    graded = await call(server, "grade_bench", {"benchmark_id": "b1"})
+    assert [job["job"] for job in graded["jobs"]] == ["updraft-cloud#j-codex"]
+
+
+async def test_confirming_needs_jobs_on_record(server, sent):
+    await refused(server, "confirm_bench_source", {"benchmark_id": "b1", "stack": "updraft-cloud"})

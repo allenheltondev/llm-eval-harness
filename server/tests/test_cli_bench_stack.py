@@ -92,3 +92,14 @@ def test_sync_asks_the_stack_and_fails_while_a_job_is_waited_for(asked):
     assert "1 job(s) stored, 1 still" in done.err and "key refused" in done.err
     asked["answer"] = {"stored": 1, "error": None, "ingestion": {"waiting": []}}
     assert cli("bench", "sync", "b1").code == 0
+
+
+def test_sync_fails_while_jobs_on_record_cannot_be_graded_and_source_confirms_them(asked):
+    found = {"waiting": [], "unverified": 1, "unverified_stacks": ["updraft-cloud"]}
+    asked["answer"] = {"stored": 0, "error": None, "ingestion": found}
+    done = cli("bench", "sync", "b1")
+    assert done.code == 1 and "nimbus bench source b1 STACK" in done.err
+    asked["answer"] = {"source": "updraft-cloud", "gradable": 1}
+    done = cli("bench", "source", "b1", "updraft-cloud")
+    assert done.code == 0 and "updraft-cloud" in done.out
+    assert asked["requests"][-1] == ("/api/v1/benches/b1/source", {"stack": "updraft-cloud"})

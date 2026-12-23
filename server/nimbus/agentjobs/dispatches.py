@@ -3,9 +3,11 @@
 Updraft names a team run's job from the installation, the run key and the team, not from its
 stack, so two Updraft stacks that ran the same bench made jobs with the same ids, and the events
 of both can be stored here (under ``{stack}#{jobId}``). A dispatch is answered with the id
-alone. So a bench has one *source*, the stack its jobs are on: the one the configured Updraft
-first answered a finished job of it from (:mod:`nimbus.agentjobs.sync`), recorded once and for
-all (:meth:`.benches.BenchStore.claim_source`). Only that stack's jobs are the bench's.
+alone. So a bench has one *source*, the stack its jobs are on, recorded once and for all
+(:meth:`.benches.BenchStore.claim_source`) from the first of: the dispatch's answer, when Updraft
+names its stack in it; a finished job the configured Updraft answers with
+(:mod:`nimbus.agentjobs.sync`); a user's word, for jobs Updraft no longer has
+(:func:`confirm_source`). Only that stack's jobs are the bench's.
 """
 
 from __future__ import annotations
@@ -15,6 +17,7 @@ from datetime import datetime
 from typing import Any
 
 from nimbus.agentjobs.benches import BenchStore, cell_key, cells, dispatched
+from nimbus.errors import BadRequestError, ConflictError
 
 #: What asking about a job found while it was still going (:mod:`nimbus.agentjobs.sync`).
 RUNNING = "running"
@@ -72,6 +75,10 @@ class Dispatches:
             or (len(found[job_id]) == 1 and not self._outran(job))
         ]
 
+    def stacks(self, jobs: Iterable[Mapping[str, Any]]) -> list[str]:
+        """The stacks that sent the stored jobs with dispatched ids: what the source can be."""
+        return sorted({str(job["stack"]) for job in jobs if job.get("job_id") in self._ids})
+
     def verified(self, jobs: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
         """:meth:`own`, without the dispatched jobs whose source is not known: what may be
         graded."""
@@ -86,3 +93,32 @@ class Dispatches:
         if asked.get("state") != RUNNING or not job.get("finished_at"):
             return False
         return datetime.fromisoformat(job["finished_at"]) < datetime.fromisoformat(asked["at"])
+
+
+def confirm_source(
+    bench: Mapping[str, Any],
+    benches: BenchStore,
+    jobs: Iterable[Mapping[str, Any]],
+    stack: str,
+    by: str,
+) -> dict[str, Any]:
+    """Record ``stack`` as the bench's source on a user's word. It takes no result from them:
+    the stack must be one that sent stored jobs of the bench's dispatches, and a source on
+    record is never replaced."""
+    known = Dispatches.load(bench, benches)
+    found = known.stacks(jobs := list(jobs))
+    source = known.source
+    if source is None:
+        if stack not in found:
+            raise BadRequestError(
+                "No stored job of this bench's dispatches is from that Updraft stack",
+                detail={"stack": stack, "stacks": found},
+            )
+        source = benches.claim_source(bench["benchmark_id"], stack, by=by)
+    if source != stack:
+        raise ConflictError(
+            f"This bench's jobs are on the Updraft stack {source}; that is not replaced",
+            detail={"source": source},
+        )
+    known.source = source
+    return {"source": source, "gradable": len(known.verified(jobs))}
