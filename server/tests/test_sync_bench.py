@@ -446,7 +446,7 @@ def test_a_sync_of_a_large_grid_stays_within_its_budget():
     bench = {"benchmark_id": "b1", "tasks": [{"id": t} for t in tasks], "teams": teams, "trials": 1}
 
     class Benches:
-        def cells(self, _: str) -> dict[str, Any]:
+        def records(self, _: str) -> dict[str, Any]:
             return {
                 cell_key(t, a, 1): {"status": 202, "job_id": f"j-{t}-{a}"}
                 for t in tasks

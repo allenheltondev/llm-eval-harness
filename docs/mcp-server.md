@@ -125,7 +125,7 @@ unknown-tool error. A tool whose dependency this stack lacks (the deployed table
 Updraft) is not registered either.
 
 **`bench:write` is the only scope that reaches anything Updraft charges for**
-(`dispatch_bench`) **or that writes grading evidence** (`validate_bench`, `grade_bench`), and a test holds both there. So `all:read` plus `evals:write` is an
+(`dispatch_bench`) **or that writes grading evidence or chooses which jobs a ranking counts** (`validate_bench`, `grade_bench`, `retry_bench_cell`), and a test holds both there. So `all:read` plus `evals:write` is an
 assistant that can read everything and start evaluations, and can never dispatch a
 benchmark or record what its ranking rests on.
 
@@ -157,6 +157,7 @@ benchmark or record what its ranking rests on.
 | `preflight_bench` | `bench:read` | What a dispatch now would send and may cost, its blockers and warnings, and each graded task's validation. Dispatches nothing. A team with no pool or no enabled agent is a blocker on any bench. On a [gated](#grading-evidence) bench its blockers are the cells `dispatch_bench` refuses. |
 | `create_bench` / `add_bench_team` / `add_bench_tasks` | `bench:write` | Build a bench: a workflow and the actor it is dispatched as (optionally a default `grading` and `single_agent_teams`), Updraft teams (pools; each is an arm) and tasks (issues, optionally a pinned `base` and a [grading fixture](#grading-evidence)). A team Updraft has no pool for, or with no enabled agent, is refused. Dispatch nothing. |
 | `dispatch_bench` | `bench:write` | Send the cells not yet dispatched as ordinary Updraft jobs tagged with the benchmark, task, team and trial. Spends on Updraft. Refuses, per cell with reasons, the cells of a team Updraft would not run and those a gated bench's preflight blocks. See [Dispatching](#dispatching). |
+| `retry_bench_cell` | `bench:write` | Supersede the finished job of one cell, or of up to 100 (`cells`), with a `reason`, so that the next `dispatch_bench` sends exactly those cells again. For jobs the infrastructure failed. Starts nothing. See [Retrying a cell](#retrying-a-cell). |
 | `launch_bench_suite` | `bench:write` | A new benchmark of a stored suite version's tasks (fixtures and the version's grading with them) on the given teams. Dispatches nothing. |
 | `validate_bench` | `bench:write` | Validate a bench's hidden tests (or one task's) on this stack: isolation, base, reference, repeats and faults, in the task's pinned image with no network, on a machine started for it. Answers at once; call again to follow it. See [Validating on the stack](#validating-on-the-stack). |
 | `sync_bench` | `bench:write` | Ask Updraft about each dispatched job with no result on this stack, and store the finished ones. For cells that stay pending though Updraft shows their jobs finished. Starts nothing. See [A dispatched job that stays pending](agent-jobs.md#a-dispatched-job-that-stays-pending). |
@@ -212,6 +213,30 @@ follow the same ones:
 5. A pass tries each other cell once. To retry cells Updraft refused, once the cause is fixed,
    start a new pass: leave out `pass_id`, and leave out `idempotency_key` or use a new
    one. Reusing the old key names the finished pass again, which sends nothing.
+
+### Retrying a cell
+
+A job can finish without saying anything of its agent: the provider's plan was used up, say, so
+it stopped after seconds, at no cost and with no submission. `retry_bench_cell` (`POST
+/benches/{id}/retry`) sets such a job aside, in the same bench:
+
+1. Name the cell (`task_id`, `team`, `trial`) or up to 100 of them (`cells`), and the `reason`.
+   Each is answered for alone: `superseded`, `already_requested` or `refused` with a `code`.
+2. The job is **superseded**, which is neither a failure nor `no_submission`. The report lists
+   it under its cell (`retries`, `superseded_jobs`: the reason, when, by whom, and what the job
+   was), and counts it in no rate, pair, tier or ranking. The cell is pending until its new job
+   finishes.
+3. The next `dispatch_bench` sends exactly those cells, with whatever else the bench has not
+   sent. Updraft starts one job per run key and team, so a retry has a key of its own,
+   `<benchmark>:<task>:<trial>:retry<n>`. It keeps the cell's tags, starts from the task's base
+   commit and names the Updraft config version the trial first ran on, when Nimbus has it on
+   record. Updraft therefore runs what the first job would have, not a config published since.
+
+Only a finished job is retried, and only one that failed or left no submission. One that was
+graded, or that succeeded with a submission, needs `force`, and the report warns of it. A cell is
+retried at most three times (`NIMBUS_BENCH_MAX_CELL_RETRIES`), forced or not. Repeating a request
+is safe: a cell whose retry is still to be sent or still running is left as it is. Once that job
+has finished, the same request is a new retry unless it carries the same `idempotency_key`.
 
 The Updraft key is the stack's configuration (Settings → Updraft), never a tool argument.
 

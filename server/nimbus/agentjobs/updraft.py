@@ -89,10 +89,12 @@ def throttle_words(reason: str | None) -> str:
     return THROTTLE_REASONS.get(reason or "", "Updraft has no room for more jobs now")
 
 
-def run_key(benchmark_id: str, task_id: str, trial: int) -> str:
+def run_key(benchmark_id: str, task_id: str, trial: int, attempt: int = 0) -> str:
     """Updraft's name for one task and trial of a benchmark: it starts one job per run key
-    and team, and pins the commit and config of the run to the key's first request."""
-    return f"{benchmark_id}:{task_id}:{trial}"
+    and team, and pins the commit and config of the run to the key's first request. So a
+    retry (``attempt`` 1 and up) is a run of its own, ``...:retry1``. Updraft takes letters,
+    digits and ``_.:-``, at most 200 of them; no id holds a ``:``, so no two runs share a key."""
+    return f"{benchmark_id}:{task_id}:{trial}" + (f":retry{attempt}" if attempt else "")
 
 
 #: How many leading characters of a key are shown (the Settings screen, ``nimbus`` output).

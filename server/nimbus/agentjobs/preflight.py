@@ -58,7 +58,8 @@ from nimbus.agentjobs.benches import (
     maybe_pinned,
     maybe_started,
     pinned_base,
-    run_state_key,
+    run_of,
+    run_record,
 )
 from nimbus.agentjobs.benchmark import _duration_ms, _percentile, arm_of
 from nimbus.agentjobs.schemas import is_benchmark, is_synthetic
@@ -227,7 +228,7 @@ NEW_BENCHMARK_NEEDED = "new_benchmark_needed"
 def _check_teams(
     bench: Mapping[str, Any],
     done: Mapping[str, Mapping[str, Any]],
-    pinned: set[tuple[str, int]],
+    pinned: set[tuple[Any, ...]],
     catalog: Mapping[str, Any] | None,
     blockers: list[dict[str, Any]],
     warnings: list[dict[str, Any]],
@@ -237,8 +238,12 @@ def _check_teams(
     with every cell sent is in no request, so nothing is said of it."""
     grid = cells(bench)
     waiting = [c for c in grid if not dispatched(done.get(cell_key(c[0]["id"], c[1], c[2])) or {})]
-    fresh = {team for task, team, trial in waiting if (task["id"], trial) not in pinned}
-    kept = {team for task, team, trial in waiting if (task["id"], trial) in pinned}
+    fresh = {
+        team for task, team, trial in waiting if run_of(done, task["id"], team, trial) not in pinned
+    }
+    kept = {
+        team for task, team, trial in waiting if run_of(done, task["id"], team, trial) in pinned
+    }
     problems = team_problems(bench["teams"], catalog)
     blocking = {t: p for t, p in problems.items() if t in fresh or not grid}
     note = f". {CONFIG_KEPT}" if len(bench["teams"]) > 1 else ""
@@ -270,7 +275,7 @@ def _check_teams(
     refused = [
         (task["id"], team, trial)
         for task, team, trial in waiting
-        if (task["id"], trial) in known
+        if run_of(done, task["id"], team, trial) in known
         and (done.get(cell_key(task["id"], team, trial)) or {}).get("disposition") == INVALID_TEAM
     ]
     if refused:
@@ -404,17 +409,19 @@ def cell_blocks(
         for team, problem in team_problems(bench["teams"], catalog).items()
     }
     not_single = _single_agent_blocks(bench, catalog)
-    pinned = maybe_started(done, bench)
+    # A retry keeps its trial's config, so the active one says nothing of it either.
+    pinned = maybe_started(done, bench) | keeps_config(done, bench)
     blocked: dict[str, list[dict[str, Any]]] = {}
     for task, team, trial in cells(bench):
         key = cell_key(task["id"], team, trial)
         if dispatched(done.get(key) or {}):
             continue
-        if (task["id"], trial) not in pinned:
+        run = run_of(done, task["id"], team, trial)
+        if run not in pinned:
             team_reasons = unrunnable.get(team) or not_single.get(team, [])
         else:
             verified = not bench.get("single_agent_teams") or _verified_single(
-                done.get(run_state_key(task["id"], trial)), done.get(key), team
+                run_record(done, *run), done.get(key), team
             )
             team_reasons = [] if verified else [_unverified(team)]
         reasons = task_reasons.get(task["id"], []) + team_reasons
@@ -637,7 +644,8 @@ def preflight(
                 per_team[team]["to_send"] += 1
                 pending[task["id"]] = task
 
-    _check_teams(bench, done, maybe_started(done, bench) | set(pinned), catalog, blockers, warnings)
+    kept = maybe_started(done, bench) | keeps_config(done, bench) | set(pinned)
+    _check_teams(bench, done, kept, catalog, blockers, warnings)
     _check_catalog(bench, catalog, blockers, warnings, pending.values())
     blocked: dict[str, list[dict[str, Any]]] = {}
     if validations is not None:

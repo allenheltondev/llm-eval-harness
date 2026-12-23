@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from typing import Any
@@ -213,8 +214,8 @@ def test_each_task_and_trial_is_one_team_run_of_every_team():
 
 class FakeUpdraft:
     """Updraft's catalog and team runs, recording what each request carried. Each team
-    starts once per (benchmark, task, team, trial), as Updraft's own idempotency does, and
-    the first request of a (benchmark, task, trial) pins its base: a later one naming
+    starts once per run key, as Updraft's own idempotency does, and
+    the first request of a run key pins its base: a later one naming
     another is refused with ``409 team_run_conflict``. That request pins the config too:
     a team is checked against the pools of the catalog as it was then, and one that cannot
     run refuses the whole request (``400 invalid_team``)."""
@@ -225,15 +226,15 @@ class FakeUpdraft:
         self.catalog = catalog()
         #: Teams to throttle (429) the next time they are asked for.
         self.throttle: set[str] = set()
-        self.started: set[tuple[str, str, str, int]] = set()
-        self.pins: dict[tuple[str, str, int], str] = {}
+        self.started: set[tuple[str, str]] = set()
+        self.pins: dict[str, str] = {}
         self.base = SHA
         #: How many more jobs there is room for (``None``: no limit), and the teams whose
         #: own agents are full.
         self.room: int | None = None
         self.busy: set[str] = set()
         #: The catalog each pinned run keeps, and teams a workflow cannot run (and why).
-        self.configs: dict[tuple[str, str, int], dict[str, Any]] = {}
+        self.configs: dict[str, dict[str, Any]] = {}
         self.incompatible: dict[str, str] = {}
         #: How many answers to lose after the request was taken, and where the branch is
         #: once one is lost.
@@ -264,7 +265,14 @@ class FakeUpdraft:
             return self.answers.pop(0)
         body = json.loads(request.content)
         tags = body["tags"]
-        pin = (tags["benchmarkId"], tags["taskId"], tags.get("trial", 1))
+        # Some tests of the client alone send a body with no run key.
+        cell = (tags["benchmarkId"], tags["taskId"], tags.get("trial", 1))
+        pin = body.get("runKey", ":".join(map(str, cell)))
+        # Updraft's own check of a run key (software-factory-cli, team-runs/config.ts).
+        assert re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}", pin)
+        # Updraft makes a job's id from its run key and team; here a retry's says which it is.
+        retry = re.search(r":(retry\d+)$", pin)
+        suffix = f"-{retry.group(1)}" if retry else ""
         asked = body.get("configVersion")
         active = self.versions[asked] if asked is not None else self.catalog
         config = self.configs.get(pin, active) or {}
@@ -289,13 +297,13 @@ class FakeUpdraft:
         self.configs.setdefault(pin, config)
         runs = []
         for team in body["teams"]:
-            key = (tags["benchmarkId"], tags["taskId"], team, tags.get("trial", 1))
+            key, job_id = (pin, team), f"j-{team}{suffix}"
             if team in self.throttle:
                 self.throttle.discard(team)
                 runs.append({"team": team, "status": 429, "disposition": "throttled"})
             elif key in self.started:
                 runs.append(
-                    {"team": team, "status": 200, "disposition": "duplicate", "jobId": f"j-{team}"}
+                    {"team": team, "status": 200, "disposition": "duplicate", "jobId": job_id}
                 )
             elif team in self.busy or self.room == 0:
                 reason = "agent_concurrency" if team in self.busy else "concurrent_jobs"
@@ -306,7 +314,7 @@ class FakeUpdraft:
                 self.room = None if self.room is None else self.room - 1
                 self.started.add(key)
                 runs.append(
-                    {"team": team, "status": 202, "disposition": "launched", "jobId": f"j-{team}"}
+                    {"team": team, "status": 202, "disposition": "launched", "jobId": job_id}
                 )
         if self.lose:
             self.lose -= 1

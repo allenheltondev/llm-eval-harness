@@ -14,7 +14,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from fastapi import APIRouter, Body, Depends, Query, Request
+from fastapi import APIRouter, Body, Depends, Header, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from nimbus.agentjobs import fixtures
@@ -41,7 +41,7 @@ from nimbus.agentjobs.evidence import (
     task_statuses,
 )
 from nimbus.agentjobs.grade_runs import request_grades
-from nimbus.agentjobs.grades import GradeStore
+from nimbus.agentjobs.grades import GradeStore, attach
 from nimbus.agentjobs.ingestion import ingestion
 from nimbus.agentjobs.preflight import (
     HISTORY_DAYS,
@@ -50,6 +50,7 @@ from nimbus.agentjobs.preflight import (
     task_validations,
     team_history,
 )
+from nimbus.agentjobs.retries import MAX_CELLS_PER_RETRY, request_retries
 from nimbus.agentjobs.store import AgentJobStore
 from nimbus.agentjobs.sync import GRADE_SYNC_BUDGET_SECONDS, sync_jobs, with_stored
 from nimbus.agentjobs.teams import require_runnable
@@ -248,14 +249,16 @@ def post_task(
     return _view(store.save(changed, expected_version=bench["version"]), store, validations)
 
 
-def _history(jobs: AgentJobStore | None, teams: list[str]) -> dict[str, Any]:
-    """The teams' cost and duration per job over the last :data:`HISTORY_DAYS` days; none
-    known on a server without stored jobs."""
+def _history(
+    jobs: AgentJobStore | None, teams: list[str], without: set[str] | None = None
+) -> dict[str, Any]:
+    """The teams' cost and duration per job over the last :data:`HISTORY_DAYS` days, but for
+    the jobs ``without``; none known on a server without stored jobs."""
     if jobs is None:
         return team_history([], teams)
     now = datetime.now(UTC)
     found, _ = jobs.between(now - timedelta(days=HISTORY_DAYS), now)
-    return team_history(found, teams)
+    return team_history((j for j in found if j.get("job_id") not in (without or ())), teams)
 
 
 def _catalog(updraft: UpdraftClient, repository: str) -> dict[str, Any] | None:
@@ -279,7 +282,8 @@ def _preflight(
         bench,
         store.records(bench["benchmark_id"]) if done is None else done,
         catalog=_catalog(updraft, bench["repository"]),
-        history=_history(jobs, list(bench["teams"])),
+        # A job that never ran would make the cells look cheap.
+        history=_history(jobs, list(bench["teams"]), store.superseded_jobs(bench["benchmark_id"])),
         max_cells=MAX_CELLS,
         validations=_records(bench, validations, runs),
     )
@@ -358,6 +362,51 @@ def dispatch_bench(
         until_full=until_full,
         catalog=catalog,
         done=done,
+    )
+
+
+class RetryCell(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    task_id: str = Field(min_length=1, max_length=64)
+    team: str = Field(min_length=1, max_length=64)
+    trial: int = Field(ge=1)
+
+
+class RetryBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    cells: list[RetryCell] = Field(min_length=1, max_length=MAX_CELLS_PER_RETRY)
+    reason: str = Field(min_length=1, max_length=MAX_JUSTIFICATION, pattern=r"\S")
+    force: bool = False
+
+
+@router.post("/benches/{benchmark_id}/retry")
+def retry_cells(
+    benchmark_id: str,
+    request: Request,
+    body: RetryBody,
+    idempotency_key: str | None = Header(default=None, max_length=128),
+    store: BenchStore = Depends(get_bench_store),
+    jobs: AgentJobStore | None = Depends(get_agent_job_store),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, Any]:
+    """Supersede the finished jobs of some cells, so that the next dispatch sends exactly
+    those cells again, each as a new Updraft job (:mod:`nimbus.agentjobs.retries`). Answers
+    per cell, and starts nothing itself."""
+    jobs = _require_jobs(jobs)
+    bench = store.require(benchmark_id)
+    grades = GradeStore(jobs.table, tenant=store.tenant).of(benchmark_id)
+    return request_retries(
+        bench,
+        [(cell.task_id, cell.team, cell.trial) for cell in body.cells],
+        reason=body.reason.strip(),
+        force=body.force,
+        benches=store,
+        jobs=attach(_stored_jobs(bench, jobs), grades),
+        limit=settings.bench_max_cell_retries,
+        requested_by=recorder(getattr(request.state, "user", None)),
+        idempotency_key=idempotency_key,
     )
 
 

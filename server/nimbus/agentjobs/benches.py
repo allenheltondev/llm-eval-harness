@@ -8,6 +8,7 @@ add to it and run it from any device, and the report knows every cell dispatched
     pk  BENCHMARK#{benchmark_id}   sk  META                         the bench, GSI1 BENCHMARK
     pk  BENCHMARK#{benchmark_id}   sk  CELL#{task}#{team}#{trial}   how dispatching one went
     pk  BENCHMARK#{benchmark_id}   sk  RUN#{task}#{trial}           a team run sent, or being sent
+    pk  BENCHMARK#{benchmark_id}   sk  RETRY#{task}#{team}#{trial}  the jobs its retries superseded
 
 Each task x trial is one Updraft team run, ``POST /api/team-runs`` with this
 installation's API key (:mod:`nimbus.agentjobs.updraft`): one ordinary job per team. Updraft
@@ -40,6 +41,13 @@ its hidden tests live and run, and their ref and commit -- never their content. 
 name a default ``grading`` (an image) its tasks share. A graded task is dispatched
 only once a validation of exactly its fixture is on record (``ok``); the route works out
 which cells are blocked and :func:`run_bench` skips them (``blocked``), sending the rest.
+
+A cell may be **retried** (:mod:`nimbus.agentjobs.retries`): its ``RETRY#`` item lists the jobs
+superseded, and how many those are is the cell's *attempt*. Attempt ``n`` is dispatched as a
+run of its own (``runKey`` ``...:retryn``) and recorded beside the earlier ones, its cell and
+run items' keys ending in ``#retryn``; :meth:`BenchStore.cells` answers with each cell's
+current attempt, so one just retried reads as never sent. A retry starts from its task's base
+and, when it is on record, on the config version the trial first ran on.
 
 Appending may add teams and tasks and change a task's tags (they only group tasks in the
 report). A task's issue may not change: the cells already sent under its id would mean
@@ -91,6 +99,10 @@ SYNC_PREFIX = "SYNC#"
 SOURCE_SK = "SOURCE"
 STACK_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 RUN_PREFIX = "RUN#"
+#: The jobs a cell's retries superseded, oldest first (:mod:`nimbus.agentjobs.retries`).
+RETRY_PREFIX = "RETRY#"
+#: The key of a retried cell's later attempts.
+ATTEMPT_CELL = re.compile(r"CELL#[^#]+#[^#]+#\d+#retry\d+")
 #: A run's record: sent with nothing accepted that Nimbus knows of, or accepted.
 ATTEMPTED = "attempted"
 STARTED = "started"
@@ -150,12 +162,41 @@ def bench_key(benchmark_id: str, tenant: str = DEFAULT_TENANT) -> str:
     return scoped(BENCH_PARTITION, tenant, benchmark_id)
 
 
-def cell_key(task_id: str, team: str, trial: int) -> str:
-    return f"{CELL_PREFIX}{task_id}#{team}#{trial}"
+def _attempt_suffix(attempt: int) -> str:
+    return f"#retry{attempt}" if attempt else ""
 
 
-def run_state_key(task_id: str, trial: int) -> str:
-    return f"{RUN_PREFIX}{task_id}#{trial}"
+def cell_key(task_id: str, team: str, trial: int, attempt: int = 0) -> str:
+    return f"{CELL_PREFIX}{task_id}#{team}#{trial}{_attempt_suffix(attempt)}"
+
+
+def run_state_key(task_id: str, trial: int, attempt: int = 0) -> str:
+    return f"{RUN_PREFIX}{task_id}#{trial}{_attempt_suffix(attempt)}"
+
+
+def retry_key(task_id: str, team: str, trial: int) -> str:
+    return f"{RETRY_PREFIX}{task_id}#{team}#{trial}"
+
+
+def superseded(
+    done: Mapping[str, Mapping[str, Any]], task_id: str, team: str, trial: int
+) -> list[dict[str, Any]]:
+    """The jobs a cell's retries superseded, oldest first. ``done`` is
+    :meth:`BenchStore.records`."""
+    return list((done.get(retry_key(task_id, team, trial)) or {}).get("superseded") or [])
+
+
+def attempt_of(done: Mapping[str, Mapping[str, Any]], task_id: str, team: str, trial: int) -> int:
+    """How many times a cell was retried: which attempt its next or current job is."""
+    return len(superseded(done, task_id, team, trial))
+
+
+#: One run: ``(task id, trial)``, and for a retry its attempt too.
+RunId = tuple[Any, ...]
+
+
+def run_id(task_id: str, trial: int, attempt: int = 0) -> RunId:
+    return (task_id, trial, attempt) if attempt else (task_id, trial)
 
 
 def _now() -> str:
@@ -381,16 +422,18 @@ def dispatch_body(
     trial: int,
     base_sha: str | None = None,
     version: int | None = None,
+    attempt: int = 0,
 ) -> dict[str, Any]:
     """The ``POST /api/team-runs`` body for some teams of one task and trial, on config
-    ``version`` when given (else Updraft's active one, or the run's pinned one)."""
+    ``version`` when given (else Updraft's active one, or the run's pinned one). The tags are
+    the cell's whatever the ``attempt``: its job is the cell's like the one before."""
     body: dict[str, Any] = {
         "repository": bench["repository"],
         "issue": task["issue"],
         "workflow": bench["workflow"],
         "actor": bench["actor"],
         "teams": list(teams),
-        "runKey": contract.run_key(bench["benchmark_id"], task["id"], trial),
+        "runKey": contract.run_key(bench["benchmark_id"], task["id"], trial, attempt),
         "tags": {"benchmarkId": bench["benchmark_id"], "taskId": task["id"], "trial": trial},
     }
     if base_sha:
@@ -774,16 +817,59 @@ class BenchStore:
         }
 
     def cells(self, benchmark_id: str) -> dict[str, dict[str, Any]]:
-        """Each dispatched cell's last result, by cell key."""
-        return self._results(benchmark_id, CELL_PREFIX)
+        """Each dispatched cell's last result, by cell key: of its current attempt, so
+        nothing for one retried and not sent again yet."""
+        # The cells first: a retry made in between leaves a cell to send, which is harmless
+        # (Updraft starts a run key once), and never shows a superseded job as the current.
+        found = self._results(benchmark_id, CELL_PREFIX)
+        return _current_cells(found, self._results(benchmark_id, RETRY_PREFIX))
 
     def records(self, benchmark_id: str) -> dict[str, dict[str, Any]]:
-        """The cells' last results and each run's record (:func:`run_state_key`): what the
-        rules about a run that may have started read."""
+        """The cells' last results, the retried ones' superseded jobs (:func:`superseded`) and
+        each run's record (:func:`run_state_key`): what the rules about a run that may have
+        started read."""
         # The runs last: a run seen here with no cells is one still being sent, or lost.
+        found = self._results(benchmark_id, CELL_PREFIX)
+        retried = self._results(benchmark_id, RETRY_PREFIX)
         return {
-            **self._results(benchmark_id, CELL_PREFIX),
+            **_current_cells(found, retried),
+            **retried,
             **self._results(benchmark_id, RUN_PREFIX),
+        }
+
+    def supersede(
+        self, benchmark_id: str, key: str, before: list[dict[str, Any]], entry: Mapping[str, Any]
+    ) -> bool:
+        """Add ``entry`` to a cell's superseded jobs (``key`` its :func:`retry_key`), which
+        makes its next attempt the current one. One write, so a cell is never half retried.
+        ``False`` when the cell was retried since ``before`` was read."""
+        entries = [*before, dict(entry)]
+        unchanged = Attr("retries").eq(len(before)) if before else Attr("pk").not_exists()
+        try:
+            self._table.put_item(
+                Item={
+                    "pk": self._pk(benchmark_id),
+                    "sk": key,
+                    "retries": len(entries),
+                    "result": ddb_items.dump_json(
+                        {"superseded": entries, "transport": contract.TRANSPORT, "at": _now()}
+                    ),
+                },
+                ConditionExpression=unchanged,
+            )
+        except ClientError as exc:
+            if _condition_failed(exc):
+                return False
+            raise
+        return True
+
+    def superseded_jobs(self, benchmark_id: str) -> set[str]:
+        """The ids of every job of the bench that a retry superseded."""
+        return {
+            job_id
+            for retried in self._results(benchmark_id, RETRY_PREFIX).values()
+            for entry in retried.get("superseded") or []
+            for job_id in entry["job_ids"]
         }
 
     def put_sync(self, benchmark_id: str, job_id: str, result: Mapping[str, Any]) -> None:
@@ -949,6 +1035,21 @@ class BenchStore:
         return dict(result)
 
 
+def _current_cells(
+    found: Mapping[str, dict[str, Any]], retried: Mapping[str, Mapping[str, Any]]
+) -> dict[str, dict[str, Any]]:
+    """Of every stored attempt of the cells, each cell's current one, under the cell's own
+    key."""
+    current = {key: result for key, result in found.items() if ATTEMPT_CELL.fullmatch(key) is None}
+    for key, entry in retried.items():
+        cell = CELL_PREFIX + key.removeprefix(RETRY_PREFIX)
+        current.pop(cell, None)
+        latest = found.get(cell + _attempt_suffix(len(entry.get("superseded") or [])))
+        if latest is not None:
+            current[cell] = latest
+    return current
+
+
 def _is_stack(value: Any) -> bool:
     """Whether an answer names the Updraft stack it is from, as its jobs' events do."""
     return isinstance(value, str) and bool(STACK_PATTERN.fullmatch(value))
@@ -973,50 +1074,71 @@ def maybe_pinned(result: Mapping[str, Any]) -> bool:
     return (unanswered or bool(result.get("unheard"))) and not result.get("base_sha")
 
 
-def _runs(bench: Mapping[str, Any]) -> list[tuple[str, int]]:
-    return [(t["id"], trial) for t in bench["tasks"] for trial in range(1, bench["trials"] + 1)]
+def _runs(done: Mapping[str, Mapping[str, Any]], bench: Mapping[str, Any]) -> set[RunId]:
+    """Every run of the bench: each task and trial, and each of their retries."""
+    return {
+        run_id(task["id"], trial, attempt)
+        for task, team, trial in cells(bench)
+        for attempt in range(attempt_of(done, task["id"], team, trial) + 1)
+    } | {(t["id"], trial) for t in bench["tasks"] for trial in range(1, bench["trials"] + 1)}
 
 
-def started(
-    done: Mapping[str, Mapping[str, Any]], bench: Mapping[str, Any]
-) -> set[tuple[str, int]]:
-    """The ``(task id, trial)`` runs Updraft has pinned to a commit and config: one of
+def run_of(done: Mapping[str, Mapping[str, Any]], task_id: str, team: str, trial: int) -> RunId:
+    """The run a cell's current attempt is part of."""
+    return run_id(task_id, trial, attempt_of(done, task_id, team, trial))
+
+
+def run_record(
+    done: Mapping[str, Mapping[str, Any]], task_id: str, trial: int, attempt: int = 0
+) -> Mapping[str, Any]:
+    """What is on record of a run. A retry not sent yet has the config of the trial's first
+    run, when that is known: it takes that job's place, so it runs what that job ran."""
+    record = done.get(run_state_key(task_id, trial, attempt))
+    if record is not None or not attempt:
+        return record or {}
+    first = done.get(run_state_key(task_id, trial)) or {}
+    if first.get("config_version") is None:
+        return {}
+    return {key: first.get(key) for key in ("config_version", "single_agent_teams")}
+
+
+def started(done: Mapping[str, Mapping[str, Any]], bench: Mapping[str, Any]) -> set[RunId]:
+    """The runs (:data:`RunId`) Updraft has pinned to a commit and config: one of
     their requests was accepted, whatever became of each team. ``done`` is
     :meth:`BenchStore.records`, here and below."""
     return {
-        run for run in _runs(bench) if (done.get(run_state_key(*run)) or {}).get("state") == STARTED
+        run
+        for run in _runs(done, bench)
+        if (done.get(run_state_key(*run)) or {}).get("state") == STARTED
     } | {
-        (task["id"], trial)
+        run_of(done, task["id"], team, trial)
         for task, team, trial in cells(bench)
         if (result := done.get(cell_key(task["id"], team, trial))) is not None
         and (dispatched(result) or result.get("base_sha"))
     }
 
 
-def keeps_config(
-    done: Mapping[str, Mapping[str, Any]], bench: Mapping[str, Any]
-) -> set[tuple[str, int]]:
-    """The runs whose config no longer changes: :func:`started`, and those that may have
-    and whose every request names the version the first did."""
+def keeps_config(done: Mapping[str, Mapping[str, Any]], bench: Mapping[str, Any]) -> set[RunId]:
+    """The runs whose config no longer changes: :func:`started`, those that may have and
+    whose every request names the version the first did, and the retries of one
+    (:func:`run_record`)."""
     return started(done, bench) | {
         run
-        for run in _runs(bench)
-        if (done.get(run_state_key(*run)) or {}).get("config_version") is not None
+        for run in _runs(done, bench)
+        if run_record(done, *run).get("config_version") is not None
     }
 
 
-def maybe_started(
-    done: Mapping[str, Mapping[str, Any]], bench: Mapping[str, Any]
-) -> set[tuple[str, int]]:
+def maybe_started(done: Mapping[str, Mapping[str, Any]], bench: Mapping[str, Any]) -> set[RunId]:
     """The runs Updraft has pinned or may have: :func:`started`, those on record as sent
     (written before the request, so a crash after it counts), and those with a request that
     went unanswered (:func:`maybe_pinned`) or conflicted with a pin. The active config says
     nothing of these."""
     return (
         started(done, bench)
-        | {run for run in _runs(bench) if run_state_key(*run) in done}
+        | {run for run in _runs(done, bench) if run_state_key(*run) in done}
         | {
-            (task["id"], trial)
+            run_of(done, task["id"], team, trial)
             for task, team, trial in cells(bench)
             if (result := done.get(cell_key(task["id"], team, trial))) is not None
             and (maybe_pinned(result) or result.get("disposition") == "team_run_conflict")
@@ -1039,6 +1161,11 @@ def _task_base(done: Mapping[str, Mapping[str, Any]], bench: Mapping[str, Any], 
         base = (done.get(run_state_key(task_id, trial)) or {}).get("base_sha")
         if base:
             return base
+    for _, team, trial in (c for c in cells(bench) if c[0]["id"] == task_id):
+        # Every cell retried, and dispatched before runs were recorded.
+        for entry in superseded(done, task_id, team, trial):
+            if entry.get("base_sha"):
+                return entry["base_sha"]
     return None
 
 
@@ -1056,6 +1183,19 @@ def _stuck_trial(
         ):
             return trial
     return None
+
+
+def require_team_runs(bench: Mapping[str, Any], done: Mapping[str, Mapping[str, Any]]) -> None:
+    """Refuse a bench from before team runs, or with a cell of one."""
+    # A cell is recorded only after Updraft answers, so a bench with no cells may still
+    # have had requests taken; only the mark it was created with says it never did.
+    if bench.get("transport") != contract.TRANSPORT or any(
+        result.get("transport") != contract.TRANSPORT for result in done.values()
+    ):
+        raise ConflictError(
+            contract.LEGACY_RESUME[0].upper() + contract.LEGACY_RESUME[1:],
+            detail={"benchmark_id": bench["benchmark_id"], "reason": "legacy_transport"},
+        )
 
 
 def run_bench(
@@ -1118,39 +1258,37 @@ def run_bench(
         raise BadRequestError("Add at least one team and one task before running")
     deadline = updraft.clock() + budget
     done = store.records(bench["benchmark_id"]) if done is None else done
-    # Refused before anything is sent: a bench from before team runs, or a cell of one.
-    # A cell is recorded only after Updraft answers, so a bench with no cells may still
-    # have had requests taken; only the mark it was created with says it never did.
-    if bench.get("transport") != contract.TRANSPORT or any(
-        result.get("transport") != contract.TRANSPORT for result in done.values()
-    ):
-        raise ConflictError(
-            contract.LEGACY_RESUME[0].upper() + contract.LEGACY_RESUME[1:],
-            detail={"benchmark_id": bench["benchmark_id"], "reason": "legacy_transport"},
-        )
-    Request = tuple[dict[str, Any], int, list[str]]
+    # Before anything is sent.
+    require_team_runs(bench, done)
+    #: A task, a trial, which attempt of it, and the teams: one team run.
+    Request = tuple[dict[str, Any], int, int, list[str]]
     fresh: list[list[Request]] = []
     retry: list[list[Request]] = []
     held = 0
     for task in bench["tasks"]:
         requests: list[tuple[Request, bool]] = []
         for trial in range(1, bench["trials"] + 1):
-            teams, unsent = [], False
+            # The teams retried as often as each other are one run, under one run key.
+            attempts: dict[int, tuple[list[str], bool]] = {}
             for team in bench["teams"]:
                 if cell_key(task["id"], team, trial) in blocked:
                     continue
                 result = done.get(cell_key(task["id"], team, trial))
-                if result is None:
-                    teams.append(team)
-                    unsent = True
-                elif not dispatched(result) and (
-                    pass_id is None
-                    or result.get("pass") != pass_id
-                    or (until_full and (contract.waits(result) or result.get("waiting")))
+                if result is None or (
+                    not dispatched(result)
+                    and (
+                        pass_id is None
+                        or result.get("pass") != pass_id
+                        or (until_full and (contract.waits(result) or result.get("waiting")))
+                    )
                 ):
-                    teams.append(team)
-            if teams:
-                requests.append(((task, trial, teams), unsent))
+                    attempt = attempt_of(done, task["id"], team, trial)
+                    teams, unsent = attempts.get(attempt, ([], False))
+                    attempts[attempt] = ([*teams, team], unsent or result is None)
+            requests += [
+                ((task, trial, attempt, teams), unsent)
+                for attempt, (teams, unsent) in sorted(attempts.items())
+            ]
         stuck = _stuck_trial(done, bench, task["id"])
         if stuck is None:
             for request, unsent in requests:
@@ -1177,6 +1315,9 @@ def run_bench(
     full_teams: set[str] = set()
     sent_before = maybe_started(done, bench)
     pinned = started(done, bench)
+    config_kept = pinned | {
+        run for run in _runs(done, bench) if len(run) > 2 and run_record(done, *run)
+    }
     by_task: dict[str, list[Request]] = {}
     for request in chosen:
         by_task.setdefault(request[0]["id"], []).append(request)
@@ -1185,7 +1326,7 @@ def run_bench(
         out: list[dict[str, Any]] = []
         busy = 0
         base = _task_base(done, bench, requests[0][0]["id"])
-        for n, (task, trial, teams) in enumerate(requests):
+        for n, (task, trial, attempt, teams) in enumerate(requests):
             if updraft.clock() >= deadline or full:
                 break
             teams = [team for team in teams if team not in full_teams]
@@ -1194,14 +1335,17 @@ def run_bench(
                     # Its later trials would go out before this one named the task's base.
                     break
                 continue
-            run_key = run_state_key(task["id"], trial)
+            run_key = run_state_key(task["id"], trial, attempt)
             seen = done.get(run_key)
-            fresh = (task["id"], trial) not in sent_before
+            run = run_id(task["id"], trial, attempt)
+            fresh = run not in sent_before
             record = seen or {
                 # Not fresh: sent before runs were recorded, on a config nobody wrote down.
-                "state": STARTED if (task["id"], trial) in pinned else ATTEMPTED,
+                "state": STARTED if run in pinned else ATTEMPTED,
                 "config_version": config_version(catalog) if fresh else None,
                 "single_agent_teams": single_agent_pools(catalog) if fresh else None,
+                # A retry's is the one its trial first ran on.
+                **run_record(done, *run),
             }
             claimed = store.claim_run(bench["benchmark_id"], run_key, record, seen)
             if claimed is None:
@@ -1209,23 +1353,24 @@ def run_bench(
                 # what became of it. Until the task's base is known, its other trials wait too.
                 busy += len(teams)
                 if base is None:
-                    return out, busy + sum(len(later) for _, _, later in requests[n + 1 :])
+                    return out, busy + sum(len(later) for *_, later in requests[n + 1 :])
                 continue
             try:
-                base, stop = send_run(out, task, trial, teams, base, claimed, fresh)
+                base, stop = send_run(out, task, trial, attempt, teams, base, claimed, fresh)
             finally:
                 # Does nothing once the run was recorded as started, or removed.
                 store.release_run(bench["benchmark_id"], run_key, claimed)
             if stop:
                 # This trial may be pinned to a commit not heard yet: hold the task's
                 # other trials until a replay names it.
-                return out, busy + sum(len(later) for _, _, later in requests[n + 1 :])
+                return out, busy + sum(len(later) for *_, later in requests[n + 1 :])
         return out, busy
 
     def send_run(
         out: list[dict[str, Any]],
         task: dict[str, Any],
         trial: int,
+        attempt: int,
         teams: list[str],
         base: str | None,
         record: dict[str, Any],
@@ -1233,12 +1378,14 @@ def run_bench(
     ) -> tuple[str | None, bool]:
         """Send one claimed run and record how it went, in ``out`` too. The task's base as
         known now, and whether its other trials must wait for it."""
-        run_key = run_state_key(task["id"], trial)
+        run_key = run_state_key(task["id"], trial, attempt)
         version = record.get("config_version")
+        #: Whether the run is on the config its trial first ran on, whatever is published now.
+        kept = run_id(task["id"], trial, attempt) in config_kept
         refused_key: AppError | None = None
         try:
             answer = updraft.dispatch(
-                dispatch_body(bench, task, teams, trial, base, version),
+                dispatch_body(bench, task, teams, trial, base, version, attempt),
                 deadline=deadline,
                 resend=not until_full,
             )
@@ -1297,9 +1444,7 @@ def run_bench(
                 accepted = answer.get("base_sha")
                 message = refusal_message(
                     rejected[team].get("message"),
-                    started=bool(accepted)
-                    or (task["id"], trial) in pinned
-                    or (version is not None and not free),
+                    started=bool(accepted) or kept or (version is not None and not free),
                 )
                 result = {
                     "status": rejected[team]["status"],
@@ -1343,8 +1488,10 @@ def run_bench(
                         result["base_sha"] = earlier["base_sha"]
             if pass_id:
                 result["pass"] = pass_id
+            if attempt:
+                result["attempt"] = attempt
             result = store.put_cell(
-                bench["benchmark_id"], cell_key(task["id"], team, trial), result
+                bench["benchmark_id"], cell_key(task["id"], team, trial, attempt), result
             )
             out.append({"task_id": task["id"], "team": team, "trial": trial, **result})
         if free:
@@ -1359,7 +1506,7 @@ def run_bench(
     results = [{k: v for k, v in r.items() if k != "pass"} for rs, _ in answers for r in rs]
     stopped = sum(n for _, n in answers)
     held += stopped
-    left = sum(len(teams) for _, _, teams in todo) - len(results) - stopped
+    left = sum(len(teams) for *_, teams in todo) - len(results) - stopped
     waiting = [r for r in results if until_full and (contract.waits(r) or r.get("waiting"))]
     left += len(waiting)
     answer: dict[str, Any] = {
