@@ -279,8 +279,8 @@ def get_benchmark_report(
     jobs, truncated = store.between(start, end)
     if bench is not None:
         # Another Updraft stack's jobs with the same ids are not this bench's.
-        done, syncs = benches.cells(benchmark_id), benches.syncs(benchmark_id)
-        jobs = Dispatches(bench, done, syncs).own(jobs)
+        known = Dispatches.load(bench, benches)
+        jobs = known.own(jobs)
     if grades is not None:
         jobs = attach(jobs, grades.of(benchmark_id))
     described = bench is not None and not (arm or task or trials)
@@ -318,11 +318,9 @@ def get_benchmark_report(
             oldest = now - timedelta(days=MAX_WINDOW_DAYS)
             jobs = store.of_benchmark(benchmark_id, max(created, oldest), now)
         report["ingestion"] = ingestion(
-            bench,
-            done,
+            known,
             jobs,
             store,
-            syncs=syncs,
             installations=tenant.installations,
         )
         if report["ingestion"].get("needs_attention"):
@@ -392,7 +390,7 @@ def compare_benchmark_with_production(
     ]
     bench = benches.get(benchmark_id) if benches is not None else None
     if bench is not None:
-        jobs = Dispatches(bench, benches.cells(benchmark_id), benches.syncs(benchmark_id)).own(jobs)
+        jobs = Dispatches.load(bench, benches).own(jobs)
     comparison = production_comparison(
         report,
         production,

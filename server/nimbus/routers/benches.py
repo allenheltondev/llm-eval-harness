@@ -449,11 +449,9 @@ def sync_bench(
     known = _stored_jobs(bench, jobs)
     answer, fetched = sync_jobs(bench, store, known, jobs, updraft, task_id=task_id)
     answer["ingestion"] = ingestion(
-        bench,
-        store.cells(benchmark_id),
+        Dispatches.load(bench, store),
         with_stored(known, fetched),
         jobs,
-        syncs=store.syncs(benchmark_id),
         installations=tenant.installations,
         task_id=task_id,
     )
@@ -519,15 +517,15 @@ def grade_bench(
             budget=GRADE_SYNC_BUDGET_SECONDS,
         )
         finished = with_stored(finished, fetched)
-    done, syncs = store.cells(benchmark_id), store.syncs(benchmark_id)
-    finished = Dispatches(bench, done, syncs).own(finished)
+    known = Dispatches.load(bench, store)
     answer = request_grades(
         bench,
         task_id=body.task_id,
         rerun=body.rerun,
         regrade_reason=body.regrade_reason,
         after=body.after,
-        jobs=finished,
+        # None that may be another Updraft stack's.
+        jobs=known.verified(finished),
         grades=grades.of(benchmark_id),
         definitions=grading_definitions(benchmark_id, bench, grades, validations),
         validations=validations,
@@ -538,11 +536,9 @@ def grade_bench(
     )
     answer["sync"] = synced
     answer["ingestion"] = ingestion(
-        bench,
-        done,
+        known,
         finished,
         jobs,
-        syncs=syncs,
         installations=tenant.installations,
         task_id=body.task_id,
     )

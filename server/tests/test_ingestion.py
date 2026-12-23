@@ -13,6 +13,7 @@ import pytest
 
 from nimbus.agentjobs import lambda_app
 from nimbus.agentjobs.benches import BenchStore
+from nimbus.agentjobs.dispatches import Dispatches
 from nimbus.agentjobs.ingestion import ingestion
 from nimbus.agentjobs.store import AgentJobStore
 from nimbus.config import Settings, get_settings
@@ -140,6 +141,12 @@ async def test_events_replayed_later_fill_the_cells_and_every_job_is_graded(
     assert cells(report)["kiro"]["outcome"] == "pending"
 
     lambda_app.handle(event("kiro", head=bad), store)
+    # No grade rests on an event alone: another Updraft stack could have sent it.
+    held = await call(server, "grade_bench", {"benchmark_id": "b1"})
+    assert held["jobs"] == [] and held["ingestion"]["unverified"] == 3
+    assert "not yet confirmed" in held["next"]
+    stack = report["ingestion"]["last_job_received"]["id"].partition("#")[0]
+    BenchStore(table).claim_source("b1", stack)
     before = len(sent.started)
     await call(server, "grade_bench", {"benchmark_id": "b1"})
     assert len(sent.started) == before + 2  # nothing to run for the job with no pull request
@@ -220,7 +227,7 @@ def test_the_replay_named_covers_every_job_waited_for_within_what_updraft_keeps(
     def window(at: datetime) -> dict[str, str]:
         done = {"CELL#retry#flash-team#1": {"status": 202, "job_id": "j", "at": at.isoformat()}}
         found = ingestion(
-            full(), done, [], AgentJobStore(FakeTable()), installations=["42"], now=NOW
+            Dispatches(full(), done), [], AgentJobStore(FakeTable()), installations=["42"], now=NOW
         )
         (replay,) = found["if_finished_in_updraft"]["send_missed_events"]
         assert replay["post"] == "/api/v1/admin/tenants/42/job-finished-events/replay"

@@ -26,7 +26,7 @@ from nimbus.agentjobs.benches import (
 )
 from nimbus.agentjobs.dispatches import RUNNING, Dispatches
 from nimbus.agentjobs.schemas import JobFinished, is_synthetic
-from nimbus.agentjobs.store import AgentJobStore, job_ref, record_of
+from nimbus.agentjobs.store import AgentJobStore, record_of
 from nimbus.errors import AppError
 
 #: How long one sync asks for, and how long ``grade_bench`` does before it grades: each inside
@@ -66,41 +66,36 @@ def sync_jobs(
     A failure about one job is that job's; one about every job (the key, no answer, an Updraft
     without the route) ends the sync, and is the answer's ``error``."""
     benchmark_id = bench["benchmark_id"]
-    known = Dispatches(bench, benches.cells(benchmark_id), benches.syncs(benchmark_id))
-    refs = {job_ref(str(job.get("stack")), str(job.get("job_id"))) for job in jobs}
-    ids = {ref.partition("#")[2] for ref in refs}
+    known = Dispatches.load(bench, benches)
+    refs = {(job.get("stack"), job.get("job_id")) for job in jobs}
 
-    def confirmed(job_id: str) -> bool:
-        stack = known.stack(job_id)
-        return stack is not None and job_ref(stack, job_id) in refs
+    def outstanding(job_id: str) -> bool:
+        """Whether its job is not here, or not known to be the dispatched one. Not finding
+        it before settles nothing: the key may have been another installation's."""
+        return known.source is None or (known.source, job_id) not in refs
 
-    def unsettled(job_id: str) -> bool:
-        """Whether its job is not here, or not known to be the dispatched one. One Updraft no
-        longer has can never be, and is not asked about twice."""
-        if confirmed(job_id):
-            return False
-        return job_id not in ids or (known.syncs.get(job_id) or {}).get("state") != NOT_FOUND
+    def asked_at(job_id: str) -> str:
+        return (known.syncs.get(job_id) or {}).get("at") or ""
 
+    here = {job_id for _, job_id in refs}
     waiting = [
         (task, team, trial, result["job_id"])
         for task, team, trial, result in known.sent
-        if task_id in (None, task) and result.get("job_id") and unsettled(result["job_id"])
+        if task_id in (None, task) and result.get("job_id") and outstanding(result["job_id"])
     ]
-    # Those with no job here first, then the longest unasked, so that a bench too large for
-    # one sync is covered by several.
-    waiting.sort(
-        key=lambda each: (each[3] in ids, (known.syncs.get(each[3]) or {}).get("at") or "")
-    )
+    # The longest unasked first, so that a bench too large for one sync is covered by several;
+    # of those never asked about, the ones with no job here.
+    waiting.sort(key=lambda each: (asked_at(each[3]), each[3] in here))
     counts = dict.fromkeys((STORED, RUNNING, NOT_FOUND, FAILED), 0)
     answer: dict[str, Any] = {"asked": 0, **counts, "not_asked": 0, "error": None}
     stored: list[dict[str, Any]] = []
     deadline = updraft.clock() + budget
     for at, (task, team, trial, job_id) in enumerate(waiting):
-        if confirmed(job_id):
-            # An earlier answer told which stack the bench is on.
+        if not outstanding(job_id):
+            # An earlier answer told which stack the bench is on: this one's job is here.
             continue
         if updraft.clock() >= deadline:
-            answer["not_asked"] = sum(not confirmed(each[3]) for each in waiting[at:])
+            answer["not_asked"] = sum(outstanding(each[3]) for each in waiting[at:])
             break
         failure: AppError | None = None
         job: JobFinished | None = None
@@ -112,20 +107,20 @@ def sync_jobs(
             state, error = FAILED, exc.message
         except AppError as exc:
             state, error, failure = FAILED, exc.message, exc
-        pin = (known.syncs.get(job_id) or {}).get("stack")
-        if job is not None and pin not in (None, job.stack):
-            state, job = FAILED, None
-            error = "this stack's Updraft is not the one the job was dispatched to"
         if job is not None:
-            stored.append(record_of(store.put(job)))
-            pin = job.stack
+            if known.source is None:
+                known.source = benches.claim_source(benchmark_id, job.stack)
+            if job.stack == known.source:
+                stored.append(record_of(store.put(job)))
+            else:
+                state = FAILED
+                error = "this stack's Updraft is not the one the bench was dispatched to"
         answer["asked"] += 1
         answer[state] += 1
-        found = {"state": state, "error": error, "stack": pin}
-        known.learned(job_id, benches.put_sync(benchmark_id, job_id, found))
+        benches.put_sync(benchmark_id, job_id, {"state": state, "error": error})
         if failure is not None:
             answer["error"] = failure.message
-            answer["not_asked"] = sum(not confirmed(each[3]) for each in waiting[at + 1 :])
+            answer["not_asked"] = sum(outstanding(each[3]) for each in waiting[at + 1 :])
             break
     return answer, stored
 

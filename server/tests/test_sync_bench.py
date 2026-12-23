@@ -4,6 +4,7 @@ real routes, tools and client; only Updraft's answers are not real."""
 # ruff: noqa: F811 - the fixtures are imported, then named as parameters
 from __future__ import annotations
 
+import time
 from typing import Any
 
 import httpx
@@ -11,6 +12,7 @@ import pytest
 
 from nimbus.agentjobs.benches import BenchStore, UpdraftClient, cell_key
 from nimbus.agentjobs.benchmark import MAX_CELLS
+from nimbus.agentjobs.dispatches import Dispatches
 from nimbus.agentjobs.ingestion import ingestion
 from nimbus.agentjobs.schemas import JobFinished
 from nimbus.agentjobs.store import AgentJobStore
@@ -359,13 +361,46 @@ async def test_one_answer_tells_the_stack_of_the_benchs_other_jobs(server, sent,
 async def test_an_updraft_the_job_was_not_dispatched_to_changes_nothing(
     server, sent, updraft, table
 ):
-    BenchStore(table).put_sync("b1", "j-codex", {"state": "running", "stack": "updraft-cloud"})
+    # One job told the bench's source; the stack's Updraft then changed, and has another's.
+    updraft.finish("flash", stack="updraft-cloud")
+    await sync(server)
     updraft.finish("codex", stack="updraft-staging")
     answer = await sync(server)
     (codex,) = [e for e in answer["ingestion"]["waiting"] if e["job_id"] == "j-codex"]
-    assert "not the one the job was dispatched to" in codex["last_sync"]["error"]
-    assert codex["last_sync"]["stack"] == "updraft-cloud"
-    assert AgentJobStore(table).page(limit=10)[0] == []
+    assert "not the one the bench was dispatched to" in codex["last_sync"]["error"]
+    assert [job["id"] for job in AgentJobStore(table).page(limit=10)[0]] == [
+        "updraft-cloud#j-flash"
+    ]
+    # The source stands, for the jobs still to come.
+    updraft.finish("codex", stack="updraft-cloud")
+    assert (await sync(server))["stored"] == 1
+
+
+async def test_a_job_not_found_once_is_asked_about_again(server, sent, updraft, table):
+    put(table, "codex", "updraft-staging")
+    # The key was another installation's for a while.
+    updraft.answers = {f"j-{team}": GONE for team in ("flash", "codex", "kiro")}
+    assert counts(await sync(server)) == {"asked": 3, "not_found": 3}
+    updraft.answers.clear()
+    updraft.finish("codex", stack="updraft-cloud")
+    assert (await sync(server))["stored"] == 1
+    assert cells(await report(server))["codex"]["outcome"] == "success"
+
+
+async def test_a_job_nobody_confirmed_is_shown_and_not_graded(server, sent, updraft, table):
+    put(table, "codex", "updraft-staging")
+    updraft.answers = {f"j-{t}": httpx.ConnectError("down") for t in ("flash", "codex", "kiro")}
+    graded = await call(server, "grade_bench", {"benchmark_id": "b1"})
+    assert graded["jobs"] == [] and graded["ingestion"]["unverified"] == 1
+    assert "not yet confirmed" in graded["next"] and "down" in graded["next"]
+    assert cells(await report(server))["codex"]["outcome"] == "success"
+
+
+def test_a_benchs_source_is_recorded_once(table):
+    store = BenchStore(table)
+    assert store.source("b1") is None
+    assert [store.claim_source("b1", s) for s in ("cloud", "staging")] == ["cloud", "cloud"]
+    assert store.source("b1") == "cloud"
 
 
 def test_a_large_pending_grid_is_explained_in_a_few_reads():
@@ -395,9 +430,37 @@ def test_a_large_pending_grid_is_explained_in_a_few_reads():
     table = Counting()
     store = AgentJobStore(table)
     store.put_rejection(f"j-{tasks[-1]}-a7", "42", "bad", stack="updraft-cloud")
-    found = ingestion(bench, done, [], store)
+    syncs = {result["job_id"]: {"state": "running", "at": "x"} for result in done.values()}
+    started = time.process_time()
+    found = ingestion(Dispatches(bench, done, syncs), [], store)
     assert table.reads <= 3
+    assert time.process_time() - started < 1.5, "the grid is passed over once per cell"
     assert found["dispatched"] == found["waiting_total"] == MAX_CELLS
     # Named first, though it is the grid's last, and the rest only counted.
     assert found["waiting"][0]["reason"] == "event_rejected"
     assert len(found["waiting"]) == 100
+
+
+def test_a_sync_of_a_large_grid_stays_within_its_budget():
+    tasks, teams = [f"t{n}" for n in range(MAX_CELLS // 8)], [f"a{n}" for n in range(8)]
+    bench = {"benchmark_id": "b1", "tasks": [{"id": t} for t in tasks], "teams": teams, "trials": 1}
+
+    class Benches:
+        def cells(self, _: str) -> dict[str, Any]:
+            return {
+                cell_key(t, a, 1): {"status": 202, "job_id": f"j-{t}-{a}"}
+                for t in tasks
+                for a in teams
+            }
+
+        def syncs(self, _: str) -> dict[str, Any]:
+            return {}
+
+        def source(self, _: str) -> None:
+            return None
+
+    started = time.process_time()
+    store = AgentJobStore(FakeTable())
+    answer, _ = sync_jobs(bench, Benches(), [], store, Jobs().client(), budget=0.0)  # type: ignore[arg-type]
+    assert answer["not_asked"] == MAX_CELLS
+    assert time.process_time() - started < 1.5

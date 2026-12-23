@@ -814,6 +814,10 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             )
         else:
             answer["next"] = "Every finished job is graded: call get_bench_report."
+        if answer["ingestion"].get("unverified"):
+            answer["next"] += " " + answer["ingestion"]["unverified_note"]
+            if answer["sync"].get("error"):
+                answer["next"] += f" Updraft could not be asked: {answer['sync']['error']}."
         if answer["ingestion"]["waiting"]:
             answer["next"] += " " + answer["ingestion"]["message"]
             if "if_finished_in_updraft" in answer["ingestion"]:

@@ -42,25 +42,20 @@ ADMIN_ROUTE = "/api/v1/admin/tenants/{installation}/job-finished-events"
 
 
 def ingestion(
-    bench: Mapping[str, Any],
-    done: Mapping[str, Mapping[str, Any]],
+    known: Dispatches,
     jobs: Iterable[Mapping[str, Any]],
     store: AgentJobStore,
     *,
-    syncs: Mapping[str, Mapping[str, Any]] | None = None,
     installations: Iterable[str] = (),
     task_id: str | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Where the bench's dispatched jobs (or ``task_id``'s) stand here.
 
-    ``done`` is the bench's cells on record (:meth:`.benches.BenchStore.cells`), ``jobs`` all
-    of its stored jobs (another Updraft stack's with the same ids do not count:
-    :class:`.dispatches.Dispatches`), ``syncs`` what asking about each last found
-    (:meth:`.benches.BenchStore.syncs`), and ``installations`` the caller's, to name in what
-    to do."""
+    ``known`` is what is on record of its dispatches, ``jobs`` all of its stored jobs (another
+    Updraft stack's with the same ids do not count), and ``installations`` the caller's, to
+    name in what to do."""
     now = now or datetime.now(UTC)
-    known = Dispatches(bench, done, syncs or {})
     stored = {job.get("job_id") for job in known.own(jobs)}
     sent = [
         (task, team, trial, result)
@@ -86,11 +81,10 @@ def ingestion(
             "last_sync": dict(asked) if (asked := known.syncs.get(str(job_id))) else None,
         }
         state = (asked or {}).get("state")
-        stack = known.stack(str(job_id))
         rejected = [
             each
             for each in rejections.get(str(job_id), ())
-            if stack is None or each["stack"] in (None, stack)
+            if known.source is None or each["stack"] in (None, known.source)
         ]
         if state == STORED:
             entry["reason"] = JUST_STORED
@@ -109,6 +103,14 @@ def ingestion(
             :MAX_WAITING_SHOWN
         ],
     }
+    unverified = len(sent) - len(waiting) if known.source is None else 0
+    if unverified:
+        answer["unverified"] = unverified
+        answer["unverified_note"] = (
+            f"{unverified} job(s) on record here have the ids of dispatched ones, and Updraft has "
+            "not yet confirmed that they are this bench's and not another Updraft stack's. They "
+            "are shown, and graded once it has: sync_bench and grade_bench ask it."
+        )
     if not waiting:
         return answer
     answer["waiting_total"] = len(waiting)

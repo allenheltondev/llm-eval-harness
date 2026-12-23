@@ -87,6 +87,8 @@ BENCH_PARTITION = "BENCHMARK"
 CELL_PREFIX = "CELL#"
 #: What asking Updraft about a dispatched job last found (:mod:`nimbus.agentjobs.sync`).
 SYNC_PREFIX = "SYNC#"
+#: Which Updraft stack the bench's jobs are on (:mod:`nimbus.agentjobs.dispatches`).
+SOURCE_SK = "SOURCE"
 RUN_PREFIX = "RUN#"
 #: A run's record: sent with nothing accepted that Nimbus knows of, or accepted.
 ATTEMPTED = "attempted"
@@ -781,18 +783,35 @@ class BenchStore:
             **self._results(benchmark_id, RUN_PREFIX),
         }
 
-    def put_sync(self, benchmark_id: str, job_id: str, result: Mapping[str, Any]) -> dict[str, Any]:
-        """Record what asking Updraft about a dispatched job found, in place of the last;
-        returns what is on record."""
-        record = {**result, "at": _now()}
+    def put_sync(self, benchmark_id: str, job_id: str, result: Mapping[str, Any]) -> None:
+        """Record what asking Updraft about a dispatched job found, in place of the last."""
         self._table.put_item(
             Item={
                 "pk": self._pk(benchmark_id),
                 "sk": f"{SYNC_PREFIX}{job_id}",
-                "result": ddb_items.dump_json(record),
+                "result": ddb_items.dump_json({**result, "at": _now()}),
             }
         )
-        return record
+
+    def source(self, benchmark_id: str) -> str | None:
+        """The Updraft stack the bench's jobs are on, once known."""
+        item = self._table.get_item(
+            Key={"pk": self._pk(benchmark_id), "sk": SOURCE_SK}, ConsistentRead=True
+        ).get("Item")
+        return item["stack"] if item else None
+
+    def claim_source(self, benchmark_id: str, stack: str) -> str:
+        """Record the bench's source unless it has one; returns the one on record."""
+        try:
+            self._table.put_item(
+                Item={"pk": self._pk(benchmark_id), "sk": SOURCE_SK, "stack": stack, "at": _now()},
+                ConditionExpression=Attr("pk").not_exists(),
+            )
+        except ClientError as exc:
+            if not _condition_failed(exc):
+                raise
+            return self.source(benchmark_id) or stack
+        return stack
 
     def syncs(self, benchmark_id: str) -> dict[str, dict[str, Any]]:
         """What asking about each dispatched job last found, by job id."""
