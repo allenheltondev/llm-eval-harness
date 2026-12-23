@@ -46,6 +46,7 @@ import type {
   McpTestResult,
   ModelComparison,
   ModelListResponse,
+  OptimizeHistory,
   Page,
   RunDetail,
   RunListFilters,
@@ -234,6 +235,33 @@ const evaluations = {
   ): Promise<ModelComparison> =>
     http.get<ModelComparison>('/evaluations/compare', {
       query: { ids, baseline: options.baseline },
+      signal: options.signal
+    }),
+
+  /**
+   * `GET /evaluations/optimize/history` — the evaluations of one suite that can be
+   * compared, why the others were left out, and (with both arms) the paired cases.
+   * A 400 names a bad selection (`optimize_unknown_arm`, `optimize_same_arm`,
+   * `optimize_arm_selection_incomplete`, `optimize_window_inverted`).
+   */
+  optimizeHistory: (
+    params: {
+      suite: string
+      since?: string
+      until?: string
+      referenceArm?: string
+      candidateArm?: string
+    },
+    options: CallOptions = {}
+  ): Promise<OptimizeHistory> =>
+    http.get<OptimizeHistory>('/evaluations/optimize/history', {
+      query: {
+        suite: params.suite,
+        since: params.since,
+        until: params.until,
+        reference_arm: params.referenceArm,
+        candidate_arm: params.candidateArm
+      },
       signal: options.signal
     }),
 
