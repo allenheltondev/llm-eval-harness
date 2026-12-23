@@ -1937,3 +1937,25 @@ export interface MintedMcpKey {
   key: string
   info: McpKey
 }
+
+/** Result of `backtest_selection` (`evals/optimize_backtest.py`, #118). A historical estimate. */
+export interface OptimizeBacktest {
+  split_at: string
+  training: { count: number; comparison_ids: string[]; from: string | null; to: string | null }
+  heldout: { count: number; comparison_ids: string[]; from: string | null; to: string | null }
+  feasible: boolean
+  selection: { selected_ids: string[] }
+  reasons: Array<{ code: string; message: string }>
+  exclusions: Array<{ evaluation_id: string | null; reason: string; link: string | null }>
+  heldout_results: {
+    regressions_total: number
+    detected: number
+    missed: number
+    detection_rate: number | null
+    detected_comparison_ids: string[]
+    missed_comparison_ids: string[]
+    missed_links: Array<{ evaluation_id: string; link: string }>
+  }
+  label: 'historical estimate'
+  is_estimate: true
+}
