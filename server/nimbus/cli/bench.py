@@ -1432,6 +1432,18 @@ async def _validate(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     return await bench_stack.validate(args, out, err)
 
 
+async def _sync(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
+    from nimbus.cli import bench_stack
+
+    return await bench_stack.sync(args, out, err)
+
+
+async def _source(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
+    from nimbus.cli import bench_stack
+
+    return await bench_stack.source(args, out, err)
+
+
 async def _grade(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     from nimbus.cli import bench_stack
 
@@ -1454,6 +1466,8 @@ _ACTIONS = {
     "init": _init,
     "run": _run,
     "validate": _validate,
+    "sync": _sync,
+    "source": _source,
     "grade": _grade,
     "report": _report,
     "runs": _runs,

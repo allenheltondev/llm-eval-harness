@@ -5,11 +5,12 @@
  * this stack -- shows the no-access screen.
  */
 
+import { useLayoutEffect } from 'react'
 import { act, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AUTH_KEY, configureAuth, getConfig, readSession } from '@readysetcloud/ui/auth'
 import { jsonResponse, mockFetch, urlsOf } from '../../api/__tests__/helpers'
-import { http, setAuthTokenProvider } from '../../api/http'
+import { http, noteResponseStatus, setAuthTokenProvider } from '../../api/http'
 import AuthGate, { SESSION_EXPIRED_NOTICE } from '../AuthGate'
 import { useSession } from '../session'
 
@@ -204,6 +205,23 @@ describe('AuthGate', () => {
     expect(await screen.findByRole('heading', { name: 'Sign in' })).toBeInTheDocument()
     expect(screen.getByText(SESSION_EXPIRED_NOTICE)).toBeInTheDocument()
     expect(readSession()).toBeNull()
+  })
+
+  it('keeps the expiry notice when the 401 comes before the session is watched', async () => {
+    seedSession()
+    mockFetch(jsonResponse(HEALTH_AUTH), jsonResponse({})) // health, RevokeToken
+    // A layout effect runs before AuthProvider's effect subscribes to session changes.
+    function RejectedAtOnce() {
+      useLayoutEffect(() => noteResponseStatus(401), [])
+      return <p>app</p>
+    }
+    render(
+      <AuthGate>
+        <RejectedAtOnce />
+      </AuthGate>
+    )
+    expect(await screen.findByRole('heading', { name: 'Sign in' })).toBeInTheDocument()
+    expect(screen.getByText(SESSION_EXPIRED_NOTICE)).toBeInTheDocument()
   })
 
   it('a 401 while already signed out raises no notice', async () => {

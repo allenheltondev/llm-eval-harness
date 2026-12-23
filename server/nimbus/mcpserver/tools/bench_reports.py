@@ -222,8 +222,10 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             "ranked on hidden_test_pass_rate from recorded grades (grade_bench), and only "
             "once every decided job of a graded task has a grade under its one current "
             "validation: grading.ungraded_jobs and "
-            "grading.stale_jobs name the jobs it waits on. A bench built in the app knows its "
-            "whole grid; for another benchmark name arms/tasks."
+            "grading.stale_jobs name the jobs it waits on. ingestion names each dispatched job "
+            "with no result here and why (still running, no Job Finished event came, or one "
+            "could not be read) with what asking Updraft last found; sync_bench asks it. "
+            "A bench built in the app knows its whole grid; for another benchmark name arms/tasks."
         ),
         annotations=READ,
         requires=deployed_table,

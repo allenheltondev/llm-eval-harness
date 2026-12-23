@@ -18,8 +18,10 @@ from fastapi import APIRouter, Depends, Query
 from nimbus.agentjobs.benches import BenchStore, pinned_base, progress, tag_summary
 from nimbus.agentjobs.benchmark import MAX_TRIALS, benchmark_report, comparability, list_runs
 from nimbus.agentjobs.compare import DEFAULT_KIND, GroupBy, compare_jobs
+from nimbus.agentjobs.dispatches import Dispatches
 from nimbus.agentjobs.evidence import grading_definitions
 from nimbus.agentjobs.grades import GradeStore, attach
+from nimbus.agentjobs.ingestion import ingestion
 from nimbus.agentjobs.production import benchmark_context, production_comparison
 from nimbus.agentjobs.store import AgentJobStore
 from nimbus.agentjobs.validations import ValidationStore
@@ -203,6 +205,7 @@ def compare_benchmarks(
     store: AgentJobStore | None = Depends(get_agent_job_store),
     benches: BenchStore | None = Depends(get_optional_bench_store),
     grades: GradeStore | None = Depends(get_grade_store),
+    tenant: Tenant = Depends(get_tenant),
 ) -> dict[str, Any]:
     """Whether benchmarks compare: the same tasks, each run on the same base commit and
     issue text (``ran``) everywhere, and one reviewer for all of them."""
@@ -220,6 +223,7 @@ def compare_benchmarks(
             store=store,
             benches=benches,
             grades=grades,
+            tenant=tenant,
         )
         for benchmark_id in dict.fromkeys(benchmark)
     ]
@@ -252,6 +256,7 @@ def get_benchmark_report(
     store: AgentJobStore | None = Depends(get_agent_job_store),
     benches: BenchStore | None = Depends(get_optional_bench_store),
     grades: GradeStore | None = Depends(get_grade_store),
+    tenant: Tenant = Depends(get_tenant),
 ) -> dict[str, Any]:
     """A benchmark's arms, compared task by task (jobs finished in the window).
 
@@ -259,10 +264,12 @@ def get_benchmark_report(
 
     For a bench built in the app the stored bench says what was dispatched -- every arm,
     task and trial, pending until its job finishes -- and its tags group the tasks
-    (``tags``), unless the request names arms, tasks or trials itself.
+    (``tags``), unless the request names arms, tasks or trials itself. ``ingestion`` says
+    which of its dispatched jobs are not on record here, and why as far as is known.
     """
     store = _require(store)
     bench = benches.get(benchmark_id) if benches is not None else None
+    narrowed = since is not None or until is not None
     if bench is not None and since is None:
         # From the bench's creation (a day of slack), however long ago, up to the longest window.
         created = datetime.fromisoformat(bench["created_at"]) - timedelta(days=1)
@@ -270,6 +277,10 @@ def get_benchmark_report(
         since = max(created, latest_start)
     start, end = _window(since, until)
     jobs, truncated = store.between(start, end)
+    if bench is not None:
+        # Another Updraft stack's jobs with the same ids are not this bench's.
+        known = Dispatches.load(bench, benches)
+        jobs = known.own(jobs)
     if grades is not None:
         jobs = attach(jobs, grades.of(benchmark_id))
     described = bench is not None and not (arm or task or trials)
@@ -300,6 +311,20 @@ def get_benchmark_report(
     if bench is not None:
         report["stored"] = True
         report["progress"] = progress(bench, benches)
+        if narrowed or truncated:
+            # A job outside what this report reads has arrived all the same.
+            now = datetime.now(UTC)
+            created = datetime.fromisoformat(bench["created_at"]) - timedelta(days=1)
+            oldest = now - timedelta(days=MAX_WINDOW_DAYS)
+            jobs = store.of_benchmark(benchmark_id, max(created, oldest), now)
+        report["ingestion"] = ingestion(
+            known,
+            jobs,
+            store,
+            installations=tenant.installations,
+        )
+        if report["ingestion"].get("needs_attention"):
+            report["warnings"].append(report["ingestion"]["message"])
         report["tags"] = tag_summary(report, {t["id"]: t.get("tags") or [] for t in bench["tasks"]})
     # A benchmark nothing has reported and nobody described is not one this server knows.
     if not report["tasks"]:
@@ -331,6 +356,7 @@ def compare_benchmark_with_production(
     store: AgentJobStore | None = Depends(get_agent_job_store),
     benches: BenchStore | None = Depends(get_optional_bench_store),
     grades: GradeStore | None = Depends(get_grade_store),
+    tenant: Tenant = Depends(get_tenant),
 ) -> dict[str, Any]:
     """A benchmark's difficulty-tier routes beside production outcomes (#98).
 
@@ -350,6 +376,7 @@ def compare_benchmark_with_production(
         store=store,
         benches=benches,
         grades=grades,
+        tenant=tenant,
     )
     start, end = _window(since, until)
     bench_since = datetime.fromisoformat(report["window"]["since"])
@@ -362,6 +389,8 @@ def compare_benchmark_with_production(
         if job.get("finished_at") and start <= datetime.fromisoformat(job["finished_at"]) <= end
     ]
     bench = benches.get(benchmark_id) if benches is not None else None
+    if bench is not None:
+        jobs = Dispatches.load(bench, benches).own(jobs)
     comparison = production_comparison(
         report,
         production,

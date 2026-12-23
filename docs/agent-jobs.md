@@ -31,7 +31,8 @@ On Updraft's side (software-factory-cli):
 - Updraft has no benchmark concept. A benchmark's jobs are ordinary jobs of Updraft team
   runs (`POST /api/team-runs`): several teams started on one issue from one commit, carrying
   the tags Nimbus sends. Nimbus finds a benchmark's jobs by those tags.
-- #116 would replay events for jobs that finished before a tenant opted in.
+- An admin can replay the events of jobs that finished before a tenant opted in
+  ([below](#a-dispatched-job-that-stays-pending)).
 
 ## Turning it on
 
@@ -55,8 +56,9 @@ Two things remain:
 1. **Opt tenants in, in Updraft.** Publishing is per tenant and off by default, because it is
    the control over whether a tenant's job data leaves Updraft. A platform admin opts a tenant
    in with `PUT /api/v1/admin/tenants/<installation-id>/job-finished-events` and the body
-   `{"enabled":true}`. Events start from that point: earlier jobs are not sent (#116 tracks a
-   replay).
+   `{"enabled":true}`. Events start from that point: earlier jobs are sent only by a replay
+   ([below](#a-dispatched-job-that-stays-pending)). **While a tenant is not opted in, dispatch
+   works and every job stays pending here:** Updraft sends nothing and says nothing.
 2. **Smoke-test the harness side** (optional):
 
    ```sh
@@ -76,6 +78,61 @@ Two things remain:
 | `AgentJobIngestFunction` | Validates each event and writes one `AGENTJOB#` item. Its policy grants `PutItem` only, and only on `AGENTJOB#*` keys. |
 | `AgentJobIngestDeadLetterQueue` | Receives events that could not be stored. Two kinds land here: events EventBridge failed to deliver (after up to 24 h of retries), and events the function failed on after 2 retries. Messages are kept 14 days. |
 | `AgentJobIngestDeadLetterAlarm` | Goes off when the queue holds any message. |
+
+### A dispatched job that stays pending
+
+A job is on record here once its event is stored, and Updraft may never send one: events are off
+by default for an installation. So Nimbus can also ask. `sync_bench` (MCP), `POST
+/benches/{id}/sync` and `nimbus bench sync` ask Updraft about each dispatched job of the bench
+with no result here (`GET /api/team-runs/jobs/{jobId}`, with the installation's team run key,
+which needs `team-runs:read`), and store each finished one exactly as its event would have been.
+`grade_bench` does the same before it grades. Nothing is dispatched, nothing is asked for in the
+background, and it works whether or not the events are on. Updraft keeps a job 30 days.
+
+An answer is stored only when it is the job that cell was dispatched as: its id and tags match,
+and its installation is the caller's. Two Updraft stacks that ran the same bench made jobs with
+the same ids, so a bench has one source stack, recorded once, for good: the one the dispatch's
+answer names, when Updraft names it, else the one of the first finished job Updraft answers with.
+From then on only that stack's jobs count as the bench's, and an answer from another is refused.
+
+Until then a job that came as an event is shown in the report and counted as `unverified` in
+`ingestion`, and `grade_bench` does not grade it. For jobs Updraft no longer has, the user can
+name the stack: `confirm_bench_source` (MCP), `POST /benches/{id}/source` with `{"stack": ...}`,
+or `nimbus bench source`. It takes no result, only one of `ingestion`'s `unverified_stacks`: those
+that sent the stored jobs of this bench's dispatches.
+
+The sync's answer counts the jobs `asked` about: `stored`,
+`running`, `not_found` and `failed`. `not_asked` are those there was no time for (call again), and
+`error` is set when no job could be asked about: the key, no answer, or an Updraft from before
+the route.
+
+`ingestion`, in `get_bench_report` and in the answers of `sync_bench` and `grade_bench`, says what
+is known of the dispatched jobs with no result here:
+
+| Field | Meaning |
+|---|---|
+| `dispatched`, `received` | How many of the bench's jobs were started, and how many are on record here. |
+| `waiting[]`, `waiting_total` | The others, at most 100 of them, those that need attention first, and how many there are: task, team, trial, `job_id`, `dispatched_at`, `reason` and `last_sync` (`at`, `state`, `error`: what asking about it last found; `null` if never asked). `running`: Updraft said so when last asked. `no_event`: no event came, so it is still running or Updraft did not send it. `event_rejected`: one came and could not be read, with the `error` (field names, never values) and `rejected_at`. `just_stored`: it was fetched, and the listing shows it in a moment. |
+| `needs_attention` | Whether some of them look lost, rather than still on their way. |
+| `last_job_received` | The newest finished job of the caller's installations, of any repository. `null` means none is on record, which is what events being off looks like. |
+| `if_finished_in_updraft` | The two admin calls below, filled in with the installation and window. |
+
+To have jobs arrive by themselves, a platform admin of Updraft turns the events on, then sends
+the missed ones (at most 30 days, once per 15 minutes):
+
+```http
+PUT  /api/v1/admin/tenants/<installation-id>/job-finished-events
+{"enabled": true}
+
+POST /api/v1/admin/tenants/<installation-id>/job-finished-events/replay
+{"since": "2026-12-22T00:00:00Z", "until": "2026-12-23T12:00:00Z"}
+```
+
+A replay starts no job, and an event sent twice is stored once. If it answers `200` with the
+jobs in `replayed` and they are still `no_event` here, the events are not reaching this stack:
+check that both stacks are in one account and region, and that this one was deployed with
+`INGEST_AGENT_JOBS=true`. An `event_rejected` job needs a Nimbus that reads the event, then a
+sync or a replay.
 
 ## The event (v1)
 
@@ -338,7 +395,8 @@ A task's hidden tests are a test suite no entrant sees. They are Nimbus's, start
 
 A grade's `status` is `passed`, `failed`, `error` (the grader could not run or timed out, its
 report could not be read, or the job's pull request has no recorded head: it says nothing of
-the code) or `not-run` (the job opened no pull request). A `failed` grade with a `reason`
+the code) or `not-run` (the job opened no pull request: `reason`
+`no_submission`, counted as not passed). A `failed` grade with a `reason`
 failed without a failing test case: no report, a non-zero exit, or other test cases than the
 validated ones. A redelivered `Job Finished` event rewrites the job's item and leaves its
 grade alone.

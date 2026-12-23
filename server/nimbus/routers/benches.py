@@ -31,6 +31,7 @@ from nimbus.agentjobs.benches import (
     progress,
     run_bench,
 )
+from nimbus.agentjobs.dispatches import Dispatches, confirm_source
 from nimbus.agentjobs.evidence import (
     MAX_JUSTIFICATION,
     GradesBody,
@@ -41,6 +42,7 @@ from nimbus.agentjobs.evidence import (
 )
 from nimbus.agentjobs.grade_runs import request_grades
 from nimbus.agentjobs.grades import GradeStore
+from nimbus.agentjobs.ingestion import ingestion
 from nimbus.agentjobs.preflight import (
     HISTORY_DAYS,
     cell_blocks,
@@ -49,6 +51,7 @@ from nimbus.agentjobs.preflight import (
     team_history,
 )
 from nimbus.agentjobs.store import AgentJobStore
+from nimbus.agentjobs.sync import GRADE_SYNC_BUDGET_SECONDS, sync_jobs, with_stored
 from nimbus.agentjobs.teams import require_runnable
 from nimbus.agentjobs.updraft_key import current_key, require_owned
 from nimbus.agentjobs.validation_runs import (
@@ -70,6 +73,9 @@ from nimbus.routers.agent_jobs import (
 from nimbus.tenants import Tenant, get_tenant
 
 router = APIRouter(tags=["benches"])
+
+#: Updraft as a grading reaches it, or why it cannot be asked.
+GradingUpdraft = UpdraftClient | AppError
 
 
 class BenchesUnavailableError(AppError):
@@ -103,6 +109,16 @@ def get_updraft(
         "This server is not connected to Updraft (set NIMBUS_UPDRAFT_URL and an API key)",
         detail={"missing": "url"},
     )
+
+
+def get_grading_updraft(
+    settings: Settings = Depends(get_settings), tenant: Tenant = Depends(get_tenant)
+) -> GradingUpdraft:
+    """Updraft, or why it cannot be asked: grading goes on without it."""
+    try:
+        return get_updraft(settings, tenant)
+    except AppError as exc:
+        return exc
 
 
 def get_validation_store(store: BenchStore = Depends(get_bench_store)) -> ValidationStore:
@@ -352,6 +368,18 @@ class ValidateBody(BaseModel):
     rerun: bool = False
 
 
+class SyncBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    task_id: str | None = Field(default=None, min_length=1, max_length=64)
+
+
+class SourceBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    stack: str = Field(min_length=1, max_length=128)
+
+
 class GradeBody(ValidateBody):
     regrade_reason: str | None = Field(
         default=None, min_length=1, max_length=MAX_JUSTIFICATION, pattern=r"\S"
@@ -387,6 +415,73 @@ def validate_bench(
     )
 
 
+def _stored_jobs(bench: dict[str, Any], jobs: AgentJobStore) -> list[dict[str, Any]]:
+    """The bench's jobs as the report reads them: from its creation, with a day of slack."""
+    until = datetime.now(UTC)
+    created = datetime.fromisoformat(bench["created_at"]) - timedelta(days=1)
+    since = max(created, until - timedelta(days=MAX_WINDOW_DAYS))
+    return jobs.of_benchmark(bench["benchmark_id"], since, until)
+
+
+def _require_jobs(jobs: AgentJobStore | None) -> AgentJobStore:
+    if jobs is None:
+        raise BenchesUnavailableError(
+            "Jobs are stored in the deployed table; this server has none configured"
+        )
+    return jobs
+
+
+def _require_task(bench: dict[str, Any], task_id: str | None) -> None:
+    if task_id is not None and task_id not in {task["id"] for task in bench["tasks"]}:
+        raise BadRequestError("The bench has no such task", detail={"task_id": task_id})
+
+
+@router.post("/benches/{benchmark_id}/sync")
+def sync_bench(
+    benchmark_id: str,
+    body: SyncBody | None = Body(None),
+    store: BenchStore = Depends(get_bench_store),
+    updraft: UpdraftClient = Depends(get_updraft),
+    jobs: AgentJobStore | None = Depends(get_agent_job_store),
+    tenant: Tenant = Depends(get_tenant),
+) -> dict[str, Any]:
+    """Ask Updraft about the bench's dispatched jobs (or ``task_id``'s) that are not on record
+    here, and store the finished ones as their ``Job Finished`` event would have been. Starts
+    no job. ``not_asked`` counts the jobs there was no time for: call again."""
+    task_id = body.task_id if body else None
+    jobs = _require_jobs(jobs)
+    bench = store.require(benchmark_id)
+    _require_task(bench, task_id)
+    known = _stored_jobs(bench, jobs)
+    answer, fetched = sync_jobs(bench, store, known, jobs, updraft, task_id=task_id)
+    answer["ingestion"] = ingestion(
+        Dispatches.load(bench, store),
+        with_stored(known, fetched),
+        jobs,
+        installations=tenant.installations,
+        task_id=task_id,
+    )
+    return answer
+
+
+@router.post("/benches/{benchmark_id}/source")
+def confirm_bench_source(
+    benchmark_id: str,
+    request: Request,
+    body: SourceBody,
+    store: BenchStore = Depends(get_bench_store),
+    jobs: AgentJobStore | None = Depends(get_agent_job_store),
+) -> dict[str, Any]:
+    """Confirm which Updraft stack the bench was dispatched to, where Updraft cannot say: its
+    jobs came as events and Updraft no longer has them. Only a stack that sent stored jobs of
+    the bench's dispatches is taken, and a source on record is never replaced. Asks Updraft
+    nothing."""
+    jobs = _require_jobs(jobs)
+    bench = store.require(benchmark_id)
+    by = recorder(getattr(request.state, "user", None))
+    return confirm_source(bench, store, _stored_jobs(bench, jobs), body.stack, by)
+
+
 @router.post("/benches/{benchmark_id}/grade")
 def grade_bench(
     benchmark_id: str,
@@ -396,18 +491,19 @@ def grade_bench(
     validations: ValidationStore = Depends(get_validation_store),
     runs: RunStore = Depends(get_run_store),
     starter: Starter | None = Depends(get_validation_starter),
+    updraft: GradingUpdraft = Depends(get_grading_updraft),
     jobs: AgentJobStore | None = Depends(get_agent_job_store),
+    tenant: Tenant = Depends(get_tenant),
 ) -> dict[str, Any]:
     """Grade the bench's finished jobs (or ``task_id``'s) by their hidden tests on this stack,
     on a MicroVM started for each job with no grade of its
     head under its task's current validation. Answers at once with where each job stands, and
     records the grades that are ready; ask again to follow it. Replaces only a stale grade,
-    and only for a ``regrade_reason``. Calls no model."""
+    and only for a ``regrade_reason``. First asks Updraft about the dispatched jobs not on
+    record here, as ``POST .../sync`` does: ``sync`` says how that went (it never fails the
+    grading), and ``ingestion`` which jobs still cannot be graded. Calls no model."""
     body = body or GradeBody()
-    if jobs is None:
-        raise BenchesUnavailableError(
-            "Jobs are stored in the deployed table; this server has none configured"
-        )
+    jobs = _require_jobs(jobs)
     bench = store.require(benchmark_id)
     grades = GradeStore(jobs.table, tenant=store.tenant)
     by = recorder(getattr(request.state, "user", None))
@@ -431,17 +527,29 @@ def grade_bench(
             )["results"]
         return results
 
-    until = datetime.now(UTC)
-    # As the report reads them: from the bench's creation, with a day of slack.
-    created = datetime.fromisoformat(bench["created_at"]) - timedelta(days=1)
-    since = max(created, until - timedelta(days=MAX_WINDOW_DAYS))
-    return request_grades(
+    finished = _stored_jobs(bench, jobs)
+    if isinstance(updraft, AppError):
+        synced: dict[str, Any] = {"asked": 0, "stored": 0, "error": updraft.message}
+    else:
+        synced, fetched = sync_jobs(
+            bench,
+            store,
+            finished,
+            jobs,
+            updraft,
+            task_id=body.task_id,
+            budget=GRADE_SYNC_BUDGET_SECONDS,
+        )
+        finished = with_stored(finished, fetched)
+    known = Dispatches.load(bench, store)
+    answer = request_grades(
         bench,
         task_id=body.task_id,
         rerun=body.rerun,
         regrade_reason=body.regrade_reason,
         after=body.after,
-        jobs=jobs.of_benchmark(benchmark_id, since, until),
+        # None that may be another Updraft stack's.
+        jobs=known.verified(finished),
         grades=grades.of(benchmark_id),
         definitions=grading_definitions(benchmark_id, bench, grades, validations),
         validations=validations,
@@ -450,3 +558,12 @@ def grade_bench(
         record=record,
         requested_by=by,
     )
+    answer["sync"] = synced
+    answer["ingestion"] = ingestion(
+        known,
+        finished,
+        jobs,
+        installations=tenant.installations,
+        task_id=body.task_id,
+    )
+    return answer

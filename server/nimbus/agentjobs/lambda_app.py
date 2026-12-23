@@ -10,7 +10,8 @@ Invoked asynchronously by the rule ``AgentJobIngestFunction`` subscribes to
   other than 1, a missing identity -- will not read any better on a retry, but
   dropping it silently would lose a job nobody knew was lost. After its retries
   it lands on the function's dead-letter queue, whose alarm is the signal that
-  Updraft's contract moved.
+  Updraft's contract moved. Why is also recorded under the job's id, so that the
+  bench waiting for it can say so (:mod:`nimbus.agentjobs.ingestion`).
 
 The handler logs identities and outcomes only, never the job's contents.
 """
@@ -20,6 +21,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from typing import Any
 
 import boto3
@@ -74,6 +76,30 @@ def parse(event: dict[str, Any]) -> JobFinished:
         raise UnreadableEventError(f"unreadable Job Finished detail: {problems}") from None
 
 
+#: An identity worth recording a rejection under: what :class:`JobFinished` accepts.
+_IDENTITY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
+
+
+def record_rejection(event: dict[str, Any], store: AgentJobStore, error: str) -> None:
+    """Keep why a job's event was rejected, when it says whose it is. Best effort: the
+    rejection itself is raised whatever happens here."""
+    try:
+        detail = event.get("detail")
+        detail = json.loads(detail) if isinstance(detail, str) else detail
+        if event.get("source") != EVENT_SOURCE or not isinstance(detail, dict):
+            return
+        job_id, tenant = detail.get("jobId"), detail.get("tenantId")
+        if is_synthetic(detail.get("stack")) or not all(
+            isinstance(each, str) and _IDENTITY.fullmatch(each) for each in (job_id, tenant)
+        ):
+            return
+        stack = detail.get("stack")
+        known = isinstance(stack, str) and _IDENTITY.fullmatch(stack)
+        store.put_rejection(job_id, tenant, error, stack=stack if known else None)
+    except Exception as exc:  # noqa: BLE001 - never in place of the rejection
+        logger.warning(json.dumps({"rejection_not_recorded": type(exc).__name__}))
+
+
 def handle(
     event: dict[str, Any], store: AgentJobStore, own_stack: str | None = None
 ) -> dict[str, Any]:
@@ -83,7 +109,11 @@ def handle(
     Nimbus stack in the account receives it from the default bus, and the others
     must neither keep it nor fail on it.
     """
-    job = parse(event)
+    try:
+        job = parse(event)
+    except UnreadableEventError as exc:
+        record_rejection(event, store, str(exc))
+        raise
     if is_synthetic(job.stack) and (own_stack is None or job.smoke_target != own_stack):
         logger.info(
             json.dumps({"skipped": event.get("id"), "reason": "synthetic for another stack"})

@@ -45,6 +45,9 @@ from nimbus.agentjobs.validations import ValidationStore
 from nimbus.errors import BadRequestError, NotFoundError
 
 GRADED_BY = "nimbus grade_bench"
+#: Why a ``not-run`` grade is one: the job is done and left nothing to grade. It counts as
+#: hidden tests not passed.
+NO_SUBMISSION = "no_submission"
 GRADED = ("passed", "failed", "not-run")
 #: How many jobs without a grade one call looks into, and how many jobs it lists.
 MAX_LOOKED_INTO = 500
@@ -164,7 +167,9 @@ def request_grades(
                 # Its final commit is not known, and the branch may have moved since.
                 view.update(state="failed", error="head_unknown")
             else:
-                grade = _grade({"status": "not-run"}, None, definition, now)
+                grade = _grade(
+                    {"status": "not-run", "reason": NO_SUBMISSION}, None, definition, now
+                )
                 to_record.append({"job": ref, "hidden_tests": grade})
             continue
         key = run_key(benchmark_id, ref, head, definition)

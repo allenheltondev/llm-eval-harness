@@ -237,6 +237,8 @@ class FakeUpdraft:
         self.incompatible: dict[str, str] = {}
         #: How many answers to lose after the request was taken, and where the branch is
         #: once one is lost.
+        #: The stack it names in its answers; one from before that names none.
+        self.stack: str | None = None
         self.lose = 0
         self.advance: str | None = None
 
@@ -311,7 +313,13 @@ class FakeUpdraft:
             self.base = self.advance or self.base
             raise httpx.ReadTimeout("the answer was lost", request=request)
         return httpx.Response(
-            200, json={"disposition": "dispatched", "baseSha": base, "runs": runs}
+            200,
+            json={
+                "disposition": "dispatched",
+                "baseSha": base,
+                "runs": runs,
+                **({"stack": self.stack} if self.stack else {}),
+            },
         )
 
     def posts(self) -> list[dict[str, Any]]:
@@ -728,6 +736,29 @@ def test_until_full_waits_for_a_job_another_request_is_starting():
     assert first["refused"] == [] and first["capacity"] == {"reason": None, "jobs": 2}
     again = run_bench(b, store, updraft.client(), pass_id="p", until_full=True)
     assert len(again["sent"]) == 2 and again["remaining"] == 0
+
+
+def test_a_dispatch_records_the_stack_updraft_names():
+    b, store = _wide(2)
+    updraft = FakeUpdraft()
+    updraft.room = 1
+    updraft.stack = "updraft-cloud"
+    run_bench(b, store, updraft.client(), pass_id="p", until_full=True)
+    assert store.source(b["benchmark_id"]) == "updraft-cloud"
+    # What goes to another Updraft afterwards says that it will not count.
+    updraft.room, updraft.stack = None, "updraft-staging"
+    later = run_bench(b, store, updraft.client(), pass_id="p", until_full=True)
+    assert store.source(b["benchmark_id"]) == "updraft-cloud"
+    assert later["sent"] and all("will not count" in each["message"] for each in later["sent"])
+
+
+@pytest.mark.parametrize("stack", [None, 7, "", "not a stack"])
+def test_a_dispatch_that_names_no_stack_records_none(stack):
+    b, store = _wide(1)
+    updraft = FakeUpdraft()
+    updraft.stack = stack
+    assert run_bench(b, store, updraft.client(), pass_id="p", until_full=True)["sent"]
+    assert store.source(b["benchmark_id"]) is None
 
 
 def test_until_full_keeps_a_waiting_run_on_the_config_it_was_pinned_to():
