@@ -30,6 +30,7 @@ import EvalResultView from './EvalResultView'
 import EvaluationDetailView, { sourceLabel } from './EvaluationDetailView'
 import EvaluationTags from './EvaluationTags'
 import ModelComparisonView from './ModelComparisonView'
+import OptimizePanel from './OptimizePanel'
 import { useEvalStore } from '../../stores'
 import { api } from '../../api'
 import type { EvaluationDetail, EvaluationListParams, EvaluationStatus } from '../../api'
@@ -96,6 +97,7 @@ export default function EvalsPage({
 
   const [selectedId, setSelectedIdState] = useState<string | null>(evaluationId)
   const [cloudFilter, setCloudFilter] = useState(false)
+  const [optimizing, setOptimizing] = useState(false)
   // Tags the list is narrowed to: an evaluation must carry every one.
   const [tagFilter, setTagFilter] = useState<string[]>([])
   // Suite evaluations ticked for a model comparison.
@@ -220,6 +222,31 @@ export default function EvalsPage({
             setCheckedIds([])
             onCompare?.(null)
           }}
+        />
+      )}
+
+      <div className="flex justify-end">
+        <Button
+          variant="secondary"
+          size="sm"
+          onClick={() => setOptimizing(open => !open)}
+          aria-expanded={optimizing}
+          data-testid="eval-optimize-btn"
+        >
+          Optimize
+        </Button>
+      </div>
+      {optimizing && (
+        <OptimizePanel
+          suiteNames={[
+            ...new Set(
+              evaluations
+                .filter(row => row.kind === 'suite')
+                .map(row => (row.config as { suite?: { name?: unknown } }).suite?.name)
+                .filter((name): name is string => typeof name === 'string')
+            )
+          ]}
+          onClose={() => setOptimizing(false)}
         />
       )}
 

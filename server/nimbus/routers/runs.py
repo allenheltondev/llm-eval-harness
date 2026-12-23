@@ -63,6 +63,7 @@ from nimbus.evals import cloud as evals_cloud
 from nimbus.evals import compare as evals_compare
 from nimbus.evals import engine as evals_engine
 from nimbus.evals import jobs as evals_jobs
+from nimbus.evals import optimize as evals_optimize
 from nimbus.evals.cloud import (
     EvalWriterFactory,
     Invoker,
@@ -423,6 +424,53 @@ def compare_evaluations(
     """
     loaded = [_load_evaluation(evaluation_id, repo, table).model_dump() for evaluation_id in ids]
     return evals_compare.build_comparison(loaded, baseline=baseline)
+
+
+#: Most suite evaluations one optimize preview reads (newest first, 100 per page).
+MAX_OPTIMIZE_EVALUATIONS = 1000
+
+
+@router.get("/evaluations/optimize/history")
+def optimize_history(
+    suite: str = Query(min_length=1),
+    since: datetime | None = None,
+    until: datetime | None = None,
+    reference_arm: str | None = None,
+    candidate_arm: str | None = None,
+    repo: HistoryRepo = Depends(get_repo),
+):
+    """Preview the evaluations of one suite that can be compared for optimization.
+
+    Reads stored results only. Every evaluation left out is listed with the
+    reason (:func:`nimbus.evals.optimize.select_compatible_history`). A ``400``
+    names a bad arm selection or an inverted window.
+    """
+    records: list[history.EvaluationRecord] = []
+    cursor: str | None = None
+    while len(records) < MAX_OPTIMIZE_EVALUATIONS:
+        page, cursor = repo.list_evaluations(kind="suite", cursor=cursor, limit=100)
+        records.extend(page)
+        if cursor is None:
+            break
+    evaluations = [
+        {
+            "id": r.id,
+            "ts": r.ts,
+            "kind": r.kind,
+            "status": r.status,
+            "config": r.config,
+            "result": r.result,
+        }
+        for r in records
+    ]
+    return evals_optimize.select_compatible_history(
+        evaluations,
+        suite_name=suite,
+        since=since,
+        until=until,
+        reference_arm=reference_arm,
+        candidate_arm=candidate_arm,
+    )
 
 
 @router.get("/evaluations/{evaluation_id}", response_model=EvaluationDetail)

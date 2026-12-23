@@ -634,6 +634,78 @@ export interface ComparisonCategory {
   arms: Record<string, ComparisonCategoryFigures>
 }
 
+export type OptimizeOutcome = 'passed' | 'failed' | 'error' | 'missing'
+
+export type OptimizeExclusionReason =
+  | 'restricted'
+  | 'not_suite'
+  | 'different_suite'
+  | 'outside_window'
+  | 'incomplete'
+  | 'malformed'
+  | 'incompatible_case_definition'
+  | 'incompatible_rubric'
+  | 'incompatible_threshold'
+
+export interface OptimizeCase {
+  id: string
+  outcome: OptimizeOutcome
+  status: string | null
+  score: number | null
+  scores: Array<number | null>
+  repeats: unknown[]
+  run_ids: string[]
+  error?: unknown
+}
+
+export interface OptimizeEvaluation {
+  evaluation_id: string
+  ts: string
+  arm: string
+  status: string
+  repeats: number | null
+  cases: OptimizeCase[]
+  counts: Record<OptimizeOutcome, number>
+}
+
+export interface OptimizeExclusion {
+  evaluation_id: string | null
+  reason: OptimizeExclusionReason
+  message: string
+  detail?: unknown
+}
+
+export interface OptimizePairedCase {
+  id: string
+  reference: Array<OptimizeCase & { evaluation_id: string }>
+  candidate: Array<OptimizeCase & { evaluation_id: string }>
+  paired: boolean
+}
+
+/** `GET /evaluations/optimize/history` — the evaluations of a suite that can be compared. */
+export interface OptimizeHistory {
+  source: {
+    suite_name: string
+    definition_fingerprint: string
+    case_ids: string[]
+    pass_threshold: number
+    rubric_fingerprint: string
+    canonical_evaluation_id: string
+  } | null
+  window: { since: string | null; until: string | null }
+  compatible: OptimizeEvaluation[]
+  exclusions: OptimizeExclusion[]
+  arms: Array<{ arm: string; evaluations: string[]; count: number }>
+  paired?: {
+    reference_arm: string
+    candidate_arm: string
+    reference_evaluations: string[]
+    candidate_evaluations: string[]
+    cases: OptimizePairedCase[]
+    paired_cases: number
+  }
+}
+
 /** `GET /evaluations/compare` — one suite, several models (`docs/cli.md#comparing-models`). */
 export interface ModelComparison {
   /** In the order the evaluations were requested. */
