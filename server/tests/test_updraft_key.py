@@ -50,6 +50,7 @@ def test_the_base_url_comes_from_either_form():
 
 def test_each_route_names_its_scope():
     assert contract.scope_for(contract.CATALOG_PATH) == "team-runs:read"
+    assert contract.scope_for(f"{contract.JOBS_PATH}/job_x") == "team-runs:read"
     assert contract.scope_for(contract.RUNS_PATH) == "team-runs:start"
     assert contract.scope_for("/api/other") is None
 

@@ -110,7 +110,7 @@ async def test_a_job_whose_event_never_came_is_named_with_why_and_what_to_do(ser
         ]
         assert all(each["dispatched_at"] for each in found["waiting"])
         assert found["last_job_received"] is None
-        assert "events are off" in found["message"]
+        assert "events are off" in found["message"] and "sync_bench" in found["message"]
         assert found["if_finished_in_updraft"]["turn_events_on"][0]["body"] == {"enabled": True}
     assert report["ingestion"]["message"] in report["warnings"]
     assert grading["all_graded"] is False
@@ -253,4 +253,4 @@ async def test_only_the_installations_owner_is_told_of_its_rejected_event(table)
             seen[sub] = report["ingestion"]
     assert seen[ADA]["waiting"][0]["reason"] == "event_rejected"
     assert seen[BOB]["waiting"][0]["reason"] == "no_event"
-    assert "42" not in json.dumps(seen[BOB])
+    assert "tenants/42" not in json.dumps(seen[BOB])

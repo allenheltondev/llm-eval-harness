@@ -34,12 +34,14 @@ API_KEY_HEADER = "x-api-key"
 #: The team run routes, relative to Updraft's base URL.
 CATALOG_PATH = "/api/team-runs/catalog"
 RUNS_PATH = "/api/team-runs"
+#: One job of a team run: ``{JOBS_PATH}/{jobId}``.
+JOBS_PATH = "/api/team-runs/jobs"
 
-#: The scope a key needs for each route. The catalog comes first: its path begins with
-#: the runs path (:func:`scope_for`, :func:`base_url`).
+#: The scope a key needs for each route. The runs path comes last: the
+#: others begin with it (:func:`scope_for`, :func:`base_url`).
 SCOPE_READ = "team-runs:read"
 SCOPE_DISPATCH = "team-runs:start"
-SCOPES = {CATALOG_PATH: SCOPE_READ, RUNS_PATH: SCOPE_DISPATCH}
+SCOPES = {CATALOG_PATH: SCOPE_READ, JOBS_PATH: SCOPE_READ, RUNS_PATH: SCOPE_DISPATCH}
 
 #: The label an issue must carry, applied by the run's actor, for Updraft to start a team
 #: run on it.

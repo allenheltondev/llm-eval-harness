@@ -1,14 +1,16 @@
 """Why a dispatched job of a bench is still pending, readable from the bench itself.
 
-Nimbus never asks Updraft how a job went: a job is finished here once its ``Job Finished``
-event has been stored (:mod:`nimbus.agentjobs.lambda_app`). Updraft sends those only for an
-installation a platform admin has opted in, and says nothing when it does not send one. So a
-job that finished there and whose event never came looks here like one still running.
+A job is finished here once it is stored: from its ``Job Finished`` event
+(:mod:`nimbus.agentjobs.lambda_app`), or by asking Updraft (:mod:`nimbus.agentjobs.sync`).
+Updraft sends the events only for an installation a platform admin has opted in, and says
+nothing when it does not send one. So a job nobody asked about, and whose event never came,
+looks here like one still running.
 
 :func:`ingestion` tells what this stack does know: which dispatched jobs it is waiting for,
-whether an event of one arrived and could not be read, and when it last stored any job of the
-caller's installations. It names the two calls to Updraft that turn the events on and send the
-ones missed. Nothing is dispatched again.
+what asking Updraft about each last found, whether an event of one arrived and could not be
+read, and when it last stored any job of the caller's installations. It reads only this stack.
+It also names the two calls to Updraft that turn the events on and send the ones missed, for
+when asking does not work. Nothing is dispatched again.
 """
 
 from __future__ import annotations
@@ -19,8 +21,11 @@ from typing import Any
 
 from nimbus.agentjobs.benches import cell_key, cells, dispatched
 from nimbus.agentjobs.store import AgentJobStore
+from nimbus.agentjobs.sync import RUNNING
 
-#: Why a job is waited for: no event of it came, or one did and could not be read.
+#: Why a job is waited for: Updraft said it is running when last asked, no event of it came, or
+#: one did and could not be read.
+STILL_RUNNING = "running"
 NO_EVENT = "no_event"
 EVENT_REJECTED = "event_rejected"
 #: A dispatch is recorded once Updraft has answered, so a job may finish just before.
@@ -36,6 +41,7 @@ def ingestion(
     jobs: Iterable[Mapping[str, Any]],
     store: AgentJobStore,
     *,
+    syncs: Mapping[str, Mapping[str, Any]] | None = None,
     installations: Iterable[str] = (),
     task_id: str | None = None,
     now: datetime | None = None,
@@ -43,7 +49,9 @@ def ingestion(
     """Where the bench's dispatched jobs (or ``task_id``'s) stand here.
 
     ``done`` is the bench's cells on record (:meth:`.benches.BenchStore.cells`), ``jobs`` all
-    of its stored jobs, and ``installations`` the caller's, to name in what to do."""
+    of its stored jobs, ``syncs`` what asking about each last found
+    (:meth:`.benches.BenchStore.syncs`), and ``installations`` the caller's, to name in what
+    to do."""
     now = now or datetime.now(UTC)
     stored = {job.get("job_id") for job in jobs}
     sent = [
@@ -64,7 +72,11 @@ def ingestion(
             "job_id": job_id,
             "dispatched_at": result.get("at"),
             "reason": NO_EVENT,
+            # What asking Updraft last found: ``at``, ``state`` and ``error``; null when never.
+            "last_sync": dict(asked) if (asked := (syncs or {}).get(str(job_id))) else None,
         }
+        if asked and asked.get("state") == RUNNING:
+            entry["reason"] = STILL_RUNNING
         rejected = store.rejection(str(job_id)) if job_id else None
         if rejected is not None:
             entry.update(reason=EVENT_REJECTED, **rejected)
@@ -88,16 +100,33 @@ def ingestion(
     return answer
 
 
+def needs_attention(found: Mapping[str, Any]) -> bool:
+    """Whether what is waited for looks lost, rather than still running."""
+    waiting = [entry for entry in found["waiting"] if entry["reason"] != STILL_RUNNING]
+    return bool(waiting) and (
+        found["last_job_received"] is None
+        or any(entry["reason"] == EVENT_REJECTED or entry["last_sync"] for entry in waiting)
+    )
+
+
 def _message(waiting: list[dict[str, Any]], any_received: bool) -> str:
     rejected = [entry for entry in waiting if entry["reason"] == EVENT_REJECTED]
-    silent = len(waiting) - len(rejected)
+    running = [entry for entry in waiting if entry["reason"] == STILL_RUNNING]
+    silent = len(waiting) - len(rejected) - len(running)
     parts = []
+    if running:
+        parts.append(f"{len(running)} dispatched job(s) were still running when last asked about.")
     if silent:
         parts.append(
             f"No Job Finished event of {silent} dispatched job(s) has arrived: they are still "
-            "running, or Updraft did not send it. Nimbus does not poll Updraft, so they stay "
-            "pending until it does."
+            "running, or Updraft did not send it. sync_bench asks Updraft and stores the "
+            "finished ones."
         )
+        errors = sorted(
+            {e["last_sync"]["error"] for e in waiting if (e["last_sync"] or {}).get("error")}
+        )
+        if errors:
+            parts.append("Asking last failed with: " + "; ".join(errors[:3]) + ".")
         if not any_received:
             parts.append(
                 "No finished job of your Updraft installation is on record here at all, which is "
@@ -106,7 +135,8 @@ def _message(waiting: list[dict[str, Any]], any_received: bool) -> str:
     if rejected:
         parts.append(
             f"The event of {len(rejected)} job(s) arrived and could not be read (see each one's "
-            "error): it is in this stack's ingest dead-letter queue."
+            "error): it is in this stack's ingest dead-letter queue. sync_bench asks Updraft for "
+            "the same job."
         )
     return " ".join(parts)
 

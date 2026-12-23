@@ -81,19 +81,32 @@ Two things remain:
 
 ### A dispatched job that stays pending
 
-Nimbus does not poll Updraft: a job is finished here once its event is stored. `ingestion`, in
-`get_bench_report` and in `grade_bench`'s answer, says what is known of the dispatched jobs that
-have none:
+A job is on record here once its event is stored, and Updraft may never send one: events are off
+by default for an installation. So Nimbus can also ask. `sync_bench` (MCP), `POST
+/benches/{id}/sync` and `nimbus bench sync` ask Updraft about each dispatched job of the bench
+with no result here (`GET /api/team-runs/jobs/{jobId}`, with the installation's team run key,
+which needs `team-runs:read`), and store each finished one exactly as its event would have been.
+`grade_bench` does the same before it grades. Nothing is dispatched, nothing is asked for in the
+background, and it works whether or not the events are on. Updraft keeps a job 30 days.
+
+An answer is stored only when it is the job that cell was dispatched as: its id and tags match,
+and its installation is the caller's. The sync's answer counts the jobs `asked` about: `stored`,
+`running`, `not_found` and `failed`. `not_asked` are those there was no time for (call again), and
+`error` is set when no job could be asked about: the key, no answer, or an Updraft from before
+the route.
+
+`ingestion`, in `get_bench_report` and in the answers of `sync_bench` and `grade_bench`, says what
+is known of the dispatched jobs with no result here:
 
 | Field | Meaning |
 |---|---|
-| `dispatched`, `received` | How many of the bench's jobs were started, and how many have an event here. |
-| `waiting[]` | Each of the others: task, team, trial, `job_id`, `dispatched_at` and `reason`. `no_event`: none came, so it is still running or Updraft did not send it. `event_rejected`: one came and could not be read, with the `error` (field names, never values) and `rejected_at`. |
+| `dispatched`, `received` | How many of the bench's jobs were started, and how many are on record here. |
+| `waiting[]` | Each of the others: task, team, trial, `job_id`, `dispatched_at`, `reason` and `last_sync` (`at`, `state`, `error`: what asking about it last found; `null` if never asked). `running`: Updraft said so when last asked. `no_event`: no event came, so it is still running or Updraft did not send it. `event_rejected`: one came and could not be read, with the `error` (field names, never values) and `rejected_at`. |
 | `last_job_received` | The newest finished job of the caller's installations, of any repository. `null` means none is on record, which is what events being off looks like. |
 | `if_finished_in_updraft` | The two admin calls below, filled in with the installation and window. |
 
-When Updraft shows the jobs finished, a platform admin there turns the events on, then sends the
-missed ones (at most 30 days, once per 15 minutes):
+To have jobs arrive by themselves, a platform admin of Updraft turns the events on, then sends
+the missed ones (at most 30 days, once per 15 minutes):
 
 ```http
 PUT  /api/v1/admin/tenants/<installation-id>/job-finished-events
@@ -107,7 +120,7 @@ A replay starts no job, and an event sent twice is stored once. If it answers `2
 jobs in `replayed` and they are still `no_event` here, the events are not reaching this stack:
 check that both stacks are in one account and region, and that this one was deployed with
 `INGEST_AGENT_JOBS=true`. An `event_rejected` job needs a Nimbus that reads the event, then a
-replay.
+sync or a replay.
 
 ## The event (v1)
 

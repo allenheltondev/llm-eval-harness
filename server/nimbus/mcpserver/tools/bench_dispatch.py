@@ -704,6 +704,30 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
         requires=_requires_bench_stack,
     )
 
+    async def sync_bench(
+        benchmark_id: BenchmarkId,
+        task_id: Annotated[
+            str | None,
+            Field(
+                default=None,
+                min_length=1,
+                max_length=64,
+                description="Only this task's jobs (default: every task).",
+            ),
+        ] = None,
+    ) -> Any:
+        body = {"task_id": task_id} if task_id is not None else {}
+        answer = await backend.request("POST", _path("benches", benchmark_id, "sync"), json=body)
+        if answer["error"] is not None:
+            answer["next"] = f"Updraft could not be asked: {answer['error']}. Tell the user."
+        elif answer["not_asked"]:
+            answer["next"] = "There was no time for the not_asked jobs: call this again."
+        elif answer["ingestion"]["waiting"]:
+            answer["next"] = answer["ingestion"]["message"]
+        else:
+            answer["next"] = "Every dispatched job is on record: call grade_bench."
+        return answer
+
     async def grade_bench(
         benchmark_id: BenchmarkId,
         task_id: Annotated[
@@ -794,11 +818,28 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             answer["next"] += " " + answer["ingestion"]["message"]
             if "if_finished_in_updraft" in answer["ingestion"]:
                 answer["next"] += (
-                    " If Updraft shows them finished, tell the user what ingestion's "
-                    "if_finished_in_updraft says; dispatching again would not help."
+                    " If Updraft shows them finished and sync_bench does not fetch them, tell "
+                    "the user its error and what ingestion's if_finished_in_updraft says; "
+                    "dispatching again would not help."
                 )
         return answer
 
+    registrar.register(
+        "sync_bench",
+        sync_bench,
+        title="Fetch a bench's finished jobs from Updraft",
+        description=(
+            "Ask Updraft about each dispatched job of the bench that has no result on this "
+            "stack, and store the finished ones (outcome, pull request and head, cost, "
+            "duration), as their Job Finished event would have been. For cells that stay "
+            "pending though Updraft shows their jobs finished. Answers in counts, with "
+            "ingestion naming what is still missing and why. Only jobs this bench dispatched, "
+            "and only what Updraft itself answers. Calls no model and dispatches nothing; "
+            "grade_bench does the same before it grades."
+        ),
+        annotations=WRITE,
+        requires=_requires_bench_stack,
+    )
     registrar.register(
         "grade_bench",
         grade_bench,
@@ -811,10 +852,11 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             "not_validated, or stale (it passed other test cases than the validation now names); "
             "call again to follow it and to record the grades that are ready. "
             "A job that left no pull request is graded not-run (no_submission), which counts as "
-            "not passed. ingestion names the dispatched jobs whose finish never reached this "
-            "stack, and why. A grade on record is replaced "
-            "only when stale and a regrade_reason is given. The answer holds statuses and "
-            "counts, never test content. Calls no model and dispatches nothing."
+            "not passed. It first asks Updraft about the dispatched jobs with no result here, as "
+            "sync_bench does; ingestion names those still missing, and why. "
+            "A grade on record is replaced only when stale and a regrade_reason is given. "
+            "The answer holds statuses and counts, never test content. "
+            "Calls no model and dispatches nothing."
         ),
         annotations=WRITE,
         requires=_requires_bench_stack,

@@ -62,6 +62,7 @@ from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 from boto3.dynamodb.conditions import Attr, Key
@@ -84,6 +85,8 @@ from nimbus.tenants import DEFAULT_TENANT, listing, scoped
 
 BENCH_PARTITION = "BENCHMARK"
 CELL_PREFIX = "CELL#"
+#: What asking Updraft about a dispatched job last found (:mod:`nimbus.agentjobs.sync`).
+SYNC_PREFIX = "SYNC#"
 RUN_PREFIX = "RUN#"
 #: A run's record: sent with nothing accepted that Nimbus knows of, or accepted.
 ATTEMPTED = "attempted"
@@ -105,6 +108,8 @@ DISPATCH_BUDGET_SECONDS = 20.0
 RUN_CLAIM_SECONDS = 60.0
 #: How long one attempt at one cell may take.
 DISPATCH_ATTEMPT_SECONDS = 10.0
+#: How long asking about one job may take.
+JOB_ATTEMPT_SECONDS = 5.0
 #: The most of Updraft's own words kept with a refused cell.
 MAX_MESSAGE = 1000
 #: The most benches listed.
@@ -130,6 +135,12 @@ class UpdraftRefusedError(AppError):
 
     status_code = 409
     code = "updraft_refused"
+
+
+class UpdraftJobError(UpdraftError):
+    """Updraft could not answer for one job; it may for another."""
+
+    code = "updraft_job_error"
 
 
 def bench_key(benchmark_id: str, tenant: str = DEFAULT_TENANT) -> str:
@@ -483,6 +494,55 @@ class UpdraftClient:
             )
         return body
 
+    def job(self, job_id: str, *, deadline: float | None = None) -> dict[str, Any] | None:
+        """How one team run job stands: ``{"jobId", "state": "running"}``, or ``"finished"``
+        with its ``job``, the detail its ``Job Finished`` event has. ``None`` when this key's
+        installation has no such job.
+
+        Raises:
+            UpdraftJobError: The answer for this job is not usable.
+            AppError: No job can be asked for: the key's, no answer, or an Updraft from
+                before the route."""
+        path = f"{contract.JOBS_PATH}/{quote(job_id, safe='')}"
+        timeout = JOB_ATTEMPT_SECONDS
+        if deadline is not None:
+            timeout = min(timeout, max(deadline - self.clock(), 1.0))
+        try:
+            response = self._http.get(
+                f"{self._base}{path}", headers=self._headers(None), timeout=timeout
+            )
+        except httpx.HTTPError as exc:
+            raise UpdraftError(f"Updraft could not be reached: {exc}") from exc
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        body = body if isinstance(body, dict) else {}
+        status = response.status_code
+        if status == 404 and body.get("disposition") == "job_not_found":
+            return None
+        # A route API Gateway does not have is its own 403, and behind CloudFront may be the
+        # console's page: neither says anything of the key.
+        if (
+            (status == 403 and body.get("message") == "Missing Authentication Token")
+            or status == 404
+            or (status == 200 and not body)
+        ):
+            raise UpdraftError(
+                "This Updraft does not answer for single jobs yet: it needs the "
+                f"GET {contract.JOBS_PATH}/{{jobId}} route",
+                detail={"status": status},
+            )
+        self._check_auth(response, path)
+        if status != 200:
+            raise UpdraftJobError(
+                f"Updraft answered {status} for the job", detail={"status": status}
+            )
+        finished = body.get("state") == "finished" and isinstance(body.get("job"), dict)
+        if body.get("jobId") != job_id or not (finished or body.get("state") == "running"):
+            raise UpdraftJobError("Updraft's answer for the job is not what its contract says")
+        return body
+
     def _post_runs(self, body: Mapping[str, Any], deadline: float | None) -> dict[str, Any]:
         """One request; a throttle, a 5xx or no answer is retried, never past ``deadline``."""
         url = f"{self._base}{contract.RUNS_PATH}"
@@ -720,6 +780,21 @@ class BenchStore:
             **self._results(benchmark_id, CELL_PREFIX),
             **self._results(benchmark_id, RUN_PREFIX),
         }
+
+    def put_sync(self, benchmark_id: str, job_id: str, result: Mapping[str, Any]) -> None:
+        """Record what asking Updraft about a dispatched job found, in place of the last."""
+        self._table.put_item(
+            Item={
+                "pk": self._pk(benchmark_id),
+                "sk": f"{SYNC_PREFIX}{job_id}",
+                "result": ddb_items.dump_json({**result, "at": _now()}),
+            }
+        )
+
+    def syncs(self, benchmark_id: str) -> dict[str, dict[str, Any]]:
+        """What asking about each dispatched job last found, by job id."""
+        found = self._results(benchmark_id, SYNC_PREFIX)
+        return {key.removeprefix(SYNC_PREFIX): result for key, result in found.items()}
 
     def _results(self, benchmark_id: str, prefix: str) -> dict[str, dict[str, Any]]:
         found: dict[str, dict[str, Any]] = {}

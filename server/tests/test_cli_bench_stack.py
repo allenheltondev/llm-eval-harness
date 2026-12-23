@@ -81,3 +81,14 @@ def test_neither_takes_a_suite_file(asked, command):
         cli("bench", command, "b1", "--suite", "bench.yaml")
     assert caught.value.code == 2
     assert asked["requests"] == []
+
+
+def test_sync_asks_the_stack_and_fails_while_a_job_is_waited_for(asked):
+    kiro = {"job_id": "j2", "task_id": "t1", "team": "kiro", "trial": 1, "reason": "no_event"}
+    waiting = [{**kiro, "last_sync": {"state": "failed", "error": "key refused"}}]
+    asked["answer"] = {"stored": 1, "error": "key refused", "ingestion": {"waiting": waiting}}
+    done = cli("bench", "sync", "b1", "--task", "t1")
+    assert done.code == 1 and "j2" in done.out
+    assert "1 job(s) stored, 1 still" in done.err and "key refused" in done.err
+    asked["answer"] = {"stored": 1, "error": None, "ingestion": {"waiting": []}}
+    assert cli("bench", "sync", "b1").code == 0

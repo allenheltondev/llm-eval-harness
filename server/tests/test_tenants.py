@@ -121,6 +121,7 @@ async def test_one_tenants_benches_and_suites_are_not_there_for_another(app, own
             ("POST", "/benches/pilot/preflight", None),
             ("POST", "/benches/pilot/dispatch", {}),
             ("POST", "/benches/pilot/validate", {}),
+            ("POST", "/benches/pilot/sync", {}),
             ("POST", "/benches/pilot/grade", {}),
             ("GET", "/suites/core", None),
             ("GET", "/suites/core/revisions/latest", None),
