@@ -41,6 +41,7 @@ from nimbus.agentjobs.evidence import (
 )
 from nimbus.agentjobs.grade_runs import request_grades
 from nimbus.agentjobs.grades import GradeStore
+from nimbus.agentjobs.ingestion import ingestion
 from nimbus.agentjobs.preflight import (
     HISTORY_DAYS,
     cell_blocks,
@@ -397,12 +398,14 @@ def grade_bench(
     runs: RunStore = Depends(get_run_store),
     starter: Starter | None = Depends(get_validation_starter),
     jobs: AgentJobStore | None = Depends(get_agent_job_store),
+    tenant: Tenant = Depends(get_tenant),
 ) -> dict[str, Any]:
     """Grade the bench's finished jobs (or ``task_id``'s) by their hidden tests on this stack,
     on a MicroVM started for each job with no grade of its
     head under its task's current validation. Answers at once with where each job stands, and
     records the grades that are ready; ask again to follow it. Replaces only a stale grade,
-    and only for a ``regrade_reason``. Calls no model."""
+    and only for a ``regrade_reason``. ``ingestion`` says which dispatched jobs cannot be
+    graded because no event of them has arrived. Calls no model."""
     body = body or GradeBody()
     if jobs is None:
         raise BenchesUnavailableError(
@@ -435,13 +438,14 @@ def grade_bench(
     # As the report reads them: from the bench's creation, with a day of slack.
     created = datetime.fromisoformat(bench["created_at"]) - timedelta(days=1)
     since = max(created, until - timedelta(days=MAX_WINDOW_DAYS))
-    return request_grades(
+    finished = jobs.of_benchmark(benchmark_id, since, until)
+    answer = request_grades(
         bench,
         task_id=body.task_id,
         rerun=body.rerun,
         regrade_reason=body.regrade_reason,
         after=body.after,
-        jobs=jobs.of_benchmark(benchmark_id, since, until),
+        jobs=finished,
         grades=grades.of(benchmark_id),
         definitions=grading_definitions(benchmark_id, bench, grades, validations),
         validations=validations,
@@ -450,3 +454,12 @@ def grade_bench(
         record=record,
         requested_by=by,
     )
+    answer["ingestion"] = ingestion(
+        bench,
+        store.cells(benchmark_id),
+        finished,
+        jobs,
+        installations=tenant.installations,
+        task_id=body.task_id,
+    )
+    return answer

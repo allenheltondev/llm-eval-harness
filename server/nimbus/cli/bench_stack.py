@@ -64,6 +64,8 @@ async def grade(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     _print(args, answer, rows, ["JOB", "TASK", "STATE", "GRADE"], out)
     if answer.get("next_after"):
         _write(err, f"| more jobs: --after {answer['next_after']}\n")
+    if (answer.get("ingestion") or {}).get("waiting"):
+        _write(err, f"| {answer['ingestion']['message']}\n")
     if not answer["all_graded"]:
         _write(err, "| run it again to follow the rest\n")
     return EXIT_OK if answer["all_graded"] else EXIT_FAILED

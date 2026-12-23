@@ -790,6 +790,13 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             )
         else:
             answer["next"] = "Every finished job is graded: call get_bench_report."
+        if answer["ingestion"]["waiting"]:
+            answer["next"] += " " + answer["ingestion"]["message"]
+            if "if_finished_in_updraft" in answer["ingestion"]:
+                answer["next"] += (
+                    " If Updraft shows them finished, tell the user what ingestion's "
+                    "if_finished_in_updraft says; dispatching again would not help."
+                )
         return answer
 
     registrar.register(
@@ -803,7 +810,9 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             "job is graded (with its grade), queued, running, failed (with error), not_started, "
             "not_validated, or stale (it passed other test cases than the validation now names); "
             "call again to follow it and to record the grades that are ready. "
-            "A job that left no pull request is graded not-run. A grade on record is replaced "
+            "A job that left no pull request is graded not-run (no_submission), which counts as "
+            "not passed. ingestion names the dispatched jobs whose finish never reached this "
+            "stack, and why. A grade on record is replaced "
             "only when stale and a regrade_reason is given. The answer holds statuses and "
             "counts, never test content. Calls no model and dispatches nothing."
         ),
