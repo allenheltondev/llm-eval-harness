@@ -1071,3 +1071,190 @@ def test_inputs_are_not_mutated():
     snapshot = json.dumps([left, right], sort_keys=True)
     compare_attempts(left, right, left_source="native_run", right_source="updraft_job")
     assert json.dumps([left, right], sort_keys=True) == snapshot
+
+
+# --------------------------------------------------------------------------- #
+# Review findings: updraft_outcome, redaction, structural protection, cost
+# --------------------------------------------------------------------------- #
+
+
+def _compare_left(job: dict[str, Any]) -> dict[str, Any]:
+    return compare_attempts(
+        job,
+        updraft_job(id="stack#job-2", job_id="job-2"),
+        left_source="updraft_job",
+        right_source="updraft_job",
+    )
+
+
+def test_updraft_outcome_failed_is_a_failure_not_a_success():
+    """A succeeded runner outcome with a failed updraft outcome is a failure."""
+    result = _compare_left(updraft_job(updraft_outcome="failed"))
+    attempt = result["attempts"][0]
+    assert attempt["outcome"]["outcome_class"] == "failure"
+    # A failure is a decided outcome, so a paired conclusion is still allowed.
+    assert result["paired_conclusion"]["allowed"] is True
+
+
+def test_updraft_outcome_not_attributable_is_unresolved():
+    """No-op or cancelled jobs are unresolved and refuse a paired conclusion."""
+    for updraft_outcome in ("nothing-to-do", "canceled", "publish-failed"):
+        result = _compare_left(updraft_job(updraft_outcome=updraft_outcome))
+        attempt = result["attempts"][0]
+        assert attempt["outcome"]["outcome_class"] == "unresolved", updraft_outcome
+        assert "outcome_unresolved" in flag_codes(result)
+        assert result["paired_conclusion"]["level"] == "none"
+        assert result["paired_conclusion"]["allowed"] is False
+        assert result["paired_conclusion"]["reasons"]
+
+
+def test_updraft_outcome_succeeded_with_succeeded_runner_is_success():
+    result = _compare_left(updraft_job(updraft_outcome="succeeded"))
+    assert result["attempts"][0]["outcome"]["outcome_class"] == "success"
+
+
+def test_updraft_outcome_absent_keeps_the_runner_rule():
+    """Inputs with only the contract's fields keep the previous behaviour."""
+    result = _compare_left(updraft_job(outcome="succeeded"))
+    assert "updraft_outcome" not in result["attempts"][0]["outcome"]
+    assert result["attempts"][0]["outcome"]["outcome_class"] == "success"
+
+
+def test_runner_failure_wins_over_a_succeeded_updraft_outcome():
+    result = _compare_left(updraft_job(outcome="failed", updraft_outcome="succeeded"))
+    assert result["attempts"][0]["outcome"]["outcome_class"] == "failure"
+
+
+def _native_with_call(input_value: Any, output_value: Any) -> dict[str, Any]:
+    return native_run(
+        tool_transcript=[
+            {
+                "tool_use_id": "tu-1",
+                "name": "call",
+                "input": input_value,
+                "output": output_value,
+                "duration_ms": 1,
+                "error": None,
+            }
+        ]
+    )
+
+
+def _compare_native(run: dict[str, Any]) -> dict[str, Any]:
+    return compare_attempts(
+        run, native_run(id="run-2"), left_source="native_run", right_source="native_run"
+    )
+
+
+def test_password_value_stops_at_a_semicolon():
+    """`--password=hunter2xyz;` collects `hunter2xyz`, so its echo is scrubbed."""
+    run = _native_with_call(
+        {"cmd": "--password=hunter2xyz; echo done"},
+        "the password hunter2xyz was echoed",
+    )
+    result = _compare_native(run)
+    assert "hunter2xyz" not in json.dumps(result)
+
+
+def test_quoted_password_value_is_collected_whole():
+    """`password=\"correct horse battery\"` leaves no ` horse battery\"` behind."""
+    run = _native_with_call({"cmd": 'password="correct horse battery"'}, "ok")
+    result = _compare_native(run)
+    document = json.dumps(result)
+    assert "correct horse battery" not in document
+    assert "horse" not in document
+    assert "battery" not in document
+
+
+def test_bearer_token_echo_is_scrubbed():
+    """The bare token from `Authorization: Bearer <token>` cannot leak via an echo."""
+    run = _native_with_call(
+        {"Authorization": "Bearer sk-secret-token-123"},
+        "echo of sk-secret-token-123 here",
+    )
+    result = _compare_native(run)
+    assert "sk-secret-token-123" not in json.dumps(result)
+
+
+def test_strings_nested_under_a_secret_key_are_collected():
+    run = _native_with_call(
+        {"api_key": {"deep": {"deeper": "sk-nested-secret"}}},
+        "echo of sk-nested-secret",
+    )
+    result = _compare_native(run)
+    assert "sk-nested-secret" not in json.dumps(result)
+
+
+def test_secrets_are_scrubbed_longest_first():
+    """A short secret that is a substring of a longer one leaves no remainder."""
+    run = _native_with_call(
+        {"api_key": "sk-ab", "other_key": "sk-abcdef"},
+        "both sk-ab and sk-abcdef appear",
+    )
+    result = _compare_native(run)
+    document = json.dumps(result)
+    assert "sk-abcdef" not in document
+    # The short secret is below the scrub length, so it is redacted where it
+    # sits (under its secret key) but not scrubbed out of free text.
+    assert result["attempts"][0]["steps"][0]["input"]["api_key"] == "***redacted***"
+
+
+def test_tool_output_cannot_corrupt_the_verdict_fields():
+    """`password=detail` in a tool output must not rewrite enum fields."""
+    run = _native_with_call({"cmd": "x"}, "result: password=detail")
+    result = _compare_native(run)
+    attempt = result["attempts"][0]
+    assert attempt["evidence_level"] == "detailed"
+    assert attempt["outcome"]["outcome_class"] == "success"
+    assert attempt["source"] == "native_run"
+    assert result["paired_conclusion"]["level"] == "detailed"
+    for flag in result["flags"]:
+        assert not flag["code"].startswith("***redacted***")
+        assert flag["severity"] in ("error", "warning", "info")
+
+
+def test_password_none_and_success_do_not_corrupt_levels():
+    run = _native_with_call({"cmd": "password=none"}, "password=success")
+    result = _compare_native(run)
+    attempt = result["attempts"][0]
+    assert attempt["evidence_level"] == "detailed"
+    assert attempt["outcome"]["outcome_class"] == "success"
+    assert result["paired_conclusion"]["level"] == "detailed"
+
+
+def test_free_form_echoes_are_still_scrubbed():
+    """Protection is path-based: free-form content is scrubbed even when a
+    key name collides with a structural field name."""
+    run = _native_with_call(
+        {"cmd": "password=detail", "note": "the word detail appears", "outcome": "password=none"},
+        "ok",
+    )
+    result = _compare_native(run)
+    step = result["attempts"][0]["steps"][0]
+    assert step["input"]["note"] == "the word ***redacted*** appears"
+    assert step["input"]["cmd"] == "password=***redacted***"
+    # A colliding key name inside free-form input is still scrubbed.
+    assert step["input"]["outcome"] == "password=***redacted***"
+
+
+def test_missing_cost_inside_usage_is_named():
+    result = _compare_left(updraft_job(telemetry={"input_tokens": 200}))
+    attempt = result["attempts"][0]
+    assert attempt["usage"] == {"input_tokens": 200}
+    assert "usage.cost_usd" in attempt["missing_fields"]
+    assert attempt["usage"].get("cost_usd") is None
+
+
+def test_missing_cost_inside_native_metrics_is_named():
+    run = native_run(metrics={"input_tokens": 100})
+    result = _compare_native(run)
+    attempt = result["attempts"][0]
+    assert "usage.cost_usd" in attempt["missing_fields"]
+    assert attempt["usage"].get("cost_usd") is None
+
+
+def test_present_cost_is_not_named_missing():
+    result = _compare_left(updraft_job())
+    assert "usage.cost_usd" not in result["attempts"][0]["missing_fields"]
+    result = _compare_native(native_run())
+    assert "usage.cost_usd" not in result["attempts"][0]["missing_fields"]

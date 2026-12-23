@@ -229,10 +229,10 @@ describe('AttemptCompareView', () => {
     expect(screen.getByTestId('paired-conclusion')).toHaveTextContent(
       'The attempts are different tasks.'
     )
-    expect(screen.getByTestId('flag-different_task')).toHaveTextContent(
+    expect(screen.getByTestId('flag-different_task-0')).toHaveTextContent(
       'The attempts are different tasks.'
     )
-    expect(screen.getByTestId('flag-mixed_evidence_levels')).toHaveTextContent(
+    expect(screen.getByTestId('flag-mixed_evidence_levels-1')).toHaveTextContent(
       'mixed evidence never supports winner conclusions.'
     )
   })
@@ -274,5 +274,75 @@ describe('AttemptCompareView', () => {
     unmount()
     render(<AttemptCompareView comparison={comparison()} />)
     expect(screen.queryByTestId('attempt-compare-close-btn')).not.toBeInTheDocument()
+  })
+
+  it('shows each step error, outcome, verification, model and missing fields', () => {
+    const withStepDetails = nativeAttempt({
+      steps: [
+        {
+          source_id: 'tu-1',
+          name: 'run_tests',
+          input: { command: 'pytest' },
+          output: null,
+          duration_ms: 42,
+          error: 'exit code 1',
+          outcome: 'failed',
+          verification_passed: false,
+          model: 'model-a',
+          credited: false,
+          missing_fields: ['output']
+        }
+      ]
+    })
+    render(<AttemptCompareView comparison={comparison({ attempts: [withStepDetails, updraftAttempt()] })} />)
+
+    const left = within(screen.getByTestId('attempt-card-left'))
+    const step = left.getByTestId('attempt-step')
+    expect(within(step).getByTestId('attempt-step-error')).toHaveTextContent('error: exit code 1')
+    expect(within(step).getByTestId('attempt-step-outcome')).toHaveTextContent('outcome: failed')
+    expect(within(step).getByTestId('attempt-step-verification')).toHaveTextContent(
+      'verification: failed'
+    )
+    expect(within(step).getByTestId('attempt-step-model')).toHaveTextContent('model-a')
+    expect(within(step).getByTestId('attempt-step-missing-fields')).toHaveTextContent(
+      'Not recorded: output'
+    )
+  })
+
+  it('renders two flags with the same code as distinct entries', () => {
+    render(
+      <AttemptCompareView
+        comparison={comparison({
+          flags: [
+            {
+              code: 'outcome_unresolved',
+              severity: 'warning',
+              message: "The left attempt's outcome is unresolved."
+            },
+            {
+              code: 'outcome_unresolved',
+              severity: 'warning',
+              message: "The right attempt's outcome is unresolved."
+            }
+          ]
+        })}
+      />
+    )
+    expect(screen.getByTestId('flag-outcome_unresolved-0')).toHaveTextContent(
+      "The left attempt's outcome is unresolved."
+    )
+    expect(screen.getByTestId('flag-outcome_unresolved-1')).toHaveTextContent(
+      "The right attempt's outcome is unresolved."
+    )
+  })
+
+  it('labels the prompt fingerprint as covering the system and user prompt', () => {
+    render(<AttemptCompareView comparison={comparison()} />)
+    const left = within(screen.getByTestId('attempt-card-left'))
+    expect(left.getByTestId('attempt-fingerprint')).toHaveTextContent(
+      'Fingerprint (prompt: system + user)'
+    )
+    const right = within(screen.getByTestId('attempt-card-right'))
+    expect(right.getByTestId('attempt-fingerprint')).toHaveTextContent('Fingerprint (issue)')
   })
 })

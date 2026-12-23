@@ -155,6 +155,11 @@ async def create_run(
     """
     repo = get_history_repo(settings)
     principal = admission.admit_run(payload, claims, settings)
+    # The owner is the server's to state, never the client's: whatever
+    # ``principal`` the body carried is overwritten with the verified one (or
+    # None when the stack did not authenticate the caller), and
+    # ``stored_config`` records it on the run row for later access checks.
+    payload = payload.model_copy(update={"principal": principal})
     events = admission.settle_stream(
         execute_run(
             payload,

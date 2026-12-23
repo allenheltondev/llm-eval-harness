@@ -18,8 +18,9 @@ from sqlmodel import Session
 
 from nimbus.agentjobs.schemas import JobFinished
 from nimbus.agentjobs.store import AgentJobStore
+from nimbus.engine.fake_model import FakeModel, Text
 from nimbus.errors import register_exception_handlers
-from nimbus.routers import agent_jobs, trajectories
+from nimbus.routers import agent_jobs, runs, trajectories
 from nimbus.store import db, history
 from tests.fake_table import FakeTable
 
@@ -253,6 +254,81 @@ async def test_compare_without_a_viewer_checks_nothing(client, make_run):
         json=compare_body(native(left.id), native(right.id)),
     )
     assert response.status_code == 200
+
+
+async def test_compare_allows_a_run_with_no_recorded_owner(initialized_db, make_run):
+    """A run that records no owner stays comparable for a signed-in viewer.
+
+    Every run created before owners were recorded is in this state; refusing
+    them would lock signed-in users out of their own history.
+    """
+    left = make_run(config={"case_id": "case-1"})
+    right = make_run(config={"case_id": "case-1"})
+    app = build_app(viewer="alice")
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
+        response = await ac.post(
+            "/api/v1/trajectories/compare",
+            json=compare_body(native(left.id), native(right.id)),
+        )
+    assert response.status_code == 200
+
+
+async def test_posted_runs_record_their_owner_and_compare(initialized_db):
+    """End to end with auth on: POST /runs records the caller, and comparing
+    the runs it created works for that caller and is refused for another."""
+
+    def build(viewer: str) -> FastAPI:
+        application = FastAPI()
+        register_exception_handlers(application)
+        application.include_router(runs.router, prefix="/api/v1")
+        application.include_router(trajectories.router, prefix="/api/v1")
+        application.dependency_overrides[runs.get_model_factory] = (
+            lambda: (lambda _request: FakeModel(script=[Text("hi")]))
+        )
+        application.dependency_overrides[agent_jobs.get_agent_job_store] = lambda: None
+
+        @application.middleware("http")
+        async def _viewer(request: Request, call_next):  # type: ignore[no-untyped-def]
+            # What nimbus.auth.require_auth leaves behind for a verified caller.
+            request.state.user = {"sub": viewer}
+            return await call_next(request)
+
+        return application
+
+    transport = httpx.ASGITransport(app=build("alice"))
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
+        created = []
+        for _ in range(2):
+            response = await ac.post(
+                "/api/v1/runs",
+                json={"model_id": "model-a", "user_prompt": "hi", "stream": False},
+            )
+            assert response.status_code == 200
+            created.append(response.json())
+
+        # The run row records the owner the token verified, not the body's.
+        assert created[0]["config"]["user"] == "alice"
+        assert created[1]["config"]["user"] == "alice"
+        left_id, right_id = created[0]["id"], created[1]["id"]
+
+        response = await ac.post(
+            "/api/v1/trajectories/compare",
+            json=compare_body(native(left_id), native(right_id)),
+        )
+        assert response.status_code == 200
+
+    # The same runs, compared by a different signed-in user, are refused.
+    transport = httpx.ASGITransport(app=build("bob"))
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
+        response = await ac.post(
+            "/api/v1/trajectories/compare",
+            json=compare_body(native(left_id), native(right_id)),
+        )
+    assert response.status_code == 403
+    error = response.json()["error"]
+    assert error["code"] == "trajectory_restricted"
+    assert error["message"] == "The left attempt is not available to you"
 
 
 # --------------------------------------------------------------------------- #

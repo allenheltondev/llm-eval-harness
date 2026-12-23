@@ -96,11 +96,11 @@ function ConclusionBanner({ conclusion }: { conclusion: PairedConclusion }) {
 function FlagList({ flags }: { flags: ComparisonFlag[] }) {
   return (
     <ul className="space-y-2" data-testid="comparison-flags">
-      {flags.map(flag => (
-        <li key={flag.code}>
+      {flags.map((flag, index) => (
+        <li key={`${flag.code}-${index}`}>
           <Alert
             variant={flag.severity === 'error' ? 'error' : 'info'}
-            data-testid={`flag-${flag.code}`}
+            data-testid={`flag-${flag.code}-${index}`}
           >
             <span className="font-medium">{flag.code}</span> — {flag.message}
           </Alert>
@@ -123,6 +123,31 @@ function StepList({ steps }: { steps: AttemptStep[] }) {
           )}
           {typeof step.duration_ms === 'number' && (
             <span className="ml-1 text-muted-foreground">{step.duration_ms} ms</span>
+          )}
+          {step.outcome && (
+            <span className="ml-1" data-testid="attempt-step-outcome">
+              outcome: {text(step.outcome)}
+            </span>
+          )}
+          {typeof step.verification_passed === 'boolean' && (
+            <span className="ml-1" data-testid="attempt-step-verification">
+              verification: {step.verification_passed ? 'passed' : 'failed'}
+            </span>
+          )}
+          {step.model && (
+            <span className="ml-1 text-muted-foreground" data-testid="attempt-step-model">
+              {text(step.model)}
+            </span>
+          )}
+          {step.error !== null && step.error !== undefined && (
+            <p className="mt-1 text-error-600" data-testid="attempt-step-error">
+              error: {typeof step.error === 'string' ? step.error : JSON.stringify(step.error)}
+            </p>
+          )}
+          {step.missing_fields.length > 0 && (
+            <p className="mt-1 text-muted-foreground" data-testid="attempt-step-missing-fields">
+              Not recorded: {step.missing_fields.join(', ')}
+            </p>
           )}
           {(step.input !== undefined || step.output !== undefined) && (
             <details className="mt-1">
@@ -175,7 +200,11 @@ function AttemptCard({ attempt, side }: { attempt: Attempt; side: 'Left' | 'Righ
         {identity.kind && <Row label="Kind" value={identity.kind} />}
         {attempt.task_fingerprint && (
           <Row
-            label={`Fingerprint (${attempt.task_fingerprint_kind ?? 'unknown'})`}
+            label={
+              attempt.task_fingerprint_kind === 'prompt'
+                ? 'Fingerprint (prompt: system + user)'
+                : `Fingerprint (${attempt.task_fingerprint_kind ?? 'unknown'})`
+            }
             value={short(attempt.task_fingerprint)}
             testId="attempt-fingerprint"
           />

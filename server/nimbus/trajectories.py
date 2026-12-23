@@ -32,8 +32,11 @@ support winner, cost or speed conclusions.
 ``password=...`` values inside strings are replaced with a marker, recursively,
 and a secret value is scrubbed from every string it appears in — a tool call
 that echoes its own credential must not leak it through a neighbouring field.
-Missing fields stay ``None`` and are named in ``missing_fields``: a model is
-never invented and a missing cost is never reported as ``0``.
+The comparison document's own structural and enum fields (source, evidence
+level, outcome class, flag codes, severity, conclusion level) are never
+scrubbed, so content that merely looks like a secret cannot corrupt the
+verdict. Missing fields stay ``None`` and are named in ``missing_fields``: a
+model is never invented and a missing cost is never reported as ``0``.
 
 **Access** is checked on both sides *before* normalization, and a refusal names
 only the side ("The left attempt is not available to you"), leaking no marker,
@@ -91,9 +94,14 @@ SECRET_KEYS = frozenset({"api_key", "authorization"})
 #: The marker a redacted value is replaced with; it contains both ``redact``
 #: and ``***`` so either spelling of the contract's marker is recognisable.
 REDACTED = "***redacted***"
-#: ``password=...`` inside a string: the value runs to the next whitespace or
-#: ``&`` (URL-encoded forms), whichever comes first.
-_PASSWORD_VALUE = re.compile(r"(?i)(password=)[^\s&]+")
+#: ``password=...`` inside a string. The value may be double-quoted,
+#: single-quoted or bare; a bare value stops at the first whitespace or one of
+#: ``& ; " ' , }`` so a trailing delimiter is not collected as part of it.
+_PASSWORD_VALUE = re.compile(
+    r"(?i)(password=)(?:\"([^\"]*)\"|'([^']*)'|([^\s&;\"',}]+))"
+)
+#: A ``Bearer``/``Basic`` token inside a string stored under a secret key.
+_AUTH_TOKEN = re.compile(r"(?i)^\s*[\"']?\s*(?:bearer|basic)\s+([^\s&;\"',}]+)")
 #: A collected secret shorter than this is redacted where it sits but not
 #: scrubbed everywhere: replacing every occurrence of a two-character string
 #: would shred the document rather than protect it.
@@ -103,6 +111,39 @@ MIN_SCRUB_LENGTH = 4
 #: records them (``nimbus.agentjobs.compare``).
 _SUCCEEDED = "succeeded"
 _FAILURE_OUTCOMES = frozenset({"failed", "timed_out"})
+#: Runner outcomes that say nothing about the agent -- the job never got a
+#: fair run, was stopped by someone, or the infrastructure around it failed.
+#: Mirrors ``nimbus.agentjobs.compare.NOT_ATTRIBUTABLE_OUTCOMES``; repeated
+#: here so this module stays importable without the DynamoDB-backed store.
+_NOT_ATTRIBUTABLE_OUTCOMES = frozenset(
+    {
+        "launch_failed",
+        "throttled",
+        "superseded",
+        "microvm_gone",
+        "released_by_admin",
+        "terminated",
+        "runner_error",
+        "state_not_saved",
+    }
+)
+#: ``updraft run-event`` outcomes under which no agent work was judged, or the
+#: agent's work succeeded and only publishing it failed. Mirrors
+#: ``nimbus.agentjobs.compare.UPDRAFT_NOT_ATTRIBUTABLE_OUTCOMES``.
+_UPDRAFT_NOT_ATTRIBUTABLE_OUTCOMES = frozenset(
+    {
+        "nothing-to-do",
+        "canceled",
+        "superseded",
+        "deferred",
+        "not-started",
+        "state-pending",
+        "error",
+        "publish-failed",
+    }
+)
+#: The ``updraft run-event`` outcome when its agent's work failed.
+_UPDRAFT_FAILED = "failed"
 
 
 class TrajectoryError(AppError):
@@ -135,45 +176,98 @@ def _is_secret_key(key: Any) -> bool:
     return isinstance(key, str) and key.lower() in SECRET_KEYS
 
 
+def _strings_of(value: Any):
+    """Yield every string in *value*, at any depth."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, Mapping):
+        for item in value.values():
+            yield from _strings_of(item)
+    elif isinstance(value, Sequence):
+        for item in value:
+            yield from _strings_of(item)
+
+
+def _password_secrets(text: str) -> list[str]:
+    """The values of the ``password=...`` assignments inside *text*."""
+    secrets = []
+    for match in _PASSWORD_VALUE.finditer(text):
+        secret = next((group for group in match.groups()[1:] if group), "")
+        if secret:
+            secrets.append(secret)
+    return secrets
+
+
 def _collect_secrets(value: Any, into: set[str]) -> None:
     """Every secret value in *value*: under secret keys, and ``password=`` in strings."""
     if isinstance(value, Mapping):
         for key, item in value.items():
-            if _is_secret_key(key) and isinstance(item, str) and item:
-                into.add(item)
+            if _is_secret_key(key):
+                # Everything nested under a secret key is secret, not just a
+                # direct string: collect all of it, plus any Bearer/Basic token.
+                for text in _strings_of(item):
+                    if text:
+                        into.add(text)
+                    match = _AUTH_TOKEN.match(text)
+                    if match and match.group(1):
+                        into.add(match.group(1))
             else:
                 _collect_secrets(item, into)
     elif isinstance(value, Sequence) and not isinstance(value, str):
         for item in value:
             _collect_secrets(item, into)
     elif isinstance(value, str):
-        for match in _PASSWORD_VALUE.finditer(value):
-            secret = match.group(0)[len(match.group(1)) :]
-            if secret:
-                into.add(secret)
+        into.update(_password_secrets(value))
 
 
-def _redact(value: Any, secrets: frozenset[str]) -> Any:
+def _scrub_string(value: str, secrets: frozenset[str]) -> str:
+    """*value* with ``password=`` values and collected secrets replaced."""
+    # The password substitution runs first and keeps the ``password=`` key
+    # name, so a collected password is replaced where it sits; the collected
+    # secrets are then scrubbed longest-first so a short secret that is a
+    # substring of a longer one cannot leave the longer one's remainder.
+    redacted = _PASSWORD_VALUE.sub(lambda m: m.group(1) + REDACTED, value)
+    for secret in sorted(secrets, key=len, reverse=True):
+        if len(secret) >= MIN_SCRUB_LENGTH and secret in redacted:
+            redacted = redacted.replace(secret, REDACTED)
+    return redacted
+
+
+def _redact(
+    value: Any,
+    secrets: frozenset[str],
+    path: tuple[str, ...] = (),
+    protect: frozenset[tuple[str, ...]] = frozenset(),
+) -> Any:
     """*value* with secrets replaced by :data:`REDACTED`, recursively.
 
     Values under ``api_key``/``Authorization`` keys are replaced wholesale;
     ``password=...`` values inside strings are replaced in place; and any
     string containing a collected secret has that secret scrubbed, so a value
     cannot leak through a field that merely echoes it.
+
+    Paths in *protect* are copied verbatim: the comparison document's own
+    structural and enum fields (source, evidence level, outcome class, flag
+    codes, severity, conclusion level) are never scrubbed, so a tool output
+    that happens to contain ``password=detail`` cannot corrupt the verdict.
+    Lists add no path segment, so a protected list is protected whole.
     """
     if isinstance(value, Mapping):
-        return {
-            key: REDACTED if _is_secret_key(key) else _redact(item, secrets)
-            for key, item in value.items()
-        }
-    if isinstance(value, Sequence) and not isinstance(value, str):
-        return [_redact(item, secrets) for item in value]
-    if isinstance(value, str):
-        redacted = _PASSWORD_VALUE.sub(r"\g<1>" + REDACTED, value)
-        for secret in secrets:
-            if len(secret) >= MIN_SCRUB_LENGTH and secret in redacted:
-                redacted = redacted.replace(secret, REDACTED)
+        redacted = {}
+        for key, item in value.items():
+            if _is_secret_key(key):
+                redacted[key] = REDACTED
+                continue
+            child = (*path, key)
+            if child in protect and isinstance(item, (str, list)):
+                redacted[key] = list(item) if isinstance(item, list) else item
+            else:
+                redacted[key] = _redact(item, secrets, child, protect)
         return redacted
+    if isinstance(value, Sequence) and not isinstance(value, str):
+        return [_redact(item, secrets, path, protect) for item in value]
+    if isinstance(value, str):
+        return _scrub_string(value, secrets)
     return value
 
 
@@ -182,6 +276,34 @@ def redact(value: Any) -> Any:
     secrets: set[str] = set()
     _collect_secrets(value, secrets)
     return _redact(value, frozenset(secrets))
+
+
+#: Paths in the comparison document whose values are the document's own
+#: structural and enum fields, never free-form content: they are copied
+#: verbatim by the final redaction pass so a tool output that happens to
+#: contain ``password=detail`` (or ``password=none``/``password=success``)
+#: cannot corrupt an evidence level, outcome class, flag code or the paired
+#: conclusion. Paths are matched exactly; lists add no segment, so
+#: ``("attempts", "steps", "kind")`` protects every step's ``kind``.
+_STRUCTURAL_PATHS = frozenset(
+    {
+        ("attempts", "source"),
+        ("attempts", "evidence_level"),
+        ("attempts", "task_fingerprint_kind"),
+        ("attempts", "identity", "kind"),
+        ("attempts", "outcome", "status"),
+        ("attempts", "outcome", "outcome"),
+        ("attempts", "outcome", "outcome_class"),
+        ("attempts", "credited_step", "kind"),
+        ("attempts", "steps", "kind"),
+        ("attempts", "steps", "outcome"),
+        ("attempts", "steps", "missing_fields"),
+        ("attempts", "missing_fields"),
+        ("flags", "code"),
+        ("flags", "severity"),
+        ("paired_conclusion", "level"),
+    }
+)
 
 
 # --------------------------------------------------------------------------- #
@@ -216,19 +338,43 @@ def _native_outcome_class(status: Any) -> str:
     return "unresolved"
 
 
-def _updraft_outcome_class(outcome: Any) -> str:
+def _updraft_outcome_class(outcome: Any, updraft_outcome: Any = None) -> str:
     """The job's outcome class, from the fields the Updraft contract carries.
 
-    ``updraft_outcome`` (the runner's own summary) is not part of the
-    contract this module reads, so the class rests on the runner's ``outcome``
-    alone: ``succeeded`` is a success, the runner's failures are a failure,
-    and anything else — a missing or unrecognized outcome — is unresolved
-    rather than counted either way.
+    When the stored job carries ``updraft_outcome`` — ``updraft run-event``'s
+    own summary of whether the agent ran and how that went — the class follows
+    :func:`nimbus.agentjobs.compare.outcome_class`, mapped onto this module's
+    three classes: a runner outcome that says nothing about the agent, or an
+    Updraft outcome where no agent work was judged, is ``unresolved`` here
+    (``not_attributable`` there — counted neither way); the runner's failures,
+    or ``succeeded`` from the runner with ``failed`` from Updraft, are a
+    ``failure``; ``succeeded`` from both is a ``success``. A runner ``succeeded``
+    whose Updraft summary says the agent failed or never ran must not read as
+    a success.
+
+    Without ``updraft_outcome`` — inputs carrying only the contract's fields —
+    the class rests on the runner's ``outcome`` alone, as before: ``succeeded``
+    is a success, the runner's failures are a failure, and anything else — a
+    missing or unrecognized outcome — is unresolved rather than counted either
+    way.
     """
-    if outcome == _SUCCEEDED:
-        return "success"
-    if outcome in _FAILURE_OUTCOMES:
+    if not isinstance(updraft_outcome, str) or not updraft_outcome:
+        if outcome == _SUCCEEDED:
+            return "success"
+        if outcome in _FAILURE_OUTCOMES:
+            return "failure"
+        return "unresolved"
+    if (
+        outcome in _NOT_ATTRIBUTABLE_OUTCOMES
+        or updraft_outcome in _UPDRAFT_NOT_ATTRIBUTABLE_OUTCOMES
+    ):
+        return "unresolved"
+    if outcome in _FAILURE_OUTCOMES or (
+        outcome == _SUCCEEDED and updraft_outcome == _UPDRAFT_FAILED
+    ):
         return "failure"
+    if outcome == _SUCCEEDED and updraft_outcome == _SUCCEEDED:
+        return "success"
     return "unresolved"
 
 
@@ -328,6 +474,8 @@ def _normalize_native(run: Any) -> dict[str, Any]:
     missing = _missing_of(identity, tuple(identity))
     missing += _missing_of(attempt, _ATTEMPT_FIELDS)
     missing += _missing_of(outcome, ("status", "error"))
+    if usage is not None and usage.get("cost_usd") is None:
+        missing.append("usage.cost_usd")
     attempt["missing_fields"] = missing
     return attempt
 
@@ -399,7 +547,7 @@ def _normalize_updraft(job: Any) -> dict[str, Any]:
         "status": status,
         "outcome": outcome_value,
         "verification_passed": verification_passed,
-        "outcome_class": _updraft_outcome_class(outcome_value),
+        "outcome_class": _updraft_outcome_class(outcome_value, job.get("updraft_outcome")),
     }
 
     telemetry = job.get("telemetry")
@@ -430,6 +578,8 @@ def _normalize_updraft(job: Any) -> dict[str, Any]:
     missing = _missing_of(identity, tuple(identity))
     missing += _missing_of(attempt, _ATTEMPT_FIELDS)
     missing += _missing_of(outcome, ("status", "outcome", "verification_passed"))
+    if usage is not None and usage.get("cost_usd") is None:
+        missing.append("usage.cost_usd")
     attempt["missing_fields"] = missing
     return attempt
 
@@ -693,11 +843,14 @@ def compare_attempts(
     }
     # One redaction pass over the whole document, with the secrets collected
     # from both raw inputs: a secret value must not appear anywhere in the
-    # output, including a field that merely echoes it or a flag message.
+    # output, including a field that merely echoes it or a flag message. The
+    # document's own structural and enum fields are protected from the scrub
+    # so the verdict cannot be corrupted by content that merely looks like a
+    # secret.
     secrets: set[str] = set()
     _collect_secrets(left, secrets)
     _collect_secrets(right, secrets)
-    result = _redact(result, frozenset(secrets))
+    result = _redact(result, frozenset(secrets), protect=_STRUCTURAL_PATHS)
     # The return value is itself the JSON export document: round-trip it so
     # the document is exactly what a JSON consumer will read back.
     return json.loads(json.dumps(result))
