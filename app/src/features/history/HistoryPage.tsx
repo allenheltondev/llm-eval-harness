@@ -26,6 +26,7 @@ import { useNotify } from '../../components/notify'
 import { COST_ESTIMATE_NOTE, formatUsd } from '../../components/cost'
 import { api } from '../../api'
 import type { Page, RunDetail, RunSummary } from '../../api'
+import AttemptComparePanel from '../compare/AttemptComparePanel'
 import {
   selectHasMore,
   selectNeedsRefresh,
@@ -499,6 +500,9 @@ export default function HistoryPage({ runId = null, onSelectRun }: HistoryPagePr
     onSelectRun?.(id)
   }
   const [compareIds, setCompareIds] = useState<string[]>([])
+  // Which comparison the two checked runs show: their run details, or the
+  // attempt evidence the trajectories endpoint normalizes (#122).
+  const [compareMode, setCompareMode] = useState<'runs' | 'attempts'>('runs')
   const [cloudRunsFilter, setCloudRunsFilter] = useState(false)
 
   useEffect(() => {
@@ -510,10 +514,16 @@ export default function HistoryPage({ runId = null, onSelectRun }: HistoryPagePr
   }, [loadModels])
 
   function toggleCompare(runId: string, checked: boolean) {
+    setCompareMode('runs')
     setCompareIds(current => {
       if (checked) return current.includes(runId) ? current : [...current, runId].slice(-2)
       return current.filter(id => id !== runId)
     })
+  }
+
+  function closeCompare() {
+    setCompareMode('runs')
+    setCompareIds([])
   }
 
   const comparing = compareIds.length === 2
@@ -633,7 +643,27 @@ export default function HistoryPage({ runId = null, onSelectRun }: HistoryPagePr
       {cloudRunsFilter && <CloudRunsPanel filters={filters} />}
 
       {comparing ? (
-        <CompareView runIds={[compareIds[0], compareIds[1]]} onClose={() => setCompareIds([])} />
+        compareMode === 'attempts' ? (
+          <AttemptComparePanel
+            left={{ source: 'native_run', id: compareIds[0] }}
+            right={{ source: 'native_run', id: compareIds[1] }}
+            onClose={() => setCompareMode('runs')}
+          />
+        ) : (
+          <>
+            <div className="flex justify-end" data-testid="history-compare-actions">
+              <Button
+                variant="secondary"
+                size="sm"
+                data-testid="history-compare-attempts-btn"
+                onClick={() => setCompareMode('attempts')}
+              >
+                Compare attempts
+              </Button>
+            </div>
+            <CompareView runIds={[compareIds[0], compareIds[1]]} onClose={closeCompare} />
+          </>
+        )
       ) : (
         selectedRunId && <RunDetailView key={selectedRunId} runId={selectedRunId} />
       )}

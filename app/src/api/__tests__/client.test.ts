@@ -720,3 +720,58 @@ describe('api.mcpKeys (#131)', () => {
     expect(bodyOf(spy, 1)).toEqual({ label: 'laptop', scopes: ['all:read'], days: 30 })
   })
 })
+
+describe('api.trajectories (#122)', () => {
+  it('POSTs the two attempt refs to /trajectories/compare', async () => {
+    const comparison = {
+      attempts: [
+        { source: 'native_run', evidence_level: 'detailed' },
+        { source: 'updraft_job', evidence_level: 'step_summary' }
+      ],
+      flags: [],
+      paired_conclusion: { level: 'none', allowed: false, reasons: ['The starting revision is not verified.'] }
+    }
+    const spy = mockFetch(jsonResponse(comparison))
+
+    const result = await api.trajectories.compare({
+      left: { source: 'native_run', id: 'run-1' },
+      right: { source: 'updraft_job', id: 'updraft-prod#job-1' }
+    })
+
+    expect(urlOf(spy)).toBe(`${BASE}/trajectories/compare`)
+    expect(methodsOf(spy)).toEqual(['POST'])
+    expect(bodyOf(spy)).toEqual({
+      left: { source: 'native_run', id: 'run-1' },
+      right: { source: 'updraft_job', id: 'updraft-prod#job-1' }
+    })
+    expect(result).toEqual(comparison)
+  })
+
+  it('surfaces a trajectory_restricted refusal as an ApiError with the server code', async () => {
+    mockFetch(
+      fakeResponse({
+        status: 403,
+        statusText: 'Forbidden',
+        text: JSON.stringify({
+          error: {
+            code: 'trajectory_restricted',
+            message: 'The left attempt is not available to you',
+            detail: null
+          }
+        }),
+        headers: { 'content-type': 'application/json' }
+      })
+    )
+
+    const failure = await api.trajectories
+      .compare({
+        left: { source: 'native_run', id: 'run-1' },
+        right: { source: 'native_run', id: 'run-2' }
+      })
+      .catch((err: unknown) => err)
+
+    expect(failure).toBeInstanceOf(ApiError)
+    expect((failure as ApiError).code).toBe('trajectory_restricted')
+    expect((failure as ApiError).message).toBe('The left attempt is not available to you')
+  })
+})

@@ -22,6 +22,7 @@ from nimbus.routers import (
     runs,
     suites,
     tools,
+    trajectories,
 )
 from nimbus.routers import settings as installation_settings
 from nimbus.store.db import init_db
@@ -81,6 +82,7 @@ def create_app() -> FastAPI:
     app.include_router(suites.router, prefix=API_PREFIX, dependencies=protected)
     app.include_router(installation_settings.router, prefix=API_PREFIX, dependencies=protected)
     app.include_router(mcp_keys.router, prefix=API_PREFIX, dependencies=protected)
+    app.include_router(trajectories.router, prefix=API_PREFIX, dependencies=protected)
 
     # Nimbus as an MCP server (nimbus.mcpserver). Not behind require_auth: it checks
     # MCP keys, not Cognito tokens, on every request itself. Under /api/ because

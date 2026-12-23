@@ -9,6 +9,7 @@
  */
 
 import type {
+  AttemptRef,
   BenchmarkArmSummary,
   BenchmarkCellResult,
   BenchmarkHeadline,
@@ -502,4 +503,40 @@ export function ticks(max: number, count = 4): number[] {
   }
   if (out[out.length - 1] < max) out.push(Number((out[out.length - 1] + step).toPrecision(12)))
   return out
+}
+
+/* -------------------------------------------------------------------------- */
+/* Attempt comparison (#122)                                                   */
+/* -------------------------------------------------------------------------- */
+
+export interface CompareAttemptOption {
+  /** The job ref the compare endpoint loads (`{stack}#{jobId}`). */
+  ref: AttemptRef
+  /** `case · arm · trial N`, the words the picker shows. */
+  label: string
+}
+
+/**
+ * The attempts a benchmark report can compare: every trial with a job ref,
+ * labelled by case, arm and trial. A cell without a `trials` array is its own
+ * single trial; a trial with no job ref cannot be loaded, so it is not
+ * offered.
+ */
+export function compareAttemptOptions(report: BenchmarkReport): CompareAttemptOption[] {
+  const options: CompareAttemptOption[] = []
+  for (const task of report.tasks) {
+    for (const arm of report.arms) {
+      const cell = task.results[arm]
+      if (!cell) continue
+      const trials = cell.trials && cell.trials.length > 0 ? cell.trials : [cell]
+      trials.forEach((trial, index) => {
+        if (!trial.id) return
+        options.push({
+          ref: { source: 'updraft_job', id: trial.id },
+          label: `${task.task_id} · ${arm} · trial ${trial.trial ?? index + 1}`
+        })
+      })
+    }
+  }
+  return options
 }

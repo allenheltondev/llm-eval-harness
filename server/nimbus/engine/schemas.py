@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from nimbus.errors import BadRequestError
 from nimbus.providers import DEFAULT_PROVIDER, Provider
+from nimbus.spend import Principal
 
 
 class InferenceConfig(BaseModel):
@@ -55,6 +56,15 @@ class RunRequest(BaseModel):
     max_tool_iterations: int = Field(default=10, ge=1, le=100)
     guardrail: GuardrailConfig | None = None
     stream: bool = True
+    #: Who the server verified made this request, set by the router from the
+    #: verified token (:func:`nimbus.evals.admission.admit_run`), which
+    #: overwrites anything a client sends. ``stored_config`` records the owner
+    #: as ``config.user`` so a later trajectory comparison can check it -- the
+    #: same attribution :class:`nimbus.evals.schemas.EvaluationRequest` records
+    #: on its row. Excluded from dumps: a run request nested in a stored
+    #: evaluation must not gain a ``principal`` key, and the owner travels
+    #: through ``stored_config`` alone.
+    principal: Principal | None = Field(default=None, exclude=True)
 
     @model_validator(mode="after")
     def _guardrails_are_bedrock_only(self) -> RunRequest:
@@ -74,7 +84,7 @@ class RunRequest(BaseModel):
 
     def stored_config(self) -> dict:
         """The ``config`` JSON persisted on the run row."""
-        return {
+        config = {
             "provider": self.provider,
             "inference": self.inference.as_model_config(),
             "toolset": self.toolset,
@@ -83,3 +93,6 @@ class RunRequest(BaseModel):
             "guardrail": self.guardrail.model_dump() if self.guardrail else None,
             "stream": self.stream,
         }
+        if self.principal is not None:
+            config["user"] = self.principal.user
+        return config
