@@ -30,6 +30,7 @@ import EvalResultView from './EvalResultView'
 import EvaluationDetailView, { sourceLabel } from './EvaluationDetailView'
 import EvaluationTags from './EvaluationTags'
 import ModelComparisonView from './ModelComparisonView'
+import OptimizePanel from './OptimizePanel'
 import { useEvalStore } from '../../stores'
 import { api } from '../../api'
 import type { EvaluationDetail, EvaluationListParams, EvaluationStatus } from '../../api'
@@ -273,6 +274,17 @@ export default function EvalsPage({
           onSelectTag={addTagFilter}
         />
       )}
+
+      <OptimizePanel
+        suiteNames={[
+          ...new Set(
+            evaluations
+              .map(row => row.config.suite?.name)
+              .filter((name): name is string => Boolean(name))
+          )
+        ]}
+        execution={cloudFilter ? 'cloud' : undefined}
+      />
 
       <Card role="region" aria-labelledby="eval-list-heading">
         <CardHeader className="flex flex-wrap items-center justify-between gap-3">
