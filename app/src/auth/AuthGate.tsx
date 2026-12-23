@@ -139,7 +139,9 @@ function Gate({
   const { signedIn, user, signOut: packageSignOut } = useAuth()
 
   useEffect(() => {
-    if (signedIn && notice) clearNotice()
+    // Asked of the session itself: `signedIn` is behind it until AuthProvider's effect has run,
+    // and would clear the notice of a 401 that came before.
+    if (signedIn && notice && isSignedIn()) clearNotice()
     // A different account (or none) starts over: the refusal was this one's.
     if (!signedIn && forbidden) clearForbidden()
   }, [signedIn, notice, clearNotice, forbidden, clearForbidden])
