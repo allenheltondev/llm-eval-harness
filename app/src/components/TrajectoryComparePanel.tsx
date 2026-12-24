@@ -11,6 +11,7 @@ import { Alert, Button, Card, CardBody, CardHeader } from '@readysetcloud/ui'
 import { api } from '../api'
 import type { TrajectoryAttempt, TrajectoryComparison, TrajectorySource } from '../api'
 import TrajectoryTraceAttach from './TrajectoryTraceAttach'
+import TrajectoryMetricsTable from './TrajectoryMetricsTable'
 
 export interface TrajectorySideSelection {
   source: TrajectorySource
@@ -248,6 +249,7 @@ export default function TrajectoryComparePanel({
                 ? `Paired conclusion supported: ${result.paired_conclusion.level.replace('_', ' ')}.`
                 : 'No paired conclusion is supported for this pair.'}
             </p>
+            {result.metrics && <TrajectoryMetricsTable metrics={result.metrics} />}
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
               <AttemptView attempt={result.attempts[0]} />
               <AttemptView attempt={result.attempts[1]} />

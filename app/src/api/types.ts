@@ -1431,9 +1431,33 @@ export interface TrajectoryAttempt {
   missing_fields: string[]
 }
 
+export type TrajectoryCoverage = 'full' | 'partial' | 'unavailable'
+
+/** One row of the effort/cost/recovery table (#124). `null` means unavailable, never 0. */
+export interface TrajectoryMetricRow {
+  metric: string
+  unit: string
+  left: number | string | null
+  right: number | string | null
+  delta: number | null
+  delta_percent: number | null
+  source: { left: string; right: string }
+  coverage: { left: TrajectoryCoverage; right: TrajectoryCoverage }
+  explanation: string
+}
+
+export interface TrajectoryMetrics {
+  rows: TrajectoryMetricRow[]
+  action_mapping: Record<string, unknown>
+  usage_aliases: Record<string, string[]>
+  path_normalization: string[]
+  notes: string[]
+}
+
 /** `GET /agent-jobs/trajectory-compare` — two attempts side by side (#122). */
 export interface TrajectoryComparison {
   attempts: [TrajectoryAttempt, TrajectoryAttempt]
+  metrics?: TrajectoryMetrics
   flags: Array<{ code: string; severity: string; message: string }>
   paired_conclusion: {
     level: 'detailed' | 'outcome_only' | 'none'
