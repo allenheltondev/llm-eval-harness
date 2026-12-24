@@ -459,3 +459,34 @@ get a step-level view; action sequences are never inferred from counts.
 Long traces use a bounded fallback with explicit totals. The lanes UI is
 synchronized with independent scrolling available, keyboard-accessible
 event detail, and a stacked narrow-screen view.
+
+### Filtering, sharing and exporting comparisons (#126)
+
+`nimbus.agentjobs.trajectory_export` reads a comparison document and
+returns new ones, never mutating its input. `filter_comparison` narrows
+both lanes by action type, file and errors — all given criteria must
+match — and reports `counts`, the filtered count beside the full total
+for each side, plus the `filters` applied; a metric's supporting event
+ids are pruned to the surviving events with `supporting_counts` keeping
+the filtered and full counts apart, and no criteria means a reset that
+returns the full comparison. `swap_comparison` exchanges the two sides —
+attempts, metric values, supporting ids, source and coverage — and
+recomputes each delta against the new baseline, the percent `None` on a
+zero baseline. `share_link` builds a URL carrying only the stored
+`left_id`/`right_id`/`left_source`/`right_source`; local attachment
+content and names never enter the URL, their presence sets
+`requires_reattachment` so the recipient knows to attach the trace
+again, and a side the viewer may not see refuses the link with error
+code `trajectory_restricted`, naming the side and no identity.
+`export_json` and `export_html` write the comparison redacted — tool
+input/output, arguments and raw payloads dropped, secret keys and
+secret-looking strings replaced with `[redacted]` — as deterministic
+sorted-key JSON that round-trips, or as a standalone offline HTML
+document with no remote resources, no script and all untrusted text
+escaped. Run as `python -m nimbus.agentjobs.trajectory_export`, the
+module reads `{comparison, filters?, swap?}` as JSON on stdin and writes
+the same engine's filtered/swapped comparison as redacted JSON on
+stdout, so the CLI and the UI apply identical rules. The comparison
+panel exposes the same controls: filter by action type, file and errors
+with a reset, swap sides, copy a share link with its reattachment note,
+and download the JSON or HTML export.
