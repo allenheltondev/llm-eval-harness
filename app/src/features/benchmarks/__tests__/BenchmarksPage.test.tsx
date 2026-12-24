@@ -11,6 +11,7 @@ import { ran, report } from './fixtures'
 
 const listMock = vi.fn()
 const getMock = vi.fn()
+const compareAttemptsMock = vi.fn()
 const benches = {
   catalog: vi.fn(),
   get: vi.fn(),
@@ -24,7 +25,11 @@ vi.mock('../../../api', async importOriginal => {
   const actual = await importOriginal<typeof import('../../../api')>()
   return {
     ...actual,
-    api: { ...actual.api, benchmarks: { list: listMock, get: getMock }, benches }
+    api: {
+      ...actual.api,
+      benchmarks: { list: listMock, get: getMock, compareAttempts: compareAttemptsMock },
+      benches
+    }
   }
 })
 
@@ -52,6 +57,7 @@ function listing(...ids: string[]): BenchmarkList {
 beforeEach(() => {
   listMock.mockReset()
   getMock.mockReset()
+  compareAttemptsMock.mockReset()
   for (const mock of Object.values(benches)) mock.mockReset()
   benches.get.mockRejectedValue(new ApiError('not a bench', { code: 'not_found', status: 404 }))
   benches.catalog.mockReturnValue(new Promise(() => {}))
@@ -437,5 +443,184 @@ describe('what each task ran', () => {
     getMock.mockResolvedValueOnce(report())
     render(<BenchmarksPage benchmarkId={null} onSelectBenchmark={vi.fn()} />)
     expect(await screen.findByTestId('task-ran-t-2')).toHaveTextContent('aaaaaaa')
+  })
+})
+
+describe('comparing two attempts (#122)', () => {
+  /** A report whose cells carry the job refs the compare picks are keyed by. */
+  function reportWithJobRefs() {
+    const base = report()
+    return {
+      ...base,
+      arms: ['baseline', 'flash'],
+      tasks: [
+        {
+          task_id: 't-1',
+          tier: 'routine',
+          ran: ran(),
+          results: {
+            baseline: { outcome: 'success', id: 'stack#job-a' },
+            flash: {
+              outcome: 'success',
+              trials: [
+                { outcome: 'success', id: 'stack#job-b', trial: 1 },
+                { outcome: 'failure', id: 'stack#job-c', trial: 2 }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  }
+
+  async function openTasksCard() {
+    listMock.mockResolvedValueOnce(listing('pilot'))
+    getMock.mockResolvedValueOnce(reportWithJobRefs())
+    render(<BenchmarksPage benchmarkId={null} onSelectBenchmark={vi.fn()} />)
+    return screen.findByTestId('card-tasks')
+  }
+
+  it('offers a compare toggle that enters and leaves compare mode', async () => {
+    const card = await openTasksCard()
+    const toggle = within(card).getByTestId('tasks-compare-toggle')
+    expect(toggle).toHaveTextContent('Compare attempts')
+    expect(within(card).queryByTestId('tasks-compare-panel')).not.toBeInTheDocument()
+
+    fireEvent.click(toggle)
+    expect(within(card).getByTestId('tasks-compare-panel')).toBeInTheDocument()
+    expect(toggle).toHaveTextContent('Exit compare')
+
+    fireEvent.click(toggle)
+    expect(within(card).queryByTestId('tasks-compare-panel')).not.toBeInTheDocument()
+  })
+
+  it('lists one pick per trial in compare mode', async () => {
+    const card = await openTasksCard()
+    fireEvent.click(within(card).getByTestId('tasks-compare-toggle'))
+
+    // baseline has a single job; flash has two trials.
+    expect(within(card).getByTestId('compare-pick-stack#job-a')).toBeInTheDocument()
+    expect(within(card).getByTestId('compare-pick-stack#job-b')).toBeInTheDocument()
+    expect(within(card).getByTestId('compare-pick-stack#job-c')).toBeInTheDocument()
+  })
+
+  it('offers no pick where a cell reports no job id', async () => {
+    listMock.mockResolvedValueOnce(listing('pilot'))
+    getMock.mockResolvedValueOnce(report())
+    render(<BenchmarksPage benchmarkId={null} onSelectBenchmark={vi.fn()} />)
+    const card = await screen.findByTestId('card-tasks')
+    fireEvent.click(within(card).getByTestId('tasks-compare-toggle'))
+
+    expect(within(card).getAllByText('no job id').length).toBeGreaterThan(0)
+    expect(within(card).queryByTestId(/^compare-pick-/)).not.toBeInTheDocument()
+  })
+
+  it('compares the two picked attempts as updraft jobs and shows the result', async () => {
+    const card = await openTasksCard()
+    fireEvent.click(within(card).getByTestId('tasks-compare-toggle'))
+
+    const run = within(card).getByTestId('tasks-compare-run')
+    expect(run).toBeDisabled()
+
+    fireEvent.click(within(card).getByTestId('compare-pick-stack#job-a'))
+    fireEvent.click(within(card).getByTestId('compare-pick-stack#job-b'))
+    expect(run).toBeEnabled()
+    expect(within(card).getAllByTestId('compare-picked')).toHaveLength(2)
+
+    compareAttemptsMock.mockResolvedValueOnce({
+      attempts: [
+        {
+          source: 'updraft_job',
+          evidence_level: 'step_summary',
+          identity: {
+            attempt_id: 'stack#job-a',
+            task_id: 't-1',
+            benchmark_id: 'pilot',
+            arm: 'baseline',
+            trial: null,
+            repository: 'org/repo',
+            issue: 122,
+            kind: 'implement'
+          },
+          starting_revision: 'abc123',
+          task_fingerprint: 'fp',
+          task_fingerprint_kind: 'issue',
+          outcome: { status: 'finished', outcome_class: 'success' },
+          credited_step: null,
+          steps: [],
+          usage: null,
+          missing_fields: []
+        },
+        {
+          source: 'updraft_job',
+          evidence_level: 'step_summary',
+          identity: {
+            attempt_id: 'stack#job-b',
+            task_id: 't-1',
+            benchmark_id: 'pilot',
+            arm: 'flash',
+            trial: 1,
+            repository: 'org/repo',
+            issue: 122,
+            kind: 'implement'
+          },
+          starting_revision: 'abc123',
+          task_fingerprint: 'fp',
+          task_fingerprint_kind: 'issue',
+          outcome: { status: 'finished', outcome_class: 'success' },
+          credited_step: null,
+          steps: [],
+          usage: null,
+          missing_fields: []
+        }
+      ],
+      flags: [],
+      paired_conclusion: { level: 'outcome_only', allowed: true, reasons: [] }
+    })
+    fireEvent.click(run)
+
+    await within(card).findByTestId('tasks-comparison-result')
+    expect(compareAttemptsMock).toHaveBeenCalledWith({
+      left: { id: 'stack#job-a', source: 'updraft_job' },
+      right: { id: 'stack#job-b', source: 'updraft_job' }
+    })
+    expect(within(card).getByTestId('attempt-compare-view')).toBeInTheDocument()
+  })
+
+  it('shows the error when the comparison request fails', async () => {
+    const card = await openTasksCard()
+    fireEvent.click(within(card).getByTestId('tasks-compare-toggle'))
+    fireEvent.click(within(card).getByTestId('compare-pick-stack#job-a'))
+    fireEvent.click(within(card).getByTestId('compare-pick-stack#job-b'))
+
+    compareAttemptsMock.mockRejectedValueOnce(new Error('The left attempt is not available to you'))
+    fireEvent.click(within(card).getByTestId('tasks-compare-run'))
+
+    expect(await within(card).findByText('The left attempt is not available to you')).toBeInTheDocument()
+    expect(within(card).queryByTestId('tasks-comparison-result')).not.toBeInTheDocument()
+  })
+
+  it('keeps at most two picks, dropping the oldest', async () => {
+    const card = await openTasksCard()
+    fireEvent.click(within(card).getByTestId('tasks-compare-toggle'))
+
+    fireEvent.click(within(card).getByTestId('compare-pick-stack#job-a'))
+    fireEvent.click(within(card).getByTestId('compare-pick-stack#job-b'))
+    fireEvent.click(within(card).getByTestId('compare-pick-stack#job-c'))
+
+    const picked = within(card).getAllByTestId('compare-picked')
+    expect(picked).toHaveLength(2)
+    expect(within(card).getByTestId('compare-pick-stack#job-a')).toHaveAttribute(
+      'aria-pressed',
+      'false'
+    )
+    expect(within(card).getByTestId('compare-pick-stack#job-b')).toHaveAttribute(
+      'aria-pressed',
+      'true'
+    )
+    expect(within(card).getByTestId('compare-pick-stack#job-c')).toHaveAttribute(
+      'aria-pressed',
+      'true'
+    )
   })
 })

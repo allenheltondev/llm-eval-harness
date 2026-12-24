@@ -9,6 +9,8 @@
 import { http } from './http'
 import { getNdjson, streamNdjson, type StreamOptions } from './stream'
 import type {
+  AttemptComparison,
+  AttemptsCompareRequest,
   BenchCreate,
   BenchDispatchResult,
   BenchmarkCatalog,
@@ -364,7 +366,20 @@ const benchmarks = {
   production: (benchmarkId: string, options: CallOptions = {}): Promise<ProductionComparison> =>
     http.get<ProductionComparison>(`/agent-jobs/benchmarks/${encode(benchmarkId)}/production`, {
       signal: options.signal
-    })
+    }),
+
+  /**
+   * `POST /agent-jobs/compare-attempts` -> two attempts (native runs or Updraft
+   * jobs) compared side by side (#122). Each side is read from its own store and
+   * normalized by its own rules; the result flags what keeps the pair from being
+   * cleanly compared and says what a reader may conclude. A side the viewer may
+   * not see is a 403 `trajectory_restricted` naming only which side.
+   */
+  compareAttempts: (
+    body: AttemptsCompareRequest,
+    options: CallOptions = {}
+  ): Promise<AttemptComparison> =>
+    http.post<AttemptComparison>('/agent-jobs/compare-attempts', body, { signal: options.signal })
 }
 
 /* -------------------------------------------------------------------------- */

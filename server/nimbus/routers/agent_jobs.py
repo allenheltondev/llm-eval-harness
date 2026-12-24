@@ -13,7 +13,8 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
+from pydantic import BaseModel
 
 from nimbus.agentjobs.benches import BenchStore, progress, tag_summary
 from nimbus.agentjobs.benchmark import BENCHMARK_ID as BENCHMARK_ID_PATTERN
@@ -22,9 +23,11 @@ from nimbus.agentjobs.compare import DEFAULT_KIND, GroupBy, compare_jobs
 from nimbus.agentjobs.grades import GradesRequest, GradeStore, GradingRequest, attach
 from nimbus.agentjobs.production import benchmark_context, production_comparison
 from nimbus.agentjobs.store import AgentJobStore
+from nimbus.agentjobs.trajectory import compare_attempts
 from nimbus.config import Settings, get_settings
 from nimbus.errors import AppError, BadRequestError, NotFoundError
 from nimbus.evals.ddb_reader import build_table
+from nimbus.store.repo import HistoryRepo, get_repo
 
 router = APIRouter(tags=["agent-jobs"])
 
@@ -392,6 +395,77 @@ def compare_benchmark_with_production(
             "Narrow them with since/until."
         )
     return comparison
+
+
+class AttemptRef(BaseModel):
+    """One side of an attempt comparison: which record, and from which source."""
+
+    id: str
+    source: Literal["native_run", "updraft_job"]
+
+
+class AttemptsCompareRequest(BaseModel):
+    """Two attempts to compare side by side (#122)."""
+
+    left: AttemptRef
+    right: AttemptRef
+
+
+def _read_attempt(
+    ref: AttemptRef, repo: HistoryRepo, store: AgentJobStore | None
+) -> dict[str, Any]:
+    """The stored record for one side of the comparison."""
+    if ref.source == "native_run":
+        record = repo.get_run(ref.id)
+        return {
+            "id": record.id,
+            "status": record.status,
+            "config": record.config,
+            "model_id": record.model_id,
+            "system_prompt": record.system_prompt,
+            "user_prompt": record.user_prompt,
+            "tool_transcript": record.tool_transcript,
+            "metrics": record.metrics,
+            "error": record.error,
+        }
+    if store is None:
+        raise AgentJobsUnavailableError(
+            "Agent jobs are stored in the deployed table; this server has none configured"
+        )
+    record = store.get(ref.id)
+    if record is None:
+        raise NotFoundError("Agent job not found", detail={"id": ref.id})
+    return record
+
+
+@router.post("/agent-jobs/compare-attempts")
+def compare_stored_attempts(
+    body: AttemptsCompareRequest,
+    request: Request,
+    repo: HistoryRepo = Depends(get_repo),
+    store: AgentJobStore | None = Depends(get_agent_job_store),
+) -> dict[str, Any]:
+    """Compare two attempts -- native runs or Updraft jobs -- side by side (#122).
+
+    Each side is read from its own store and normalized by its own rules; the
+    comparison then flags what keeps the two from being cleanly paired and
+    says what a reader may conclude. Access is checked on both sides before
+    normalization: a side the viewer may not see raises 403
+    ``trajectory_restricted`` naming only which side.
+    """
+    claims = getattr(request.state, "user", None)
+    viewer_user = claims.get("sub") if isinstance(claims, dict) else None
+
+    left = _read_attempt(body.left, repo, store)
+    right = _read_attempt(body.right, repo, store)
+
+    return compare_attempts(
+        left,
+        right,
+        left_source=body.left.source,
+        right_source=body.right.source,
+        viewer_user=viewer_user,
+    )
 
 
 @router.get("/agent-jobs/{job_ref:path}")

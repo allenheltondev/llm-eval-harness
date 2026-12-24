@@ -1590,6 +1590,123 @@ export interface ProductionComparison {
 }
 
 /* -------------------------------------------------------------------------- */
+/* Attempt comparison (#122) — `POST /agent-jobs/compare-attempts`            */
+/* -------------------------------------------------------------------------- */
+
+/** Where an attempt comes from: a Nimbus run or an Updraft job. */
+export type AttemptSource = 'native_run' | 'updraft_job'
+
+/** How much evidence an attempt carries. */
+export type AttemptEvidenceLevel = 'detailed' | 'step_summary' | 'aggregate' | 'identity_only'
+
+/** The three-way outcome class a pair can be judged on. */
+export type AttemptOutcomeClass = 'success' | 'failure' | 'unresolved'
+
+/** What a reader may conclude from the pair. */
+export type AttemptConclusionLevel = 'detailed' | 'outcome_only' | 'none'
+
+/** One side of an attempt comparison, normalized by its own source's rules. */
+export interface AttemptIdentity {
+  attempt_id: string | null
+  task_id: string | null
+  benchmark_id: string | null
+  arm: string | null
+  trial: number | null
+  repository: string | null
+  issue: number | null
+  kind: string | null
+}
+
+/** One recorded step (a native tool call or an Updraft job step). */
+export interface AttemptStep {
+  source_id: string | null
+  credited: boolean
+  missing_fields: string[]
+  /** Native runs: the tool name. Updraft jobs: the step fields below. */
+  name?: string | null
+  input?: unknown
+  output?: unknown
+  duration_ms?: number | null
+  error?: unknown
+  kind?: string | null
+  agent?: string | null
+  adapter?: string | null
+  model?: string | null
+  effort?: string | null
+  model_source?: string | null
+  usage?: Record<string, unknown> | null
+  outcome?: string | null
+  verification_passed?: boolean | null
+  publication?: string | null
+  review?: Record<string, unknown> | null
+}
+
+/** The step an Updraft job is credited to (its first author or review step). */
+export interface AttemptCreditedStep {
+  index: number
+  source_id: string | null
+  kind: string | null
+  agent: string | null
+  model: string | null
+  effort: string | null
+}
+
+/** One attempt, normalized: identity, outcome, evidence and steps. */
+export interface AttemptComparisonSide {
+  source: AttemptSource
+  evidence_level: AttemptEvidenceLevel
+  identity: AttemptIdentity
+  starting_revision: string | null
+  task_fingerprint: string | null
+  task_fingerprint_kind: 'prompt' | 'issue'
+  outcome: {
+    status: string | null
+    outcome_class: AttemptOutcomeClass
+    outcome?: string | null
+    verification_passed?: boolean | null
+    error?: unknown
+  }
+  credited_step: AttemptCreditedStep | null
+  steps: AttemptStep[]
+  usage: Record<string, unknown> | null
+  /** Fields that are `null` because the source did not record them. */
+  missing_fields: string[]
+}
+
+/** One thing that keeps the two sides from being cleanly paired. */
+export interface AttemptComparisonFlag {
+  code: string
+  severity: string
+  message: string
+}
+
+/** What a reader may conclude from the pair, and why not more. */
+export interface AttemptPairedConclusion {
+  level: AttemptConclusionLevel
+  allowed: boolean
+  reasons: string[]
+}
+
+/** `POST /agent-jobs/compare-attempts` — the comparison document (also the JSON export). */
+export interface AttemptComparison {
+  attempts: [AttemptComparisonSide, AttemptComparisonSide]
+  flags: AttemptComparisonFlag[]
+  paired_conclusion: AttemptPairedConclusion
+}
+
+/** One side of a comparison request: which record, and from which source. */
+export interface AttemptRef {
+  id: string
+  source: AttemptSource
+}
+
+/** Body of `POST /agent-jobs/compare-attempts`. */
+export interface AttemptsCompareRequest {
+  left: AttemptRef
+  right: AttemptRef
+}
+
+/* -------------------------------------------------------------------------- */
 /* Benches: benchmarks built in the app (`/benches`, `/benchmark-catalog`)     */
 /* -------------------------------------------------------------------------- */
 

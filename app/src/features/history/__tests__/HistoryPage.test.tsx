@@ -16,6 +16,7 @@ import type { RunDetail, RunSummary } from '../../../api'
 
 const exportAllMock = vi.fn()
 const runsListMock = vi.fn()
+const compareAttemptsMock = vi.fn()
 
 vi.mock('../../../api', async importOriginal => {
   const actual = await importOriginal<typeof import('../../../api')>()
@@ -23,7 +24,8 @@ vi.mock('../../../api', async importOriginal => {
     ...actual,
     api: {
       ...actual.api,
-      runs: { ...actual.api.runs, exportAll: exportAllMock, list: runsListMock }
+      runs: { ...actual.api.runs, exportAll: exportAllMock, list: runsListMock },
+      benchmarks: { ...actual.api.benchmarks, compareAttempts: compareAttemptsMock }
     }
   }
 })
@@ -82,6 +84,7 @@ const getRunDetail = vi.fn().mockResolvedValue(null)
 beforeEach(() => {
   exportAllMock.mockReset()
   runsListMock.mockReset()
+  compareAttemptsMock.mockReset()
   runsListMock.mockResolvedValue({ items: [], next_cursor: null })
   setFilters.mockClear()
   loadFirstPage.mockClear()
@@ -402,6 +405,96 @@ describe('HistoryPage: compare', () => {
     const compareView = screen.getByTestId('compare-view')
     const runDetails = within(compareView).getAllByTestId('run-detail-view')
     expect(runDetails.map(el => el.getAttribute('data-run-id'))).toEqual(['r2', 'r3'])
+  })
+})
+
+describe('HistoryPage: compare attempts (#122)', () => {
+  function selectTwo() {
+    render(<HistoryPage />)
+    const checkboxes = screen.getAllByTestId('history-compare-checkbox')
+    fireEvent.click(checkboxes[0])
+    fireEvent.click(checkboxes[1])
+  }
+
+  function nativeComparison() {
+    const side = (id: string) => ({
+      source: 'native_run' as const,
+      evidence_level: 'detailed' as const,
+      identity: {
+        attempt_id: id,
+        task_id: 'case-1',
+        benchmark_id: null,
+        arm: 'model-x',
+        trial: null,
+        repository: null,
+        issue: null,
+        kind: null
+      },
+      starting_revision: null,
+      task_fingerprint: 'fp',
+      task_fingerprint_kind: 'prompt' as const,
+      outcome: { status: 'completed', outcome_class: 'success' as const },
+      credited_step: null,
+      steps: [],
+      usage: null,
+      missing_fields: []
+    })
+    return {
+      attempts: [side('r1'), side('r2')],
+      flags: [],
+      paired_conclusion: { level: 'outcome_only' as const, allowed: true, reasons: [] }
+    }
+  }
+
+  it('offers a Compare attempts action once two runs are checked', () => {
+    render(<HistoryPage />)
+    expect(screen.queryByTestId('history-compare-attempts-btn')).not.toBeInTheDocument()
+
+    const checkboxes = screen.getAllByTestId('history-compare-checkbox')
+    fireEvent.click(checkboxes[0])
+    expect(screen.queryByTestId('history-compare-attempts-btn')).not.toBeInTheDocument()
+
+    fireEvent.click(checkboxes[1])
+    expect(screen.getByTestId('history-compare-attempts-btn')).toBeInTheDocument()
+  })
+
+  it('compares the two checked runs as native runs and shows the evidence view', async () => {
+    selectTwo()
+    compareAttemptsMock.mockResolvedValueOnce(nativeComparison())
+
+    fireEvent.click(screen.getByTestId('history-compare-attempts-btn'))
+
+    expect(await screen.findByTestId('attempt-compare-view')).toBeInTheDocument()
+    expect(compareAttemptsMock).toHaveBeenCalledWith({
+      left: { id: 'r1', source: 'native_run' },
+      right: { id: 'r2', source: 'native_run' }
+    })
+    // The attempt comparison replaces the plain compare view while shown.
+    expect(screen.queryByTestId('compare-view')).not.toBeInTheDocument()
+  })
+
+  it('shows the error when the comparison is refused', async () => {
+    selectTwo()
+    compareAttemptsMock.mockRejectedValueOnce(new Error('The left attempt is not available to you'))
+
+    fireEvent.click(screen.getByTestId('history-compare-attempts-btn'))
+
+    expect(
+      await screen.findByTestId('history-compare-attempts-error')
+    ).toHaveTextContent('The left attempt is not available to you')
+    expect(screen.queryByTestId('attempt-compare-view')).not.toBeInTheDocument()
+  })
+
+  it('clears a shown comparison when the selection changes', async () => {
+    selectTwo()
+    compareAttemptsMock.mockResolvedValueOnce(nativeComparison())
+    fireEvent.click(screen.getByTestId('history-compare-attempts-btn'))
+    expect(await screen.findByTestId('attempt-compare-view')).toBeInTheDocument()
+
+    const checkboxes = screen.getAllByTestId('history-compare-checkbox')
+    fireEvent.click(checkboxes[0]) // uncheck r1
+
+    expect(screen.queryByTestId('attempt-compare-view')).not.toBeInTheDocument()
   })
 })
 

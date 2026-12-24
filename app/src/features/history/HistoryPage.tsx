@@ -25,7 +25,7 @@ import { statusTone } from '../../components/status'
 import { useNotify } from '../../components/notify'
 import { COST_ESTIMATE_NOTE, formatUsd } from '../../components/cost'
 import { api } from '../../api'
-import type { Page, RunDetail, RunSummary } from '../../api'
+import type { AttemptComparison, Page, RunDetail, RunSummary } from '../../api'
 import {
   selectHasMore,
   selectNeedsRefresh,
@@ -33,6 +33,7 @@ import {
   useModelStore,
   type HistoryFilters
 } from '../../stores'
+import AttemptCompareView from '../../components/AttemptCompareView'
 import CompareView from './CompareView'
 import RunDetailView from './RunDetailView'
 
@@ -500,6 +501,9 @@ export default function HistoryPage({ runId = null, onSelectRun }: HistoryPagePr
   }
   const [compareIds, setCompareIds] = useState<string[]>([])
   const [cloudRunsFilter, setCloudRunsFilter] = useState(false)
+  const [attemptComparison, setAttemptComparison] = useState<AttemptComparison | null>(null)
+  const [attemptCompareError, setAttemptCompareError] = useState<string | null>(null)
+  const [attemptCompareLoading, setAttemptCompareLoading] = useState(false)
 
   useEffect(() => {
     if (needsRefresh) void loadFirstPage()
@@ -514,6 +518,26 @@ export default function HistoryPage({ runId = null, onSelectRun }: HistoryPagePr
       if (checked) return current.includes(runId) ? current : [...current, runId].slice(-2)
       return current.filter(id => id !== runId)
     })
+    // Selecting different runs clears any attempt comparison already shown.
+    setAttemptComparison(null)
+    setAttemptCompareError(null)
+  }
+
+  async function compareAttempts() {
+    if (compareIds.length !== 2) return
+    setAttemptCompareLoading(true)
+    setAttemptCompareError(null)
+    try {
+      const result = await api.benchmarks.compareAttempts({
+        left: { id: compareIds[0], source: 'native_run' },
+        right: { id: compareIds[1], source: 'native_run' }
+      })
+      setAttemptComparison(result)
+    } catch (error) {
+      setAttemptCompareError(error instanceof Error ? error.message : 'Comparison failed')
+    } finally {
+      setAttemptCompareLoading(false)
+    }
   }
 
   const comparing = compareIds.length === 2
@@ -632,7 +656,36 @@ export default function HistoryPage({ runId = null, onSelectRun }: HistoryPagePr
 
       {cloudRunsFilter && <CloudRunsPanel filters={filters} />}
 
-      {comparing ? (
+      {comparing && (
+        <div className="flex items-center gap-3" data-testid="history-compare-actions">
+          <Button
+            variant="secondary"
+            size="sm"
+            loading={attemptCompareLoading}
+            loadingLabel="Comparing…"
+            onClick={() => void compareAttempts()}
+            data-testid="history-compare-attempts-btn"
+          >
+            Compare attempts
+          </Button>
+          <span className="text-xs text-muted-foreground">
+            Side-by-side evidence comparison (#122)
+          </span>
+        </div>
+      )}
+
+      {attemptCompareError && (
+        <Alert variant="error" data-testid="history-compare-attempts-error">
+          {attemptCompareError}
+        </Alert>
+      )}
+
+      {attemptComparison ? (
+        <AttemptCompareView
+          comparison={attemptComparison}
+          onClose={() => setAttemptComparison(null)}
+        />
+      ) : comparing ? (
         <CompareView runIds={[compareIds[0], compareIds[1]]} onClose={() => setCompareIds([])} />
       ) : (
         selectedRunId && <RunDetailView key={selectedRunId} runId={selectedRunId} />

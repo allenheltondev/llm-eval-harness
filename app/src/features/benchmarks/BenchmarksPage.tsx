@@ -23,8 +23,10 @@ import {
   StatTile,
   StatusBadge
 } from '@readysetcloud/ui'
-import type { BenchmarkReport, BenchmarkTaskRan } from '../../api'
+import type { AttemptComparison, BenchmarkReport, BenchmarkTaskRan } from '../../api'
+import { api } from '../../api'
 import { selectBaseline, useBenchmarkStore } from '../../stores'
+import AttemptCompareView from '../../components/AttemptCompareView'
 import { BenchEditor, NewBenchForm } from './BenchBuilder'
 import ProductionCard from './ProductionCard'
 import { SuitesPanel } from './SuitesPanel'
@@ -856,7 +858,47 @@ function TasksCard({ report }: { report: BenchmarkReport }) {
     rows.some(row => row.cells.some(cell => cell.status === status))
   )
   const partial = rows.some(row => row.cells.some(cell => isPartial(cell)))
+  const [compareMode, setCompareMode] = useState(false)
+  const [picked, setPicked] = useState<AttemptPick[]>([])
+  const [comparison, setComparison] = useState<AttemptComparison | null>(null)
+  const [compareError, setCompareError] = useState<string | null>(null)
+  const [compareLoading, setCompareLoading] = useState(false)
   let lastTier: string | null | undefined
+
+  const togglePick = (pick: AttemptPick) => {
+    setComparison(null)
+    setCompareError(null)
+    setPicked(current =>
+      current.some(p => p.ref === pick.ref)
+        ? current.filter(p => p.ref !== pick.ref)
+        : [...current, pick].slice(-2)
+    )
+  }
+
+  const exitCompare = () => {
+    setCompareMode(false)
+    setPicked([])
+    setComparison(null)
+    setCompareError(null)
+  }
+
+  async function runComparison() {
+    if (picked.length !== 2) return
+    setCompareLoading(true)
+    setCompareError(null)
+    try {
+      const result = await api.benchmarks.compareAttempts({
+        left: { id: picked[0].ref, source: 'updraft_job' },
+        right: { id: picked[1].ref, source: 'updraft_job' }
+      })
+      setComparison(result)
+    } catch (error) {
+      setCompareError(error instanceof Error ? error.message : 'Comparison failed')
+    } finally {
+      setCompareLoading(false)
+    }
+  }
+
   return (
     <Card role="region" aria-labelledby="tasks-heading" data-testid="card-tasks">
       <CardHeader className="space-y-2">
@@ -869,7 +911,17 @@ function TasksCard({ report }: { report: BenchmarkReport }) {
             task: the commit its jobs started from, or why its arms do not compare.
           </p>
         </div>
-        <StatusLegend statuses={shown} />
+        <div className="flex items-center justify-between gap-2">
+          <StatusLegend statuses={shown} />
+          <Button
+            variant={compareMode ? 'primary' : 'secondary'}
+            size="sm"
+            onClick={() => (compareMode ? exitCompare() : setCompareMode(true))}
+            data-testid="tasks-compare-toggle"
+          >
+            {compareMode ? 'Exit compare' : 'Compare attempts'}
+          </Button>
+        </div>
         {partial && (
           <p className="text-xs text-muted-foreground">
             * Not every trial of that cell was graded: the count is of the graded ones.
@@ -877,6 +929,52 @@ function TasksCard({ report }: { report: BenchmarkReport }) {
         )}
       </CardHeader>
       <CardBody>
+        {compareMode && (
+          <div className="mb-2 space-y-2" data-testid="tasks-compare-panel">
+            <p className="text-xs text-muted-foreground">
+              Pick two attempts (case, arm and trial) to compare their evidence side by side.
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              {picked.map(pick => (
+                <span
+                  key={pick.ref}
+                  className="rounded border border-border px-2 py-0.5 text-[11px]"
+                  data-testid="compare-picked"
+                >
+                  {pick.label}
+                  <button
+                    type="button"
+                    aria-label={`Remove ${pick.label}`}
+                    onClick={() => togglePick(pick)}
+                    className="ml-1 text-muted-foreground"
+                  >
+                    ×
+                  </button>
+                </span>
+              ))}
+              {picked.length === 0 && (
+                <span className="text-xs text-muted-foreground">None selected</span>
+              )}
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={picked.length !== 2}
+                loading={compareLoading}
+                loadingLabel="Comparing…"
+                onClick={() => void runComparison()}
+                data-testid="tasks-compare-run"
+              >
+                Compare
+              </Button>
+            </div>
+            {compareError && <Alert variant="error">{compareError}</Alert>}
+          </div>
+        )}
+        {comparison && (
+          <div className="mb-2" data-testid="tasks-comparison-result">
+            <AttemptCompareView comparison={comparison} onClose={() => setComparison(null)} />
+          </div>
+        )}
         <div className="max-h-[32rem] overflow-auto">
           <table className="text-xs" aria-label="Results by task and arm">
             <thead className="sticky top-0 bg-surface">
@@ -918,18 +1016,52 @@ function TasksCard({ report }: { report: BenchmarkReport }) {
                       {row.taskId}
                       <TaskRan taskId={row.taskId} ran={row.ran} />
                     </th>
-                    {row.cells.map(cell => (
-                      <td key={cell.arm} className="px-1 py-0.5 text-center">
-                        <span title={`${row.taskId} · ${cell.arm}: ${cellTitle(cell)}`}>
-                          <StatusSwatch
-                            status={cell.status}
-                            label={cell.label}
-                            partial={isPartial(cell)}
-                          />
-                          <span className="sr-only">{cellTitle(cell)}</span>
-                        </span>
-                      </td>
-                    ))}
+                    {row.cells.map(cell => {
+                      const picks = compareMode
+                        ? cellAttemptPicks(report, row.taskId, cell.arm)
+                        : []
+                      return (
+                        <td key={cell.arm} className="px-1 py-0.5 text-center">
+                          <span title={`${row.taskId} · ${cell.arm}: ${cellTitle(cell)}`}>
+                            <StatusSwatch
+                              status={cell.status}
+                              label={cell.label}
+                              partial={isPartial(cell)}
+                            />
+                            <span className="sr-only">{cellTitle(cell)}</span>
+                          </span>
+                          {compareMode &&
+                            (picks.length === 0 ? (
+                              <div className="mt-1 text-[10px] text-muted-foreground">
+                                no job id
+                              </div>
+                            ) : (
+                              <div className="mt-1 flex flex-col items-center gap-0.5">
+                                {picks.map(pick => {
+                                  const selected = picked.some(p => p.ref === pick.ref)
+                                  return (
+                                    <button
+                                      key={pick.ref}
+                                      type="button"
+                                      onClick={() => togglePick(pick)}
+                                      aria-pressed={selected}
+                                      data-testid={`compare-pick-${pick.ref}`}
+                                      title={pick.label}
+                                      className={`rounded border px-1 text-[10px] ${
+                                        selected
+                                          ? 'border-primary bg-primary/10 font-semibold'
+                                          : 'border-border text-muted-foreground'
+                                      }`}
+                                    >
+                                      {pick.short}
+                                    </button>
+                                  )
+                                })}
+                              </div>
+                            ))}
+                        </td>
+                      )
+                    })}
                   </tr>
                 )
                 return out
@@ -944,6 +1076,42 @@ function TasksCard({ report }: { report: BenchmarkReport }) {
 
 function isPartial(cell: CellView): boolean {
   return cell.total > 1 && cell.graded < cell.total && cell.status !== 'pending'
+}
+
+/** One comparably selectable attempt: a job ref and how it is labelled. */
+interface AttemptPick {
+  ref: string
+  /** Full label: task, arm and trial. */
+  label: string
+  /** Short label shown on the cell button. */
+  short: string
+}
+
+/**
+ * The attempts a task/arm cell offers for comparison (#122): one per trial,
+ * keyed by the job `id` (`{stack}#{jobId}`, what `GET /agent-jobs/{id}`
+ * serves). A cell whose trials report no id offers nothing.
+ */
+function cellAttemptPicks(
+  report: BenchmarkReport,
+  taskId: string,
+  arm: string
+): AttemptPick[] {
+  const cell = report.tasks.find(t => t.task_id === taskId)?.results[arm]
+  if (!cell) return []
+  const trials = cell.trials && cell.trials.length > 0 ? cell.trials : [cell]
+  return trials.flatMap((trial, index) => {
+    const ref = trial.id
+    if (!ref) return []
+    const trialLabel = trials.length > 1 ? `trial ${trial.trial ?? index + 1}` : 'job'
+    return [
+      {
+        ref,
+        label: `${taskId} · ${arm} · ${trialLabel} (${trial.outcome})`,
+        short: trials.length > 1 ? `t${trial.trial ?? index + 1}` : trial.outcome
+      }
+    ]
+  })
 }
 
 const RAN_TONES = {
