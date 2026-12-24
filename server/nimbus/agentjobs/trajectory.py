@@ -38,6 +38,7 @@ from typing import Any
 from nimbus.agentjobs.compare import outcome_class
 from nimbus.agentjobs.schemas import is_synthetic
 from nimbus.agentjobs.store import AUTHOR_STEP_KINDS, primary_step
+from nimbus.agentjobs.trajectory_metrics import compare_metrics
 from nimbus.errors import AppError
 
 
@@ -473,4 +474,5 @@ def compare_attempts(
             "allowed": conclusion != "none",
             "reasons": [entry["message"] for entry in flags if entry["severity"] != "info"],
         },
+        "metrics": compare_metrics(a, b),
     }

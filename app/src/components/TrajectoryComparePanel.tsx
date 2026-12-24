@@ -10,6 +10,7 @@ import { useEffect, useState } from 'react'
 import { Alert, Button, Card, CardBody, CardHeader } from '@readysetcloud/ui'
 import { api } from '../api'
 import type { TrajectoryAttempt, TrajectoryComparison, TrajectorySource } from '../api'
+import TrajectoryMetricTable from './TrajectoryMetricTable'
 import TrajectoryTraceAttach from './TrajectoryTraceAttach'
 
 export interface TrajectorySideSelection {
@@ -248,6 +249,7 @@ export default function TrajectoryComparePanel({
                 ? `Paired conclusion supported: ${result.paired_conclusion.level.replace('_', ' ')}.`
                 : 'No paired conclusion is supported for this pair.'}
             </p>
+            {result.metrics && <TrajectoryMetricTable metrics={result.metrics} />}
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
               <AttemptView attempt={result.attempts[0]} />
               <AttemptView attempt={result.attempts[1]} />
