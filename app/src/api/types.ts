@@ -1459,6 +1459,45 @@ export interface TrajectoryCompareParams {
   right_trial?: number
 }
 
+/** One row of a timeline alignment (#125): a matched pair, or an event
+ * preserved on its own lane when the other side has no match. */
+export interface TrajectoryAlignmentRow {
+  left: Record<string, unknown> | null
+  right: Record<string, unknown> | null
+  match: 'matched' | 'left_only' | 'right_only'
+  /** The normalized `[type, target]` the row matched (or failed to match) on. */
+  key: [string | null, string | null]
+  /** A repeated, matched key: occurrence-order pairing is a convention. */
+  ambiguous: boolean
+  explanation: string
+  left_index: number | null
+  right_index: number | null
+}
+
+/** The result of `align_timelines` (#125): rows plus divergence, jumps,
+ * per-lane stats, the summary-only flag and the truncation bound. */
+export interface TrajectoryAlignment {
+  rows: TrajectoryAlignmentRow[]
+  first_divergence_index: number | null
+  jumps: {
+    first_divergence: number | null
+    failures: number[]
+    retries: number[]
+  }
+  lanes: {
+    left: { total: number; matched: number }
+    right: { total: number; matched: number }
+  }
+  summary_only: boolean
+  bounded: {
+    truncated: boolean
+    limit: number | null
+    left_total: number
+    right_total: number
+  }
+  explanation: string
+}
+
 export interface BenchmarkTierRecommendation {
   metric: 'success' | 'merge_ready' | 'hidden_tests'
   margin?: number
