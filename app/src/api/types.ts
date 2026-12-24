@@ -1459,6 +1459,57 @@ export interface TrajectoryCompareParams {
   right_trial?: number
 }
 
+/** One event in a trajectory alignment lane (#125). Fields beyond the
+ * recorded ones are passed through untouched. */
+export interface TrajectoryAlignmentEvent {
+  id?: string
+  type?: string
+  action?: string
+  kind?: string
+  name?: string
+  target?: string
+  path?: string
+  status?: string
+  error?: unknown
+  timestamp?: string
+  [field: string]: unknown
+}
+
+/** One aligned row of two lanes (#125): the left event, the right event,
+ * how they matched, the normalized key, and why. */
+export interface TrajectoryAlignmentRow {
+  left: TrajectoryAlignmentEvent | null
+  right: TrajectoryAlignmentEvent | null
+  match: 'matched' | 'left_only' | 'right_only'
+  key: [string | null, string | null]
+  ambiguous: boolean
+  explanation: string
+}
+
+/** The result of `align_timelines` (#125): aligned rows, the first
+ * divergence, jump targets, per-lane totals and the honesty notes. */
+export interface TrajectoryAlignment {
+  rows: TrajectoryAlignmentRow[]
+  first_divergence_index: number | null
+  jumps: {
+    first_divergence: number | null
+    failures: number[]
+    retries: number[]
+  }
+  lanes: {
+    left: { total: number; matched: number }
+    right: { total: number; matched: number }
+  }
+  summary_only: boolean
+  bounded: {
+    truncated: boolean
+    limit: number
+    left_total: number
+    right_total: number
+  }
+  explanation: string
+}
+
 export interface BenchmarkTierRecommendation {
   metric: 'success' | 'merge_ready' | 'hidden_tests'
   margin?: number
