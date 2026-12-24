@@ -722,6 +722,82 @@ export interface OptimizeHistoryParams {
   execution?: 'cloud'
 }
 
+/** One side of the chronological split (`evals/optimize_backtest.py`). */
+export interface OptimizeBacktestSide {
+  count: number
+  comparison_ids: string[]
+  from: string | null
+  to: string | null
+}
+
+/** A link to an affected evaluation (`#/evals/<id>`, the SPA route). */
+export interface OptimizeBacktestLink {
+  evaluation_id: string | null
+  link: string | null
+}
+
+/** Held-out scoring of the selection (`evals/optimize_backtest.py`, #118). */
+export interface OptimizeBacktestHeldoutResults {
+  regressions_total: number
+  detected: number
+  missed: number
+  /** `null` when there were no held-out regressions (zero denominator). */
+  detection_rate: number | null
+  detected_comparison_ids: string[]
+  missed_comparison_ids: string[]
+  missed_links: OptimizeBacktestLink[]
+  detected_links?: OptimizeBacktestLink[]
+  comparisons?: Array<
+    OptimizeBacktestLink & {
+      caught_cases: string[]
+      detected_cases: string[]
+      missed_cases: string[]
+      detected: boolean
+    }
+  >
+}
+
+/** `evals/optimize_backtest.py::backtest_selection` — a historical estimate (#118). */
+export interface OptimizeBacktestResult {
+  split_at: string
+  training: OptimizeBacktestSide
+  heldout: OptimizeBacktestSide
+  feasible: boolean
+  selection: {
+    feasible: boolean
+    selected_ids: string[]
+    selected: Array<{
+      id: string
+      reason: string
+      tags: string[]
+      cost_usd: number | null
+      runtime_s: number | null
+    }>
+    omitted: Array<{ id: string; reason: string }>
+    reasons: Array<{ code: string; message?: string }>
+    totals?: Record<string, unknown>
+    heuristic?: string
+  }
+  selected_ids?: string[]
+  reasons: Array<{ code: string; message?: string }>
+  constraints: {
+    max_cases: number | null
+    max_cost_usd: number | null
+    max_runtime_s: number | null
+    pinned_ids: string[]
+    required_tags: string[]
+  }
+  exclusions: Array<{
+    evaluation_id: string | null
+    reason: string
+    link?: string | null
+  }>
+  heldout_results: OptimizeBacktestHeldoutResults
+  /** Always "historical estimate": backtest numbers are estimates. */
+  label: string
+  is_estimate: boolean
+}
+
 /** Local determinism metrics merged with the judge's metrics (`evals/metrics.py`). */
 export interface EvaluationMetrics {
   runs_analyzed?: number
