@@ -1,0 +1,60 @@
+{
+  "schemaVersion": 1,
+  "stack": "updraft-prod",
+  "tenantId": "55",
+  "jobId": "job_0123456789",
+  "kind": "implement",
+  "repository": "acme/app",
+  "issue": 26,
+  "createdAt": "2026-12-23T00:00:00Z",
+  "finishedAt": "2026-12-23T01:02:00Z",
+  "durationSeconds": 120,
+  "status": "finished",
+  "outcome": "succeeded",
+  "pr": {
+    "number": 154
+  },
+  "steps": [
+    {
+      "kind": "implement",
+      "adapter": "kiro",
+      "change": {
+        "files": 1,
+        "insertions": 3,
+        "deletions": 1
+      }
+    },
+    {
+      "kind": "review",
+      "adapter": "codex",
+      "usage": {
+        "toolCalls": 4,
+        "toolErrors": 1
+      }
+    },
+    {
+      "kind": "revision",
+      "adapter": "kiro",
+      "change": {
+        "files": 2,
+        "insertions": 8,
+        "deletions": 0
+      }
+    }
+  ],
+  "telemetry": {
+    "inputTokens": 0,
+    "outputTokens": 0,
+    "toolCalls": 4,
+    "toolErrors": 1,
+    "durationMs": 0
+  },
+  "retriedAs": null,
+  "tags": {
+    "benchmarkId": "run-1",
+    "taskId": "case",
+    "trial": 1,
+    "team": "kiro"
+  },
+  "ran": {}
+}

@@ -92,7 +92,7 @@ from nimbus.agentjobs.compare import (
     wilson,
 )
 from nimbus.agentjobs.schemas import is_synthetic
-from nimbus.agentjobs.store import primary_step
+from nimbus.agentjobs.store import AUTHOR_STEP_KINDS, primary_step
 from nimbus.errors import BadRequestError
 from nimbus.evals.compare import model_family
 
@@ -336,18 +336,27 @@ def _duration_ms(job: Mapping[str, Any]) -> int | None:
 def _metrics(job: Mapping[str, Any]) -> dict[str, Any]:
     loop = job.get("loop") or {}
     pr = job.get("pr") or {}
-    telemetry = job.get("telemetry") or {}
-    usage = (primary_step(job) or {}).get("usage") or {}
+    step = primary_step(job) or {}
+    usage = step.get("usage") or {}
+    # Updraft #270: legacy text adapters emitted placeholder zeros. Job telemetry
+    # can include reviewer calls even when the writer was never measured.
+    measured = step.get("measured_tools", step.get("adapter") in ("claude", "codex"))
+    # Diffs are cumulative against the base. Never sum revisions or carry an
+    # earlier diff forward when the last writer didn't report one.
+    writer = next(
+        (s for s in reversed(job.get("steps") or []) if s.get("kind") in AUTHOR_STEP_KINDS), {}
+    )
+    change = writer.get("change") or {}
     return {
-        "tool_call_count": usage.get("tool_calls", telemetry.get("tool_calls")),
-        "tool_error_count": usage.get("tool_errors", telemetry.get("tool_errors")),
+        "tool_call_count": usage.get("tool_calls") if measured else None,
+        "tool_error_count": usage.get("tool_errors") if measured else None,
         "review_cycles": loop.get("reviews"),
         "loop_rounds": loop.get("rounds"),
-        "files_changed": pr.get("files_changed"),
-        "additions": pr.get("additions"),
-        "deletions": pr.get("deletions"),
+        "files_changed": pr.get("files_changed", change.get("files")),
+        "additions": pr.get("additions", change.get("insertions")),
+        "deletions": pr.get("deletions", change.get("deletions")),
         "queue_wait_seconds": job.get("queue_wait_seconds"),
-        "run_seconds": job.get("run_seconds"),
+        "run_seconds": job.get("run_seconds", job.get("duration_seconds")),
     }
 
 
@@ -693,9 +702,9 @@ def _profile(decided: list[Trial]) -> dict[str, Any]:
 
     # Only jobs that reported both: errors over calls from different jobs is no rate.
     tools = [
-        (u["tool_errors"], u["tool_calls"])
-        for _, u in usage
-        if u.get("tool_errors") is not None and u.get("tool_calls") is not None
+        (result["tool_error_count"], result["tool_call_count"])
+        for result, _ in decided
+        if result["tool_error_count"] is not None and result["tool_call_count"] is not None
     ]
     errors, calls = sum(e for e, _ in tools), sum(c for _, c in tools)
     durations = [float(r["duration_ms"]) for r, _ in decided if r["duration_ms"] is not None]

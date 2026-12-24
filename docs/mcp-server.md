@@ -261,8 +261,12 @@ means nobody has recorded a choice yet.
 For multi-trial cells, read individual jobs in `trials`. Each trial includes
 `tool_call_count`, `tool_error_count`, `review_cycles` (reviews), `loop_rounds`,
 `files_changed`, `additions`, `deletions`, `ci_passed`, `acceptance_met`,
-`queue_wait_seconds` and `run_seconds`. Missing measurements are null. Tool counts
-prefer primary-step usage and fall back to job telemetry. Arm summaries total each
+`queue_wait_seconds` and `run_seconds`. Missing measurements are null. Tool counts use only the credited step when
+Updraft marks tools measured or the adapter is Claude or Codex. Legacy job totals
+can include reviewer calls. Diff counts fall back to the last writer's change
+against its base. Without explicit split timings, Updraft's `durationSeconds` gives
+rounded runtime. Queue wait is estimated to the nearest second from the event's
+creation and finish times minus runtime, when all three are available. Arm summaries total each
 reported count independently, returning null when none were supplied. The existing
 `tool_error_rate` uses only primary steps reporting both counts, so check its `jobs`
 before interpreting its denominator. A current hidden-test grade

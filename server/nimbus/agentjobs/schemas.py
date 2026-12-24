@@ -114,6 +114,14 @@ class StepReview(_Lenient):
     rubric: StepRubric | None = None
 
 
+class StepChange(_Lenient):
+    """Diff against the step's base, as emitted by Updraft stepsOfEvent."""
+
+    files: int | None = Field(None, ge=0)
+    insertions: int | None = Field(None, ge=0)
+    deletions: int | None = Field(None, ge=0)
+
+
 class JobStep(_Lenient):
     """One step of a job: its own work, then reviewer runs and revisions."""
 
@@ -133,6 +141,8 @@ class JobStep(_Lenient):
     run_id: str | None = Field(default=None, max_length=128, alias="runId")
     #: This step's own usage. The job's ``telemetry`` is every step summed.
     usage: Usage | None = None
+    measured_tools: bool | None = Field(None, alias="measuredTools")
+    change: StepChange | None = None
     outcome: str | None = Field(default=None, max_length=64)
     verification_passed: bool | None = Field(default=None, alias="verificationPassed")
     publication: str | None = Field(default=None, max_length=64)

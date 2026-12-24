@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -1330,7 +1331,9 @@ def test_cell_measurements_and_hidden_outcome():
         "task",
         "arm",
         ok=False,
-        telemetry={"toolCalls": 0, "toolErrors": 0},
+        steps=[
+            {"kind": "implement", "adapter": "claude", "usage": {"toolCalls": 0, "toolErrors": 0}}
+        ],
         loop={"reviews": 2, "rounds": 3},
         pr={"headSha": BASE_SHA, "filesChanged": 4, "additions": 5, "deletions": 0},
         queueWaitSeconds=2,
@@ -1376,3 +1379,50 @@ def test_three_trial_outcome_and_stale_pass():
     for definition in ({"validated": False}, {"tests_digest": "changed"}):
         result = bench.task_result(jobs[0], "v5", definition=definition)
         assert result["outcome"] == "failure" and result["hidden_tests_passed"] is None
+
+
+def test_updraft_job_finished_contract():
+    # JSON.stringify(jobFinishedDetail(...)) from software-factory-cli #270,
+    # a2802c489ffd, cloud/server/src/jobs/job-finished-event.ts. Both publication
+    # and team-runs/job-status.ts use this builder.
+    fixture = Path(__file__).parent / "fixtures" / "updraft-job-finished.json"
+    event = JobFinished.model_validate_json(fixture.read_bytes())
+    stored = record_of(build_item(event, received_at=RECEIVED))
+    report = bench.benchmark_report([stored], "run-1")
+    result = report["tasks"][0]["results"]["kiro"]
+    summary = report["summary"]["kiro"]
+    assert stored["telemetry"]["tool_calls"] == 4
+    for row in (result, summary):
+        assert row["tool_call_count"] is None and row["tool_error_count"] is None
+    assert summary["tool_error_rate"]["jobs"] == 0
+    assert (result["files_changed"], result["additions"], result["deletions"]) == (2, 8, 0)
+    assert (result["queue_wait_seconds"], result["run_seconds"]) == (3600, 120)
+    event.steps[-1].change = None
+    event.finished_at = None
+    missing = bench.task_result(record_of(build_item(event, received_at=RECEIVED)))
+    assert missing["files_changed"] is None and missing["queue_wait_seconds"] is None
+
+
+@pytest.mark.parametrize(
+    ("step", "calls", "errors"),
+    [
+        ({"adapter": "vibe", "usage": {"toolCalls": 0, "toolErrors": 0}}, None, None),
+        (
+            {"adapter": "kiro", "measuredTools": True, "usage": {"toolCalls": 0, "toolErrors": 0}},
+            0,
+            0,
+        ),
+        ({"adapter": "codex", "usage": {"toolCalls": 3}}, 3, None),
+        ({"adapter": "claude", "usage": {"toolErrors": 0}}, None, 0),
+    ],
+)
+def test_only_measured_primary_tool_counts(step, calls, errors):
+    stored = job(
+        "task",
+        "arm",
+        steps=[{"kind": "implement", **step}],
+        telemetry={"toolCalls": 4, "toolErrors": 1},
+    )
+    report = bench.benchmark_report([stored], "run-1")
+    for row in (report["tasks"][0]["results"]["arm"], report["summary"]["arm"]):
+        assert (row["tool_call_count"], row["tool_error_count"]) == (calls, errors)
