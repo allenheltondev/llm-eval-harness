@@ -459,3 +459,28 @@ get a step-level view; action sequences are never inferred from counts.
 Long traces use a bounded fallback with explicit totals. The lanes UI is
 synchronized with independent scrolling available, keyboard-accessible
 event detail, and a stacked narrow-screen view.
+
+### Filtering, sharing and exporting a comparison (#126)
+
+`nimbus.agentjobs.trajectory_export` works on the comparison document
+(two attempts with their events, the metric rows and the flags).
+`filter_comparison` filters both lanes by action type, file and errors —
+all given criteria must hold — keeps each metric's supporting event ids
+to the events that survived, and reports `counts` (filtered versus total
+per side) so a filtered view stays distinguishable from the full totals;
+no criteria is a reset back to the full comparison. `swap_comparison`
+exchanges the sides and recomputes each delta against the new baseline
+(the percent is `None` on a zero baseline, never infinite). `share_link`
+builds a URL that carries only the stored attempt ids and sources:
+local attachment content and names never enter the link, their presence
+sets `requires_reattachment`, and a side marked `accessible: False` or
+restricted is refused with `trajectory_restricted`, naming the side and
+nothing else. `export_json` and `export_html` write the comparison
+redacted — `input`/`output`/`arguments`/`args`/`raw` keys are dropped and
+secret keys and patterns become `[redacted]` — as deterministic sorted
+JSON or one standalone offline HTML file (no script, no remote resources,
+untrusted text escaped). Run as `python -m nimbus.agentjobs.trajectory_
+export` it reads `{comparison, filters?, swap?}` on stdin and writes the
+same engine's filtered/swapped comparison as redacted JSON on stdout, so
+the CLI and any other caller agree by construction. Every function is
+pure: inputs are never mutated.
