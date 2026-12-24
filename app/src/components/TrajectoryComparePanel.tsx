@@ -10,6 +10,15 @@ import { useEffect, useState } from 'react'
 import { Alert, Button, Card, CardBody, CardHeader } from '@readysetcloud/ui'
 import { api } from '../api'
 import type { TrajectoryAttempt, TrajectoryComparison, TrajectorySource } from '../api'
+import {
+  EVIDENCE_LABEL,
+  MAX_TRACE_BYTES,
+  exampleTrace,
+  validateTrace,
+  type TraceAttempt,
+  type TraceIssue,
+  type TraceValidation
+} from '../lib/trajectoryTrace'
 
 export interface TrajectorySideSelection {
   source: TrajectorySource
@@ -151,6 +160,129 @@ function AttemptView({ attempt }: { attempt: TrajectoryAttempt }) {
   )
 }
 
+function attemptIdentifiers(attempt: TrajectoryAttempt | undefined): TraceAttempt {
+  if (!attempt) return {}
+  const id = attempt.identity.attempt_id ?? ''
+  const [stack, jobId] = id.includes('#') ? id.split('#', 2) : [undefined, id || undefined]
+  return {
+    job_id: jobId,
+    stack,
+    case_id: attempt.identity.task_id ?? undefined,
+    trial: attempt.identity.trial ?? undefined,
+    revision: attempt.starting_revision ?? undefined
+  }
+}
+
+function downloadExample() {
+  const blob = new Blob([JSON.stringify(exampleTrace(), null, 2)], { type: 'application/json' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = 'example-trajectory-trace.json'
+  link.click()
+  URL.revokeObjectURL(url)
+}
+
+function TraceAttachment({
+  side,
+  attempt,
+  attachment,
+  onChange
+}: {
+  side: 'left' | 'right'
+  attempt: TrajectoryAttempt | undefined
+  attachment: TraceValidation | null
+  onChange: (value: TraceValidation | null) => void
+}) {
+  const [errors, setErrors] = useState<TraceIssue[]>([])
+
+  async function onFile(file: File | undefined) {
+    if (!file) return
+    // Oversized files are refused without being read into memory.
+    const result =
+      file.size > MAX_TRACE_BYTES
+        ? validateTrace('', { maxBytes: -1 })
+        : validateTrace(await file.text(), { attempt: attemptIdentifiers(attempt) })
+    if (result.ok) {
+      setErrors([])
+      onChange(result)
+    } else {
+      // An invalid file leaves any existing attachment untouched.
+      setErrors(result.errors)
+    }
+  }
+
+  return (
+    <div className="space-y-2 text-sm" data-testid={`trace-${side}`}>
+      <label className="flex flex-col gap-1">
+        <span>{attachment ? 'Replace coding trace' : 'Attach coding trace (JSON)'}</span>
+        <input
+          type="file"
+          accept="application/json,.json"
+          data-testid={`trace-${side}-file`}
+          onChange={event => {
+            void onFile(event.target.files?.[0])
+            event.target.value = ''
+          }}
+        />
+      </label>
+      {errors.length > 0 && (
+        <Alert variant="error" data-testid={`trace-${side}-errors`}>
+          <ul>
+            {errors.map(error => (
+              <li key={error.code + (error.path ?? '') + error.message}>
+                {error.message}
+                {error.path ? ` (${error.path})` : ''}
+              </li>
+            ))}
+          </ul>
+        </Alert>
+      )}
+      {attachment?.trace && (
+        <div data-testid={`trace-${side}-preview`} className="space-y-1">
+          <p className="font-medium">
+            Trace attached · {attachment.event_count} events ·{' '}
+            <span data-testid={`trace-${side}-label`}>{EVIDENCE_LABEL}</span> evidence
+          </p>
+          {attachment.warnings.map(warning => (
+            <p key={warning.path} className="text-xs text-muted-foreground">
+              {warning.message}
+            </p>
+          ))}
+          <ol className="space-y-1">
+            {attachment.trace.events.slice(0, 50).map((event, index) => (
+              <li key={index} className="flex flex-wrap gap-2">
+                <span className="text-muted-foreground">{index + 1}.</span>
+                <span>{event.type ?? event.action}</span>
+                {(event.path ?? event.target) && (
+                  <span className="font-mono text-xs">{event.path ?? event.target}</span>
+                )}
+                {event.status && <span>{event.status}</span>}
+                {event.duration_ms !== undefined && <span>{event.duration_ms} ms</span>}
+                {event.summary && <span className="text-muted-foreground">{event.summary}</span>}
+              </li>
+            ))}
+          </ol>
+          {attachment.event_count > 50 && (
+            <p className="text-xs text-muted-foreground">Showing the first 50 events.</p>
+          )}
+          <Button
+            variant="secondary"
+            size="sm"
+            data-testid={`trace-${side}-remove`}
+            onClick={() => {
+              setErrors([])
+              onChange(null)
+            }}
+          >
+            Remove trace
+          </Button>
+        </div>
+      )}
+    </div>
+  )
+}
+
 export default function TrajectoryComparePanel({
   initialLeft = { source: 'run' },
   initialRight = { source: 'run' }
@@ -160,6 +292,10 @@ export default function TrajectoryComparePanel({
   const [result, setResult] = useState<TrajectoryComparison | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [traces, setTraces] = useState<{
+    left: TraceValidation | null
+    right: TraceValidation | null
+  }>({ left: null, right: null })
 
   // A new prefilled selection (two runs ticked in History) replaces the old.
   const initialKey = JSON.stringify([initialLeft, initialRight])
@@ -248,9 +384,29 @@ export default function TrajectoryComparePanel({
                 : 'No paired conclusion is supported for this pair.'}
             </p>
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-              <AttemptView attempt={result.attempts[0]} />
-              <AttemptView attempt={result.attempts[1]} />
+              {([0, 1] as const).map(index => {
+                const side = index === 0 ? 'left' : 'right'
+                return (
+                  <div key={side} className="space-y-3">
+                    <AttemptView attempt={result.attempts[index]} />
+                    <TraceAttachment
+                      side={side}
+                      attempt={result.attempts[index]}
+                      attachment={traces[side]}
+                      onChange={value => setTraces(current => ({ ...current, [side]: value }))}
+                    />
+                  </div>
+                )
+              })}
             </div>
+            <Button
+              variant="secondary"
+              size="sm"
+              data-testid="trace-example-download"
+              onClick={downloadExample}
+            >
+              Download example trace
+            </Button>
           </div>
         )}
       </CardBody>
