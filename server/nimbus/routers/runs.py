@@ -45,6 +45,7 @@ from datetime import datetime
 from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi import status as http_status
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field
 
 from nimbus import deployment
 from nimbus.config import Settings, get_settings
@@ -58,7 +59,7 @@ from nimbus.errors import (
     NotFoundError,
     UpstreamError,
 )
-from nimbus.evals import admission, optimize_history
+from nimbus.evals import admission, optimize_curve, optimize_curve_inputs, optimize_history
 from nimbus.evals import cloud as evals_cloud
 from nimbus.evals import compare as evals_compare
 from nimbus.evals import engine as evals_engine
@@ -430,6 +431,30 @@ def compare_evaluations(
 MAX_OPTIMIZE_HISTORY = 500
 
 
+def _load_suite_history(
+    execution: str | None, repo: HistoryRepo, table: EvalTable | None
+) -> tuple[list[dict], bool]:
+    """One lane's stored suite evaluations, and whether the cap cut them off."""
+    loaded: list[dict] = []
+    cursor: str | None = None
+    while True:
+        if execution == "cloud":
+            page = evals_cloud.list_evaluations(
+                evals_cloud.require_table(table), kind="suite", cursor=cursor, limit=100
+            )
+            items, cursor = page.items, page.next_cursor
+            loaded.extend(item.model_dump() for item in items)
+        else:
+            records, cursor = repo.list_evaluations(kind="suite", cursor=cursor, limit=100)
+            loaded.extend(
+                EvaluationDetail.model_validate(record).model_dump() for record in records
+            )
+        if len(loaded) >= MAX_OPTIMIZE_HISTORY:
+            return loaded[:MAX_OPTIMIZE_HISTORY], cursor is not None
+        if cursor is None:
+            return loaded, False
+
+
 # Declared before ``/evaluations/{evaluation_id}``, like ``compare`` above.
 @router.get("/evaluations/optimize-history")
 def optimize_history_preview(
@@ -451,27 +476,7 @@ def optimize_history_preview(
     Naming both arms adds their paired per-case outcomes. History recorded by
     another signed-in user is excluded as restricted, without detail.
     """
-    loaded: list[dict] = []
-    cursor: str | None = None
-    truncated = False
-    while True:
-        if execution == "cloud":
-            page = evals_cloud.list_evaluations(
-                evals_cloud.require_table(table), kind="suite", cursor=cursor, limit=100
-            )
-            items, cursor = page.items, page.next_cursor
-            loaded.extend(item.model_dump() for item in items)
-        else:
-            records, cursor = repo.list_evaluations(kind="suite", cursor=cursor, limit=100)
-            loaded.extend(
-                EvaluationDetail.model_validate(record).model_dump() for record in records
-            )
-        if len(loaded) >= MAX_OPTIMIZE_HISTORY:
-            truncated = cursor is not None
-            loaded = loaded[:MAX_OPTIMIZE_HISTORY]
-            break
-        if cursor is None:
-            break
+    loaded, truncated = _load_suite_history(execution, repo, table)
     principal = principal_from_claims(claims)
     preview = optimize_history.select_compatible_history(
         loaded,
@@ -484,6 +489,100 @@ def optimize_history_preview(
     )
     preview["truncated"] = truncated
     return preview
+
+
+class CurveBudget(BaseModel):
+    """One point's limits; an unset limit does not constrain."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    label: str | None = Field(default=None, max_length=100)
+    max_cases: int | None = Field(default=None, ge=0)
+    max_cost_usd: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    max_runtime_s: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+
+
+class OptimizeCurveRequest(BaseModel):
+    """The history to read, the split, and what every point must respect."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    suite_name: str
+    since: datetime | None = None
+    until: datetime | None = None
+    reference_arm: str
+    candidate_arm: str
+    execution: str | None = None
+    split_at: datetime
+    budgets: list[CurveBudget] = Field(min_length=1, max_length=20)
+    pinned_ids: list[str] = Field(default_factory=list, max_length=100)
+    required_tags: list[str] = Field(default_factory=list, max_length=30)
+    request_id: int = Field(default=0, ge=0)
+    tuned_on_heldout: bool = False
+
+
+#: History exclusions that are about other suites or dates, not this one's runs.
+_UNRELATED_EXCLUSIONS = frozenset({"not_suite", "different_suite", "outside_window"})
+
+
+@router.post("/evaluations/optimize-curve")
+def optimize_savings_curve(
+    payload: OptimizeCurveRequest,
+    repo: HistoryRepo = Depends(get_repo),
+    table: EvalTable | None = Depends(get_eval_table),
+    claims: dict | None = Depends(get_claims),
+):
+    """Cost and serial runtime against held-out detection across budgets (#119).
+
+    Reads stored history only and calls no model. Selects history as the
+    preview does, then every budget is chosen from the evaluations before
+    ``split_at`` and measured on those from it on.
+    """
+    loaded, truncated = _load_suite_history(payload.execution, repo, table)
+    principal = principal_from_claims(claims)
+    preview = optimize_history.select_compatible_history(
+        loaded,
+        suite_name=payload.suite_name,
+        since=payload.since,
+        until=payload.until,
+        reference_arm=payload.reference_arm,
+        candidate_arm=payload.candidate_arm,
+        viewer_user=principal.user if principal else None,
+    )
+    canonical_id = preview["source"]["canonical_evaluation_id"]
+    canonical = next(item for item in loaded if item.get("id") == canonical_id)
+
+    def run_metrics(run_id: str) -> dict | None:
+        try:
+            return get_run(run_id, repo, table).model_dump().get("metrics")
+        except NotFoundError:  # deleted since: its cost and runtime are unknown
+            return None
+
+    split_at = optimize_curve_inputs.normalize_ts(payload.split_at)
+    comparisons, cases, unpaired = optimize_curve_inputs.curve_inputs(
+        preview,
+        definitions=canonical["config"]["suite"]["cases"],
+        split_at=split_at,
+        run_metrics=run_metrics,
+    )
+    curve = optimize_curve.build_savings_curve(
+        comparisons,
+        cases=cases,
+        split_at=split_at,
+        budgets=[budget.model_dump() for budget in payload.budgets],
+        pinned_ids=payload.pinned_ids,
+        required_tags=payload.required_tags,
+        request_id=payload.request_id,
+        tuned_on_heldout=payload.tuned_on_heldout,
+    )
+    curve["exclusions"] = [
+        *(e for e in preview["exclusions"] if e["reason"] not in _UNRELATED_EXCLUSIONS),
+        *unpaired,
+        *curve["exclusions"],
+    ]
+    curve["cases"] = cases
+    curve["truncated"] = truncated
+    return curve
 
 
 @router.get("/evaluations/{evaluation_id}", response_model=EvaluationDetail)

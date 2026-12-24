@@ -749,6 +749,27 @@ a missing result, an error and a failure are kept distinct. The same selection
 is `GET /api/v1/evaluations/optimize-history?suite_name=…` (with `since`,
 `until`, `reference_arm`, `candidate_arm` and `execution=cloud` as needed).
 
+### Savings curve
+
+After pairing two arms, **Compute curve** plots cost or serial runtime against
+historical detection for a list of budgets (case count, USD or seconds), with
+the full suite beside them in the chart and a table. Every point shares one
+chronological split: cases are chosen from the evaluations before it and
+measured on the regressions from it on. Each candidate-arm evaluation is
+compared with the latest reference-arm evaluation at or before it; one with no
+earlier reference is left out. A case's cost and runtime come from the
+candidate arm's training runs, without judge calls, and are *unknown* when
+those runs did not record them. A budget that cannot be met stays in the table
+as infeasible, with the reason.
+
+Select a point to see its cases and the regressions it missed, then change pins
+or required tags (a case's `category`) and recompute. Results are never an
+independent validation. Once you have seen them, computing under any other
+split, budget, pin or tag is labelled **exploratory tuning on held-out
+results**; the browser tab remembers this, the server does not. The same
+computation is `POST /api/v1/evaluations/optimize-curve`; it reads stored
+history and calls no model.
+
 ## Not built yet
 
 - **Launching suites from the web UI.** A suite evaluation already appears in

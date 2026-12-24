@@ -9,6 +9,7 @@ import { useState } from 'react'
 import { Alert, Button, Card, CardBody, CardHeader, EmptyState } from '@readysetcloud/ui'
 import { api } from '../../api'
 import type { OptimizeHistoryPreview } from '../../api'
+import OptimizeCurvePanel from './OptimizeCurvePanel'
 
 export interface OptimizePanelProps {
   /** Suite names seen in the loaded evaluation history. */
@@ -239,6 +240,20 @@ export default function OptimizePanel({ suiteNames, execution }: OptimizePanelPr
                 decidable pair ({preview.paired.reference_arm} vs {preview.paired.candidate_arm}
                 ); error and missing outcomes are never counted as failures.
               </p>
+            )}
+            {preview.paired && (
+              <OptimizeCurvePanel
+                key={[
+                  preview.source.definition_fingerprint,
+                  preview.paired.reference_arm,
+                  preview.paired.candidate_arm,
+                  preview.window.since,
+                  preview.window.until,
+                  execution
+                ].join('|')}
+                preview={preview}
+                execution={execution}
+              />
             )}
           </div>
         )}

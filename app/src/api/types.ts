@@ -722,6 +722,96 @@ export interface OptimizeHistoryParams {
   execution?: 'cloud'
 }
 
+/** One case as the savings curve priced it; `null` is unknown, never free. */
+export interface OptimizeCurveCase {
+  id: string
+  tags: string[]
+  cost_usd: number | null
+  runtime_s: number | null
+}
+
+export interface OptimizeCurveBudget {
+  label?: string | null
+  max_cases?: number | null
+  max_cost_usd?: number | null
+  max_runtime_s?: number | null
+}
+
+/** One budget (or the full suite) on the savings curve (`evals/optimize_curve.py`). */
+export interface OptimizeCurvePoint {
+  label: string
+  budget: OptimizeCurveBudget
+  is_full_suite: boolean
+  feasible: boolean
+  reasons: Array<{ code: string; case_id?: string; tag?: string; tags?: string[] }>
+  selected_ids: string[]
+  case_count: number
+  cost_usd: number | null
+  runtime_s: number | null
+  detection: { detected: number; total: number; rate: number | null }
+  missed_regression_ids: string[]
+  missed_case_ids: string[]
+  missed: Array<{ comparison_id: string; case_ids: string[]; link: string }>
+}
+
+export interface OptimizeCurveRow {
+  label: string
+  feasible: boolean
+  case_count: number
+  cost_usd: number | null
+  runtime_s: number | null
+  detected: number
+  total: number
+  rate: number | null
+  selected_ids: string[]
+  missed_regression_ids: string[]
+  missed_case_ids: string[]
+  reasons: string[]
+}
+
+export interface OptimizeCurveRequest {
+  suite_name: string
+  since?: string
+  until?: string
+  reference_arm: string
+  candidate_arm: string
+  execution?: 'cloud'
+  split_at: string
+  budgets: OptimizeCurveBudget[]
+  pinned_ids: string[]
+  required_tags: string[]
+  request_id: number
+  tuned_on_heldout: boolean
+}
+
+interface OptimizeCurveSide {
+  count: number
+  comparison_ids: string[]
+  from: string | null
+  to: string | null
+}
+
+/** `POST /evaluations/optimize-curve` — savings against detection (#119). */
+export interface OptimizeCurve {
+  split_at: string
+  training: OptimizeCurveSide
+  heldout: OptimizeCurveSide
+  points: OptimizeCurvePoint[]
+  table: OptimizeCurveRow[]
+  request_id: number
+  constraints: {
+    budgets: OptimizeCurveBudget[]
+    pinned_ids: string[]
+    required_tags: string[]
+  }
+  tuned_on_heldout: boolean
+  validation_label: string
+  is_independent_validation: false
+  exclusions: Array<{ evaluation_id: string | null; reason: string }>
+  cases: OptimizeCurveCase[]
+  truncated: boolean
+}
+
 /** Local determinism metrics merged with the judge's metrics (`evals/metrics.py`). */
 export interface EvaluationMetrics {
   runs_analyzed?: number
