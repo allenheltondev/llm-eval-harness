@@ -1431,6 +1431,33 @@ export interface TrajectoryAttempt {
   missing_fields: string[]
 }
 
+/** How completely one side's evidence covers a metric (#124). */
+export type TrajectoryMetricCoverage = 'full' | 'partial' | 'unavailable'
+
+/** One row of the side-by-side metric table (#124). */
+export interface TrajectoryMetricRow {
+  metric: string
+  unit: string
+  left: number | string | null
+  right: number | string | null
+  /** right - left; null when either side is unavailable or the row is not numeric. */
+  delta: number | null
+  /** null when either side is unavailable, the row is not numeric, or the left baseline is zero. */
+  delta_percent: number | null
+  source: { left: string; right: string }
+  coverage: { left: TrajectoryMetricCoverage; right: TrajectoryMetricCoverage }
+  explanation: string
+}
+
+/** The metric table of a trajectory comparison (#124). */
+export interface TrajectoryMetrics {
+  rows: TrajectoryMetricRow[]
+  action_mapping: Record<string, string[]>
+  usage_aliases: Record<string, string>
+  path_normalization: { rules: string[]; examples: Record<string, string> }
+  notes: string[]
+}
+
 /** `GET /agent-jobs/trajectory-compare` — two attempts side by side (#122). */
 export interface TrajectoryComparison {
   attempts: [TrajectoryAttempt, TrajectoryAttempt]
@@ -1440,6 +1467,8 @@ export interface TrajectoryComparison {
     allowed: boolean
     reasons: string[]
   }
+  /** Side-by-side metric table with deltas and coverage (#124). */
+  metrics?: TrajectoryMetrics
 }
 
 export type TrajectorySource = 'run' | 'job' | 'benchmark'

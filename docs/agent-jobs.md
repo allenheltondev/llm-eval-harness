@@ -436,3 +436,59 @@ display fields, omits raw arguments, outputs and secrets, and never executes
 content. Attached evidence is labelled user-supplied; replacing or removing
 it never changes the original job. `example_trace()` is the downloadable
 example.
+
+### The metric table (#124)
+
+The comparison response carries `metrics`: a side-by-side table built by
+`nimbus.agentjobs.trajectory_metrics.compare_metrics(left, right, *,
+left_trace=None, right_trace=None)` from the two normalized attempts (and,
+where called directly, optional #123 traces or event lists). One row per
+metric, in a fixed order — `outcome`, `input_tokens`, `output_tokens`,
+`total_tokens`, `cost_usd`, `elapsed_seconds`, `tool_calls`,
+`successful_tool_calls`, `tool_errors`, `distinct_files_read`,
+`distinct_files_changed`, `repeated_reads`, `failed_commands`,
+`test_invocations`, `recovered_errors`, `time_to_first_edit_seconds`,
+`credited_step_input_tokens`, `credited_step_cost_usd` — each with `unit`,
+`left`, `right`, `delta` (right minus left), `delta_percent`, `source`
+(where each side's value came from), `coverage` (`full` / `partial` /
+`unavailable` per side) and an `explanation`. The UI renders it as a table
+with delta, unavailable and credited-step labelling.
+
+The rules that keep the table honest:
+
+- **Unavailable is `null`, never 0.** A side that recorded nothing gets
+  `null` and `coverage: "unavailable"`; delta and percent are `null` too. A
+  real zero stays `0`, and a zero left baseline keeps its delta but makes
+  `delta_percent` `null` with a zero-baseline explanation.
+- **Whole-job usage only fills whole-job rows.** Token and cost rows read the
+  attempt's own `usage`/`telemetry`/`metrics`. The credited step's usage
+  appears only in the `credited_step_*` rows and never fills a whole-job
+  total.
+- **Detailed-action metrics come from detailed evidence only** — a native
+  run's recorded calls, or an attached trace's events (the row's `source`
+  says which; the trace wins when present). Summary-only steps (an Updraft
+  job's step list) make them `unavailable`; they are never inferred from
+  aggregate counts. `tool_calls` counts every attempt, `successful_tool_calls`
+  and `tool_errors` split them by outcome, and `test_invocations` counts test
+  *runs*, not the tests inside them.
+- **Action mapping** (`action_mapping` in the output): every detailed action
+  is classified as `read`, `edit`, `command` or `test` by its tool/event
+  name, case-insensitively, with aliases — `ReadFile`/`read_file`/`view`…
+  are reads; `str_replace_editor`/`edit_file`/`write_file`… are edits;
+  `Bash`/`shell`/`run_command`… are commands; `pytest`/`run_tests`… are
+  tests. A command whose text runs a test runner (`npm test`, `pytest`,
+  `go test`…) counts as a test invocation, not a plain command.
+- **Path normalization** (`path_normalization` in the output): backslashes
+  become slashes, `./` and duplicate slashes collapse, `.`/`..` segments
+  resolve lexically, and case is preserved — `./src//a.py`, `src\a.py` and
+  `src/./a.py` are all `src/a.py`, but `Src/A.py` is a different file. A read
+  or edit with no recorded path makes the file metrics `partial`, not wrong.
+- **Elapsed time** falls back to summed step durations only when *every*
+  detailed action recorded one; a partial sum would understate it silently.
+  **Time-to-first-edit** needs timestamps and is `unavailable` without them.
+  **Recovered errors** are failed actions that later succeeded with the same
+  kind and target.
+- **Usage aliases** (`usage_aliases` in the output) normalize
+  `prompt_tokens`→`input_tokens`, `completion_tokens`→`output_tokens`,
+  `total_cost`→`cost_usd`, `duration_ms`→`elapsed_seconds` (milliseconds
+  scaled to seconds) and their camelCase variants.

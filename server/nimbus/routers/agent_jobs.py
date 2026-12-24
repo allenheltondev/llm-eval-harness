@@ -23,6 +23,7 @@ from nimbus.agentjobs.grades import GradesRequest, GradeStore, GradingRequest, a
 from nimbus.agentjobs.production import benchmark_context, production_comparison
 from nimbus.agentjobs.store import AgentJobStore
 from nimbus.agentjobs.trajectory import compare_attempts, select_benchmark_attempt
+from nimbus.agentjobs.trajectory_metrics import compare_metrics
 from nimbus.config import Settings, get_settings
 from nimbus.errors import AppError, BadRequestError, NotFoundError
 from nimbus.evals.ddb_reader import build_table
@@ -473,7 +474,7 @@ def compare_trajectories(
     repo: HistoryRepo = Depends(get_repo),
     store: AgentJobStore | None = Depends(get_agent_job_store),
 ) -> dict[str, Any]:
-    """Compare two attempts side by side (#122).
+    """Compare two attempts side by side (#122), with a metric table (#124).
 
     Each side is a native run (``source=run``, by id), an Updraft job
     (``source=job``, by ``{stack}#{jobId}``) or a benchmark attempt
@@ -482,6 +483,11 @@ def compare_trajectories(
     step and missing fields preserved; mismatched or unverifiable inputs are
     flagged and no paired conclusion is offered for them. A native-only
     comparison needs no agent-job table.
+
+    The response also carries ``metrics``: the side-by-side metric table with
+    deltas, units, sources, coverage and explanations (#124), computed from
+    the normalized attempts. Attached traces stay in the browser (#123), so
+    the table reflects the attempts' own recorded evidence.
     """
     left, left_kind = _attempt_record(
         "left", left_source, left_id, left_benchmark_id, left_case_id, left_arm,
@@ -496,7 +502,7 @@ def compare_trajectories(
     tenant = None
     if isinstance(claims, dict):
         tenant = claims.get("custom:tenant_id") or claims.get("tenant_id")
-    return compare_attempts(
+    comparison = compare_attempts(
         left,
         right,
         left_source=left_kind,
@@ -504,6 +510,9 @@ def compare_trajectories(
         viewer_user=principal.user if principal else None,
         viewer_tenants=frozenset({str(tenant)}) if tenant else None,
     )
+    attempts = comparison["attempts"]
+    comparison["metrics"] = compare_metrics(attempts[0], attempts[1])
+    return comparison
 
 
 @router.get("/agent-jobs/{job_ref:path}")

@@ -11,6 +11,7 @@ import { Alert, Button, Card, CardBody, CardHeader } from '@readysetcloud/ui'
 import { api } from '../api'
 import type { TrajectoryAttempt, TrajectoryComparison, TrajectorySource } from '../api'
 import TrajectoryTraceAttach from './TrajectoryTraceAttach'
+import TrajectoryMetricsTable from './TrajectoryMetricsTable'
 
 export interface TrajectorySideSelection {
   source: TrajectorySource
@@ -254,6 +255,7 @@ export default function TrajectoryComparePanel({
               <TrajectoryTraceAttach side="left" />
               <TrajectoryTraceAttach side="right" />
             </div>
+            {result.metrics && <TrajectoryMetricsTable metrics={result.metrics} />}
           </div>
         )}
       </CardBody>
