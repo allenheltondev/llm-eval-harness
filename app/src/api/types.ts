@@ -1459,6 +1459,33 @@ export interface TrajectoryCompareParams {
   right_trial?: number
 }
 
+/** How completely the evidence covers one side of a metric row (#124). */
+export type TrajectoryMetricCoverage = 'full' | 'partial' | 'unavailable'
+
+/** One row of the side-by-side metric table (#124). */
+export interface TrajectoryMetricRow {
+  metric: string
+  unit: string
+  left: number | string | null
+  right: number | string | null
+  /** right minus left; null when either side is unavailable or categorical. */
+  delta: number | null
+  /** Percentage of the left baseline; null when unavailable or baseline is zero. */
+  delta_percent: number | null
+  source: { left: string | null; right: string | null }
+  coverage: { left: TrajectoryMetricCoverage; right: TrajectoryMetricCoverage }
+  explanation: string
+}
+
+/** `compare_metrics` output: the metric table plus the rules behind it (#124). */
+export interface TrajectoryMetricsComparison {
+  rows: TrajectoryMetricRow[]
+  action_mapping: Record<string, string[]>
+  usage_aliases: Record<string, string[]>
+  path_normalization: string
+  notes: string[]
+}
+
 export interface BenchmarkTierRecommendation {
   metric: 'success' | 'merge_ready' | 'hidden_tests'
   margin?: number
