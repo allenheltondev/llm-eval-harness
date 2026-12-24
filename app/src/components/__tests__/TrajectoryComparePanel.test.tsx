@@ -169,3 +169,27 @@ describe('TrajectoryComparePanel', () => {
     )
   })
 })
+
+describe('TrajectoryComparePanel trace attachment', () => {
+  const file = (body: string) => new File([body], 't.json', { type: 'application/json' })
+  const good = JSON.stringify({
+    format: 'nimbus.trajectory-trace',
+    version: 1,
+    events: [{ type: 'edit_file', path: 'a.py', summary: 'did it', output: 'RAW' }]
+  })
+
+  it('previews, replaces and removes a trace with a user-supplied label', async () => {
+    render(<TrajectoryComparePanel />)
+    fireEvent.change(screen.getByTestId('trace-left-file'), { target: { files: [file(good)] } })
+    const preview = await screen.findByTestId('trace-left-preview')
+    expect(preview).toHaveTextContent('User-supplied evidence')
+    expect(preview).toHaveTextContent('edit_file')
+    expect(preview).not.toHaveTextContent('RAW')
+    fireEvent.change(screen.getByTestId('trace-left-file'), { target: { files: [file('{')] } })
+    await screen.findByTestId('trace-left-error')
+    expect(screen.getByTestId('trace-left-preview')).toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('trace-left-remove'))
+    expect(screen.queryByTestId('trace-left-preview')).toBeNull()
+    expect(screen.getByTestId('trace-example-btn')).toBeInTheDocument()
+  })
+})

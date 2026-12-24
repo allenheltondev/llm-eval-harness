@@ -6,10 +6,12 @@
  * offered for them.
  */
 
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Alert, Button, Card, CardBody, CardHeader } from '@readysetcloud/ui'
 import { api } from '../api'
 import type { TrajectoryAttempt, TrajectoryComparison, TrajectorySource } from '../api'
+import { exampleTrace, validateTraceText } from './trajectoryTrace'
+import type { TraceAttachment, TraceError } from './trajectoryTrace'
 
 export interface TrajectorySideSelection {
   source: TrajectorySource
@@ -92,6 +94,114 @@ function SidePicker({
   )
 }
 
+type Side = 'left' | 'right'
+
+function TraceAttach({
+  side,
+  attempt,
+  attachment,
+  onChange
+}: {
+  side: Side
+  attempt?: TrajectoryAttempt
+  attachment: TraceAttachment | null
+  onChange: (value: TraceAttachment | null) => void
+}) {
+  const [errors, setErrors] = useState<TraceError[]>([])
+  const input = useRef<HTMLInputElement>(null)
+
+  async function onFile(file: File | undefined) {
+    if (!file) return
+    const text = await file.text()
+    const result = validateTraceText(text, attempt)
+    if (result.ok) {
+      setErrors([])
+      onChange({ ...result.attachment, side, fileName: file.name })
+    } else {
+      setErrors(result.errors)
+    }
+    if (input.current) input.current.value = ''
+  }
+
+  return (
+    <div className="space-y-2 text-sm" data-testid={`trace-${side}`}>
+      <div className="flex flex-wrap items-center gap-2">
+        <label className="text-sm">
+          <span className="sr-only">
+            {attachment ? 'Replace trace' : 'Attach trace'} ({side})
+          </span>
+          <input
+            ref={input}
+            type="file"
+            accept="application/json,.json"
+            data-testid={`trace-${side}-file`}
+            onChange={event => void onFile(event.target.files?.[0])}
+          />
+        </label>
+        {attachment && (
+          <Button
+            variant="secondary"
+            size="sm"
+            data-testid={`trace-${side}-remove`}
+            onClick={() => {
+              setErrors([])
+              onChange(null)
+            }}
+          >
+            Remove trace
+          </Button>
+        )}
+      </div>
+      {errors.map(error => (
+        <Alert
+          key={error.code + (error.path ?? '')}
+          variant="error"
+          data-testid={`trace-${side}-error`}
+        >
+          {error.message}
+        </Alert>
+      ))}
+      {attachment && (
+        <div data-testid={`trace-${side}-preview`} className="space-y-1">
+          <p className="font-medium">
+            User-supplied evidence · {attachment.event_count} events
+            {attachment.fileName ? ` · ${attachment.fileName}` : ''}
+          </p>
+          {attachment.warnings.map(w => (
+            <p key={w.path} className="text-xs text-muted-foreground">
+              {w.message}
+            </p>
+          ))}
+          <ol className="space-y-1">
+            {attachment.trace.events.slice(0, 50).map((event, index) => (
+              <li key={index} className="flex flex-wrap gap-2">
+                <span>{event.type ?? event.action}</span>
+                {event.target && <span className="font-mono text-xs">{event.target}</span>}
+                {event.path && <span className="font-mono text-xs">{event.path}</span>}
+                {event.status && <span className="text-muted-foreground">{event.status}</span>}
+                {event.summary && <span>{event.summary}</span>}
+              </li>
+            ))}
+          </ol>
+          {attachment.event_count > 50 && (
+            <p className="text-xs text-muted-foreground">Showing the first 50 events.</p>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function downloadExample() {
+  const blob = new Blob([JSON.stringify(exampleTrace(), null, 2)], { type: 'application/json' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = 'example-trajectory-trace.json'
+  link.click()
+  URL.revokeObjectURL(url)
+}
+
 function AttemptView({ attempt }: { attempt: TrajectoryAttempt }) {
   const identity = attempt.identity
   return (
@@ -159,6 +269,10 @@ export default function TrajectoryComparePanel({
   const [right, setRight] = useState<TrajectorySideSelection>(initialRight)
   const [result, setResult] = useState<TrajectoryComparison | null>(null)
   const [loading, setLoading] = useState(false)
+  const [traces, setTraces] = useState<Record<Side, TraceAttachment | null>>({
+    left: null,
+    right: null
+  })
   const [error, setError] = useState<string | null>(null)
 
   // A new prefilled selection (two runs ticked in History) replaces the old.
@@ -217,6 +331,29 @@ export default function TrajectoryComparePanel({
           <SidePicker label="First attempt" side="left" value={left} onChange={setLeft} />
           <SidePicker label="Second attempt" side="right" value={right} onChange={setRight} />
         </div>
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+          {(['left', 'right'] as const).map((side, index) => (
+            <div key={side} className="space-y-1">
+              <p className="text-sm font-medium">
+                Coding trace, {index === 0 ? 'first' : 'second'} attempt (optional)
+              </p>
+              <TraceAttach
+                side={side}
+                attempt={result?.attempts[index]}
+                attachment={traces[side]}
+                onChange={value => setTraces(prev => ({ ...prev, [side]: value }))}
+              />
+            </div>
+          ))}
+        </div>
+        <Button
+          variant="secondary"
+          size="sm"
+          data-testid="trace-example-btn"
+          onClick={downloadExample}
+        >
+          Download example trace
+        </Button>{' '}
         <Button
           variant="secondary"
           size="sm"
