@@ -128,6 +128,8 @@ export interface RequestOptions {
   query?: QueryParams
   /** JSON request body. Omit for bodyless methods. */
   body?: unknown
+  /** A file sent as it is, instead of a JSON `body`. */
+  file?: Blob
   /** Extra headers merged over the defaults. */
   headers?: Record<string, string>
   signal?: AbortSignal
@@ -140,11 +142,14 @@ export async function request<T>(
   options: RequestOptions = {}
 ): Promise<T> {
   let headers: Record<string, string> = { accept: 'application/json', ...options.headers }
-  let body: string | undefined
+  let body: string | Blob | undefined
 
   if (options.body !== undefined) {
     headers['content-type'] = headers['content-type'] ?? 'application/json'
     body = JSON.stringify(options.body)
+  } else if (options.file !== undefined) {
+    headers['content-type'] = headers['content-type'] ?? 'application/octet-stream'
+    body = options.file
   }
   headers = await withAuthHeader(headers)
 

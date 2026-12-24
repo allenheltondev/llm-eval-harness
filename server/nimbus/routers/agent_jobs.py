@@ -24,6 +24,7 @@ from nimbus.agentjobs.grades import GradeStore, GradingRequest, attach
 from nimbus.agentjobs.production import benchmark_context, production_comparison
 from nimbus.agentjobs.store import AgentJobStore
 from nimbus.agentjobs.trajectory import compare_attempts, select_benchmark_attempt
+from nimbus.agentjobs.trajectory_trace import MAX_TRACE_BYTES, example_trace, validate_trace
 from nimbus.agentjobs.validations import ValidationStore
 from nimbus.config import Settings, get_settings
 from nimbus.errors import AppError, BadRequestError, NotFoundError
@@ -532,6 +533,37 @@ def compare_trajectories(
         viewer_user=principal.user if principal else None,
         viewer_tenants=frozenset({str(tenant)}) if tenant else None,
     )
+
+
+# Also declared before ``/agent-jobs/{job_ref:path}``, for the same reason.
+@router.get("/agent-jobs/trajectory-trace/example")
+def trajectory_trace_example() -> dict[str, Any]:
+    """A synthetic trace file showing the format (#123)."""
+    return example_trace()
+
+
+@router.post("/agent-jobs/trajectory-trace")
+async def check_trajectory_trace(
+    request: Request,
+    attempt_id: str | None = None,
+    case_id: str | None = None,
+    trial: str | None = None,
+    revision: str | None = None,
+) -> dict[str, Any]:
+    """Check a user-supplied trace file against one attempt of a comparison (#123).
+
+    The body is the file as it is; the query names what the attempt records.
+    Returns the display-safe events, or why the file was refused. It reads and
+    stores nothing, so no run or job can change: the attachment lives in the
+    browser that sent it.
+    """
+    body = bytearray()
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > MAX_TRACE_BYTES:
+            break  # Already too large to accept; the rest need not be read.
+    attempt = {"attempt_id": attempt_id, "case_id": case_id, "trial": trial, "revision": revision}
+    return validate_trace(bytes(body), attempt=attempt)
 
 
 @router.get("/agent-jobs/{job_ref:path}")

@@ -109,6 +109,8 @@ answers `400 agent_jobs_unavailable`.
 | `GET /agent-jobs/{stack}%23{jobId}` | One job. |
 | `GET /agent-jobs/compare` | A comparison of jobs grouped by model (below). |
 | `GET /agent-jobs/trajectory-compare` | Two attempts side by side (below). |
+| `POST /agent-jobs/trajectory-trace` | Check a trace file against one attempt ([below](#attaching-a-trace-file)). |
+| `GET /agent-jobs/trajectory-trace/example` | A synthetic trace file showing the format. |
 | `GET /agent-jobs/benchmarks` | Benchmarks seen in a window (see [Benchmarks](#benchmarks)). |
 | `GET /agent-jobs/benchmarks/{benchmarkId}` | One benchmark, compared task by task. |
 | `PUT /agent-jobs/benchmarks/{benchmarkId}/grades` | Record the hidden-test grade of the benchmark's jobs (see [Hidden tests](#hidden-tests)). |
@@ -172,6 +174,51 @@ the response says what paired conclusion the pair supports (`detailed`,
 `outcome_only`, or `none`) rather than implying one. The same comparison is
 `GET /api/v1/agent-jobs/trajectory-compare` with `left_source`/`right_source`
 (`run`, `job` or `benchmark`) and each side's id or case/arm/trial.
+
+#### Attaching a trace file
+
+Each side of a comparison takes a detailed coding trace from your own machine.
+**Download example trace** gives a starting file. The panel previews the events
+it accepted, labels them **User-supplied**, and lets you replace or remove them.
+A trace is held on the page only: it is never stored, never changes the run or
+job or the paired conclusion, and is gone when you compare again or leave.
+
+The format is JSON, version 1:
+
+```json
+{
+  "format": "nimbus.trajectory-trace",
+  "version": 1,
+  "attempt": { "job_id": "job-1", "stack": "prod", "case_id": "case-115", "trial": 2 },
+  "events": [
+    {
+      "id": "e1",
+      "type": "file_edit",
+      "path": "src/cart.py",
+      "status": "ok",
+      "timestamp": "2026-01-15T10:00:00Z",
+      "duration_ms": 32,
+      "summary": "Round the total"
+    }
+  ]
+}
+```
+
+- **`attempt`** is optional, as is each of its `job_id`, `stack`, `case_id`,
+  `trial` and `revision` (the full starting commit). One that contradicts the
+  attempt rejects the file. One the attempt does not record is only a warning,
+  so read the warnings: that identifier was not checked. A native run records
+  no stack, trial or revision.
+- **`events`** holds 1 to 5000 entries. Each needs a `type` or an `action`.
+  `id` (unique), `target`, `path`, `status`, `timestamp` (ISO-8601),
+  `duration_ms` (0 or more) and `summary` are optional.
+- Only those event fields are kept. Raw `input`, `output`, `arguments`,
+  `command` and unknown fields are dropped, and nothing is executed. Common
+  secret shapes (`api_key=`, `password=`, `secret=`, `token=`, `Bearer …`,
+  `sk-…`) in kept text are replaced with `[redacted]`. That is a safety net,
+  not a guarantee: remove secrets from a file before attaching it.
+- A file over 1 MiB, or with any malformed event, is rejected as a whole, with
+  the reason. A rejected replacement leaves the previous trace attached.
 
 ## What this can and cannot tell you
 

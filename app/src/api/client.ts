@@ -54,6 +54,8 @@ import type {
   RunStreamEvent,
   RunSummary,
   ToolsResponse,
+  TraceAttemptIdentifiers,
+  TraceValidation,
   TrajectoryCompareParams,
   TrajectoryComparison,
   UpdraftSettings
@@ -378,6 +380,27 @@ const benchmarks = {
   ): Promise<TrajectoryComparison> =>
     http.get<TrajectoryComparison>('/agent-jobs/trajectory-compare', {
       query: { ...params },
+      signal: options.signal
+    }),
+
+  /**
+   * `POST /agent-jobs/trajectory-trace` — check a trace file against one attempt and get back
+   * its display-safe events (#123). Nothing is stored.
+   */
+  validateTrace: (
+    file: Blob,
+    attempt: TraceAttemptIdentifiers,
+    options: CallOptions = {}
+  ): Promise<TraceValidation> =>
+    http.post<TraceValidation>('/agent-jobs/trajectory-trace', undefined, {
+      query: { ...attempt },
+      file,
+      signal: options.signal
+    }),
+
+  /** `GET /agent-jobs/trajectory-trace/example` — a synthetic trace file to download. */
+  traceExample: (options: CallOptions = {}): Promise<Record<string, unknown>> =>
+    http.get<Record<string, unknown>>('/agent-jobs/trajectory-trace/example', {
       signal: options.signal
     })
 }

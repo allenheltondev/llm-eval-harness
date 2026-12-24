@@ -1444,6 +1444,48 @@ export interface TrajectoryComparison {
 
 export type TrajectorySource = 'run' | 'job' | 'benchmark'
 
+/** One display-safe event of a user-supplied trace (#123). */
+export interface TraceEvent {
+  id?: string | number
+  type?: string
+  action?: string
+  target?: string
+  path?: string
+  status?: string
+  timestamp?: string
+  duration_ms?: number
+  summary?: string
+}
+
+export interface TraceProblem {
+  code: string
+  message: string
+  path?: string
+}
+
+/** `POST /agent-jobs/trajectory-trace` — a trace file checked against an attempt. */
+export interface TraceValidation {
+  ok: boolean
+  errors: TraceProblem[]
+  warnings: TraceProblem[]
+  trace: {
+    format: string
+    version: number
+    attempt: Record<string, string | number>
+    events: TraceEvent[]
+  } | null
+  evidence_label: 'user-supplied'
+  event_count: number
+}
+
+/** What the selected attempt records, for a trace's identifiers to be checked against. */
+export interface TraceAttemptIdentifiers {
+  attempt_id?: string
+  case_id?: string
+  trial?: number
+  revision?: string
+}
+
 export interface TrajectoryCompareParams {
   left_source: TrajectorySource
   right_source: TrajectorySource

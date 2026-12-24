@@ -3,13 +3,15 @@
  * run, an Updraft job, or a benchmark case/arm/trial, and see identity,
  * starting revision, outcome and evidence level on each side. Mismatched or
  * unverifiable inputs are flagged by the server and no paired conclusion is
- * offered for them.
+ * offered for them. A detailed trace file can be attached to either side of the
+ * comparison shown (#123).
  */
 
 import { useEffect, useState } from 'react'
 import { Alert, Button, Card, CardBody, CardHeader } from '@readysetcloud/ui'
 import { api } from '../api'
 import type { TrajectoryAttempt, TrajectoryComparison, TrajectorySource } from '../api'
+import TraceAttachment from './TraceAttachment'
 
 export interface TrajectorySideSelection {
   source: TrajectorySource
@@ -160,6 +162,9 @@ export default function TrajectoryComparePanel({
   const [result, setResult] = useState<TrajectoryComparison | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  // Counts comparisons shown: trace attachments belong to one and are dropped with it.
+  const [generation, setGeneration] = useState(0)
+  const [exampleError, setExampleError] = useState<string | null>(null)
 
   // A new prefilled selection (two runs ticked in History) replaces the old.
   const initialKey = JSON.stringify([initialLeft, initialRight])
@@ -197,11 +202,30 @@ export default function TrajectoryComparePanel({
           ...params('right', right)
         } as unknown as Parameters<typeof api.benchmarks.trajectoryCompare>[0])
       )
+      setGeneration(current => current + 1)
     } catch (caught) {
       setResult(null)
       setError(caught instanceof Error ? caught.message : String(caught))
     } finally {
       setLoading(false)
+    }
+  }
+
+  async function downloadExample() {
+    setExampleError(null)
+    try {
+      const example = await api.benchmarks.traceExample()
+      const blob = new Blob([JSON.stringify(example, null, 2)], { type: 'application/json' })
+      const url = URL.createObjectURL(blob)
+      const anchor = document.createElement('a')
+      anchor.href = url
+      anchor.download = 'nimbus-trajectory-trace-example.json'
+      document.body.appendChild(anchor)
+      anchor.click()
+      anchor.remove()
+      URL.revokeObjectURL(url)
+    } catch (caught) {
+      setExampleError(caught instanceof Error ? caught.message : String(caught))
     }
   }
 
@@ -217,16 +241,27 @@ export default function TrajectoryComparePanel({
           <SidePicker label="First attempt" side="left" value={left} onChange={setLeft} />
           <SidePicker label="Second attempt" side="right" value={right} onChange={setRight} />
         </div>
-        <Button
-          variant="secondary"
-          size="sm"
-          loading={loading}
-          loadingLabel="Loading…"
-          data-testid="trajectory-compare-btn"
-          onClick={() => void compare()}
-        >
-          Compare
-        </Button>
+        <div className="flex flex-wrap gap-2">
+          <Button
+            variant="secondary"
+            size="sm"
+            loading={loading}
+            loadingLabel="Loading…"
+            data-testid="trajectory-compare-btn"
+            onClick={() => void compare()}
+          >
+            Compare
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            data-testid="trace-example-btn"
+            onClick={() => void downloadExample()}
+          >
+            Download example trace
+          </Button>
+        </div>
+        {exampleError && <Alert variant="error">{exampleError}</Alert>}
         {error && (
           <Alert variant="error" data-testid="trajectory-error">
             {error}
@@ -248,8 +283,12 @@ export default function TrajectoryComparePanel({
                 : 'No paired conclusion is supported for this pair.'}
             </p>
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-              <AttemptView attempt={result.attempts[0]} />
-              <AttemptView attempt={result.attempts[1]} />
+              {(['left', 'right'] as const).map((side, index) => (
+                <div key={`${generation}-${side}`} className="min-w-0 space-y-3">
+                  <AttemptView attempt={result.attempts[index]} />
+                  <TraceAttachment side={side} attempt={result.attempts[index]} />
+                </div>
+              ))}
             </div>
           </div>
         )}
