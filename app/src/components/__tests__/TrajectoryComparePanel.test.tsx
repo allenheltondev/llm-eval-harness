@@ -1,13 +1,16 @@
 /**
  * TrajectoryComparePanel: pick two attempts, see identity/outcome/evidence
- * per side, and the flags that block a paired conclusion (#122).
+ * per side, and the flags that block a paired conclusion (#122); attach,
+ * preview, replace and remove a user-supplied coding trace per side (#123).
  */
 
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
-import type { TrajectoryAttempt, TrajectoryComparison } from '../../api'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import type { TrajectoryAttempt, TrajectoryComparison, TrajectoryTraceValidation } from '../../api'
 
 const compareMock = vi.fn()
+const validateTraceMock = vi.fn()
+const exampleTraceMock = vi.fn()
 
 vi.mock('../../api', async importOriginal => {
   const actual = await importOriginal<typeof import('../../api')>()
@@ -15,7 +18,12 @@ vi.mock('../../api', async importOriginal => {
     ...actual,
     api: {
       ...actual.api,
-      benchmarks: { ...actual.api.benchmarks, trajectoryCompare: compareMock }
+      benchmarks: {
+        ...actual.api.benchmarks,
+        trajectoryCompare: compareMock,
+        trajectoryTraceValidate: validateTraceMock,
+        trajectoryTraceExample: exampleTraceMock
+      }
     }
   }
 })
@@ -92,7 +100,47 @@ function comparison(overrides: Partial<TrajectoryComparison> = {}): TrajectoryCo
 
 beforeEach(() => {
   compareMock.mockReset()
+  validateTraceMock.mockReset()
+  exampleTraceMock.mockReset()
 })
+
+function validation(overrides: Partial<TrajectoryTraceValidation> = {}): TrajectoryTraceValidation {
+  return {
+    ok: true,
+    errors: [],
+    warnings: [],
+    trace: {
+      format: 'nimbus.trajectory-trace',
+      version: 1,
+      attempt: { job_id: 'job-1' },
+      events: [
+        {
+          id: 'ev-1',
+          type: 'tool_call',
+          target: 'read_file',
+          path: 'src/app.py',
+          status: 'ok',
+          duration_ms: 12,
+          summary: 'Read src/app.py.'
+        }
+      ]
+    },
+    evidence_label: 'user-supplied',
+    event_count: 1,
+    ...overrides
+  }
+}
+
+function traceFile(text: string): File {
+  return { text: () => Promise.resolve(text) } as unknown as File
+}
+
+async function renderCompared() {
+  compareMock.mockResolvedValue(comparison())
+  render(<TrajectoryComparePanel />)
+  fireEvent.click(screen.getByTestId('trajectory-compare-btn'))
+  await waitFor(() => expect(screen.getByTestId('trajectory-result')).toBeInTheDocument())
+}
 
 describe('TrajectoryComparePanel', () => {
   it('compares benchmark attempts by case, arm and trial', async () => {
@@ -166,6 +214,143 @@ describe('TrajectoryComparePanel', () => {
     fireEvent.click(screen.getByTestId('trajectory-compare-btn'))
     await waitFor(() =>
       expect(screen.getByTestId('trajectory-error')).toHaveTextContent('agent jobs unavailable')
+    )
+  })
+
+  it('attaches a trace to a side, checked against that attempt, and previews it', async () => {
+    validateTraceMock.mockResolvedValue(validation())
+    await renderCompared()
+    fireEvent.change(screen.getByTestId('trajectory-trace-input-left'), {
+      target: { files: [traceFile('{"format": "nimbus.trajectory-trace"}')] }
+    })
+    await waitFor(() =>
+      expect(screen.getByTestId('trajectory-trace-preview-left')).toBeInTheDocument()
+    )
+    // The file text goes to the server as data, with the left attempt's identifiers.
+    expect(validateTraceMock).toHaveBeenCalledWith({
+      trace: '{"format": "nimbus.trajectory-trace"}',
+      attempt: {
+        job_id: 'job-1',
+        stack: 'prod',
+        case_id: 'case-115',
+        trial: 2,
+        revision: 'a'.repeat(40)
+      }
+    })
+    const preview = screen.getByTestId('trajectory-trace-preview-left')
+    expect(preview).toHaveTextContent('1 validated events')
+    expect(preview).toHaveTextContent('user-supplied')
+    expect(preview).toHaveTextContent('read_file')
+    expect(preview).toHaveTextContent('src/app.py')
+    expect(screen.getByTestId('trajectory-trace-label-left')).toHaveTextContent('user-supplied')
+    // The other side is untouched.
+    expect(screen.queryByTestId('trajectory-trace-preview-right')).not.toBeInTheDocument()
+  })
+
+  it('shows the refusal when a trace is invalid and attaches nothing', async () => {
+    validateTraceMock.mockResolvedValue(
+      validation({
+        ok: false,
+        trace: null,
+        errors: [{ code: 'identity_mismatch', message: "The trace's job_id does not match." }]
+      })
+    )
+    await renderCompared()
+    fireEvent.change(screen.getByTestId('trajectory-trace-input-right'), {
+      target: { files: [traceFile('{}')] }
+    })
+    await waitFor(() =>
+      expect(screen.getByTestId('trajectory-trace-error-right')).toHaveTextContent(
+        'does not match'
+      )
+    )
+    expect(screen.queryByTestId('trajectory-trace-preview-right')).not.toBeInTheDocument()
+  })
+
+  it('replaces and removes an attachment', async () => {
+    validateTraceMock.mockResolvedValue(validation())
+    await renderCompared()
+    fireEvent.change(screen.getByTestId('trajectory-trace-input-left'), {
+      target: { files: [traceFile('{}')] }
+    })
+    await waitFor(() =>
+      expect(screen.getByTestId('trajectory-trace-preview-left')).toBeInTheDocument()
+    )
+    // Replace: the picker offers it once an attachment exists.
+    expect(screen.getByText('Replace trace')).toBeInTheDocument()
+    validateTraceMock.mockResolvedValue(
+      validation({
+        trace: {
+          format: 'nimbus.trajectory-trace',
+          version: 1,
+          attempt: {},
+          events: [{ id: 'ev-9', action: 'run_tests', status: 'ok' }]
+        },
+        event_count: 1
+      })
+    )
+    fireEvent.change(screen.getByTestId('trajectory-trace-input-left'), {
+      target: { files: [traceFile('{"events": []}')] }
+    })
+    await waitFor(() =>
+      expect(screen.getByTestId('trajectory-trace-preview-left')).toHaveTextContent('run_tests')
+    )
+    // Remove: the preview and the attachment clear.
+    fireEvent.click(screen.getByTestId('trajectory-trace-remove-left'))
+    await waitFor(() =>
+      expect(screen.queryByTestId('trajectory-trace-preview-left')).not.toBeInTheDocument()
+    )
+    expect(
+      within(screen.getByTestId('trajectory-trace-left')).getByText('Attach trace')
+    ).toBeInTheDocument()
+  })
+
+  it('shows the warnings the validation returned with the attachment', async () => {
+    validateTraceMock.mockResolvedValue(
+      validation({
+        warnings: [
+          {
+            code: 'unverifiable_identifier',
+            message: 'The attempt records no stack to check the trace against.'
+          }
+        ]
+      })
+    )
+    await renderCompared()
+    fireEvent.change(screen.getByTestId('trajectory-trace-input-left'), {
+      target: { files: [traceFile('{}')] }
+    })
+    await waitFor(() =>
+      expect(screen.getByTestId('trajectory-trace-preview-left')).toHaveTextContent(
+        'records no stack'
+      )
+    )
+  })
+
+  it('downloads the example trace', async () => {
+    exampleTraceMock.mockResolvedValue({
+      format: 'nimbus.trajectory-trace',
+      version: 1,
+      attempt: {},
+      events: [{ id: 'ev-1', type: 'tool_call' }]
+    })
+    await renderCompared()
+    fireEvent.click(screen.getAllByTestId('trajectory-trace-example')[0])
+    await waitFor(() => expect(exampleTraceMock).toHaveBeenCalled())
+  })
+
+  it('clears attachments when a new comparison runs', async () => {
+    validateTraceMock.mockResolvedValue(validation())
+    await renderCompared()
+    fireEvent.change(screen.getByTestId('trajectory-trace-input-left'), {
+      target: { files: [traceFile('{}')] }
+    })
+    await waitFor(() =>
+      expect(screen.getByTestId('trajectory-trace-preview-left')).toBeInTheDocument()
+    )
+    fireEvent.click(screen.getByTestId('trajectory-compare-btn'))
+    await waitFor(() =>
+      expect(screen.queryByTestId('trajectory-trace-preview-left')).not.toBeInTheDocument()
     )
   })
 })

@@ -13,7 +13,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Body, Depends, Query, Request
 
 from nimbus.agentjobs.benches import BenchStore, progress, tag_summary
 from nimbus.agentjobs.benchmark import BENCHMARK_ID as BENCHMARK_ID_PATTERN
@@ -23,6 +23,7 @@ from nimbus.agentjobs.grades import GradesRequest, GradeStore, GradingRequest, a
 from nimbus.agentjobs.production import benchmark_context, production_comparison
 from nimbus.agentjobs.store import AgentJobStore
 from nimbus.agentjobs.trajectory import compare_attempts, select_benchmark_attempt
+from nimbus.agentjobs.trajectory_trace import example_trace, validate_trace
 from nimbus.config import Settings, get_settings
 from nimbus.errors import AppError, BadRequestError, NotFoundError
 from nimbus.evals.ddb_reader import build_table
@@ -504,6 +505,35 @@ def compare_trajectories(
         viewer_user=principal.user if principal else None,
         viewer_tenants=frozenset({str(tenant)}) if tenant else None,
     )
+
+
+# Declared before ``/agent-jobs/{job_ref:path}``, which would take it as an id.
+@router.get("/agent-jobs/trajectory-trace/example")
+def trajectory_trace_example() -> dict[str, Any]:
+    """The downloadable example trace (#123): a valid synthetic payload.
+
+    Shown next to the attachment picker so a user can see the versioned
+    format before writing a trace of their own.
+    """
+    return example_trace()
+
+
+@router.post("/agent-jobs/trajectory-trace/validate")
+def validate_trajectory_trace(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    """Validate a user-supplied trace for attachment (#123).
+
+    The body is ``{"trace": <payload>, "attempt": <identifiers>|null}``: the
+    payload is parsed as JSON data only, never executed, and checked against
+    the attempt identifiers the caller passes (the selected side's, from the
+    comparison). The answer is the validation result -- normalized display
+    events, refusals and ``unverifiable_identifier`` warnings -- labelled
+    ``user-supplied``. Nothing is stored here; attachment state is the
+    caller's, and the original jobs are never touched.
+    """
+    if not isinstance(body, dict) or "trace" not in body:
+        raise BadRequestError("The body needs a 'trace' payload", code="trajectory_trace_required")
+    attempt = body.get("attempt")
+    return validate_trace(body["trace"], attempt=attempt)
 
 
 @router.get("/agent-jobs/{job_ref:path}")

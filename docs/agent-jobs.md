@@ -109,6 +109,8 @@ answers `400 agent_jobs_unavailable`.
 | `GET /agent-jobs/{stack}%23{jobId}` | One job. |
 | `GET /agent-jobs/compare` | A comparison of jobs grouped by model (below). |
 | `GET /agent-jobs/trajectory-compare` | Two attempts side by side (below). |
+| `GET /agent-jobs/trajectory-trace/example` | The downloadable example trace (below). |
+| `POST /agent-jobs/trajectory-trace/validate` | Validate a user-supplied trace for attachment (below). |
 | `GET /agent-jobs/benchmarks` | Benchmarks seen in a window (see [Benchmarks](#benchmarks)). |
 | `GET /agent-jobs/benchmarks/{benchmarkId}` | One benchmark, compared task by task. |
 | `PUT /agent-jobs/benchmarks/{benchmarkId}/grades` | Record the hidden-test grade of the benchmark's jobs (see [Hidden tests](#hidden-tests)). |
@@ -172,6 +174,53 @@ the response says what paired conclusion the pair supports (`detailed`,
 `outcome_only`, or `none`) rather than implying one. The same comparison is
 `GET /api/v1/agent-jobs/trajectory-compare` with `left_source`/`right_source`
 (`run`, `job` or `benchmark`) and each side's id or case/arm/trial.
+
+### User-supplied traces
+
+A user can attach a coding trace of their own to either side of a comparison
+(#123) — evidence the recorded attempts do not contain. The format is
+versioned JSON, and `GET /agent-jobs/trajectory-trace/example` returns a valid
+synthetic example to download:
+
+```json
+{
+  "format": "nimbus.trajectory-trace",
+  "version": 1,
+  "attempt": {"job_id": "...", "stack": "...", "case_id": "...", "trial": 1, "revision": "..."},
+  "events": [
+    {"id": "ev-1", "type": "tool_call", "target": "read_file", "path": "src/app.py",
+     "status": "ok", "timestamp": "2024-01-15T10:00:00Z", "duration_ms": 12,
+     "summary": "Read src/app.py."}
+  ]
+}
+```
+
+`POST /agent-jobs/trajectory-trace/validate` takes `{"trace": <payload>,
+"attempt": <identifiers>}` and answers with the validation result. The rules:
+
+- **Data only, never executed.** The payload (bytes, string or object) is
+  parsed as JSON and nothing in it is run.
+- **Identity is checked, not trusted.** Declared `job_id`, `stack`, `case_id`,
+  `trial` and `revision` are compared against the attempt's available
+  identifiers: a mismatch refuses the trace (`identity_mismatch`); an
+  identifier the attempt does not record warns `unverifiable_identifier` and
+  never refuses.
+- **Display fields only.** Normalized events keep an allowlist (`id`, `type`,
+  `action`, `target`, `path`, `status`, `timestamp`, `duration_ms`,
+  `summary`) in original order; raw `input`/`output`/`arguments`/`command`
+  and unknown fields are dropped, and secret patterns (`api_key=`/`password=`/
+  `secret=`/`token=…`, `Authorization: Bearer …`, `Bearer …`, `sk-…`) are
+  replaced with `[redacted]`.
+- **Refusals** are `oversized` (over 1 MiB), `malformed_json`,
+  `unsupported_format`, `unsupported_version`, `identity_mismatch`,
+  `malformed_event` (empty or non-list events, missing type, bad
+  duration/timestamp, duplicate ids) and `too_many_events` (over 5000).
+
+Every result and attachment is labelled `user-supplied`: the trace is the
+user's own evidence, not something Nimbus recorded or verified. Attachment
+state (`attach_trace`/`remove_trace` in
+`nimbus/agentjobs/trajectory_trace.py`) is pure — original jobs are never
+mutated, an invalid attachment changes nothing, and re-attaching replaces.
 
 ## What this can and cannot tell you
 

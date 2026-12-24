@@ -4,12 +4,22 @@
  * starting revision, outcome and evidence level on each side. Mismatched or
  * unverifiable inputs are flagged by the server and no paired conclusion is
  * offered for them.
+ *
+ * Each side also accepts a user-supplied coding trace (#123): a JSON file
+ * attached from the browser, validated by the server against the selected
+ * attempt's identifiers, previewed here, and always labelled as
+ * user-supplied evidence -- never something Nimbus recorded.
  */
 
 import { useEffect, useState } from 'react'
 import { Alert, Button, Card, CardBody, CardHeader } from '@readysetcloud/ui'
 import { api } from '../api'
-import type { TrajectoryAttempt, TrajectoryComparison, TrajectorySource } from '../api'
+import type {
+  TrajectoryAttempt,
+  TrajectoryComparison,
+  TrajectorySource,
+  TrajectoryTraceAttachment
+} from '../api'
 
 export interface TrajectorySideSelection {
   source: TrajectorySource
@@ -151,6 +161,129 @@ function AttemptView({ attempt }: { attempt: TrajectoryAttempt }) {
   )
 }
 
+/**
+ * The identifiers a trace is checked against, from the compared attempt
+ * (#123). Updraft job ids read `{stack}#{jobId}`; a native run id carries no
+ * stack, so a declared stack stays unverifiable there rather than mismatched.
+ */
+function attemptContext(attempt: TrajectoryAttempt): Record<string, unknown> {
+  const id = attempt.identity.attempt_id ?? undefined
+  const hashAt = id ? id.indexOf('#') : -1
+  return {
+    job_id: hashAt > 0 ? id!.slice(hashAt + 1) : id,
+    stack: hashAt > 0 ? id!.slice(0, hashAt) : undefined,
+    case_id: attempt.identity.task_id ?? undefined,
+    trial: attempt.identity.trial ?? undefined,
+    revision: attempt.starting_revision ?? undefined
+  }
+}
+
+function SideTrace({
+  side,
+  attachment,
+  error,
+  busy,
+  onAttach,
+  onRemove,
+  onDownloadExample
+}: {
+  side: 'left' | 'right'
+  attachment: TrajectoryTraceAttachment | null
+  error: string | null
+  busy: boolean
+  onAttach: (side: 'left' | 'right', file: File) => void
+  onRemove: (side: 'left' | 'right') => void
+  onDownloadExample: () => void
+}) {
+  return (
+    <div
+      className="space-y-2 rounded border border-border p-3"
+      data-testid={`trajectory-trace-${side}`}
+    >
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-sm font-medium">Coding trace</span>
+        <span
+          className="text-xs text-muted-foreground"
+          data-testid={`trajectory-trace-label-${side}`}
+        >
+          {attachment ? attachment.evidence_label : 'user-supplied'} evidence, attached from your
+          browser
+        </span>
+      </div>
+      <div className="flex flex-wrap gap-2">
+        <label className="rounded border border-border px-2 py-1 text-sm cursor-pointer">
+          {attachment ? 'Replace trace' : 'Attach trace'}
+          <input
+            type="file"
+            accept=".json,application/json"
+            className="hidden"
+            data-testid={`trajectory-trace-input-${side}`}
+            onChange={event => {
+              const file = event.target.files?.[0]
+              if (file) onAttach(side, file)
+              event.target.value = ''
+            }}
+          />
+        </label>
+        <Button
+          variant="secondary"
+          size="sm"
+          data-testid="trajectory-trace-example"
+          onClick={onDownloadExample}
+        >
+          Download example trace
+        </Button>
+        {attachment && (
+          <Button
+            variant="secondary"
+            size="sm"
+            data-testid={`trajectory-trace-remove-${side}`}
+            onClick={() => onRemove(side)}
+          >
+            Remove
+          </Button>
+        )}
+      </div>
+      {busy && <p className="text-sm text-muted-foreground">Validating…</p>}
+      {error && (
+        <Alert variant="error" data-testid={`trajectory-trace-error-${side}`}>
+          {error}
+        </Alert>
+      )}
+      {attachment && (
+        <div className="space-y-1 text-sm" data-testid={`trajectory-trace-preview-${side}`}>
+          <p className="text-xs text-muted-foreground">
+            {attachment.event_count} validated events · {attachment.evidence_label}, not recorded
+            by Nimbus
+          </p>
+          {attachment.warnings.map(warning => (
+            <Alert key={warning.code + warning.message} variant="info">
+              {warning.message}
+            </Alert>
+          ))}
+          <ol className="space-y-1">
+            {attachment.trace.events.map((event, index) => (
+              <li key={event.id ?? index} className="flex flex-wrap gap-2">
+                <span className="text-muted-foreground">{index + 1}.</span>
+                <span>{event.type ?? event.action ?? 'event'}</span>
+                {event.target && <span>{event.target}</span>}
+                {event.path && <span className="font-mono text-xs">{event.path}</span>}
+                {event.status && <span className="text-muted-foreground">{event.status}</span>}
+                {event.duration_ms !== undefined && (
+                  <span className="text-muted-foreground">{event.duration_ms} ms</span>
+                )}
+                {event.summary && (
+                  <span className="text-muted-foreground">{event.summary}</span>
+                )}
+              </li>
+            ))}
+          </ol>
+        </div>
+      )}
+    </div>
+  )
+}
+
 export default function TrajectoryComparePanel({
   initialLeft = { source: 'run' },
   initialRight = { source: 'run' }
@@ -160,6 +293,18 @@ export default function TrajectoryComparePanel({
   const [result, setResult] = useState<TrajectoryComparison | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [attachments, setAttachments] = useState<{
+    left: TrajectoryTraceAttachment | null
+    right: TrajectoryTraceAttachment | null
+  }>({ left: null, right: null })
+  const [traceErrors, setTraceErrors] = useState<{ left: string | null; right: string | null }>({
+    left: null,
+    right: null
+  })
+  const [traceBusy, setTraceBusy] = useState<{ left: boolean; right: boolean }>({
+    left: false,
+    right: false
+  })
 
   // A new prefilled selection (two runs ticked in History) replaces the old.
   const initialKey = JSON.stringify([initialLeft, initialRight])
@@ -190,6 +335,10 @@ export default function TrajectoryComparePanel({
   async function compare() {
     setLoading(true)
     setError(null)
+    // Attachments belong to the attempts compared, so a new comparison
+    // starts with none.
+    setAttachments({ left: null, right: null })
+    setTraceErrors({ left: null, right: null })
     try {
       setResult(
         await api.benchmarks.trajectoryCompare({
@@ -202,6 +351,70 @@ export default function TrajectoryComparePanel({
       setError(caught instanceof Error ? caught.message : String(caught))
     } finally {
       setLoading(false)
+    }
+  }
+
+  // A trace file is validated by the server against the selected attempt's
+  // identifiers, then held here as user-supplied evidence for this side.
+  async function attachTrace(side: 'left' | 'right', file: File) {
+    const attempt = result?.attempts[side === 'left' ? 0 : 1]
+    setTraceBusy(previous => ({ ...previous, [side]: true }))
+    setTraceErrors(previous => ({ ...previous, [side]: null }))
+    try {
+      const text = await file.text()
+      const validation = await api.benchmarks.trajectoryTraceValidate({
+        trace: text,
+        attempt: attempt ? attemptContext(attempt) : undefined
+      })
+      if (validation.ok && validation.trace) {
+        setAttachments(previous => ({
+          ...previous,
+          [side]: {
+            evidence_label: validation.evidence_label,
+            source: 'browser_attachment',
+            side,
+            trace: validation.trace!,
+            event_count: validation.event_count,
+            warnings: validation.warnings
+          }
+        }))
+      } else {
+        setTraceErrors(previous => ({
+          ...previous,
+          [side]:
+            validation.errors.map(problem => problem.message).join(' ') ||
+            'The trace was refused.'
+        }))
+      }
+    } catch (caught) {
+      setTraceErrors(previous => ({
+        ...previous,
+        [side]: caught instanceof Error ? caught.message : String(caught)
+      }))
+    } finally {
+      setTraceBusy(previous => ({ ...previous, [side]: false }))
+    }
+  }
+
+  function removeTrace(side: 'left' | 'right') {
+    setAttachments(previous => ({ ...previous, [side]: null }))
+    setTraceErrors(previous => ({ ...previous, [side]: null }))
+  }
+
+  async function downloadExampleTrace() {
+    try {
+      const example = await api.benchmarks.trajectoryTraceExample()
+      const blob = new Blob([JSON.stringify(example, null, 2)], { type: 'application/json' })
+      if (typeof URL.createObjectURL === 'function') {
+        const url = URL.createObjectURL(blob)
+        const anchor = document.createElement('a')
+        anchor.href = url
+        anchor.download = 'example-trajectory-trace.json'
+        anchor.click()
+        URL.revokeObjectURL(url)
+      }
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : String(caught))
     }
   }
 
@@ -248,8 +461,30 @@ export default function TrajectoryComparePanel({
                 : 'No paired conclusion is supported for this pair.'}
             </p>
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-              <AttemptView attempt={result.attempts[0]} />
-              <AttemptView attempt={result.attempts[1]} />
+              <div className="space-y-4">
+                <AttemptView attempt={result.attempts[0]} />
+                <SideTrace
+                  side="left"
+                  attachment={attachments.left}
+                  error={traceErrors.left}
+                  busy={traceBusy.left}
+                  onAttach={(side, file) => void attachTrace(side, file)}
+                  onRemove={removeTrace}
+                  onDownloadExample={() => void downloadExampleTrace()}
+                />
+              </div>
+              <div className="space-y-4">
+                <AttemptView attempt={result.attempts[1]} />
+                <SideTrace
+                  side="right"
+                  attachment={attachments.right}
+                  error={traceErrors.right}
+                  busy={traceBusy.right}
+                  onAttach={(side, file) => void attachTrace(side, file)}
+                  onRemove={removeTrace}
+                  onDownloadExample={() => void downloadExampleTrace()}
+                />
+              </div>
             </div>
           </div>
         )}

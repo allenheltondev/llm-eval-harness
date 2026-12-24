@@ -56,6 +56,8 @@ import type {
   ToolsResponse,
   TrajectoryCompareParams,
   TrajectoryComparison,
+  TrajectoryTrace,
+  TrajectoryTraceValidation,
   UpdraftSettings
 } from './types'
 
@@ -378,6 +380,28 @@ const benchmarks = {
   ): Promise<TrajectoryComparison> =>
     http.get<TrajectoryComparison>('/agent-jobs/trajectory-compare', {
       query: { ...params },
+      signal: options.signal
+    }),
+
+  /**
+   * `GET /agent-jobs/trajectory-trace/example` — the downloadable example
+   * trace: a valid synthetic payload showing the versioned format (#123).
+   */
+  trajectoryTraceExample: (options: CallOptions = {}): Promise<TrajectoryTrace> =>
+    http.get<TrajectoryTrace>('/agent-jobs/trajectory-trace/example', {
+      signal: options.signal
+    }),
+
+  /**
+   * `POST /agent-jobs/trajectory-trace/validate` — validate a user-supplied
+   * trace against the selected attempt's identifiers (#123). Parsed as JSON
+   * data only, never executed; the answer is labelled `user-supplied`.
+   */
+  trajectoryTraceValidate: (
+    body: { trace: unknown; attempt?: unknown },
+    options: CallOptions = {}
+  ): Promise<TrajectoryTraceValidation> =>
+    http.post<TrajectoryTraceValidation>('/agent-jobs/trajectory-trace/validate', body, {
       signal: options.signal
     })
 }

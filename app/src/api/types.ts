@@ -1459,6 +1459,54 @@ export interface TrajectoryCompareParams {
   right_trial?: number
 }
 
+/** One event of a user-supplied trajectory trace (#123), after validation. */
+export interface TrajectoryTraceEvent {
+  id?: string
+  type?: string
+  action?: string
+  target?: string
+  path?: string
+  status?: string
+  timestamp?: string
+  duration_ms?: number
+  summary?: string
+}
+
+/** A validated user-supplied trace: display fields only, secrets redacted. */
+export interface TrajectoryTrace {
+  format: string
+  version: number
+  attempt: Record<string, unknown>
+  events: TrajectoryTraceEvent[]
+}
+
+/** One problem or caution from validating a trace (#123). */
+export interface TrajectoryTraceNote {
+  code: string
+  message: string
+  path?: string
+}
+
+/** The answer from `POST /agent-jobs/trajectory-trace/validate` (#123). */
+export interface TrajectoryTraceValidation {
+  ok: boolean
+  errors: TrajectoryTraceNote[]
+  warnings: TrajectoryTraceNote[]
+  trace: TrajectoryTrace | null
+  evidence_label: 'user-supplied'
+  event_count: number
+}
+
+/** A trace attached to one side of a comparison (#123). */
+export interface TrajectoryTraceAttachment {
+  evidence_label: 'user-supplied'
+  source: 'browser_attachment'
+  side: 'left' | 'right'
+  trace: TrajectoryTrace
+  event_count: number
+  warnings: TrajectoryTraceNote[]
+}
+
 export interface BenchmarkTierRecommendation {
   metric: 'success' | 'merge_ready' | 'hidden_tests'
   margin?: number
