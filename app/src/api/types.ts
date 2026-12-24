@@ -1459,6 +1459,33 @@ export interface TrajectoryCompareParams {
   right_trial?: number
 }
 
+/** How completely one side of a metric row is recorded (#124). */
+export type TrajectoryMetricCoverage = 'full' | 'partial' | 'unavailable'
+
+/** One row of the side-by-side metric table (#124). */
+export interface TrajectoryMetricRow {
+  metric: string
+  unit: string | null
+  left: number | string | null
+  right: number | string | null
+  /** right - left; null when either side is unavailable or the row is categorical. */
+  delta: number | null
+  /** delta / left * 100; null when either side is unavailable or left is zero. */
+  delta_percent: number | null
+  source: { left: string | null; right: string | null }
+  coverage: { left: TrajectoryMetricCoverage; right: TrajectoryMetricCoverage }
+  explanation: string
+}
+
+/** The output of `compare_metrics` (#124): rows plus the mappings applied. */
+export interface TrajectoryMetricsComparison {
+  rows: TrajectoryMetricRow[]
+  action_mapping: Record<string, unknown>
+  usage_aliases: Record<string, string[]>
+  path_normalization: { rules: string[]; examples: Record<string, string | null> }
+  notes: string[]
+}
+
 export interface BenchmarkTierRecommendation {
   metric: 'success' | 'merge_ready' | 'hidden_tests'
   margin?: number
