@@ -342,6 +342,7 @@ class EvidenceRun(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    output_tail: str | None = Field(default=None, max_length=4000)
     status: hidden_tests.Status
     reason: str | None = Field(default=None, max_length=64)
     passed: int | None = Field(default=None, ge=0)

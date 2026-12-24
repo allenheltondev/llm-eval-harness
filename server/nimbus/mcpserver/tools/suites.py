@@ -201,7 +201,8 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             "Whether benchmarks can be compared, decided from what their jobs ran: the same "
             "tasks, each on the same base commit and issue text in every benchmark, and one "
             "reviewer for all of them. Gives the reasons when not. Use before comparing "
-            "results across benchmarks or model releases."
+            "results across benchmarks or model releases. Includes merges.issues and "
+            "merges.wins_by_arm, counting each task once."
         ),
         annotations=READ,
         requires=deployed_table,

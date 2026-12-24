@@ -772,3 +772,79 @@ def test_suite_saving_is_the_suites_write_and_job_reads_are_bench_reads(stack, s
     assert "save_bench_suite" not in reads
     writes = {t.name for t in server_on(stack, settings, key_grant("suites:write")).list_tools()}
     assert "save_bench_suite" in writes and "get_agent_job" not in writes
+
+
+async def test_record_bench_merge(stack, settings, api):
+    ids = ["mistral5-a-v5", "mistral5-a-v6"]
+    tasks = ["audio-enhancer-26", "audio-enhancer-29", "failed"]
+    for name in ids:
+        await build_bench(api, name, tasks)
+    server = server_on(stack, settings)
+    data = {
+        "benchmark_ids": ids,
+        "task_id": tasks[0],
+        "pr_number": 154,
+        "merge_sha": "38d63200d95fb9252089c2d558eb72c5c23eba4f",
+        "pr_url": "https://github.com/allenheltondev/audio-enhancer/pull/154",
+        "arm": "Claude Haiku",
+        "rationale": "best",
+        "closed_pr_numbers": [99],
+    }
+    for reason in ("initial", "best"):
+        await call(server, "record_bench_merge", {**data, "rationale": reason})
+    await call(
+        server,
+        "record_bench_merge",
+        {
+            "benchmark_id": ids[0],
+            "task_id": tasks[1],
+            "pr_number": 54,
+            "merge_sha": "45b127737673b42e5b59a26c5a3229a7c240bfe1",
+            "pr_url": "https://github.com/allenheltondev/audio-enhancer/pull/54",
+            "rationale": "merged",
+        },
+    )
+    await call(
+        server,
+        "record_bench_merge",
+        {
+            "benchmark_ids": ids,
+            "task_id": "failed",
+            "outcome": "all_failed",
+            "rationale": "none passed",
+        },
+    )
+    report = await call(server, "get_bench_report", {"benchmark_id": ids[0]})
+    merged = report["merges"]
+    assert merged["wins_by_arm"] == {"Claude Haiku": 1}
+    assert [row["pr_number"] for row in merged["issues"]] == [154, 54, None]
+    assert merged["issues"][0]["rationale"] == "best"
+    assert (await call(server, "compare_benchmarks", {"benchmark_ids": ids}))["merges"] == merged
+
+    await call(
+        server,
+        "record_bench_merge",
+        {
+            "benchmark_ids": ids,
+            "task_id": tasks[0],
+            "outcome": "all_failed",
+            "rationale": "correction",
+        },
+    )
+    corrected = await call(server, "compare_benchmarks", {"benchmark_ids": ids})
+    assert corrected["merges"]["wins_by_arm"] == {}
+    assert corrected["merges"]["issues"][0]["pr_number"] is None
+    assert await refused(server, "record_bench_merge", {**data, "outcome": "all_failed"})
+    assert await refused(server, "record_bench_merge", {**data, "benchmark_ids": []})
+
+
+def test_merge_tenant_scope_and_benchmark_links(table):
+    from nimbus.agentjobs import merges
+
+    decision = merges.MergeDecision(
+        benchmark_id="v5", task_id="case", team="one", pr_number=42, rationale="passed"
+    )
+    merges.record(table, "alice", decision)
+    assert not merges.decisions(table, "bob", "v5")
+    assert not merges.decisions(table, "alice", "v6")
+    assert merges.summary(merges.decisions(table, "alice", "v5"))["wins_by_arm"] == {"one": 1}

@@ -358,10 +358,17 @@ class TestValidate:
     def test_a_base_that_fails_without_running_a_hidden_test_qualifies_nothing(self, repos):
         """A broken install: the command exits 1 on base before any test runs, and passes
         on the reference. Nothing shows the hidden tests can fail."""
-        found = check(repos, EMIT + "grep -q first app.txt || { echo no; exit 1; }\nemit 2 0\n")
+        found = check(
+            repos,
+            EMIT
+            + "grep -q first app.txt || { echo stdout; echo conftest >&2; exit 1; }\nemit 2 0\n",
+        )
         assert found["status"] == "error" and found["ok"] is False
         assert "left no report at report.xml on base (exit 1)" in found["error"]
         assert "the hidden tests did not run" in found["error"]
+        assert bench_grading._public(found)["base_runs"][0]["output_tail"].endswith(
+            "stdout\nconftest\n"
+        )
         assert found["base_runs"][0]["reason"] == "no_report" and found["reference_runs"] == []
 
     @pytest.mark.parametrize(

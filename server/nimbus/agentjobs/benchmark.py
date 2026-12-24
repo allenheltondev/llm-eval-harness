@@ -19,7 +19,8 @@ the pairs and of every tier's recommendation. Two benchmarks compare
 (:func:`comparability`) when their tasks' ``(baseSha, issueFingerprint)`` and their
 reviewer (the review steps' agent and model) match.
 
-**Outcomes** follow :func:`nimbus.agentjobs.compare.outcome_class` exactly. A
+**Outcomes** start with :func:`nimbus.agentjobs.compare.outcome_class`.
+A current hidden-test result determines success or failure for a decided job. A
 ``success`` or ``failure`` is *decided*; a ``not_attributable`` or ``unresolved`` job is
 ``excluded``, under that reason, and never counted either way. A task/arm with no stored
 job yet -- or whose only job was retried and the retry has not finished -- is ``pending``.
@@ -35,7 +36,7 @@ until that finishes.
   ``quality.findings`` (``blocker`` count) and the loop's last ``verdict``;
 * CI: the job's ``verificationPassed``, ``quality.tests`` (no failed test) and
   ``quality.checks`` (no error), each where reported;
-* ``merge_ready``: a ``success`` whose CI passed, whose review said ``ready-to-merge``
+* ``merge_ready``: an Updraft ``success`` whose CI passed, whose review said ``ready-to-merge``
   with no blocker and every acceptance criterion met. Any one of those known to have
   failed makes it ``False``; otherwise it is unknown (``None``).
 
@@ -332,8 +333,27 @@ def _duration_ms(job: Mapping[str, Any]) -> int | None:
     return round(seconds * 1000) if seconds is not None else None
 
 
+def _metrics(job: Mapping[str, Any]) -> dict[str, Any]:
+    loop = job.get("loop") or {}
+    pr = job.get("pr") or {}
+    telemetry = job.get("telemetry") or {}
+    usage = (primary_step(job) or {}).get("usage") or {}
+    return {
+        "tool_call_count": usage.get("tool_calls", telemetry.get("tool_calls")),
+        "tool_error_count": usage.get("tool_errors", telemetry.get("tool_errors")),
+        "review_cycles": loop.get("reviews"),
+        "loop_rounds": loop.get("rounds"),
+        "files_changed": pr.get("files_changed"),
+        "additions": pr.get("additions"),
+        "deletions": pr.get("deletions"),
+        "queue_wait_seconds": job.get("queue_wait_seconds"),
+        "run_seconds": job.get("run_seconds"),
+    }
+
+
 def _pending() -> dict[str, Any]:
     return {
+        **_metrics({}),
         "job_id": None,
         "id": None,
         "outcome": "pending",
@@ -384,7 +404,12 @@ def task_validation(
     return next(iter(seen), None)
 
 
-def task_result(job: Mapping[str, Any] | None, validation: str | None = None) -> dict[str, Any]:
+def task_result(
+    job: Mapping[str, Any] | None,
+    validation: str | None = None,
+    *,
+    definition: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """One task/arm trial's result from its job, or ``pending`` with none. Its hidden-test
     grade counts only if made under ``validation``, when the task has one."""
     if job is None:
@@ -403,6 +428,24 @@ def task_result(job: Mapping[str, Any] | None, validation: str | None = None) ->
     head_sha = (job.get("pr") or {}).get("head_sha")
     pull_request = (job.get("pr") or {}).get("number")
     grade = (job.get("grade") or {}).get("hidden_tests")
+    passed = (
+        hidden_tests.passed(grade, head_sha, pull_request=pull_request, validation=validation)
+        if decided
+        else None
+    )
+    definition = definition or {}
+    stale = False
+    if definition.get("validated") is False:
+        passed = None
+    elif (
+        passed
+        and definition.get("tests_digest")
+        and grade.get("tests_digest") != definition["tests_digest"]
+    ):
+        stale = True
+        passed = None
+    if passed is not None:
+        outcome = "success" if passed else "failure"
     return {
         "job_id": job.get("job_id"),
         # The id ``GET /agent-jobs/{id}`` serves the whole job under.
@@ -420,7 +463,7 @@ def task_result(job: Mapping[str, Any] | None, validation: str | None = None) ->
         "verdict": loop.get("verdict"),
         "ci_passed": ci,
         "merge_ready": _merge_ready(
-            outcome, ci, loop.get("verdict"), (findings or {}).get("blocker"), accepted
+            verdict_class, ci, loop.get("verdict"), (findings or {}).get("blocker"), accepted
         )
         if decided
         else None,
@@ -428,11 +471,9 @@ def task_result(job: Mapping[str, Any] | None, validation: str | None = None) ->
         "head_sha": head_sha,
         "pull_request": pull_request,
         "hidden_tests": grade,
-        "hidden_tests_passed": hidden_tests.passed(
-            grade, head_sha, pull_request=pull_request, validation=validation
-        )
-        if decided
-        else None,
+        "hidden_tests_passed": passed,
+        **({"hidden_tests_stale": "tests_digest"} if stale else {}),
+        **_metrics(job),
         "reviewer": job_reviewer(job),
         "base_sha": ran.get("base_sha"),
         "issue_fingerprint": ran.get("issue_fingerprint"),
@@ -643,6 +684,13 @@ def _profile(decided: list[Trial]) -> dict[str, Any]:
     identity = _describe("", jobs)
     del identity["arm"]
     usage = [(job, (primary_step(job) or {}).get("usage") or {}) for job in jobs]
+
+    # Independent counts preserve partial telemetry. Keep the older paired-rate
+    # denominator separate so existing consumers get the same population.
+    def reported_total(field: str) -> int | None:
+        values = [result[field] for result, _ in decided if result[field] is not None]
+        return sum(values) if values else None
+
     # Only jobs that reported both: errors over calls from different jobs is no rate.
     tools = [
         (u["tool_errors"], u["tool_calls"])
@@ -654,6 +702,8 @@ def _profile(decided: list[Trial]) -> dict[str, Any]:
     return {
         **identity,
         "model_family": _family(jobs),
+        "tool_call_count": reported_total("tool_call_count"),
+        "tool_error_count": reported_total("tool_error_count"),
         "tool_error_rate": {
             "rate": errors / calls if calls else None,
             "tool_errors": errors,
@@ -1299,29 +1349,16 @@ def benchmark_report(
         )
         validations.append(validation)
         row = {
-            arm: [(task_result(job, validation), job) for job in chosen[arm]] for arm in arm_names
+            arm: [
+                (task_result(job, validation, definition=expected.get(task_id)), job)
+                for job in chosen[arm]
+            ]
+            for arm in arm_names
         }
         if (expected.get(task_id) or {}).get("validated") is False:
             # The task's fixture has no current ok validation (a later one went flaky, or
             # none was recorded): no grade under it counts until it is validated again.
             invalidated.append(task_id)
-            for cell in row.values():
-                for result, _ in cell:
-                    result["hidden_tests_passed"] = None
-        elif digest := (expected.get(task_id) or {}).get("tests_digest"):
-            # A pass counts only of the test cases the current validation saw pass: one
-            # graded before a newer validation of the same fixture recorded other cases is
-            # stale until graded again, as it would be refused if recorded today.
-            for cell in row.values():
-                for result, _ in cell:
-                    grade = result["hidden_tests"]
-                    if (
-                        result["hidden_tests_passed"] is True
-                        and isinstance(grade, dict)
-                        and grade.get("tests_digest") != digest
-                    ):
-                        result["hidden_tests_passed"] = None
-                        result["hidden_tests_stale"] = "tests_digest"
         for arm, cell in row.items():
             for trial, (result, _) in enumerate(cell, 1):
                 replaced = (superseded or {}).get((task_id, arm, trial)) or []

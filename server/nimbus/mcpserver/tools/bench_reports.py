@@ -1,7 +1,7 @@
 """Bench report tools (area ``bench``): benchmarks, their paired reports, and the
 benches stored on this stack.
 
-Read-only: ``/agent-jobs/benchmarks`` (benchmarks and reports), ``/benches`` (stored benches)
+Merge decisions, ``/agent-jobs/benchmarks`` (reports), ``/benches`` (stored benches)
 and ``/benchmark-catalog`` (what Updraft can benchmark). Reports and benches live
 in the deployed table; the catalog is Updraft's, so each tool is offered only where its
 dependency is.
@@ -16,7 +16,7 @@ from pydantic import Field
 
 from nimbus.agentjobs.benchmark import MAX_TRIALS
 from nimbus.cli.bench import benchmark_since
-from nimbus.mcpserver.shared import READ, ToolContext, deployed_table, updraft_connected
+from nimbus.mcpserver.shared import READ, WRITE, ToolContext, deployed_table, updraft_connected
 from nimbus.mcpserver.tools._reads import API, RecordId, Since, Stack, Until, segment
 
 if TYPE_CHECKING:
@@ -75,6 +75,51 @@ def report_query(
 
 def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
     backend = ctx.backend
+
+    async def record_bench_merge(
+        task_id: str,
+        rationale: str,
+        benchmark_id: str | None = None,
+        benchmark_ids: list[str] | None = None,
+        outcome: Literal["merged", "all_failed"] = "merged",
+        pr_number: int | None = None,
+        pr_url: str | None = None,
+        arm: str | None = None,
+        team: str | None = None,
+        closed_pr_numbers: list[int] | None = None,
+        merge_sha: str | None = None,
+        decided_at: str | None = None,
+    ) -> Any:
+        body = {
+            "task_id": task_id,
+            "benchmark_id": benchmark_id,
+            "benchmark_ids": benchmark_ids or [],
+            "outcome": outcome,
+            "pr_number": pr_number,
+            "pr_url": pr_url,
+            "arm": arm,
+            "team": team,
+            "rationale": rationale,
+            "closed_pr_numbers": closed_pr_numbers or [],
+            "merge_sha": merge_sha,
+        }
+        if decided_at is not None:
+            body["decided_at"] = decided_at
+        return await backend.request("POST", f"{API}/agent-jobs/benchmark-merges", json=body)
+
+    registrar.register(
+        "record_bench_merge",
+        record_bench_merge,
+        title="Record a benchmark merge",
+        description=(
+            "Replace the decision for this task across benchmark_id or benchmark_ids. "
+            "Supply PR number or URL and the winning arm or team when known. "
+            "Use outcome all_failed for no merge. decided_at takes ISO 8601 with timezone. "
+            "Does not change GitHub."
+        ),
+        annotations=WRITE,
+        requires=deployed_table,
+    )
 
     async def list_benchmarks(since: Since = None, until: Until = None, stack: Stack = None) -> Any:
         return await backend.request(
@@ -218,7 +263,8 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             "compared task by task on merge-readiness and success (review acceptance, "
             "findings and CI from each job), whether each task's arms ran the same base "
             "commit and issue text (a task that pins its base is held to that commit), "
-            "summaries, pairs, pending cells and warnings. A benchmark with hidden tests is "
+            "summaries, pairs, pending cells and warnings. Includes merges.issues and "
+            "merges.wins_by_arm. A benchmark with hidden tests is "
             "ranked on hidden_test_pass_rate from recorded grades (grade_bench), and only "
             "once every decided job of a graded task has a grade under its one current "
             "validation: grading.ungraded_jobs and "

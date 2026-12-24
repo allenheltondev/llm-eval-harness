@@ -25,7 +25,7 @@ listed with the tools that write evidence.
 
 Grading evidence is written by two ``bench:write`` tools (:data:`EVIDENCE_TOOLS`):
 ``validate_bench`` and ``grade_bench``, which have the stack run the hidden tests itself, on
-machines of its own, and answer in counts, hashes and error names, never test content
+machines of its own. A validation missing its report includes a command output tail
 (:mod:`nimbus.agentjobs.validation_runs`, :mod:`nimbus.agentjobs.grade_runs`).
 """
 
@@ -807,7 +807,7 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             "to follow it. An ok is recorded as evidence, and "
             "preflight_bench stops blocking the task; a failure records no evidence. A task "
             "already validated for exactly its fixture runs nothing, and concurrent calls "
-            "start one run. Results are counts, hashes and error names, never test content. "
+            "start one run. For no_report, output_tail includes untrusted test output. "
             "Calls no model and dispatches nothing."
         ),
         annotations=WRITE,

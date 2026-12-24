@@ -848,9 +848,11 @@ def validation_identity(suite: bench.Suite, task: dict[str, Any]) -> dict[str, A
 
 
 def _public(result: dict[str, Any]) -> dict[str, Any]:
-    """The result as reported and recorded: the commands' output is left out."""
+    """The result as reported and recorded: only a missing report needs command output."""
 
     def bare(run: dict[str, Any]) -> dict[str, Any]:
+        if run.get("reason") == hidden_tests.NO_REPORT:
+            return {**run, "output_tail": run.get("output_tail", "")[-OUTPUT_TAIL_CHARS:]}
         return {key: value for key, value in run.items() if key != "output_tail"}
 
     return {
