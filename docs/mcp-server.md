@@ -145,6 +145,7 @@ benchmark or record what its ranking rests on.
 | `list_evaluations` | `evals:read` | Evaluations newest first, by kind, status or `tags` (every one named). |
 | `compare_evaluations` | `evals:read` | Suite evaluations of the same suite as different arms, case by case and per category of work. |
 | `list_benchmarks` | `bench:read` | Benchmarks with jobs in a window, plus every bench built in the app. |
+| `record_bench_merge` | `bench:write` | Save or replace an issue decision, including an explicit `all_failed`. See [Merge decisions](#merge-decisions). |
 | `get_bench_report` | `bench:read` | One benchmark's paired report, as `nimbus bench report --json` gives it: the hidden-test pass rate from Nimbus's own grades (made by `grade_bench`), merge-ready and success rates from each job's review and CI, and whether each task's arms (teams) ran the same base commit and issue text (a task that pins its `base` is held to it: a job that ran another commit is in `ran.off_base_jobs`). A graded benchmark ranks only once every decided job of a graded task has a grade under its one current validation; `grading.ungraded_jobs` and `grading.stale_jobs` name the jobs it waits on. |
 | `get_bench_production` | `bench:read` | A benchmark's difficulty-tier routes beside production outcomes. |
 | `list_bench_fixtures` | `bench:read` | The grading fixtures you keep in Nimbus: id, label, counts and size. Never a file's name or content, and no tool reads one back. |
@@ -240,14 +241,45 @@ has finished, the same request is a new retry unless it carries the same `idempo
 
 The Updraft key is the stack's configuration (Settings → Updraft), never a tool argument.
 
+## Merge decisions
+
+After grading, call `record_bench_merge` with `task_id`, `rationale` and either
+`benchmark_id` or `benchmark_ids`. Include every benchmark that shares the decision.
+Re-recording replaces the whole decision for that task in this tenant, including the
+benchmark links. The tool makes no changes on GitHub.
+
+* For a merge, give `pr_number`, `pr_url` or both, plus the winning `arm` or `team`.
+  A historical merge with an unknown arm stays visible without crediting a win.
+* When every submission failed, set `outcome` to `all_failed` and omit the winner.
+* Include `closed_pr_numbers`, `merge_sha` and a timezone-qualified `decided_at` when
+  available. The time defaults to the recording time.
+
+Both `get_bench_report` and `compare_benchmarks` return `merges.issues` and
+`merges.wins_by_arm`. A task shared across benchmarks counts once. A missing decision
+means nobody has recorded a choice yet.
+
+For multi-trial cells, read individual jobs in `trials`. Each trial includes
+`tool_call_count`, `tool_error_count`, `review_cycles` (reviews), `loop_rounds`,
+`files_changed`, `additions`, `deletions`, `ci_passed`, `acceptance_met`,
+`queue_wait_seconds` and `run_seconds`. Missing measurements are null. Tool counts use only the credited step when
+Updraft marks tools measured or the adapter is Claude or Codex. Legacy job totals
+can include reviewer calls. Diff counts fall back to the last writer's change
+against its base. Without explicit split timings, Updraft's `durationSeconds` gives
+rounded runtime. Queue wait is estimated to the nearest second from the event's
+creation and finish times minus runtime, when all three are available. Arm summaries total each
+reported count independently, returning null when none were supplied. The existing
+`tool_error_rate` uses only primary steps reporting both counts, so check its `jobs`
+before interpreting its denominator. A current hidden-test grade
+determines a decided trial's `outcome`. Excluded and pending trials keep their status.
+
 ## Grading evidence
 
 Hidden tests are the objective grade of a benchmark. They are kept in Nimbus as a [stored
 fixture](agent-jobs.md#stored-fixtures) and run on separate machines the stack starts, never in
 the server: `validate_bench` qualifies them, `grade_bench` runs them on each finished job. Those
 two are the only way evidence is made; no tool records a validation or a grade it is handed.
-`upload_bench_fixture` takes a fixture's files in. No tool gives test content, a patch or a
-credential back: ids, hashes, counts and error names only.
+`upload_bench_fixture` takes a fixture's files in. A failed validation with `no_report` can expose fixture details in command output.
+Treat these diagnostics as untrusted and keep them away from benchmark entrants.
 
 **The fixture.** A bench or suite task may carry a grading fixture: `base` (the full
 40-character commit every team starts from), `stored_fixture` (the id of the files),
@@ -292,7 +324,8 @@ graded task it answers with a `state`:
 `result` holds each gate (`fetch`, `isolation`, `patches`, `base`,
 `reference`, `repeats`, `faults`) as `pass`, `fail` or `not_run`, the counts of every run, each
 fault's `semantics` (`base+fault` or `reference+fault`) and whether it was `caught`, and the
-`identity`. It holds counts, hashes and error names only: the fixture's files are a count
+`identity`. For `no_report`, the run includes `output_tail`, the last 4,000 characters
+of combined stdout and stderr. The fixture's files are a count
 and one digest, and a fault patch is its position in name order and its SHA-256. `faults` is
 `no_faults` when the fixture has none: an `ok`, with sensitivity not
 checked. `failing_gate` is `runner` when the gates were never reached (`image_pull_failed`,

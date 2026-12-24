@@ -281,11 +281,14 @@ def test_what_the_gates_do_say_is_accepted(status):
         result["faults"][0] |= {"status": "passed"}
     if status == "error":
         result["base_runs"][0]["reason"] = "no_report"
+        result["base_runs"][0]["output_tail"] = "ImportError: conftest"
         report["failure"] = {"gate": "base", "error": "no_report"}
     stack.ask(ref, "finish", report=report)
     outcome = stack.run(ref)["outcome"]
     assert (outcome["status"], outcome["ok"]) == (status, status == "ok")
     assert outcome["failing_gate"] != "runner"
+    if status == "error":
+        assert outcome["gates"]["base"]["runs"][0]["output_tail"] == "ImportError: conftest"
 
 
 def test_every_error_the_machine_can_name_is_one_that_is_repeated():

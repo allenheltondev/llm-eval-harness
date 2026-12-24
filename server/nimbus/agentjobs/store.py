@@ -143,9 +143,28 @@ def build_item(
     return ddb_items.apply_retention(item, retention_days)
 
 
+def _queue_wait(job: Mapping[str, Any]) -> int | None:
+    """Updraft finishFields rounds runner time to seconds. Estimate wait at that precision."""
+    if job.get("duration_seconds") is None:
+        return None
+    try:
+        created = datetime.fromisoformat(job["created_at"])
+        finished = datetime.fromisoformat(job["finished_at"])
+        elapsed = (finished - created).total_seconds()
+    except (KeyError, ValueError, TypeError):
+        return None
+    if elapsed < 0:
+        return None
+    wait = int(elapsed + 0.5) - job["duration_seconds"]
+    return round(wait) if wait >= 0 else None
+
+
 def record_of(item: Mapping[str, Any]) -> dict[str, Any]:
     """A stored item as the API serves it: the job, plus where it is stored."""
     job = ddb_items.parse_json(item.get("job"), default={}) or {}
+    # Only use producer timestamps, before the index can substitute receipt time.
+    if "queue_wait_seconds" not in job and (wait := _queue_wait(job)) is not None:
+        job["queue_wait_seconds"] = wait
     # The stored columns win over the event's own copies: ``finished_at`` is
     # served normalized (UTC, the form the listing sorts and filters on), not
     # in whatever form the event spelled it.

@@ -14,8 +14,8 @@ server for one run (:mod:`nimbus.agentjobs.validation_runs`). It
 Root takes the run and records the answer, both by asking the broker
 (:mod:`nimbus.agentjobs.validation_broker`): this process has no AWS access at all.
 
-The commands' output is never kept. The machine's log (this account's) gets a failure's full
-message, which may name a file of the case; the stored outcome gets its name only.
+Only a missing report retains a bounded command output tail. Full failure messages
+remain in the machine's log.
 
 No model is called: nothing here runs an agent or loads a provider's client, and no role
 of a validation may invoke one.

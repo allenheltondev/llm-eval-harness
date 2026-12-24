@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -659,6 +660,7 @@ def test_tool_errors_tokens_cost_and_duration_percentiles():
     for ms in (3000, 4000, 5000):
         jobs.append(ran(f"d{ms}", "a", "model-a", "claude", telemetry={"durationMs": ms}))
     a = bench.benchmark_report(jobs, "run-1")["summary"]["a"]
+    assert a["tool_call_count"] == 105 and a["tool_error_count"] == 10
     # c3 reported calls but no error count: it is in neither side of the rate.
     assert a["tool_error_rate"] == {"rate": 0.1, "tool_errors": 10, "tool_calls": 100, "jobs": 2}
     assert a["mean_input_tokens"] == pytest.approx(2000)
@@ -675,6 +677,7 @@ def test_an_arm_that_reported_no_usage_has_nulls_not_zeros():
     a = bench.benchmark_report([job("c1", "a", telemetry={}, durationSeconds=None)], "run-1")[
         "summary"
     ]["a"]
+    assert a["tool_call_count"] is None and a["tool_error_count"] is None
     assert a["tool_error_rate"] == {"rate": None, "tool_errors": 0, "tool_calls": 0, "jobs": 0}
     for key in ("mean_input_tokens", "mean_cached_input_tokens", "mean_cost_usd"):
         assert a[key] is None
@@ -1321,3 +1324,105 @@ async def test_the_api_compares_benchmarks(client, table):
     assert [b["benchmark_id"] for b in body["benchmarks"]] == ["one", "two"]
     one = await client.get("/api/v1/agent-jobs/benchmark-comparison", params={"benchmark": "one"})
     assert one.status_code == 400
+
+
+def test_cell_measurements_and_hidden_outcome():
+    j = job(
+        "task",
+        "arm",
+        ok=False,
+        steps=[
+            {"kind": "implement", "adapter": "claude", "usage": {"toolCalls": 0, "toolErrors": 0}}
+        ],
+        loop={"reviews": 2, "rounds": 3},
+        pr={"headSha": BASE_SHA, "filesChanged": 4, "additions": 5, "deletions": 0},
+        queueWaitSeconds=2,
+        runSeconds=10,
+        quality=QUALITY,
+    )
+    j["grade"] = {"hidden_tests": {"status": "passed", "head_sha": BASE_SHA}}
+    result = bench.task_result(j)
+    assert result["outcome"] == "success"
+    values = {
+        "tool_call_count": 0,
+        "tool_error_count": 0,
+        "review_cycles": 2,
+        "loop_rounds": 3,
+        "files_changed": 4,
+        "additions": 5,
+        "deletions": 0,
+        "queue_wait_seconds": 2,
+        "run_seconds": 10,
+    }
+    for key, value in values.items():
+        assert result[key] == value
+        assert bench.task_result({})[key] is None
+        assert bench.task_result(None)[key] is None
+    assert result["acceptance_met"] is False
+    assert bench.task_result(j, "different")["outcome"] == "failure"
+    j["grade"]["hidden_tests"]["status"] = "failed"
+    assert (
+        bench.task_result({**job("task", "arm"), "pr": j["pr"], "grade": j["grade"]})["outcome"]
+        == "failure"
+    )
+
+
+def test_three_trial_outcome_and_stale_pass():
+    jobs = trials_of("task", "arm", [False, False, True], pr={"headSha": BASE_SHA})
+    for j, status in zip(jobs, ("passed", "passed", "failed"), strict=True):
+        j["grade"] = {"hidden_tests": {"status": status, "head_sha": BASE_SHA, "validation": "v5"}}
+    report = bench.benchmark_report(jobs, "run-1", trials=3)
+    cell = report["tasks"][0]["results"]["arm"]
+    assert cell["outcome"] == "success"
+    assert [r["outcome"] for r in cell["trials"]] == ["success", "success", "failure"]
+    assert report["summary"]["arm"]["success_rate"]["rate"] == pytest.approx(2 / 3)
+    for definition in ({"validated": False}, {"tests_digest": "changed"}):
+        result = bench.task_result(jobs[0], "v5", definition=definition)
+        assert result["outcome"] == "failure" and result["hidden_tests_passed"] is None
+
+
+def test_updraft_job_finished_contract():
+    # JSON.stringify(jobFinishedDetail(...)) from software-factory-cli #270,
+    # a2802c489ffd, cloud/server/src/jobs/job-finished-event.ts. Both publication
+    # and team-runs/job-status.ts use this builder.
+    fixture = Path(__file__).parent / "fixtures" / "updraft-job-finished.json"
+    event = JobFinished.model_validate_json(fixture.read_bytes())
+    stored = record_of(build_item(event, received_at=RECEIVED))
+    report = bench.benchmark_report([stored], "run-1")
+    result = report["tasks"][0]["results"]["kiro"]
+    summary = report["summary"]["kiro"]
+    assert stored["telemetry"]["tool_calls"] == 4
+    for row in (result, summary):
+        assert row["tool_call_count"] is None and row["tool_error_count"] is None
+    assert summary["tool_error_rate"]["jobs"] == 0
+    assert (result["files_changed"], result["additions"], result["deletions"]) == (2, 8, 0)
+    assert (result["queue_wait_seconds"], result["run_seconds"]) == (3600, 120)
+    event.steps[-1].change = None
+    event.finished_at = None
+    missing = bench.task_result(record_of(build_item(event, received_at=RECEIVED)))
+    assert missing["files_changed"] is None and missing["queue_wait_seconds"] is None
+
+
+@pytest.mark.parametrize(
+    ("step", "calls", "errors"),
+    [
+        ({"adapter": "vibe", "usage": {"toolCalls": 0, "toolErrors": 0}}, None, None),
+        (
+            {"adapter": "kiro", "measuredTools": True, "usage": {"toolCalls": 0, "toolErrors": 0}},
+            0,
+            0,
+        ),
+        ({"adapter": "codex", "usage": {"toolCalls": 3}}, 3, None),
+        ({"adapter": "claude", "usage": {"toolErrors": 0}}, None, 0),
+    ],
+)
+def test_only_measured_primary_tool_counts(step, calls, errors):
+    stored = job(
+        "task",
+        "arm",
+        steps=[{"kind": "implement", **step}],
+        telemetry={"toolCalls": 4, "toolErrors": 1},
+    )
+    report = bench.benchmark_report([stored], "run-1")
+    for row in (report["tasks"][0]["results"]["arm"], report["summary"]["arm"]):
+        assert (row["tool_call_count"], row["tool_error_count"]) == (calls, errors)

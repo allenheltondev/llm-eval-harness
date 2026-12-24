@@ -250,6 +250,8 @@ def _unaccountable(evidence: fixtures.ValidationEvidence, task: Mapping[str, Any
     leaves what the machine alone reports."""
     problems = []
     for run in (*evidence.base_runs, *evidence.reference_runs, *evidence.faults):
+        if run.output_tail is not None and (run.reason != "no_report" or evidence.ok):
+            problems.append("output_tail")
         if run.reason is not None and run.reason not in REASONS:
             problems.append("reason")
         counts = (run.passed, run.failed, run.errored, run.total, run.failed_known)

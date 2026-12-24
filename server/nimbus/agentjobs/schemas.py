@@ -76,8 +76,18 @@ class Usage(_Lenient):
         ),
     )
     cost_usd: float | None = Field(default=None, ge=0, alias="costUsd")
-    tool_calls: int | None = Field(default=None, ge=0, alias="toolCalls")
-    tool_errors: int | None = Field(default=None, ge=0, alias="toolErrors")
+    tool_calls: int | None = Field(
+        default=None,
+        ge=0,
+        serialization_alias="toolCalls",
+        validation_alias=AliasChoices("toolCalls", "toolCallCount", "tool_calls"),
+    )
+    tool_errors: int | None = Field(
+        default=None,
+        ge=0,
+        serialization_alias="toolErrors",
+        validation_alias=AliasChoices("toolErrors", "toolErrorCount", "tool_errors"),
+    )
     duration_ms: int | None = Field(default=None, ge=0, alias="durationMs")
 
 
@@ -104,6 +114,14 @@ class StepReview(_Lenient):
     rubric: StepRubric | None = None
 
 
+class StepChange(_Lenient):
+    """Diff against the step's base, as emitted by Updraft stepsOfEvent."""
+
+    files: int | None = Field(None, ge=0)
+    insertions: int | None = Field(None, ge=0)
+    deletions: int | None = Field(None, ge=0)
+
+
 class JobStep(_Lenient):
     """One step of a job: its own work, then reviewer runs and revisions."""
 
@@ -123,6 +141,8 @@ class JobStep(_Lenient):
     run_id: str | None = Field(default=None, max_length=128, alias="runId")
     #: This step's own usage. The job's ``telemetry`` is every step summed.
     usage: Usage | None = None
+    measured_tools: bool | None = Field(None, alias="measuredTools")
+    change: StepChange | None = None
     outcome: str | None = Field(default=None, max_length=64)
     verification_passed: bool | None = Field(default=None, alias="verificationPassed")
     publication: str | None = Field(default=None, max_length=64)
@@ -131,6 +151,11 @@ class JobStep(_Lenient):
 
 
 class PullRequest(_Lenient):
+    files_changed: int | None = Field(
+        None, ge=0, validation_alias=AliasChoices("filesChanged", "changedFiles", "files_changed")
+    )
+    additions: int | None = Field(None, ge=0)
+    deletions: int | None = Field(None, ge=0)
     url: str | None = Field(default=None, max_length=2048)
     number: int | None = Field(default=None, ge=0)
     #: The commit the job left its pull request at, where Updraft reports it. Not the
@@ -268,6 +293,8 @@ class JobFinished(_Lenient):
     pull_request: int | None = Field(default=None, ge=0, alias="pullRequest")
     created_at: str | None = Field(default=None, max_length=64, alias="createdAt")
     finished_at: str | None = Field(default=None, max_length=64, alias="finishedAt")
+    queue_wait_seconds: float | None = Field(None, ge=0, alias="queueWaitSeconds")
+    run_seconds: float | None = Field(None, ge=0, alias="runSeconds")
     duration_seconds: float | None = Field(default=None, ge=0, alias="durationSeconds")
     config_version: int | None = Field(default=None, ge=0, alias="configVersion")
     status: str | None = Field(default=None, max_length=64)

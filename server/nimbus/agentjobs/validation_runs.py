@@ -16,8 +16,7 @@ Every write replaces the item only if it is still the one read (``rev``), so two
 same moment start one run, and a run that was superseded can write nothing.
 
 What a run found is kept, and answered over MCP, as :func:`outcome_of`: counts, hashes and
-error names. The names of a case's files, a command's output and git's messages stay on the
-machine that ran it.
+error names. A missing report also includes the last 4000 characters of command output.
 """
 
 from __future__ import annotations
@@ -257,6 +256,8 @@ class RunStore:
 
 def _counts(run: Mapping[str, Any]) -> dict[str, Any]:
     keys = ("status", "reason", "passed", "failed", "errored", "total")
+    if run.get("reason") == "no_report":
+        keys += ("output_tail",)
     return {key: run[key] for key in keys if run.get(key) is not None}
 
 
@@ -269,7 +270,7 @@ def outcome_of(
     evidence: Mapping[str, Any], failure: Mapping[str, str] | None = None
 ) -> dict[str, Any]:
     """One validation's result per gate, from its evidence (``bench validate``'s entry):
-    counts, hashes and error names, never a test case, a file of the case or an output.
+    counts, hashes, error names and missing-report diagnostics.
 
     ``failure`` names the gate and error of an ``error`` or ``patch_failed``."""
     status = str(evidence["status"])

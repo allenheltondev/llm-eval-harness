@@ -162,6 +162,7 @@ def test_a_passing_review_does_not_stand_in_for_a_failing_hidden_test():
     )
     result = report["tasks"][0]["results"]["flash"]
     assert result["merge_ready"] is True and result["hidden_tests_passed"] is False
+    assert result["outcome"] == "failure"
     assert report["summary"]["flash"]["hidden_test_pass_rate"]["rate"] == 0.0
 
 

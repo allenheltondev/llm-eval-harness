@@ -1,6 +1,6 @@
 """``/agent-jobs``: finished Updraft jobs, and how their models compare.
 
-Read-only. A benchmark's grades, which Nimbus measures itself
+A benchmark's grades, which Nimbus measures itself
 (:mod:`nimbus.agentjobs.grades`), are made through its bench.
 
 The jobs are written by the ingest Lambda (:mod:`nimbus.agentjobs.lambda_app`)
@@ -15,6 +15,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Query
 
+from nimbus.agentjobs import merges
 from nimbus.agentjobs.benches import BenchStore, pinned_base, progress, tag_summary
 from nimbus.agentjobs.benchmark import MAX_TRIALS, benchmark_report, comparability, list_runs
 from nimbus.agentjobs.compare import DEFAULT_KIND, GroupBy, compare_jobs
@@ -200,6 +201,15 @@ def list_benchmark_runs(
     }
 
 
+@router.post("/agent-jobs/benchmark-merges")
+def record_bench_merge(
+    decision: merges.MergeDecision,
+    store: AgentJobStore | None = Depends(get_agent_job_store),
+    tenant: Tenant = Depends(get_tenant),
+) -> dict[str, Any]:
+    return merges.record(_require(store).table, tenant.id, decision)
+
+
 @router.get("/agent-jobs/benchmark-comparison")
 def compare_benchmarks(
     benchmark: list[str] = Query(
@@ -231,7 +241,10 @@ def compare_benchmarks(
         )
         for benchmark_id in dict.fromkeys(benchmark)
     ]
-    return comparability(reports)
+    return {
+        **comparability(reports),
+        "merges": merges.summary(row for report in reports for row in report["merges"]["issues"]),
+    }
 
 
 @router.get("/agent-jobs/benchmarks/{benchmark_id}")
@@ -337,6 +350,11 @@ def get_benchmark_report(
         raise NotFoundError(
             "Benchmark not found in the window", detail={"benchmark_id": benchmark_id}
         )
+    report["merges"] = merges.summary(
+        row
+        for row in merges.decisions(store.table, tenant.id, benchmark_id)
+        if not task or row["task_id"] in task
+    )
     report["window"] = {"since": start.isoformat(), "until": end.isoformat()}
     report["truncated"] = truncated
     if truncated:
