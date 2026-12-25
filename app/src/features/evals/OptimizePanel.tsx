@@ -2,13 +2,15 @@
  * Optimize: pick a source suite and a date window, preview the compatible
  * evaluation history, and select reference/candidate arms for paired
  * outcomes (#115). Reads `GET /evaluations/optimize-history`; the server
- * decides compatibility and explains every exclusion.
+ * decides compatibility and explains every exclusion. The smoke suite and its
+ * report are downloaded and checked from here too (#120).
  */
 
 import { useState } from 'react'
 import { Alert, Button, Card, CardBody, CardHeader, EmptyState } from '@readysetcloud/ui'
 import { api } from '../../api'
 import type { OptimizeHistoryPreview } from '../../api'
+import OptimizeSmokeSuite from './OptimizeSmokeSuite'
 
 export interface OptimizePanelProps {
   /** Suite names seen in the loaded evaluation history. */
@@ -239,6 +241,15 @@ export default function OptimizePanel({ suiteNames, execution }: OptimizePanelPr
                 decidable pair ({preview.paired.reference_arm} vs {preview.paired.candidate_arm}
                 ); error and missing outcomes are never counted as failures.
               </p>
+            )}
+            {preview.source.canonical_evaluation_id && (
+              <OptimizeSmokeSuite
+                key={`${preview.source.canonical_evaluation_id}:${preview.source.case_ids.join(',')}`}
+                evaluationId={preview.source.canonical_evaluation_id}
+                caseIds={preview.source.case_ids}
+                referenceArm={referenceArm || undefined}
+                candidateArm={candidateArm || undefined}
+              />
             )}
           </div>
         )}

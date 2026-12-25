@@ -117,6 +117,15 @@ describe('OptimizePanel', () => {
     })
   })
 
+  it('offers the smoke suite for the canonical evaluation once a source is previewed', async () => {
+    optimizeMock.mockResolvedValue(preview())
+    render(<OptimizePanel suiteNames={['support']} />)
+    fireEvent.click(screen.getByTestId('optimize-preview-btn'))
+    await waitFor(() => expect(screen.getByTestId('optimize-export-btn')).toBeInTheDocument())
+    expect(screen.getByTestId('optimize-case-hours')).toBeChecked()
+    expect(screen.getByTestId('optimize-case-refund')).toBeChecked()
+  })
+
   it('shows an empty state with no suites and an error state on failure', async () => {
     const { rerender } = render(<OptimizePanel suiteNames={[]} />)
     expect(screen.getByText(/No suites in this history/)).toBeInTheDocument()

@@ -58,7 +58,7 @@ from nimbus.errors import (
     NotFoundError,
     UpstreamError,
 )
-from nimbus.evals import admission, optimize_history
+from nimbus.evals import admission, optimize_export, optimize_history
 from nimbus.evals import cloud as evals_cloud
 from nimbus.evals import compare as evals_compare
 from nimbus.evals import engine as evals_engine
@@ -76,7 +76,14 @@ from nimbus.evals.judge import JudgeFactory, get_judge_factory
 from nimbus.evals.schemas import EvaluationRequest
 from nimbus.mcp import client as mcp_client
 from nimbus.mcp.store import build_mcp_store
-from nimbus.schemas.runs import EvaluationDetail, Page, RunDetail, RunSummary
+from nimbus.schemas.runs import (
+    EvaluationDetail,
+    OptimizeExportRequest,
+    OptimizeRecheckRequest,
+    Page,
+    RunDetail,
+    RunSummary,
+)
 from nimbus.spend import principal_from_claims
 from nimbus.store import history
 from nimbus.store.repo import HistoryRepo, get_history_repo, get_repo
@@ -451,9 +458,30 @@ def optimize_history_preview(
     Naming both arms adds their paired per-case outcomes. History recorded by
     another signed-in user is excluded as restricted, without detail.
     """
+    loaded, truncated = _suite_history(repo, table, execution)
+    principal = principal_from_claims(claims)
+    preview = optimize_history.select_compatible_history(
+        loaded,
+        suite_name=suite_name,
+        since=since,
+        until=until,
+        reference_arm=reference_arm,
+        candidate_arm=candidate_arm,
+        viewer_user=principal.user if principal else None,
+    )
+    preview["truncated"] = truncated
+    return preview
+
+
+def _suite_history(
+    repo: HistoryRepo, table: EvalTable | None, execution: str | None
+) -> tuple[list[dict], bool]:
+    """Every stored suite evaluation, newest pages first, up to ``MAX_OPTIMIZE_HISTORY``.
+
+    The flag says whether the history was cut short, so a preview can say so.
+    """
     loaded: list[dict] = []
     cursor: str | None = None
-    truncated = False
     while True:
         if execution == "cloud":
             page = evals_cloud.list_evaluations(
@@ -467,23 +495,69 @@ def optimize_history_preview(
                 EvaluationDetail.model_validate(record).model_dump() for record in records
             )
         if len(loaded) >= MAX_OPTIMIZE_HISTORY:
-            truncated = cursor is not None
-            loaded = loaded[:MAX_OPTIMIZE_HISTORY]
-            break
+            return loaded[:MAX_OPTIMIZE_HISTORY], cursor is not None
         if cursor is None:
-            break
-    principal = principal_from_claims(claims)
-    preview = optimize_history.select_compatible_history(
-        loaded,
-        suite_name=suite_name,
-        since=since,
-        until=until,
-        reference_arm=reference_arm,
-        candidate_arm=candidate_arm,
-        viewer_user=principal.user if principal else None,
+            return loaded, False
+
+
+# Declared before ``/evaluations/{evaluation_id}``, which would otherwise take the name as an id.
+@router.post("/evaluations/optimize-export")
+def optimize_export_smoke(
+    body: OptimizeExportRequest,
+    repo: HistoryRepo = Depends(get_repo),
+    table: EvalTable | None = Depends(get_eval_table),
+):
+    """Export a smoke suite of some cases of an evaluation's suite, with its report (#120).
+
+    Returns ``{suite, report}``: the suite loads through the suite loader, and the
+    report records what it was selected from. Nothing is stored; the web app
+    downloads both. A ``400`` names why the selection cannot be made.
+    """
+    evaluation = _load_evaluation(body.evaluation_id, repo, table)
+    return optimize_export.export_smoke_suite(
+        optimize_export.source_suite_of(evaluation.config),
+        body.selected_ids,
+        constraints={"required_tags": body.required_tags} if body.required_tags else None,
+        source_evaluation_ids=[body.evaluation_id],
     )
-    preview["truncated"] = truncated
-    return preview
+
+
+@router.post("/evaluations/optimize-recheck")
+def optimize_recheck_report(
+    body: OptimizeRecheckRequest,
+    repo: HistoryRepo = Depends(get_repo),
+    table: EvalTable | None = Depends(get_eval_table),
+    claims: dict | None = Depends(get_claims),
+):
+    """Check a saved optimization report against its suite as it is now (#120).
+
+    Reports the drift and whether a refresh is offered. With both arms named, the
+    history since the report was made (or ``since``) is checked for regressions no
+    selected case catches. Refusals are ``400`` with the code the module gives.
+    """
+    evaluation = _load_evaluation(body.evaluation_id, repo, table)
+    current = optimize_export.source_suite_of(evaluation.config)
+    comparisons: list[dict] = []
+    if body.reference_arm and body.candidate_arm:
+        loaded, _ = _suite_history(repo, table, None)
+        principal = principal_from_claims(claims)
+        created = body.report.get("created_at") if isinstance(body.report, dict) else None
+        preview = optimize_history.select_compatible_history(
+            loaded,
+            suite_name=str(current.get("name", "")),
+            since=body.since or created,
+            until=body.until,
+            reference_arm=body.reference_arm,
+            candidate_arm=body.candidate_arm,
+            viewer_user=principal.user if principal else None,
+        )
+        comparisons = optimize_export.comparisons_from_paired(preview.get("paired") or {})
+    return optimize_export.recheck_optimization_report(
+        body.report,
+        current,
+        new_comparisons=comparisons,
+        required_tags=body.required_tags,
+    )
 
 
 @router.get("/evaluations/{evaluation_id}", response_model=EvaluationDetail)

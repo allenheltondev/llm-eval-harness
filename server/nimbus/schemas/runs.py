@@ -11,7 +11,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, computed_field
+from pydantic import BaseModel, ConfigDict, Field, computed_field
 
 from nimbus.evals import tags as tagging
 
@@ -21,6 +21,38 @@ class Page[T](BaseModel):
 
     items: list[T]
     next_cursor: str | None = None
+
+
+class OptimizeExportRequest(BaseModel):
+    """``POST /evaluations/optimize-export``: the cases to keep of one evaluation's suite (#120)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    #: The evaluation whose stored suite is the source (the latest one of the suite).
+    evaluation_id: str = Field(min_length=1, max_length=200)
+    #: The case ids to keep; the smoke suite keeps the suite's own order.
+    selected_ids: list[str] = Field(default_factory=list, max_length=100)
+    #: Tags the smoke suite must keep covering; recorded in the report.
+    required_tags: list[str] = Field(default_factory=list, max_length=50)
+
+
+class OptimizeRecheckRequest(BaseModel):
+    """``POST /evaluations/optimize-recheck``: a saved report, checked against the suite (#120)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    #: The source suite as it is now: the latest evaluation of it.
+    evaluation_id: str = Field(min_length=1, max_length=200)
+    #: The report as it was downloaded; checked for shape by the recheck itself.
+    report: Any
+    #: Tags to check in place of the report's own.
+    required_tags: list[str] | None = Field(default=None, max_length=50)
+    #: With both arms: comparisons from the history since ``since`` (default: the report's
+    #: ``created_at``) are checked for regressions no selected case catches.
+    reference_arm: str | None = Field(default=None, max_length=200)
+    candidate_arm: str | None = Field(default=None, max_length=200)
+    since: str | None = None
+    until: str | None = None
 
 
 class RunSummary(BaseModel):

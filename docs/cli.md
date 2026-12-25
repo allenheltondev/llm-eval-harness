@@ -910,6 +910,34 @@ The result is read back before anything is written; a case id already in the sui
 not being the last key, or `cases` written inline as `[ ... ]` are refused with the case printed
 for you to place by hand, and the file is left untouched.
 
+## `optimize`
+
+`optimize` turns some of a suite's cases into a smaller **smoke suite**, and
+checks that the choice still holds. Both actions work on files and call no
+model. The source file is never written.
+
+```bash
+nimbus optimize export suite.yaml --case refund --case greet --required-tag ui
+nimbus optimize recheck suite-smoke.report.json --suite suite.yaml
+```
+
+`export` writes `suite-smoke.yaml` (or the `--out` path, `.yaml` or `.json`) and
+`suite-smoke.report.json` (or `--report`). The smoke suite keeps the cases in the
+suite's order and everything else the suite sets, and it loads through the same
+loader as `eval --suite`. Refused: a case the suite does not have (exit `2`, naming
+it), an empty selection, a suite that does not load, and an output that exists
+unless `--force` is given. Naming the source as an output is always refused.
+`--evaluation ID` records the evaluation the selection drew on in the report.
+
+`recheck` compares the report with the suite as it is now: changed and missing
+cases, lost tag coverage, missing source configuration, and regressions in
+`--comparisons FILE` (a JSON list of comparisons, as the backtest reads them)
+that no selected case catches. `--require-tag` checks different tags from the
+report's. It exits `3` when anything has drifted and prints the export command
+that refreshes the selection; `0` when it still holds; `2` when a file cannot be
+used. `--json` prints the result. See [the suite guide](suites.md#exporting-a-smoke-suite)
+for what each finding means.
+
 ## `serve`
 
 ```bash

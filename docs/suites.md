@@ -749,6 +749,38 @@ a missing result, an error and a failure are kept distinct. The same selection
 is `GET /api/v1/evaluations/optimize-history?suite_name=…` (with `since`,
 `until`, `reference_arm`, `candidate_arm` and `execution=cloud` as needed).
 
+### Exporting a smoke suite
+
+Once you have chosen cases, **Download smoke suite and report** writes two
+files: a runnable suite, named `<name>-smoke`, holding only those cases in the
+source's order, and a separate versioned report saying what it was selected
+from (the source's name and fingerprints, one fingerprint per case, the tags
+the selected cases cover, and any required tags). The smoke suite keeps the
+assertions, repeats, pass threshold, run config, rubric, judge and the gate
+settings (`min_pass_rate`, `readiness`); it loads through the same loader as
+any suite file, and the source is never overwritten. Secret keys (`api_key`,
+`authorization`, `password`, `token`, `secret`) are removed wherever they sit,
+and their names are listed in the report.
+
+Reopen a saved report in the same section to check it against the suite as it
+is now. The check reports:
+
+- **changed cases**: a selected case's definition differs from the report's
+  fingerprint (its category is not part of the definition);
+- **missing cases**: a selected case is gone;
+- **lost tag coverage**: a required tag no selected case carries any more;
+- **newly missed regressions**: a comparison made since the report shows a case
+  regressing that no selected case still present catches;
+- **missing source configuration**: the report does not record its source.
+
+Any of these makes the report stale and offers a refresh, which is a new export
+of the cases that remain. The CLI does the same offline with
+[`nimbus optimize`](cli.md#optimize).
+
+Two limits follow from the loader. Suite files do not have top-level `variables`
+or `gate` keys, and cases have no `tags` key (a case's coverage tag is its
+`category`), so a suite that sets them does not load and cannot be exported.
+
 ## Not built yet
 
 - **Launching suites from the web UI.** A suite evaluation already appears in

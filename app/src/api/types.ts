@@ -722,6 +722,67 @@ export interface OptimizeHistoryParams {
   execution?: 'cloud'
 }
 
+/** A smoke suite as the export returns it: the suite file, renamed `<name>-smoke`. */
+export interface OptimizeSmokeSuite {
+  name: string
+  cases: Array<{ id: string } & Record<string, unknown>>
+  [key: string]: unknown
+}
+
+/** The versioned record of how a smoke suite was selected (`optimize_export.py`, #120). */
+export interface OptimizeReport {
+  version: 1
+  kind: 'nimbus-optimization-report'
+  created_at: string
+  source: {
+    name?: string
+    fingerprint?: string
+    case_fingerprints?: Record<string, string>
+  }
+  selected_case_ids: string[]
+  covered_tags: string[]
+  constraints: { required_tags?: string[] } & Record<string, unknown>
+  source_evaluation_ids: string[]
+  redacted_keys?: string[]
+}
+
+export interface OptimizeExportRequest {
+  evaluation_id: string
+  selected_ids: string[]
+  required_tags?: string[]
+}
+
+export interface OptimizeExportResult {
+  suite: OptimizeSmokeSuite
+  report: OptimizeReport
+}
+
+export interface OptimizeRecheckRequest {
+  evaluation_id: string
+  report: unknown
+  required_tags?: string[]
+  reference_arm?: string
+  candidate_arm?: string
+  since?: string
+  until?: string
+}
+
+export interface OptimizeDrift {
+  changed_cases: string[]
+  missing_cases: string[]
+  lost_tag_coverage: string[]
+  newly_missed_regressions: string[]
+  missing_source_configuration: string[]
+}
+
+export interface OptimizeRecheckResult {
+  stale: boolean
+  refresh_offered: boolean
+  reasons: Array<{ code: string; message: string }>
+  drift: OptimizeDrift
+  selected_case_ids: string[]
+}
+
 /** Local determinism metrics merged with the judge's metrics (`evals/metrics.py`). */
 export interface EvaluationMetrics {
   runs_analyzed?: number

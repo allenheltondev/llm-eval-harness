@@ -46,7 +46,11 @@ import type {
   McpTestResult,
   ModelComparison,
   OptimizeHistoryParams,
+  OptimizeExportRequest,
+  OptimizeExportResult,
   OptimizeHistoryPreview,
+  OptimizeRecheckRequest,
+  OptimizeRecheckResult,
   ModelListResponse,
   Page,
   RunDetail,
@@ -249,6 +253,24 @@ const evaluations = {
   ): Promise<OptimizeHistoryPreview> =>
     http.get<OptimizeHistoryPreview>('/evaluations/optimize-history', {
       query: { ...params },
+      signal: options.signal
+    }),
+
+  /** `POST /evaluations/optimize-export` — a smoke suite and its report, nothing stored (#120). */
+  optimizeExport: (
+    body: OptimizeExportRequest,
+    options: CallOptions = {}
+  ): Promise<OptimizeExportResult> =>
+    http.post<OptimizeExportResult>('/evaluations/optimize-export', body, {
+      signal: options.signal
+    }),
+
+  /** `POST /evaluations/optimize-recheck` — a saved report checked against its suite (#120). */
+  optimizeRecheck: (
+    body: OptimizeRecheckRequest,
+    options: CallOptions = {}
+  ): Promise<OptimizeRecheckResult> =>
+    http.post<OptimizeRecheckResult>('/evaluations/optimize-recheck', body, {
       signal: options.signal
     }),
 

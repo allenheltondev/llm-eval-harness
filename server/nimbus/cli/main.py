@@ -47,6 +47,7 @@ from nimbus.cli import (
     commands,
     keys_commands,
     mcp_commands,
+    optimize,
     remote,
 )
 from nimbus.cli.commands import EXIT_CANCELLED, EXIT_FAILED
@@ -78,6 +79,7 @@ COMMANDS: dict[str, Command] = {
     "promote": commands.promote,
     "compare": commands.compare_stored,
     "plan": commands.plan,
+    "optimize": optimize.optimize,
     "serve": commands.serve,
     "login": commands.login,
     "logout": commands.logout,
@@ -668,6 +670,8 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="FILE",
         help="the suite file to check against (default: the one the plan recorded)",
     )
+
+    optimize.add_parser(subparsers, output)
 
     runs = subparsers.add_parser("runs", parents=[output], help="list stored runs, newest first")
     runs.add_argument("--limit", type=int, default=20, help="rows per page (default: 20)")
