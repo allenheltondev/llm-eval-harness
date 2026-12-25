@@ -47,6 +47,8 @@ import type {
   ModelComparison,
   OptimizeHistoryParams,
   OptimizeHistoryPreview,
+  SavingsCurve,
+  SavingsCurveParams,
   ModelListResponse,
   Page,
   RunDetail,
@@ -251,6 +253,13 @@ const evaluations = {
       query: { ...params },
       signal: options.signal
     }),
+
+  /**
+   * `POST /evaluations/optimize-curve` — cost and serial runtime against
+   * historical detection across budgets, on one split (#119). Reads only.
+   */
+  optimizeCurve: (body: SavingsCurveParams, options: CallOptions = {}): Promise<SavingsCurve> =>
+    http.post<SavingsCurve>('/evaluations/optimize-curve', body, { signal: options.signal }),
 
   /** `GET /evaluations/{id}`. */
   get: (evaluationId: string, options: CallOptions = {}): Promise<EvaluationDetail> =>

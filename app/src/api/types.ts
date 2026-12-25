@@ -722,6 +722,67 @@ export interface OptimizeHistoryParams {
   execution?: 'cloud'
 }
 
+/** The limits of one savings-curve point; an absent limit is unbounded. */
+export interface SavingsBudget {
+  max_cases?: number | null
+  max_cost_usd?: number | null
+  max_runtime_s?: number | null
+}
+
+/** One budget's backtest, or the full suite (`evals/optimize_curve.py`). */
+export interface SavingsPoint {
+  label: string
+  budget: SavingsBudget
+  feasible: boolean
+  reasons: Array<{ code: string; message: string; case_id?: string; tag?: string; tags?: string[] }>
+  selected_ids: string[]
+  case_count: number
+  /** `null` is unknown (or infeasible), never free. */
+  cost_usd: number | null
+  runtime_s: number | null
+  detection: { detected: number; total: number; rate: number | null }
+  missed_regression_ids: string[]
+  missed_case_ids: string[]
+  missed: Array<{ comparison_id: string; case_ids: string[]; link: string }>
+}
+
+export interface SavingsSplitSide {
+  count: number
+  comparison_ids: string[]
+  from: string | null
+  to: string | null
+}
+
+/** `POST /evaluations/optimize-curve` (#119). */
+export interface SavingsCurve {
+  split_at: string
+  training: SavingsSplitSide
+  heldout: SavingsSplitSide
+  points: SavingsPoint[]
+  table: Array<SavingsPoint & { detected: number; total: number; detection_rate: number | null }>
+  request_id: number
+  constraints: { budgets: SavingsBudget[]; pinned_ids: string[]; required_tags: string[] }
+  validation_label: string
+  is_independent_validation: false
+  exclusions: Array<{ evaluation_id: string | null; reason: string }>
+  truncated: boolean
+}
+
+export interface SavingsCurveParams {
+  suite_name: string
+  reference_arm: string
+  candidate_arm: string
+  split_at: string
+  since?: string
+  until?: string
+  execution?: 'cloud'
+  budgets: SavingsBudget[]
+  pinned_ids: string[]
+  required_tags: string[]
+  request_id: number
+  tuned_on_heldout: boolean
+}
+
 /** Local determinism metrics merged with the judge's metrics (`evals/metrics.py`). */
 export interface EvaluationMetrics {
   runs_analyzed?: number

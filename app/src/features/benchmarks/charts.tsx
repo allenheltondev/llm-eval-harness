@@ -36,7 +36,7 @@ export const STATUS_STYLE: Record<CellStatus, { color: string; glyph: string; la
 }
 
 /** The width of the element `ref` is on, kept current as it resizes. */
-function useWidth(fallback = 640) {
+export function useWidth(fallback = 640) {
   const ref = useRef<HTMLDivElement>(null)
   const [width, setWidth] = useState(fallback)
   useLayoutEffect(() => {

@@ -5,10 +5,11 @@
  * decides compatibility and explains every exclusion.
  */
 
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { Alert, Button, Card, CardBody, CardHeader, EmptyState } from '@readysetcloud/ui'
 import { api } from '../../api'
 import type { OptimizeHistoryPreview } from '../../api'
+import OptimizeCurvePanel, { type SuiteViews } from './OptimizeCurvePanel'
 
 export interface OptimizePanelProps {
   /** Suite names seen in the loaded evaluation history. */
@@ -27,6 +28,8 @@ export default function OptimizePanel({ suiteNames, execution }: OptimizePanelPr
   const [candidateArm, setCandidateArm] = useState('')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  // Outlives the curve panel, so re-previewing cannot forget that results were seen.
+  const curveViews = useRef<SuiteViews>(new Map())
 
   const suite = suiteName || suiteNames[0] || ''
 
@@ -239,6 +242,20 @@ export default function OptimizePanel({ suiteNames, execution }: OptimizePanelPr
                 decidable pair ({preview.paired.reference_arm} vs {preview.paired.candidate_arm}
                 ); error and missing outcomes are never counted as failures.
               </p>
+            )}
+
+            {referenceArm && candidateArm && referenceArm !== candidateArm && (
+              <OptimizeCurvePanel
+                key={preview.source.suite_name}
+                suiteName={preview.source.suite_name}
+                caseIds={preview.source.case_ids}
+                referenceArm={referenceArm}
+                candidateArm={candidateArm}
+                since={since}
+                until={until}
+                execution={execution}
+                views={curveViews.current}
+              />
             )}
           </div>
         )}

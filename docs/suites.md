@@ -749,6 +749,25 @@ a missing result, an error and a failure are kept distinct. The same selection
 is `GET /api/v1/evaluations/optimize-history?suite_name=…` (with `since`,
 `until`, `reference_arm`, `candidate_arm` and `execution=cloud` as needed).
 
+With two arms picked, **Savings curve** plots estimated cost or serial runtime
+against historical detection for a list of case-count, spend and runtime
+budgets, next to the full suite, with the same numbers in a table. Selecting a
+point shows its cases and the held-out regressions it missed; pinning cases and
+recomputing keeps the budgets, required tags and split
+(`POST /api/v1/evaluations/optimize-curve`, which makes no model calls).
+
+- Each candidate-arm evaluation is compared with the latest reference-arm
+  evaluation at or before it. A regression is a case the reference passed and
+  the candidate failed.
+- Cases are chosen from evaluations before the split date and measured on those
+  from that date on. Cost and runtime come from the runs of up to five of the
+  latest candidate evaluations before the split; judge spend is not included,
+  and an unknown value is never counted as free.
+- A required tag is a case's `category`.
+- This is a historical estimate, not independent validation. Once you have seen
+  a curve and change its inputs, it is labelled exploratory tuning on held-out
+  results. The label is remembered only while the page is open.
+
 ## Not built yet
 
 - **Launching suites from the web UI.** A suite evaluation already appears in
