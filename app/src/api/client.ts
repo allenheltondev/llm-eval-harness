@@ -45,6 +45,8 @@ import type {
   McpServerUpdate,
   McpTestResult,
   ModelComparison,
+  OptimizeCurve,
+  OptimizeCurveRequest,
   OptimizeHistoryParams,
   OptimizeHistoryPreview,
   ModelListResponse,
@@ -251,6 +253,13 @@ const evaluations = {
       query: { ...params },
       signal: options.signal
     }),
+
+  /**
+   * `POST /evaluations/optimize-curve` — cost and runtime against held-out
+   * detection across budgets (#119). Reads history only.
+   */
+  optimizeCurve: (body: OptimizeCurveRequest, options: CallOptions = {}): Promise<OptimizeCurve> =>
+    http.post<OptimizeCurve>('/evaluations/optimize-curve', body, { signal: options.signal }),
 
   /** `GET /evaluations/{id}`. */
   get: (evaluationId: string, options: CallOptions = {}): Promise<EvaluationDetail> =>

@@ -5,10 +5,12 @@
  * decides compatibility and explains every exclusion.
  */
 
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { Alert, Button, Card, CardBody, CardHeader, EmptyState } from '@readysetcloud/ui'
 import { api } from '../../api'
 import type { OptimizeHistoryPreview } from '../../api'
+import OptimizeCurvePanel from './OptimizeCurvePanel'
+import type { TuningMemory } from './OptimizeCurvePanel'
 
 export interface OptimizePanelProps {
   /** Suite names seen in the loaded evaluation history. */
@@ -27,6 +29,8 @@ export default function OptimizePanel({ suiteNames, execution }: OptimizePanelPr
   const [candidateArm, setCandidateArm] = useState('')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  // Outlives the curve panel: changing arms does not un-see held-out results.
+  const tuning = useRef<TuningMemory>(new Map())
 
   const suite = suiteName || suiteNames[0] || ''
 
@@ -239,6 +243,26 @@ export default function OptimizePanel({ suiteNames, execution }: OptimizePanelPr
                 decidable pair ({preview.paired.reference_arm} vs {preview.paired.candidate_arm}
                 ); error and missing outcomes are never counted as failures.
               </p>
+            )}
+
+            {preview.paired && (
+              <OptimizeCurvePanel
+                key={JSON.stringify([
+                  preview.source.suite_name,
+                  preview.paired.reference_arm,
+                  preview.paired.candidate_arm,
+                  preview.window,
+                  execution
+                ])}
+                suiteName={preview.source.suite_name}
+                referenceArm={preview.paired.reference_arm}
+                candidateArm={preview.paired.candidate_arm}
+                since={preview.window.since}
+                until={preview.window.until}
+                execution={execution}
+                caseIds={preview.source.case_ids}
+                tuning={tuning.current}
+              />
             )}
           </div>
         )}

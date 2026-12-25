@@ -58,7 +58,7 @@ from nimbus.errors import (
     NotFoundError,
     UpstreamError,
 )
-from nimbus.evals import admission, optimize_history
+from nimbus.evals import admission, optimize_curve, optimize_history, optimize_inputs
 from nimbus.evals import cloud as evals_cloud
 from nimbus.evals import compare as evals_compare
 from nimbus.evals import engine as evals_engine
@@ -73,7 +73,7 @@ from nimbus.evals.cloud import (
 from nimbus.evals.ddb_reader import EvalTable
 from nimbus.evals.events import EvalCompleteEvent
 from nimbus.evals.judge import JudgeFactory, get_judge_factory
-from nimbus.evals.schemas import EvaluationRequest
+from nimbus.evals.schemas import EvaluationRequest, OptimizeCurveRequest
 from nimbus.mcp import client as mcp_client
 from nimbus.mcp.store import build_mcp_store
 from nimbus.schemas.runs import EvaluationDetail, Page, RunDetail, RunSummary
@@ -430,6 +430,30 @@ def compare_evaluations(
 MAX_OPTIMIZE_HISTORY = 500
 
 
+def _load_suite_history(
+    execution: str | None, repo: HistoryRepo, table: EvalTable | None
+) -> tuple[list[dict], bool]:
+    """Up to :data:`MAX_OPTIMIZE_HISTORY` suite evaluations of one lane, and whether more exist."""
+    loaded: list[dict] = []
+    cursor: str | None = None
+    while True:
+        if execution == "cloud":
+            page = evals_cloud.list_evaluations(
+                evals_cloud.require_table(table), kind="suite", cursor=cursor, limit=100
+            )
+            items, cursor = page.items, page.next_cursor
+            loaded.extend(item.model_dump() for item in items)
+        else:
+            records, cursor = repo.list_evaluations(kind="suite", cursor=cursor, limit=100)
+            loaded.extend(
+                EvaluationDetail.model_validate(record).model_dump() for record in records
+            )
+        if len(loaded) >= MAX_OPTIMIZE_HISTORY:
+            return loaded[:MAX_OPTIMIZE_HISTORY], cursor is not None
+        if cursor is None:
+            return loaded, False
+
+
 # Declared before ``/evaluations/{evaluation_id}``, like ``compare`` above.
 @router.get("/evaluations/optimize-history")
 def optimize_history_preview(
@@ -451,27 +475,7 @@ def optimize_history_preview(
     Naming both arms adds their paired per-case outcomes. History recorded by
     another signed-in user is excluded as restricted, without detail.
     """
-    loaded: list[dict] = []
-    cursor: str | None = None
-    truncated = False
-    while True:
-        if execution == "cloud":
-            page = evals_cloud.list_evaluations(
-                evals_cloud.require_table(table), kind="suite", cursor=cursor, limit=100
-            )
-            items, cursor = page.items, page.next_cursor
-            loaded.extend(item.model_dump() for item in items)
-        else:
-            records, cursor = repo.list_evaluations(kind="suite", cursor=cursor, limit=100)
-            loaded.extend(
-                EvaluationDetail.model_validate(record).model_dump() for record in records
-            )
-        if len(loaded) >= MAX_OPTIMIZE_HISTORY:
-            truncated = cursor is not None
-            loaded = loaded[:MAX_OPTIMIZE_HISTORY]
-            break
-        if cursor is None:
-            break
+    loaded, truncated = _load_suite_history(execution, repo, table)
     principal = principal_from_claims(claims)
     preview = optimize_history.select_compatible_history(
         loaded,
@@ -484,6 +488,57 @@ def optimize_history_preview(
     )
     preview["truncated"] = truncated
     return preview
+
+
+@router.post("/evaluations/optimize-curve")
+def optimize_curve_preview(
+    payload: OptimizeCurveRequest,
+    repo: HistoryRepo = Depends(get_repo),
+    table: EvalTable | None = Depends(get_eval_table),
+    claims: dict | None = Depends(get_claims),
+):
+    """The savings curve of one suite's history across budgets (#119).
+
+    Read-only despite the method: the budgets and pins are a body. Comparisons,
+    costs and runtimes come from stored evaluations and runs (see
+    :mod:`nimbus.evals.optimize_inputs`); no model is called.
+    """
+    loaded, truncated = _load_suite_history(payload.execution, repo, table)
+    principal = principal_from_claims(claims)
+    viewer_user = principal.user if principal else None
+    preview = optimize_history.select_compatible_history(
+        loaded,
+        suite_name=payload.suite_name,
+        since=payload.since,
+        until=payload.until,
+        reference_arm=payload.reference_arm,
+        candidate_arm=payload.candidate_arm,
+        viewer_user=viewer_user,
+    )
+
+    def load_metrics(run_id: str) -> dict | None:
+        try:
+            if payload.execution == "cloud":
+                return evals_cloud.get_run(evals_cloud.require_table(table), run_id).metrics
+            return repo.get_run(run_id).metrics
+        except NotFoundError:
+            return None
+
+    comparisons, cases = optimize_inputs.curve_inputs(
+        preview, loaded, split_at=payload.split_at, load_metrics=load_metrics
+    )
+    curve = optimize_curve.build_savings_curve(
+        comparisons,
+        cases=cases,
+        split_at=optimize_inputs.iso(payload.split_at),
+        budgets=[budget.model_dump(exclude_none=True) for budget in payload.budgets],
+        pinned_ids=payload.pinned_ids,
+        required_tags=payload.required_tags,
+        request_id=payload.request_id,
+        tuned_on_heldout=payload.tuned_on_heldout,
+        viewer_user=viewer_user,
+    )
+    return {**curve, "cases": cases, "truncated": truncated}
 
 
 @router.get("/evaluations/{evaluation_id}", response_model=EvaluationDetail)

@@ -110,6 +110,7 @@ describe('OptimizePanel', () => {
     await waitFor(() =>
       expect(screen.getByTestId('optimize-paired-summary')).toHaveTextContent('2 of 0 cases')
     )
+    expect(screen.getByTestId('curve-panel')).toBeInTheDocument()
     expect(optimizeMock).toHaveBeenLastCalledWith({
       suite_name: 'support',
       reference_arm: 'candidate',

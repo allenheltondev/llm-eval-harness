@@ -722,6 +722,82 @@ export interface OptimizeHistoryParams {
   execution?: 'cloud'
 }
 
+/** Limits for one point of the savings curve; none set means no limit. */
+export interface OptimizeBudget {
+  label?: string
+  max_cases?: number | null
+  max_cost_usd?: number | null
+  max_runtime_s?: number | null
+}
+
+/** One point of the savings curve, and (projected) one row of its table. */
+export interface OptimizeCurveRow {
+  label: string
+  feasible: boolean
+  reasons: Array<{
+    code: string
+    message: string
+    case_id?: string
+    tag?: string
+    tags?: string[]
+  }>
+  selected_ids: string[]
+  case_count: number
+  cost_usd: number | null
+  runtime_s: number | null
+  detection: { detected: number; total: number; rate: number | null }
+  missed_regression_ids: string[]
+  missed_case_ids: string[]
+}
+
+export interface OptimizeCurvePoint extends OptimizeCurveRow {
+  kind: 'budget' | 'full_suite'
+  budget: OptimizeBudget
+}
+
+export interface OptimizeCurveSide {
+  count: number
+  comparison_ids: string[]
+  from: string | null
+  to: string | null
+}
+
+/** `POST /evaluations/optimize-curve` (`evals/optimize_curve.py`, #119). */
+export interface OptimizeCurve {
+  split_at: string
+  training: OptimizeCurveSide
+  heldout: OptimizeCurveSide
+  points: OptimizeCurvePoint[]
+  table: OptimizeCurveRow[]
+  request_id: number
+  constraints: { budgets: OptimizeBudget[]; pinned_ids: string[]; required_tags: string[] }
+  validation_label: string
+  is_independent_validation: false
+  exclusions: Array<{ evaluation_id: string | null; reason: string }>
+  cases: Array<{
+    id: string
+    tags: string[]
+    cost_usd: number | null
+    runtime_s: number | null
+  }>
+  truncated: boolean
+}
+
+export interface OptimizeCurveRequest {
+  suite_name: string
+  reference_arm: string
+  candidate_arm: string
+  split_at: string
+  since?: string
+  until?: string
+  execution?: 'cloud'
+  budgets: OptimizeBudget[]
+  pinned_ids: string[]
+  required_tags: string[]
+  request_id: number
+  tuned_on_heldout: boolean
+}
+
 /** Local determinism metrics merged with the judge's metrics (`evals/metrics.py`). */
 export interface EvaluationMetrics {
   runs_analyzed?: number

@@ -749,6 +749,38 @@ a missing result, an error and a failure are kept distinct. The same selection
 is `GET /api/v1/evaluations/optimize-history?suite_name=…` (with `since`,
 `until`, `reference_arm`, `candidate_arm` and `execution=cloud` as needed).
 
+### The savings curve
+
+Once two arms are paired, **Savings curve** plots held-out detection against
+estimated cost or serial runtime for a list of budgets (case count, USD or
+seconds), plus the full suite, as a chart and a table of the same points.
+Comparisons before the split date choose each shortlist; later ones only score
+it, and every point uses the same split. A budget that cannot be met stays in
+the table with its reasons. Selecting a point lists its cases, the held-out
+regressions it missed and the cases that would have caught them; pin one and
+recompute, and the split, budgets and required tags stay as they were.
+
+No result here is independent validation. Each is a historical estimate, and
+once you have seen held-out results and changed a pin, budget, tag or split,
+it is labelled **exploratory tuning on held-out results**. The page remembers
+this only until it is reloaded.
+
+How history becomes the curve's inputs:
+
+- Each candidate-arm evaluation is compared with the reference-arm evaluation
+  nearest in time, dated by the later of the two. A regression is a case the
+  reference passed and the candidate failed.
+- A case's cost and runtime are the sum over its repeats in the latest
+  candidate-arm evaluation before the split that recorded them (the last five
+  are checked). Judge calls are not included. An unknown value stays unknown:
+  never zero, and never admitted under a budget on that measure.
+- A case's tags are its category, which is what **Required tags** matches.
+
+The API is `POST /api/v1/evaluations/optimize-curve`, which takes `suite_name`,
+`reference_arm`, `candidate_arm`, `split_at` and `budgets`, and optionally
+`pinned_ids`, `required_tags`, `since`, `until`, `execution`, `request_id` and
+`tuned_on_heldout`. It reads history only and calls no model.
+
 ## Not built yet
 
 - **Launching suites from the web UI.** A suite evaluation already appears in

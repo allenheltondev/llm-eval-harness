@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from datetime import datetime
 from typing import Literal
 
 from pydantic import (
@@ -535,3 +536,34 @@ class EvaluationRequest(BaseModel):
             assert self.suite is not None
             return self.suite.planned_runs
         return len(self.run_ids)
+
+
+class OptimizeBudget(BaseModel):
+    """One point's limits on the savings curve (#119). None set means no limit."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    label: str | None = Field(default=None, max_length=100)
+    max_cases: int | None = Field(default=None, ge=0)
+    max_cost_usd: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    max_runtime_s: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+
+
+class OptimizeCurveRequest(BaseModel):
+    """``POST /evaluations/optimize-curve`` (#119)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    suite_name: str
+    reference_arm: str
+    candidate_arm: str
+    #: Comparisons before this are training data; the rest are held out.
+    split_at: datetime
+    since: datetime | None = None
+    until: datetime | None = None
+    execution: str | None = None
+    budgets: list[OptimizeBudget] = Field(default_factory=list, max_length=20)
+    pinned_ids: list[str] = Field(default_factory=list)
+    required_tags: list[str] = Field(default_factory=list)
+    request_id: int = 0
+    tuned_on_heldout: bool = False
