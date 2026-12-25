@@ -41,12 +41,13 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Iterator
 from contextlib import aclosing
 from datetime import datetime
+from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi import status as http_status
 from fastapi.responses import StreamingResponse
 
-from nimbus import deployment
+from nimbus import deployment, spend
 from nimbus.config import Settings, get_settings
 from nimbus.engine.events import ErrorEvent, RunEvent, RunStartEvent
 from nimbus.engine.model_factory import ModelFactory, build_model
@@ -63,6 +64,7 @@ from nimbus.evals import cloud as evals_cloud
 from nimbus.evals import compare as evals_compare
 from nimbus.evals import engine as evals_engine
 from nimbus.evals import jobs as evals_jobs
+from nimbus.evals import optimize as evals_optimize
 from nimbus.evals.cloud import (
     EvalWriterFactory,
     Invoker,
@@ -423,6 +425,124 @@ def compare_evaluations(
     """
     loaded = [_load_evaluation(evaluation_id, repo, table).model_dump() for evaluation_id in ids]
     return evals_compare.build_comparison(loaded, baseline=baseline)
+
+
+#: The most stored evaluations the Optimize routes read, newest first. Every row carries its
+#: whole suite and result, so this is what bounds the time one of those requests takes.
+MAX_HISTORY_EVALUATIONS = 1000
+
+
+class _EvaluationHistory:
+    """A lane's stored evaluations, newest first, read a page at a time as they are consumed.
+
+    Handing rows over one by one, rather than as a list, lets whoever reads them drop each one
+    it has no use for before the next page arrives. Once consumed, ``truncated`` says whether
+    older evaluations were left unread at :data:`MAX_HISTORY_EVALUATIONS`.
+    """
+
+    PAGE_SIZE = 100
+
+    def __init__(self, repo: HistoryRepo, table: EvalTable | None, execution: str | None) -> None:
+        self._repo = repo
+        self._table = table
+        self._execution = execution
+        self.truncated = False
+
+    def _page(self, cursor: str | None, limit: int) -> tuple[list[Any], str | None]:
+        if self._execution == "cloud":
+            table = evals_cloud.require_table(self._table)
+            page = evals_cloud.list_evaluations(table, cursor=cursor, limit=limit)
+            return page.items, page.next_cursor
+        return self._repo.list_evaluations(cursor=cursor, limit=limit)
+
+    def __iter__(self) -> Iterator[dict[str, Any]]:
+        unread = MAX_HISTORY_EVALUATIONS
+        cursor: str | None = None
+        while True:
+            rows, cursor = self._page(cursor, min(self.PAGE_SIZE, unread))
+            for row in rows:
+                yield {
+                    "id": row.id,
+                    "ts": row.ts,
+                    "kind": row.kind,
+                    "status": row.status,
+                    "config": row.config,
+                    "result": row.result,
+                }
+            unread -= len(rows)
+            if cursor is None or unread <= 0:
+                self.truncated = cursor is not None
+                return
+
+
+def _viewer(claims: dict | None) -> str | None:
+    """Who is asking, from the verified token and nowhere else; ``None`` without sign-in.
+
+    A token that names no user is no one in particular (``""``), to whom every evaluation
+    recorded for a user is somebody else's.
+    """
+    if claims is None:
+        return None
+    principal = spend.principal_from_claims(claims)
+    return principal.user if principal is not None else ""
+
+
+# These two are declared before ``/evaluations/{evaluation_id}`` for the reason ``compare`` is.
+@router.get("/evaluations/suites")
+def list_evaluated_suites(
+    execution: str | None = None,
+    repo: HistoryRepo = Depends(get_repo),
+    table: EvalTable | None = Depends(get_eval_table),
+    claims: dict | None = Depends(get_claims),
+) -> dict[str, Any]:
+    """The named suites in the history, the one evaluated last first: what Optimize starts from.
+
+    ``{"items": [{name, evaluations, first_ts, last_ts}], "truncated"}``. A suite only other
+    users ran is not listed. ``?execution=cloud`` reads the cloud lane's history, as it does
+    for the listing.
+    """
+    history_rows = _EvaluationHistory(repo, table, execution)
+    items = evals_optimize.evaluated_suites(history_rows, viewer_user=_viewer(claims))
+    return {"items": items, "truncated": history_rows.truncated}
+
+
+@router.get("/evaluations/optimize")
+def select_optimization_history(
+    suite: str = Query(min_length=1, description="The suite's `name`."),
+    since: str | None = Query(
+        default=None, description="Window start, ISO 8601, inclusive. A date is that whole day."
+    ),
+    until: str | None = Query(
+        default=None, description="Window end, ISO 8601, inclusive. A date is that whole day."
+    ),
+    reference_arm: str | None = None,
+    candidate_arm: str | None = None,
+    execution: str | None = None,
+    repo: HistoryRepo = Depends(get_repo),
+    table: EvalTable | None = Depends(get_eval_table),
+    claims: dict | None = Depends(get_claims),
+) -> dict[str, Any]:
+    """A suite's evaluations that can be read together, why the others cannot, and two arms
+    paired case by case (:func:`nimbus.evals.optimize.select_compatible_history`).
+
+    Reads only stored results, so it costs nothing. An evaluation recorded for somebody else is
+    counted as ``restricted`` and not described. Adds ``truncated``: whether evaluations older
+    than the newest :data:`MAX_HISTORY_EVALUATIONS` were left unread. A blank parameter is one
+    not given. A ``400`` names what is wrong with the request: ``optimize_window_inverted``,
+    ``optimize_window_invalid``, ``optimize_arm_selection_incomplete``, ``optimize_same_arm``
+    or ``optimize_unknown_arm``.
+    """
+    history_rows = _EvaluationHistory(repo, table, execution)
+    selection = evals_optimize.select_compatible_history(
+        history_rows,
+        suite_name=suite,
+        since=since or None,
+        until=until or None,
+        reference_arm=reference_arm or None,
+        candidate_arm=candidate_arm or None,
+        viewer_user=_viewer(claims),
+    )
+    return {**selection, "truncated": history_rows.truncated}
 
 
 @router.get("/evaluations/{evaluation_id}", response_model=EvaluationDetail)

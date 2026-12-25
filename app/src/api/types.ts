@@ -659,6 +659,147 @@ export interface ModelComparison {
   categories?: ComparisonCategory[]
 }
 
+/** A named suite in the history, as `GET /evaluations/suites` lists it. */
+export interface EvaluatedSuite {
+  name: string
+  /** Every evaluation of it, finished or not. */
+  evaluations: number
+  /** When it was first and last evaluated, ISO-8601. */
+  first_ts: string
+  last_ts: string
+}
+
+export interface EvaluatedSuiteList {
+  /** The one evaluated last first. */
+  items: EvaluatedSuite[]
+  /** Whether older evaluations were left unread. */
+  truncated: boolean
+}
+
+/** What `GET /evaluations/optimize` is asked. */
+export interface OptimizeParams {
+  suite: string
+  /** The window, ISO-8601, both ends included; an end left out is open. */
+  since?: string
+  until?: string
+  /** Both arms, or neither. */
+  reference_arm?: string
+  candidate_arm?: string
+  /** `cloud` reads the cloud lane's history, as in `EvaluationListParams`. */
+  execution?: 'cloud'
+}
+
+/**
+ * How a case came out: a verdict (`passed`, `failed`), a result without one (`error`), or no
+ * result at all (`missing`).
+ */
+export type CaseOutcome = 'passed' | 'failed' | 'error' | 'missing'
+
+/** One case in one evaluation (`evals/optimize.py::_case`). */
+export interface HistoryCase {
+  id: string
+  outcome: CaseOutcome
+  /** The result's own status, which tells an `error` from a `judge_error`; `null` when missing. */
+  status: SuiteCaseResult['status'] | null
+  score: number | null
+  scores: Array<number | null>
+  /** The repeats this evaluation made; empty on results stored before they were kept. */
+  repeats: SuiteCaseRepeat[]
+  run_ids: string[]
+  error?: Record<string, unknown>
+}
+
+/** An evaluation that can be read with the others (`evals/optimize.py::_compatible`). */
+export interface CompatibleEvaluation {
+  evaluation_id: string
+  /** ISO-8601 timestamp. */
+  ts: string
+  /** `null` when it was not run as a named arm. */
+  arm: string | null
+  status: EvaluationStatus | string
+  /** Runs per case. */
+  repeats: number | null
+  /** In the order of `OptimizePreview.source.case_ids`. */
+  cases: HistoryCase[]
+  counts: Record<CaseOutcome, number>
+}
+
+/** Why an evaluation was left out (`evals/optimize.py::Reason`). */
+export type ExclusionReason =
+  | 'restricted'
+  | 'not_suite'
+  | 'different_suite'
+  | 'outside_window'
+  | 'incomplete'
+  | 'malformed'
+  | 'incompatible_case_definition'
+  | 'incompatible_rubric'
+  | 'incompatible_threshold'
+
+export interface HistoryExclusion {
+  /** `null` for a `restricted` one, of which nothing else is said either. */
+  evaluation_id: string | null
+  reason: ExclusionReason | (string & {})
+  /** The reason in words, naming what differed. */
+  message: string
+  /** When it ran and as which arm, then what differed. Absent when `restricted`. */
+  detail?: { ts: string | null; arm: string | null; [field: string]: unknown }
+}
+
+/** An arm among the compatible evaluations; `arm` is `null` for the ones run as none. */
+export interface HistoryArm {
+  arm: string | null
+  /** Evaluation ids, oldest first. */
+  evaluations: string[]
+  count: number
+}
+
+/** One case on both arms: an entry per evaluation of the arm, never pooled. */
+export interface PairedCase {
+  id: string
+  reference: Array<HistoryCase & { evaluation_id: string }>
+  candidate: Array<HistoryCase & { evaluation_id: string }>
+  /** Each arm has exactly one evaluation, and both passed or failed the case. */
+  paired: boolean
+}
+
+/** Two arms side by side (`evals/optimize.py::_pair`). */
+export interface PairedArms {
+  reference_arm: string
+  candidate_arm: string
+  /** Evaluation ids, oldest first. */
+  reference_evaluations: string[]
+  candidate_evaluations: string[]
+  cases: PairedCase[]
+  /** How many of `cases` are paired. */
+  paired_cases: number
+}
+
+/**
+ * `GET /evaluations/optimize` — a suite's evaluations that can be read together, and why the
+ * others cannot (`evals/optimize.py::select_compatible_history`, `docs/suites.md`).
+ */
+export interface OptimizePreview {
+  /** What the suite is: its newest completed evaluation's definition. `null` when there is none. */
+  source: {
+    suite_name: string
+    definition_fingerprint: string
+    case_ids: string[]
+    pass_threshold: number
+    rubric_fingerprint: string
+    canonical_evaluation_id: string
+  } | null
+  window: { since: string | null; until: string | null }
+  /** Oldest first. */
+  compatible: CompatibleEvaluation[]
+  exclusions: HistoryExclusion[]
+  arms: HistoryArm[]
+  /** Present when both arms were asked for. */
+  paired?: PairedArms
+  /** Whether older evaluations were left unread. */
+  truncated: boolean
+}
+
 /** Local determinism metrics merged with the judge's metrics (`evals/metrics.py`). */
 export interface EvaluationMetrics {
   runs_analyzed?: number

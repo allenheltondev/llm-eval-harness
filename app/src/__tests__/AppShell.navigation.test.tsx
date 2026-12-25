@@ -11,14 +11,25 @@ vi.mock('../features/evals/EvalsPage', () => ({
   default: ({
     onSelectEvaluation,
     compareIds,
-    onCompare
+    onCompare,
+    optimize,
+    onOptimize
   }: {
     onSelectEvaluation: (id: string | null) => void
     compareIds: string[] | null
     onCompare: (ids: string[] | null) => void
+    optimize: boolean
+    onOptimize: (open: boolean) => void
   }) => (
     <div>
       <span data-testid="compare-ids">{compareIds ? compareIds.join('+') : 'none'}</span>
+      <span data-testid="optimize">{optimize ? 'open' : 'closed'}</span>
+      <button type="button" onClick={() => onOptimize(true)}>
+        open optimize
+      </button>
+      <button type="button" onClick={() => onOptimize(false)}>
+        close optimize
+      </button>
       <button type="button" onClick={() => onCompare(['eval-1', 'eval-2'])}>
         compare evaluations
       </button>
@@ -85,6 +96,20 @@ describe('AppShell selection routes', () => {
     fireEvent.click(screen.getByRole('button', { name: 'close comparison' }))
     expect(window.location.hash).toBe('#/evals')
     expect(screen.getByTestId('compare-ids')).toHaveTextContent('none')
+  })
+
+  it('puts Optimize in the address bar, and takes it out again', () => {
+    render(<AppShell />)
+    go('#/evals')
+    expect(screen.getByTestId('optimize')).toHaveTextContent('closed')
+
+    fireEvent.click(screen.getByRole('button', { name: 'open optimize' }))
+    expect(window.location.hash).toBe('#/evals/optimize')
+    expect(screen.getByTestId('optimize')).toHaveTextContent('open')
+
+    fireEvent.click(screen.getByRole('button', { name: 'close optimize' }))
+    expect(window.location.hash).toBe('#/evals')
+    expect(screen.getByTestId('optimize')).toHaveTextContent('closed')
   })
 
   it('opens a comparison from its link', () => {
