@@ -196,6 +196,8 @@ function TabPage({ route, navigate }: { route: Route; navigate: (next: Route) =>
           onSelectEvaluation={id => navigate({ tab: 'evals', evaluationId: id ?? undefined })}
           compareIds={route.compareIds ?? null}
           onCompare={ids => navigate({ tab: 'evals', compareIds: ids ?? undefined })}
+          optimize={route.optimize ?? false}
+          onOptimize={open => navigate({ tab: 'evals', optimize: open || undefined })}
         />
       )
     case 'history':

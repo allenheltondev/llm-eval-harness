@@ -1,6 +1,8 @@
 /**
  * The Evals tab: a determinism-evaluation launcher, a results panel for
- * whichever evaluation is selected, and the list of past evaluations.
+ * whichever evaluation is selected, and the list of past evaluations, which
+ * can be compared by model (`ModelComparisonView`) or searched for the ones of
+ * a suite that can be read together (`OptimizeView`).
  *
  * Only one evaluation is ever "followed" client-side (`evalStore.activeEvaluationId`);
  * selecting a running/pending row attaches to it with `followEvaluation` so its
@@ -30,6 +32,7 @@ import EvalResultView from './EvalResultView'
 import EvaluationDetailView, { sourceLabel } from './EvaluationDetailView'
 import EvaluationTags from './EvaluationTags'
 import ModelComparisonView from './ModelComparisonView'
+import OptimizeView from './OptimizeView'
 import { useEvalStore } from '../../stores'
 import { api } from '../../api'
 import type { EvaluationDetail, EvaluationListParams, EvaluationStatus } from '../../api'
@@ -64,6 +67,10 @@ interface EvalsPageProps {
   compareIds?: string[] | null
   /** Told when a comparison is opened (the ids) or closed (`null`), so the address bar follows. */
   onCompare?: (evaluationIds: string[] | null) => void
+  /** Whether Optimize is open — the `#/evals/optimize` link. */
+  optimize?: boolean
+  /** Told when Optimize is opened or closed, so the address bar can follow. */
+  onOptimize?: (open: boolean) => void
 }
 
 /** Most models one comparison may hold; the API refuses more. */
@@ -78,7 +85,9 @@ export default function EvalsPage({
   evaluationId = null,
   onSelectEvaluation,
   compareIds = null,
-  onCompare
+  onCompare,
+  optimize = false,
+  onOptimize
 }: EvalsPageProps = {}) {
   const evaluations = useEvalStore(state => state.evaluations)
   const listLoading = useEvalStore(state => state.listLoading)
@@ -100,6 +109,8 @@ export default function EvalsPage({
   const [tagFilter, setTagFilter] = useState<string[]>([])
   // Suite evaluations ticked for a model comparison.
   const [checkedIds, setCheckedIds] = useState<string[]>([])
+  const [optimizing, setOptimizingState] = useState(optimize)
+  const optimizeButton = useRef<HTMLButtonElement>(null)
   // An evaluation opened by link need not be on the loaded page of the list
   // (an older one, or one from the other lane), so it is fetched on its own.
   const [linked, setLinked] = useState<EvaluationDetail | null>(null)
@@ -111,6 +122,11 @@ export default function EvalsPage({
   function setSelectedId(id: string | null) {
     setSelectedIdState(id)
     onSelectEvaluation?.(id)
+  }
+
+  function setOptimizing(open: boolean) {
+    setOptimizingState(open)
+    onOptimize?.(open)
   }
 
   const listFilters: EvaluationListParams = {
@@ -134,9 +150,11 @@ export default function EvalsPage({
     // so neither the page mounting nor React StrictMode's second effect pass
     // in development counts as a switch, and a selection that arrived by
     // link is kept.
+    // Optimize stays open through a switch, since it reads the history the
+    // filter names; with nothing selected, reporting so would route away from it.
     if (loadedFilter.current !== filterKey) {
       loadedFilter.current = filterKey
-      setSelectedId(null)
+      if (selectedId !== null || !optimizing) setSelectedId(null)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [filterKey, loadEvaluations])
@@ -145,6 +163,10 @@ export default function EvalsPage({
   useEffect(() => {
     setSelectedIdState(evaluationId)
   }, [evaluationId])
+
+  useEffect(() => {
+    setOptimizingState(optimize)
+  }, [optimize])
 
   const listed = evaluations.find(row => row.id === selectedId) ?? null
 
@@ -274,6 +296,16 @@ export default function EvalsPage({
         />
       )}
 
+      {optimizing && (
+        <OptimizeView
+          execution={cloudFilter ? 'cloud' : undefined}
+          onClose={() => {
+            setOptimizing(false)
+            optimizeButton.current?.focus()
+          }}
+        />
+      )}
+
       <Card role="region" aria-labelledby="eval-list-heading">
         <CardHeader className="flex flex-wrap items-center justify-between gap-3">
           <h2 id="eval-list-heading" className="card-title">
@@ -309,6 +341,17 @@ export default function EvalsPage({
                 Compare models ({checkedIds.length})
               </Button>
             )}
+            <Button
+              ref={optimizeButton}
+              variant="secondary"
+              size="sm"
+              aria-expanded={optimizing}
+              aria-controls="optimize"
+              onClick={() => setOptimizing(!optimizing)}
+              data-testid="eval-optimize-btn"
+            >
+              Optimize
+            </Button>
             {/* A lone filter checkbox sits inline in the header, so it keeps its
                 wrapping label rather than a stacked Field. */}
             <label className="flex items-center gap-2 text-xs font-medium text-muted-foreground cursor-pointer">

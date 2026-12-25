@@ -25,6 +25,7 @@ import type {
   SuiteSummary,
   SuiteVersion,
   EvalStreamEvent,
+  EvaluatedSuiteList,
   EvaluationDetail,
   EvaluationListParams,
   EvaluationRequest,
@@ -46,6 +47,8 @@ import type {
   McpTestResult,
   ModelComparison,
   ModelListResponse,
+  OptimizeParams,
+  OptimizePreview,
   Page,
   RunDetail,
   RunListFilters,
@@ -234,6 +237,36 @@ const evaluations = {
   ): Promise<ModelComparison> =>
     http.get<ModelComparison>('/evaluations/compare', {
       query: { ids, baseline: options.baseline },
+      signal: options.signal
+    }),
+
+  /** `GET /evaluations/suites` — the named suites in the history, for Optimize to start from. */
+  suites: (
+    params: Pick<OptimizeParams, 'execution'> = {},
+    options: CallOptions = {}
+  ): Promise<EvaluatedSuiteList> =>
+    http.get<EvaluatedSuiteList>('/evaluations/suites', {
+      query: { execution: params.execution },
+      signal: options.signal
+    }),
+
+  /**
+   * `GET /evaluations/optimize?suite=..` — the suite's evaluations that can be read together,
+   * why the others cannot, and with both arms their results paired case by case. Reads stored
+   * results only. A 400 names what is wrong with the request (`optimize_window_inverted`,
+   * `optimize_window_invalid`, `optimize_arm_selection_incomplete`, `optimize_same_arm`,
+   * `optimize_unknown_arm`: an arm with nothing compatible in the window).
+   */
+  optimize: (params: OptimizeParams, options: CallOptions = {}): Promise<OptimizePreview> =>
+    http.get<OptimizePreview>('/evaluations/optimize', {
+      query: {
+        suite: params.suite,
+        since: params.since,
+        until: params.until,
+        reference_arm: params.reference_arm,
+        candidate_arm: params.candidate_arm,
+        execution: params.execution
+      },
       signal: options.signal
     }),
 

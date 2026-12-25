@@ -111,3 +111,16 @@ describe('compare routes', () => {
     expect(routeHash({ tab: 'evals', compareIds: ['only'] })).toBe('#/evals')
   })
 })
+
+describe('the Optimize route', () => {
+  it('opens Optimize on the Evals tab, and round-trips', () => {
+    expect(parseRoute('#/evals/optimize')).toEqual({ tab: 'evals', optimize: true })
+    expect(routeHash({ tab: 'evals', optimize: true })).toBe('#/evals/optimize')
+  })
+
+  it('is only that word, and only on the Evals tab', () => {
+    expect(parseRoute('#/evals/optimized')).toEqual({ tab: 'evals', evaluationId: 'optimized' })
+    expect(parseRoute('#/history/optimize')).toEqual({ tab: 'history' })
+    expect(routeHash({ tab: 'history', optimize: true })).toBe('#/history')
+  })
+})

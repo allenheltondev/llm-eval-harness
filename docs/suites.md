@@ -283,6 +283,81 @@ proves a fallback still *works*, only that what was proven is what would run; re
 `--all-arms` and saving again is what makes a stale plan current. Prompt files are read the same
 way they are for a run, so a reworded prompt file is caught.
 
+## Optimizing from history
+
+A suite's past evaluations are evidence you have already paid for. But a suite keeps its name
+while its cases, its rubric and its threshold change, so they cannot simply be added up.
+**Optimize**, on the Evals tab (`#/evals/optimize`), finds the ones that can be read together and
+accounts for every one that cannot. It reads stored results only: nothing is run.
+
+1. Pick a source suite (one with a `name`) and, if you like, a window.
+2. Read the preview: each compatible evaluation with its passes, failures, errors and missing
+   results counted apart, and the evaluations left out, by reason.
+3. Choose a reference arm and a candidate arm to see both results for every case.
+
+It reads the history the list below it shows: local evaluations, or the cloud lane's with
+**Cloud** ticked. Only the newest 1,000 evaluations are read, and the preview says when there
+were more.
+
+### What counts as compatible
+
+The newest completed evaluation in the window says what the suite *is*. Another one is compatible
+when all of this matches it:
+
+| | Must match |
+|---|---|
+| Cases | The same case ids, in any order, and every field of every case except its `category`. |
+| Rubric | `rubric`, the judge's `provider`, `model_id` and `system_prompt`, and the `panel` (in any order). |
+| Threshold | `pass_threshold`. |
+
+The model, its system prompt, `repeats`, the arm and the tags may differ: those are what you are
+comparing. Each evaluation left out has one reason, the first of these that holds:
+
+| Reason | Meaning |
+|---|---|
+| `restricted` | It belongs to another user. It is counted, and nothing else about it is given, its id included. Only on a stack with sign-in. |
+| `not_suite` | It is a `determinism` or `grade` evaluation. |
+| `different_suite` | It ran a suite with another name, or none. |
+| `outside_window` | It ran before the window starts or after it ends. Both ends are included. |
+| `incomplete` | It is still running, failed or was cancelled, or has no result. |
+| `malformed` | A case id is missing, blank or used twice, there are no cases, the threshold is not a number, or its time or result cannot be read. |
+| `incompatible_case_definition` | A case was added, removed or changed. |
+| `incompatible_rubric` | Something else judged it. |
+| `incompatible_threshold` | A pass meant something else. |
+
+### Pairing two arms
+
+Each case shows every result each arm has for it, under the evaluation that produced it. Repeats
+are never pooled across evaluations. A result is one of four things, and only the first two are
+verdicts: `passed`, `failed`, `error` (the case never ran, or its answer was never judged) or
+`missing` (the evaluation has no result for it, which does not exclude the evaluation).
+
+A case is **paired** only when each arm has exactly one compatible evaluation and both reached a
+verdict. With two evaluations of one arm there is no telling which was meant, so narrow the window
+until it holds one of each. Arms are matched by name, so an evaluation run without one (`arms:` or
+`matrix:` with `--all-arms` [names them](#fallback-readiness)) counts as compatible but cannot be
+paired.
+
+### The API
+
+`GET /api/v1/evaluations/suites` lists the suites to choose from, as `{items: [{name, evaluations,
+first_ts, last_ts}], truncated}`. `GET /api/v1/evaluations/optimize` is the selection:
+
+| Parameter | |
+|---|---|
+| `suite` | The suite's `name`. Required. |
+| `since`, `until` | The window, ISO 8601, both ends included. No offset means UTC, and a date on its own is that whole day. |
+| `reference_arm`, `candidate_arm` | Both, or neither. |
+| `execution` | `cloud` reads the cloud lane's history. |
+
+It answers `{source, window, compatible, exclusions, arms, paired, truncated}`: `source` is what
+the suite was taken to be, with a fingerprint of its cases and of its rubric, and `paired` is there
+only when both arms were given. A suite with no history is an empty preview. A `400` says what is
+wrong with the request: `optimize_window_inverted`, `optimize_window_invalid`,
+`optimize_arm_selection_incomplete`, `optimize_same_arm` or `optimize_unknown_arm` (the arm has no
+compatible evaluation in the window). Who is asking is taken from the verified token, never from
+the request.
+
 ## Assertions
 
 Some requirements do not need a judge: “must mention store credit”, “must be

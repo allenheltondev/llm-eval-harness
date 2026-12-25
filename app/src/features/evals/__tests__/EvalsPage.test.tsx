@@ -17,6 +17,7 @@ const healthMock = vi.fn().mockResolvedValue({
 
 const getEvaluationMock = vi.fn()
 const compareEvaluationsMock = vi.fn()
+const suitesMock = vi.fn()
 
 vi.mock('../../../api', async importOriginal => {
   const actual = await importOriginal<typeof import('../../../api')>()
@@ -30,7 +31,8 @@ vi.mock('../../../api', async importOriginal => {
       evaluations: {
         ...actual.api.evaluations,
         get: getEvaluationMock,
-        compare: compareEvaluationsMock
+        compare: compareEvaluationsMock,
+        suites: suitesMock
       }
     }
   }
@@ -41,9 +43,11 @@ const {
   DEFAULT_RUN_CONFIG,
   DEFAULT_SETTINGS,
   INITIAL_EVAL_STATE,
+  INITIAL_OPTIMIZE_STATE,
   useEvalStore,
   useMcpServerStore,
   useModelStore,
+  useOptimizeStore,
   useRunConfigStore,
   useSettingsStore
 } = await import('../../../stores')
@@ -111,6 +115,9 @@ beforeEach(() => {
   getEvaluationMock.mockReset()
   compareEvaluationsMock.mockReset()
   compareEvaluationsMock.mockReturnValue(new Promise(() => {}))
+  suitesMock.mockReset()
+  suitesMock.mockReturnValue(new Promise(() => {}))
+  useOptimizeStore.setState({ ...INITIAL_OPTIMIZE_STATE })
   loadEvaluations.mockClear()
   loadMoreEvaluations.mockClear()
   refreshEvaluation.mockClear()
@@ -594,6 +601,79 @@ describe('EvalsPage: comparing models', () => {
     fireEvent.click(screen.getByTestId('model-compare-close'))
 
     expect(screen.getByTestId('evals-page')).toBeInTheDocument()
+  })
+})
+
+describe('EvalsPage: Optimize', () => {
+  const button = () => screen.getByRole('button', { name: 'Optimize' })
+
+  it('is offered whatever is in the list, and reads nothing until it is opened', () => {
+    useEvalStore.setState({ evaluations: [] })
+    render(<EvalsPage />)
+
+    expect(button()).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.queryByRole('region', { name: 'Optimize' })).not.toBeInTheDocument()
+    expect(suitesMock).not.toHaveBeenCalled()
+  })
+
+  it('opens and closes from its button, telling the address bar', () => {
+    const onOptimize = vi.fn()
+    render(<EvalsPage onOptimize={onOptimize} />)
+
+    fireEvent.click(button())
+    expect(screen.getByRole('region', { name: 'Optimize' })).toBeInTheDocument()
+    expect(button()).toHaveAttribute('aria-expanded', 'true')
+    expect(suitesMock).toHaveBeenCalledTimes(1)
+    expect(onOptimize).toHaveBeenLastCalledWith(true)
+
+    fireEvent.click(button())
+    expect(screen.queryByRole('region', { name: 'Optimize' })).not.toBeInTheDocument()
+    expect(onOptimize).toHaveBeenLastCalledWith(false)
+  })
+
+  it('hands the focus back to its button when it is closed from inside', () => {
+    render(<EvalsPage optimize />)
+    expect(button()).not.toHaveFocus()
+
+    fireEvent.click(screen.getByTestId('optimize-close'))
+
+    expect(screen.queryByTestId('optimize')).not.toBeInTheDocument()
+    expect(button()).toHaveFocus()
+  })
+
+  it('follows its link, and leaves with it', () => {
+    const { rerender } = render(<EvalsPage optimize />)
+    expect(screen.getByTestId('optimize')).toBeInTheDocument()
+
+    // A link out of it: to an evaluation it lists.
+    rerender(<EvalsPage evaluationId="eval-completed" />)
+
+    expect(screen.queryByTestId('optimize')).not.toBeInTheDocument()
+    expect(screen.getByTestId('eval-detail')).toBeInTheDocument()
+  })
+
+  it('reads the history the Cloud filter names, and stays open when that changes', () => {
+    const onSelectEvaluation = vi.fn()
+    render(<EvalsPage optimize onSelectEvaluation={onSelectEvaluation} />)
+    expect(suitesMock).toHaveBeenLastCalledWith({ execution: undefined }, expect.anything())
+
+    fireEvent.click(screen.getByTestId('eval-cloud-filter'))
+
+    expect(suitesMock).toHaveBeenLastCalledWith({ execution: 'cloud' }, expect.anything())
+    expect(screen.getByTestId('optimize')).toBeInTheDocument()
+    // Reporting "nothing selected" would navigate to #/evals, away from it.
+    expect(onSelectEvaluation).not.toHaveBeenCalled()
+  })
+
+  it('still drops an evaluation that was open beside it when the filter changes', () => {
+    const onSelectEvaluation = vi.fn()
+    render(
+      <EvalsPage optimize evaluationId="eval-completed" onSelectEvaluation={onSelectEvaluation} />
+    )
+
+    fireEvent.click(screen.getByTestId('eval-cloud-filter'))
+
+    expect(onSelectEvaluation).toHaveBeenLastCalledWith(null)
   })
 })
 
