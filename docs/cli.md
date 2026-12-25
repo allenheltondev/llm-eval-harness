@@ -879,6 +879,37 @@ which take only a Cognito session, never an MCP key. Locally, with sign-in off, 
 no keys: the MCP server is open on localhost. What a key reaches, and how to connect a
 client with one, is in [docs/mcp-server.md](mcp-server.md).
 
+## `optimize`
+
+A **smoke suite** is a runnable subset of a suite: the cases an optimization kept, in suite order,
+renamed `NAME-smoke`. `optimize export` writes it beside the suite with a separate, versioned
+**report** that says what the selection was about (the source's fingerprint, each kept case's
+definition fingerprint, the tags it covers). Nothing is overwritten: both outputs must be new files.
+
+```bash
+nimbus optimize export suite.yaml --case refund-window --case sunday-hours
+#   -> suite-smoke.yaml        runnable: nimbus eval --suite suite-smoke.yaml
+#   -> suite-smoke.report.json
+nimbus optimize recheck suite-smoke.report.json suite.yaml
+nimbus optimize recheck suite-smoke.report.json suite.yaml --comparisons new-runs.json
+```
+
+`export` keeps `repeats`, `pass_threshold`, `run_config`, every case's `assert` checks and the
+file's `rubric`, `grader` and `arms:`, and redacts credential-named keys (`api_key`, `Authorization`,
+`password`, `token`, `secret`) wherever they appear. It checks the smoke suite with the loader
+`eval --suite` uses, and refuses a selection it cannot write: no cases, a case the suite does not
+have, or a `--require-tag` none of the kept cases carries. A suite whose arms read prompt files is
+written beside the suite, because those paths are relative to it. `--out` and `--report` choose
+the paths; `--json` prints the summary.
+
+`recheck` reads the report back against the suite as it is now, and against any new history in
+`--comparisons` (a JSON or YAML list of comparisons, each `{id, reference, candidate}` with per-case
+outcomes). It lists what has drifted: `changed_cases` (a kept case was reworded; a `category`
+relabel is not a change), `missing_cases`, `lost_tag_coverage` (a required tag, from the report or
+from `--require-tag` on recheck, that no kept case carries now), `newly_missed_regressions` (a new
+regression no kept case catches) and `missing_source_configuration`. Any drift makes the report
+stale, and the exit code is `3`, as for `plan check`; `--json` gives the whole document.
+
 ## `runs`, `show`
 
 ```bash
