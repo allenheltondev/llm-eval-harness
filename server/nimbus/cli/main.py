@@ -47,6 +47,7 @@ from nimbus.cli import (
     commands,
     keys_commands,
     mcp_commands,
+    optimize,
     remote,
 )
 from nimbus.cli.commands import EXIT_CANCELLED, EXIT_FAILED
@@ -78,6 +79,7 @@ COMMANDS: dict[str, Command] = {
     "promote": commands.promote,
     "compare": commands.compare_stored,
     "plan": commands.plan,
+    "optimize": optimize.optimize,
     "serve": commands.serve,
     "login": commands.login,
     "logout": commands.logout,
@@ -453,6 +455,8 @@ def build_parser() -> argparse.ArgumentParser:
     mcp_test.add_argument("id", help="the server's id")
 
     keys_commands.add_parser(subparsers, output)
+
+    optimize.add_parser(subparsers, output)
 
     bench_parser = subparsers.add_parser(
         "bench",
