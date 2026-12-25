@@ -1937,3 +1937,68 @@ export interface MintedMcpKey {
   key: string
   info: McpKey
 }
+
+/* -------------------------------------------------------------------------- */
+/* Suite optimization: smoke-suite export and drift recheck (#120).            */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The optimization report: a separate, versioned record of what an export
+ * selected and from what. Extra fields are allowed and kept.
+ */
+export interface OptimizeReport {
+  version: number
+  kind: string
+  created_at: string
+  source: {
+    name?: string | null
+    fingerprint?: string | null
+    case_fingerprints?: Record<string, string>
+  }
+  selected_case_ids: string[]
+  covered_tags: string[]
+  constraints: { required_tags?: string[]; [field: string]: unknown }
+  source_evaluation_ids: string[]
+  /** Paths of credential fields left out of the exported suite (never their values). */
+  redacted_fields?: string[]
+  [field: string]: unknown
+}
+
+/** `POST /optimize/export` body: the source suite and the cases to keep. */
+export interface OptimizeExportRequest {
+  suite: object
+  selected_ids: string[]
+  required_tags?: string[]
+}
+
+/** `POST /optimize/export` response: a runnable smoke suite and its report. */
+export interface OptimizeExportResult {
+  suite: Record<string, unknown>
+  report: OptimizeReport
+}
+
+/** `POST /optimize/recheck` body. `required_tags` overrides the report's own. */
+export interface OptimizeRecheckRequest {
+  report: object
+  suite: object
+  required_tags?: string[]
+  new_comparisons?: Array<Record<string, unknown>>
+}
+
+/** What changed since the export. Every list is empty when there is no drift. */
+export interface OptimizeDrift {
+  changed_cases: string[]
+  missing_cases: string[]
+  lost_tag_coverage: string[]
+  newly_missed_regressions: string[]
+  missing_source_configuration: string[]
+}
+
+/** `POST /optimize/recheck` response: any drift makes the report stale. */
+export interface OptimizeRecheckResult {
+  stale: boolean
+  refresh_offered: boolean
+  reasons: Array<{ code: string; message: string }>
+  drift: OptimizeDrift
+  selected_case_ids: string[]
+}

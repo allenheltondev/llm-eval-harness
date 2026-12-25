@@ -410,3 +410,19 @@ def test_recheck_does_not_mutate_its_inputs():
 
     assert result["report"] == report_before
     assert suite == suite_before
+
+
+def test_a_suite_as_stored_on_an_evaluation_exports_and_round_trips():
+    """History keeps assertions in canonical form (``type`` plus fields); they must export."""
+    stored = source_suite(rubric=None)
+    del stored["rubric"]
+    stored["cases"][0]["assert"] = [
+        {"type": "contains", "value": "14 days", "case_sensitive": True}
+    ]
+
+    smoke = export(stored, selected=["refund"])["suite"]
+
+    assert smoke["cases"][0]["assert"] == [
+        {"type": "contains", "value": "14 days", "case_sensitive": True}
+    ]
+    assert loadable(smoke).cases[0].assert_[0].type == "contains"

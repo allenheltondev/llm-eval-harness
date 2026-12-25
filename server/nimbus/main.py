@@ -18,6 +18,7 @@ from nimbus.routers import (
     mcp,
     mcp_keys,
     models,
+    optimize,
     runs,
     suites,
     tools,
@@ -77,6 +78,7 @@ def create_app() -> FastAPI:
     app.include_router(agent_jobs.router, prefix=API_PREFIX, dependencies=protected)
     app.include_router(benches.router, prefix=API_PREFIX, dependencies=protected)
     app.include_router(suites.router, prefix=API_PREFIX, dependencies=protected)
+    app.include_router(optimize.router, prefix=API_PREFIX, dependencies=protected)
     app.include_router(installation_settings.router, prefix=API_PREFIX, dependencies=protected)
     app.include_router(mcp_keys.router, prefix=API_PREFIX, dependencies=protected)
 

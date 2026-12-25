@@ -10,7 +10,7 @@
  * status right after a cancel.
  */
 
-import { useEffect, useRef, useState, type MouseEvent } from 'react'
+import { useEffect, useMemo, useRef, useState, type MouseEvent } from 'react'
 import {
   Alert,
   Badge,
@@ -31,6 +31,7 @@ import EvaluationDetailView, { sourceLabel } from './EvaluationDetailView'
 import EvaluationTags from './EvaluationTags'
 import ModelComparisonView from './ModelComparisonView'
 import OptimizePanel from './OptimizePanel'
+import OptimizeExportPanel, { type StoredSuiteWithRubric } from './OptimizeExportPanel'
 import { useEvalStore } from '../../stores'
 import { api } from '../../api'
 import type { EvaluationDetail, EvaluationListParams, EvaluationStatus } from '../../api'
@@ -71,6 +72,22 @@ interface EvalsPageProps {
 const MAX_COMPARED = 6
 
 /** A suite evaluation that has stopped running, so it has a result to compare. */
+/** The latest stored definition of each suite in the history, with its rubric when set. */
+function latestStoredSuites(rows: EvaluationDetail[]): StoredSuiteWithRubric[] {
+  const latest = new Map<string, { ts: string; suite: StoredSuiteWithRubric }>()
+  for (const row of rows) {
+    const suite = row.config.suite
+    if (!suite?.name) continue
+    const seen = latest.get(suite.name)
+    if (seen && seen.ts >= row.ts) continue
+    latest.set(suite.name, {
+      ts: row.ts,
+      suite: { ...suite, ...(row.config.rubric ? { rubric: row.config.rubric } : {}) }
+    })
+  }
+  return [...latest.values()].map(entry => entry.suite)
+}
+
 function isComparable(row: EvaluationDetail): boolean {
   return row.kind === 'suite' && !isCancellable(row.status)
 }
@@ -82,6 +99,7 @@ export default function EvalsPage({
   onCompare
 }: EvalsPageProps = {}) {
   const evaluations = useEvalStore(state => state.evaluations)
+  const storedSuites = useMemo(() => latestStoredSuites(evaluations), [evaluations])
   const listLoading = useEvalStore(state => state.listLoading)
   const listError = useEvalStore(state => state.listError)
   const nextCursor = useEvalStore(state => state.nextCursor)
@@ -285,6 +303,8 @@ export default function EvalsPage({
         ]}
         execution={cloudFilter ? 'cloud' : undefined}
       />
+
+      <OptimizeExportPanel suites={storedSuites} />
 
       <Card role="region" aria-labelledby="eval-list-heading">
         <CardHeader className="flex flex-wrap items-center justify-between gap-3">

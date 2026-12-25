@@ -749,6 +749,27 @@ a missing result, an error and a failure are kept distinct. The same selection
 is `GET /api/v1/evaluations/optimize-history?suite_name=…` (with `since`,
 `until`, `reference_arm`, `candidate_arm` and `execution=cloud` as needed).
 
+### Exporting a smoke suite
+
+Selected cases can be exported as a **runnable smoke suite** with a separate
+**optimization report**, from the CLI (`nimbus optimize export`) or the Evals
+tab (**Export a smoke suite**). The suite keeps each selected case's assertions,
+and the suite's repeats, pass threshold, gate, run config, rubric and arms. It
+never carries a credential, and the source suite is never written.
+
+The report records what was selected and from what: the source's name and
+fingerprints, each case's definition fingerprint, the constraints, and the tags
+covered. Reopening it later (`nimbus optimize recheck`, or **Check for drift**
+in the web app) compares it with the suite as it is now and says what drifted:
+changed or missing cases, lost required tags, or new history with a regression
+no selected case catches. A stale report offers a refresh, which exports the
+still-present cases again. The report's version is `1`; a newer report is
+refused rather than misread. See [docs/cli.md](cli.md#optimize).
+
+A case's definition is its input, expected answer, criteria, assertions, judge
+flag and `critical` flag. Its `category` and `tags` are labels, so relabelling a
+case is not drift.
+
 ## Not built yet
 
 - **Launching suites from the web UI.** A suite evaluation already appears in

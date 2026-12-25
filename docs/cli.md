@@ -910,6 +910,33 @@ The result is read back before anything is written; a case id already in the sui
 not being the last key, or `cases` written inline as `[ ... ]` are refused with the case printed
 for you to place by hand, and the file is left untouched.
 
+## `optimize`
+
+```bash
+nimbus optimize export support.yaml --case refund --case hours --required-tag billing
+nimbus optimize recheck support-smoke.report.json --suite support.yaml [--comparisons new.json]
+```
+
+`export` writes the selected cases of a suite as a runnable smoke suite
+(`support-smoke.yaml`, its name suffixed `-smoke`) and a separate, versioned
+report beside it (`support-smoke.report.json`). The cases keep their order in the
+suite; repeats, assertions, gate, run config, rubric and arms carry over. Keys
+that name a credential (an API key, an `Authorization` header, a password or a
+token) are left out, and their paths are listed in the report's
+`redacted_fields`. The source suite is never written; an existing output is
+refused unless `--force`.
+
+`recheck` says whether the report still describes the suite: a selected case
+that changed or went missing, a required tag no selected case covers any more,
+a report with no source name or fingerprint, or (with `--comparisons`, a JSON
+list of comparisons with per-case `passed`/`failed` outcomes) new history with a
+regression no selected case catches. Any of these is stale: it exits `3` and
+offers a refresh, which is `export` again. `--required-tag` overrides the tags
+the report recorded. `--json` prints the result on stdout.
+
+Both run offline and call no model. The same operations are in the web app's
+Evals tab, under **Export a smoke suite**.
+
 ## `serve`
 
 ```bash

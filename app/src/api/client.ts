@@ -47,6 +47,10 @@ import type {
   ModelComparison,
   OptimizeHistoryParams,
   OptimizeHistoryPreview,
+  OptimizeExportRequest,
+  OptimizeExportResult,
+  OptimizeRecheckRequest,
+  OptimizeRecheckResult,
   ModelListResponse,
   Page,
   RunDetail,
@@ -532,6 +536,17 @@ const mcpKeys = {
 
 /* -------------------------------------------------------------------------- */
 
+/** `/optimize`: a smoke suite from selected cases, and drift checks on its report (#120). */
+const optimize = {
+  /** `POST /optimize/export` -> `{suite, report}`. Stores nothing; the caller downloads both. */
+  export: (body: OptimizeExportRequest, options: CallOptions = {}): Promise<OptimizeExportResult> =>
+    http.post<OptimizeExportResult>('/optimize/export', body, { signal: options.signal }),
+
+  /** `POST /optimize/recheck` -> drift, its reasons, and whether to offer a refresh. */
+  recheck: (body: OptimizeRecheckRequest, options: CallOptions = {}): Promise<OptimizeRecheckResult> =>
+    http.post<OptimizeRecheckResult>('/optimize/recheck', body, { signal: options.signal })
+}
+
 /** `GET /health` — never raises server-side. */
 const health = (options: CallOptions = {}): Promise<HealthResponse> =>
   http.get<HealthResponse>('/health', { signal: options.signal })
@@ -548,7 +563,8 @@ export const api = {
   benchmarks,
   benches,
   suites,
-  settings
+  settings,
+  optimize
 }
 
 export type Api = typeof api
