@@ -722,6 +722,100 @@ export interface OptimizeHistoryParams {
   execution?: 'cloud'
 }
 
+/** One arm's pass rate: passes over the verdicts it was computed on (#116). */
+export interface OptimizeRate {
+  passed: number
+  denominator: number
+  /** `null` when no comparison gave this arm a verdict for the case. */
+  rate: number | null
+}
+
+/** Columns the server can sort the reliability table by. */
+export type OptimizeSortKey =
+  | 'id'
+  | 'candidate_pass_rate'
+  | 'regressions_caught'
+  | 'cost_mean'
+  | 'evidence'
+
+/** Cost or duration of one case: totals over the comparisons where it was recorded. */
+export interface OptimizeMeasure {
+  total: number | null
+  mean: number | null
+  denominator: number
+  /** Comparisons where it was not recorded. Never counted as zero. */
+  missing: number
+}
+
+/** One case's reliability over the paired comparisons (`evals/optimize_reliability.py`). */
+export interface OptimizeCaseReliability {
+  id: string
+  tags: string[]
+  category: string | null
+  critical: boolean
+  evidence: {
+    comparisons: number
+    paired: number
+    reference: number
+    candidate: number
+    errors: number
+    missing: number
+    low_evidence: boolean
+  }
+  pass_rate: { reference: OptimizeRate; candidate: OptimizeRate }
+  /** Candidate rate minus reference rate, or `null` when either is unknown. */
+  arm_difference: number | null
+  repeat_disagreement: { disagreements: number; observations: number; rate: number | null }
+  cost: OptimizeMeasure
+  duration: OptimizeMeasure
+  regressions: {
+    caught: number
+    unique: number
+    comparison_ids: string[]
+    unique_comparison_ids: string[]
+  }
+  failure_patterns: Array<{ pattern: string; count: number; comparison_ids: string[] }>
+}
+
+/** Overlap between two cases, on the comparisons where both are paired. */
+export interface OptimizeOverlapPair {
+  left: string
+  right: string
+  shared_denominator: number
+  both_caught: number
+  only_left: number
+  only_right: number
+  jaccard: number | null
+}
+
+/** `GET /evaluations/optimize-reliability` — per-case reliability for one arm pair (#116). */
+export interface OptimizeReliability {
+  cases: OptimizeCaseReliability[]
+  overlap: OptimizeOverlapPair[]
+  exclusions: Array<{
+    evaluation_id: string | null
+    reason: string
+    message: string
+  }>
+  sort: { by: OptimizeSortKey; descending: boolean }
+  totals: { cases: number; comparisons: number; excluded: number; regressions: number }
+  source: OptimizeHistoryPreview['source']
+  reference_arm: string
+  candidate_arm: string
+  truncated: boolean
+}
+
+export interface OptimizeReliabilityParams {
+  suite_name: string
+  reference_arm: string
+  candidate_arm: string
+  since?: string
+  until?: string
+  execution?: 'cloud'
+  sort_by?: OptimizeSortKey
+  descending?: boolean
+}
+
 /** Local determinism metrics merged with the judge's metrics (`evals/metrics.py`). */
 export interface EvaluationMetrics {
   runs_analyzed?: number

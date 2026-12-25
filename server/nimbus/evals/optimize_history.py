@@ -214,6 +214,7 @@ def _case_outcome(case_id: str, result_case: Mapping[str, Any] | None) -> dict[s
         "repeats": list(result_case.get("repeats") or []),
         "run_ids": list(result_case.get("run_ids") or []),
         **({"error": result_case.get("error")} if result_case.get("error") else {}),
+        **({"reasoning": result_case.get("reasoning")} if result_case.get("reasoning") else {}),
     }
 
 

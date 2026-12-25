@@ -47,6 +47,8 @@ import type {
   ModelComparison,
   OptimizeHistoryParams,
   OptimizeHistoryPreview,
+  OptimizeReliability,
+  OptimizeReliabilityParams,
   ModelListResponse,
   Page,
   RunDetail,
@@ -248,6 +250,19 @@ const evaluations = {
     options: CallOptions = {}
   ): Promise<OptimizeHistoryPreview> =>
     http.get<OptimizeHistoryPreview>('/evaluations/optimize-history', {
+      query: { ...params },
+      signal: options.signal
+    }),
+
+  /**
+   * `GET /evaluations/optimize-reliability` — per-case reliability, regressions and
+   * overlap for one reference/candidate arm pair, sorted server-side (#116).
+   */
+  optimizeReliability: (
+    params: OptimizeReliabilityParams,
+    options: CallOptions = {}
+  ): Promise<OptimizeReliability> =>
+    http.get<OptimizeReliability>('/evaluations/optimize-reliability', {
       query: { ...params },
       signal: options.signal
     }),

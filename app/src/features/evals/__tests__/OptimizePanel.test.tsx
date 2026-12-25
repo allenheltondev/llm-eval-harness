@@ -5,9 +5,10 @@
 
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
-import type { OptimizeHistoryPreview } from '../../../api'
+import type { OptimizeHistoryPreview, OptimizeReliability } from '../../../api'
 
 const optimizeMock = vi.fn()
+const reliabilityMock = vi.fn()
 
 vi.mock('../../../api', async importOriginal => {
   const actual = await importOriginal<typeof import('../../../api')>()
@@ -15,10 +16,60 @@ vi.mock('../../../api', async importOriginal => {
     ...actual,
     api: {
       ...actual.api,
-      evaluations: { ...actual.api.evaluations, optimizeHistory: optimizeMock }
+      evaluations: {
+        ...actual.api.evaluations,
+        optimizeHistory: optimizeMock,
+        optimizeReliability: reliabilityMock
+      }
     }
   }
 })
+
+function reliability(overrides: Partial<OptimizeReliability> = {}): OptimizeReliability {
+  return {
+    cases: [
+      {
+        id: 'refund',
+        tags: [],
+        category: null,
+        critical: false,
+        evidence: {
+          comparisons: 1,
+          paired: 1,
+          reference: 1,
+          candidate: 1,
+          errors: 0,
+          missing: 0,
+          low_evidence: true
+        },
+        pass_rate: {
+          reference: { passed: 1, denominator: 1, rate: 1 },
+          candidate: { passed: 0, denominator: 1, rate: 0 }
+        },
+        arm_difference: -1,
+        repeat_disagreement: { disagreements: 0, observations: 0, rate: null },
+        cost: { total: null, mean: null, denominator: 0, missing: 1 },
+        duration: { total: null, mean: null, denominator: 0, missing: 1 },
+        regressions: {
+          caught: 1,
+          unique: 1,
+          comparison_ids: ['eval-ref vs eval-cand'],
+          unique_comparison_ids: ['eval-ref vs eval-cand']
+        },
+        failure_patterns: []
+      }
+    ],
+    overlap: [],
+    exclusions: [],
+    sort: { by: 'id', descending: false },
+    totals: { cases: 1, comparisons: 1, excluded: 0, regressions: 1 },
+    source: null,
+    reference_arm: 'reference',
+    candidate_arm: 'candidate',
+    truncated: false,
+    ...overrides
+  }
+}
 
 const OptimizePanel = (await import('../OptimizePanel')).default
 
@@ -76,6 +127,7 @@ function preview(overrides: Partial<OptimizeHistoryPreview> = {}): OptimizeHisto
 
 beforeEach(() => {
   optimizeMock.mockReset()
+  reliabilityMock.mockReset()
 })
 
 describe('OptimizePanel', () => {
@@ -115,6 +167,69 @@ describe('OptimizePanel', () => {
       reference_arm: 'candidate',
       candidate_arm: 'reference'
     })
+  })
+
+  it('shows the case reliability table once arms are paired, and re-sorts on request', async () => {
+    optimizeMock.mockResolvedValueOnce(preview()).mockResolvedValueOnce(
+      preview({
+        paired: {
+          reference_arm: 'reference',
+          candidate_arm: 'candidate',
+          reference_evaluations: ['eval-ref'],
+          candidate_evaluations: ['eval-cand'],
+          cases: [],
+          paired_cases: 1
+        }
+      })
+    )
+    reliabilityMock
+      .mockResolvedValueOnce(reliability())
+      .mockResolvedValueOnce(reliability({ sort: { by: 'candidate_pass_rate', descending: true } }))
+    render(<OptimizePanel suiteNames={['support']} />)
+    fireEvent.click(screen.getByTestId('optimize-preview-btn'))
+    await waitFor(() => expect(screen.getByTestId('optimize-paired-btn')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('optimize-paired-btn'))
+    await waitFor(() => expect(screen.getByTestId('reliability-table')).toBeInTheDocument())
+    // The preview lists the candidate arm first, so it is the default reference.
+    expect(reliabilityMock).toHaveBeenLastCalledWith({
+      suite_name: 'support',
+      reference_arm: 'candidate',
+      candidate_arm: 'reference',
+      sort_by: 'id',
+      descending: false
+    })
+    fireEvent.click(screen.getByTestId('reliability-sort-candidate_pass_rate'))
+    await waitFor(() => expect(reliabilityMock).toHaveBeenCalledTimes(2))
+    expect(reliabilityMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({ sort_by: 'candidate_pass_rate', descending: true })
+    )
+    expect(screen.getByTestId('optimize-paired-summary')).toBeInTheDocument()
+  })
+
+  it('keeps the paired summary when the reliability request fails', async () => {
+    optimizeMock.mockResolvedValueOnce(preview()).mockResolvedValueOnce(
+      preview({
+        paired: {
+          reference_arm: 'reference',
+          candidate_arm: 'candidate',
+          reference_evaluations: ['eval-ref'],
+          candidate_evaluations: ['eval-cand'],
+          cases: [],
+          paired_cases: 1
+        }
+      })
+    )
+    reliabilityMock.mockRejectedValueOnce(new Error('reliability boom'))
+    render(<OptimizePanel suiteNames={['support']} />)
+    fireEvent.click(screen.getByTestId('optimize-preview-btn'))
+    await waitFor(() => expect(screen.getByTestId('optimize-paired-btn')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('optimize-paired-btn'))
+    await waitFor(() =>
+      expect(screen.getByTestId('optimize-reliability-error')).toHaveTextContent('reliability boom')
+    )
+    expect(screen.getByTestId('optimize-paired-summary')).toBeInTheDocument()
+    expect(screen.queryByTestId('reliability')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('optimize-error')).not.toBeInTheDocument()
   })
 
   it('shows an empty state with no suites and an error state on failure', async () => {

@@ -2,13 +2,20 @@
  * Optimize: pick a source suite and a date window, preview the compatible
  * evaluation history, and select reference/candidate arms for paired
  * outcomes (#115). Reads `GET /evaluations/optimize-history`; the server
- * decides compatibility and explains every exclusion.
+ * decides compatibility and explains every exclusion. Once arms are paired, the
+ * case reliability table reads `GET /evaluations/optimize-reliability` (#116).
  */
 
 import { useState } from 'react'
 import { Alert, Button, Card, CardBody, CardHeader, EmptyState } from '@readysetcloud/ui'
 import { api } from '../../api'
-import type { OptimizeHistoryPreview } from '../../api'
+import type {
+  OptimizeHistoryPreview,
+  OptimizeReliability,
+  OptimizeReliabilityParams,
+  OptimizeSortKey
+} from '../../api'
+import OptimizeReliabilityTable from './OptimizeReliabilityTable'
 
 export interface OptimizePanelProps {
   /** Suite names seen in the loaded evaluation history. */
@@ -17,6 +24,9 @@ export interface OptimizePanelProps {
 }
 
 const inputClass = 'rounded border border-border bg-background px-2 py-1 text-sm'
+
+/** The paired request the reliability table was built from; sorting re-asks it. */
+type ReliabilityQuery = Omit<OptimizeReliabilityParams, 'sort_by' | 'descending'>
 
 export default function OptimizePanel({ suiteNames, execution }: OptimizePanelProps) {
   const [suiteName, setSuiteName] = useState('')
@@ -27,33 +37,71 @@ export default function OptimizePanel({ suiteNames, execution }: OptimizePanelPr
   const [candidateArm, setCandidateArm] = useState('')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [reliability, setReliability] = useState<OptimizeReliability | null>(null)
+  const [reliabilityError, setReliabilityError] = useState<string | null>(null)
+  const [reliabilityQuery, setReliabilityQuery] = useState<ReliabilityQuery | null>(null)
+  const [reliabilitySort, setReliabilitySort] = useState<{
+    by: OptimizeSortKey
+    descending: boolean
+  }>({ by: 'id', descending: false })
 
   const suite = suiteName || suiteNames[0] || ''
+
+  async function fetchReliability(query: ReliabilityQuery, sort: typeof reliabilitySort) {
+    try {
+      const result = await api.evaluations.optimizeReliability({
+        ...query,
+        sort_by: sort.by,
+        descending: sort.descending
+      })
+      setReliability(result)
+      setReliabilityError(null)
+    } catch (caught) {
+      setReliability(null)
+      setReliabilityError(caught instanceof Error ? caught.message : String(caught))
+    }
+  }
 
   async function load(withArms: boolean) {
     if (!suite) return
     setLoading(true)
     setError(null)
+    const scope = {
+      suite_name: suite,
+      ...(since ? { since: new Date(since).toISOString() } : {}),
+      ...(until ? { until: new Date(until).toISOString() } : {}),
+      ...(execution ? { execution } : {})
+    }
     try {
       const result = await api.evaluations.optimizeHistory({
-        suite_name: suite,
-        ...(since ? { since: new Date(since).toISOString() } : {}),
-        ...(until ? { until: new Date(until).toISOString() } : {}),
+        ...scope,
         ...(withArms && referenceArm && candidateArm
           ? { reference_arm: referenceArm, candidate_arm: candidateArm }
-          : {}),
-        ...(execution ? { execution } : {})
+          : {})
       })
       setPreview(result)
       if (!withArms) {
         setReferenceArm(result.arms[0]?.arm ?? '')
         setCandidateArm(result.arms[1]?.arm ?? '')
+        setReliability(null)
+        setReliabilityError(null)
+        setReliabilityQuery(null)
+      } else if (referenceArm && candidateArm) {
+        const query = { ...scope, reference_arm: referenceArm, candidate_arm: candidateArm }
+        setReliabilityQuery(query)
+        await fetchReliability(query, reliabilitySort)
       }
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : String(caught))
     } finally {
       setLoading(false)
     }
+  }
+
+  function sortReliability(by: OptimizeSortKey, descending: boolean) {
+    const sort = { by, descending }
+    setReliabilitySort(sort)
+    if (reliabilityQuery) void fetchReliability(reliabilityQuery, sort)
   }
 
   return (
@@ -239,6 +287,16 @@ export default function OptimizePanel({ suiteNames, execution }: OptimizePanelPr
                 decidable pair ({preview.paired.reference_arm} vs {preview.paired.candidate_arm}
                 ); error and missing outcomes are never counted as failures.
               </p>
+            )}
+
+            {reliabilityError && (
+              <Alert variant="error" data-testid="optimize-reliability-error">
+                {reliabilityError}
+              </Alert>
+            )}
+
+            {preview.paired && reliability && (
+              <OptimizeReliabilityTable summary={reliability} onSort={sortReliability} />
             )}
           </div>
         )}
