@@ -659,6 +659,163 @@ export interface ModelComparison {
   categories?: ComparisonCategory[]
 }
 
+/** One case outcome in compatible history (`evals/optimize_history.py`). */
+export interface OptimizeCaseOutcome {
+  id: string
+  outcome: 'passed' | 'failed' | 'error' | 'missing'
+  status: string | null
+  score: number | null
+  scores: Array<number | null>
+  repeats: SuiteCaseRepeat[]
+  run_ids: string[]
+}
+
+/** `GET /evaluations/optimize-history` — compatible suite history (#115). */
+export interface OptimizeHistoryPreview {
+  source: {
+    suite_name: string
+    definition_fingerprint: string
+    case_ids: string[]
+    pass_threshold: number
+    rubric_fingerprint: string
+    canonical_evaluation_id: string | null
+  } | null
+  window: { since: string | null; until: string | null }
+  compatible: Array<{
+    evaluation_id: string
+    ts: string
+    arm: string
+    status: string
+    repeats: number
+    cases: OptimizeCaseOutcome[]
+    counts: Record<'passed' | 'failed' | 'error' | 'missing', number>
+  }>
+  exclusions: Array<{
+    evaluation_id: string | null
+    reason: string
+    message: string
+    detail?: { changed_cases?: string[] }
+  }>
+  arms: Array<{ arm: string; evaluations: string[]; count: number }>
+  paired?: {
+    reference_arm: string
+    candidate_arm: string
+    reference_evaluations: string[]
+    candidate_evaluations: string[]
+    cases: Array<{
+      id: string
+      reference: Array<OptimizeCaseOutcome & { evaluation_id: string }>
+      candidate: Array<OptimizeCaseOutcome & { evaluation_id: string }>
+      paired: boolean
+    }>
+    paired_cases: number
+  }
+  truncated: boolean
+}
+
+export interface OptimizeHistoryParams {
+  suite_name: string
+  since?: string
+  until?: string
+  reference_arm?: string
+  candidate_arm?: string
+  execution?: 'cloud'
+}
+
+/** One arm's pass rate: passes over the verdicts it was computed on (#116). */
+export interface OptimizeRate {
+  passed: number
+  denominator: number
+  /** `null` when no comparison gave this arm a verdict for the case. */
+  rate: number | null
+}
+
+/** Columns the server can sort the reliability table by. */
+export type OptimizeSortKey =
+  | 'id'
+  | 'candidate_pass_rate'
+  | 'regressions_caught'
+  | 'cost_mean'
+  | 'evidence'
+
+/** Cost or duration of one case: totals over the comparisons where it was recorded. */
+export interface OptimizeMeasure {
+  total: number | null
+  mean: number | null
+  denominator: number
+  /** Comparisons where it was not recorded. Never counted as zero. */
+  missing: number
+}
+
+/** One case's reliability over the paired comparisons (`evals/optimize_reliability.py`). */
+export interface OptimizeCaseReliability {
+  id: string
+  tags: string[]
+  category: string | null
+  critical: boolean
+  evidence: {
+    comparisons: number
+    paired: number
+    reference: number
+    candidate: number
+    errors: number
+    missing: number
+    low_evidence: boolean
+  }
+  pass_rate: { reference: OptimizeRate; candidate: OptimizeRate }
+  /** Candidate rate minus reference rate, or `null` when either is unknown. */
+  arm_difference: number | null
+  repeat_disagreement: { disagreements: number; observations: number; rate: number | null }
+  cost: OptimizeMeasure
+  duration: OptimizeMeasure
+  regressions: {
+    caught: number
+    unique: number
+    comparison_ids: string[]
+    unique_comparison_ids: string[]
+  }
+  failure_patterns: Array<{ pattern: string; count: number; comparison_ids: string[] }>
+}
+
+/** Overlap between two cases, on the comparisons where both are paired. */
+export interface OptimizeOverlapPair {
+  left: string
+  right: string
+  shared_denominator: number
+  both_caught: number
+  only_left: number
+  only_right: number
+  jaccard: number | null
+}
+
+/** `GET /evaluations/optimize-reliability` — per-case reliability for one arm pair (#116). */
+export interface OptimizeReliability {
+  cases: OptimizeCaseReliability[]
+  overlap: OptimizeOverlapPair[]
+  exclusions: Array<{
+    evaluation_id: string | null
+    reason: string
+    message: string
+  }>
+  sort: { by: OptimizeSortKey; descending: boolean }
+  totals: { cases: number; comparisons: number; excluded: number; regressions: number }
+  source: OptimizeHistoryPreview['source']
+  reference_arm: string
+  candidate_arm: string
+  truncated: boolean
+}
+
+export interface OptimizeReliabilityParams {
+  suite_name: string
+  reference_arm: string
+  candidate_arm: string
+  since?: string
+  until?: string
+  execution?: 'cloud'
+  sort_by?: OptimizeSortKey
+  descending?: boolean
+}
+
 /** Local determinism metrics merged with the judge's metrics (`evals/metrics.py`). */
 export interface EvaluationMetrics {
   runs_analyzed?: number
@@ -1598,8 +1755,6 @@ export interface CatalogAgent {
   adapter: string
   model: string
   effort?: string
-  /** Only in `pools`; absent means enabled. */
-  enabled?: boolean
 }
 
 /**
@@ -1615,10 +1770,8 @@ export interface BenchmarkCatalog {
   issues?: { number: number; title: string }[]
   issuesTruncated?: boolean
   repositories?: { repository: string }[]
-  /** The teams (pools with an enabled agent) a team run can name, with those agents. */
-  teams?: { name: string; agents?: CatalogAgent[] }[]
-  /** Every pool with every agent, `enabled` or not; absent from an older Updraft. */
-  pools?: { name: string; agents: CatalogAgent[] }[]
+  /** The teams (pools) a team run can name. */
+  teams?: { name: string }[]
 }
 
 export interface BenchTask {
@@ -1669,8 +1822,6 @@ export interface BenchCellResult {
   trial: number | null
   status: number | null
   disposition: string | null
-  /** Updraft's own words for a refusal, and whether only a new benchmark helps. */
-  message?: string | null
   job_id?: string | null
   base_sha?: string | null
 }
@@ -1701,8 +1852,6 @@ export interface BenchTeamEstimate {
 export interface BenchPreflight {
   benchmark_id: string
   ready: boolean
-  /** The Updraft config version checked; `null` when its catalog could not be read. */
-  config_version?: number | null
   cells: {
     total: number
     dispatched: number
@@ -1728,25 +1877,14 @@ export interface BenchPreflight {
   warnings: BenchPreflightIssue[]
 }
 
-/** A cell that was not sent, and why: its team has no enabled agent, for one. */
-export interface BenchBlockedCell {
-  task_id: string
-  team: string
-  trial: number
-  reasons: { code: string; message: string }[]
-}
-
 export interface BenchDispatchResult {
   benchmark_id: string
   sent: BenchCellResult[]
   refused: BenchCellResult[]
   remaining: number
-  /** Cells waiting for an unanswered trial of their task to name its base, or that another
-   *  dispatch is sending: settled in a later pass. */
+  /** Cells waiting for an unanswered trial of their task to name its base: sent in a later pass. */
   held: number
   total: number
-  /** Cells Nimbus did not send, the same ones on every call of a pass; absent with none. */
-  blocked?: BenchBlockedCell[]
 }
 
 /* -------------------------------------------------------------------------- */

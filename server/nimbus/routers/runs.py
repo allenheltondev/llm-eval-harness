@@ -58,7 +58,7 @@ from nimbus.errors import (
     NotFoundError,
     UpstreamError,
 )
-from nimbus.evals import admission
+from nimbus.evals import admission, optimize_history, optimize_reliability
 from nimbus.evals import cloud as evals_cloud
 from nimbus.evals import compare as evals_compare
 from nimbus.evals import engine as evals_engine
@@ -77,6 +77,7 @@ from nimbus.evals.schemas import EvaluationRequest
 from nimbus.mcp import client as mcp_client
 from nimbus.mcp.store import build_mcp_store
 from nimbus.schemas.runs import EvaluationDetail, Page, RunDetail, RunSummary
+from nimbus.spend import principal_from_claims
 from nimbus.store import history
 from nimbus.store.repo import HistoryRepo, get_history_repo, get_repo
 
@@ -423,6 +424,127 @@ def compare_evaluations(
     """
     loaded = [_load_evaluation(evaluation_id, repo, table).model_dump() for evaluation_id in ids]
     return evals_compare.build_comparison(loaded, baseline=baseline)
+
+
+#: How much history one optimize preview reads before it says it truncated.
+MAX_OPTIMIZE_HISTORY = 500
+
+
+def _suite_history(
+    repo: HistoryRepo, table: EvalTable | None, execution: str | None
+) -> tuple[list[dict], bool]:
+    """Stored suite evaluations for optimization, newest page first, and whether they were cut."""
+    loaded: list[dict] = []
+    cursor: str | None = None
+    truncated = False
+    while True:
+        if execution == "cloud":
+            page = evals_cloud.list_evaluations(
+                evals_cloud.require_table(table), kind="suite", cursor=cursor, limit=100
+            )
+            items, cursor = page.items, page.next_cursor
+            loaded.extend(item.model_dump() for item in items)
+        else:
+            records, cursor = repo.list_evaluations(kind="suite", cursor=cursor, limit=100)
+            loaded.extend(
+                EvaluationDetail.model_validate(record).model_dump() for record in records
+            )
+        if len(loaded) >= MAX_OPTIMIZE_HISTORY:
+            truncated = cursor is not None
+            loaded = loaded[:MAX_OPTIMIZE_HISTORY]
+            break
+        if cursor is None:
+            break
+    return loaded, truncated
+
+
+# Declared before ``/evaluations/{evaluation_id}``, like ``compare`` above.
+@router.get("/evaluations/optimize-history")
+def optimize_history_preview(
+    suite_name: str,
+    since: datetime | None = None,
+    until: datetime | None = None,
+    reference_arm: str | None = None,
+    candidate_arm: str | None = None,
+    execution: str | None = None,
+    repo: HistoryRepo = Depends(get_repo),
+    table: EvalTable | None = Depends(get_eval_table),
+    claims: dict | None = Depends(get_claims),
+):
+    """Preview the compatible history of one suite for optimization (#115).
+
+    Reads stored suite evaluations in the window (either lane, never mixed)
+    and selects those whose case definitions, rubric and pass threshold match
+    the suite's latest completed run, with a reason for every exclusion.
+    Naming both arms adds their paired per-case outcomes. History recorded by
+    another signed-in user is excluded as restricted, without detail.
+    """
+    loaded, truncated = _suite_history(repo, table, execution)
+    principal = principal_from_claims(claims)
+    preview = optimize_history.select_compatible_history(
+        loaded,
+        suite_name=suite_name,
+        since=since,
+        until=until,
+        reference_arm=reference_arm,
+        candidate_arm=candidate_arm,
+        viewer_user=principal.user if principal else None,
+    )
+    preview["truncated"] = truncated
+    return preview
+
+
+@router.get("/evaluations/optimize-reliability")
+def optimize_reliability_preview(
+    suite_name: str,
+    reference_arm: str,
+    candidate_arm: str,
+    since: datetime | None = None,
+    until: datetime | None = None,
+    execution: str | None = None,
+    sort_by: str = "id",
+    descending: bool = False,
+    repo: HistoryRepo = Depends(get_repo),
+    table: EvalTable | None = Depends(get_eval_table),
+    claims: dict | None = Depends(get_claims),
+):
+    """Per-case reliability, regressions, overlap and cost for one arm pair (#116).
+
+    The compatible history of ``suite_name`` (see ``optimize-history``) is paired
+    evaluation by evaluation: each reference evaluation against each candidate
+    evaluation. Each comparison is then summarized per case: evidence counts,
+    pass rates with denominators, repeat disagreement, cost and duration (missing
+    where not recorded), regressions and their failure patterns, and the overlap
+    between cases. ``sort_by`` is one of ``id``, ``candidate_pass_rate``,
+    ``regressions_caught``, ``cost_mean`` or ``evidence``.
+    """
+    loaded, truncated = _suite_history(repo, table, execution)
+    principal = principal_from_claims(claims)
+    viewer = principal.user if principal else None
+    history = optimize_history.select_compatible_history(
+        loaded,
+        suite_name=suite_name,
+        since=since,
+        until=until,
+        reference_arm=reference_arm,
+        candidate_arm=candidate_arm,
+        viewer_user=viewer,
+    )
+    canonical_id = (history["source"] or {}).get("canonical_evaluation_id")
+    canonical = next((item for item in loaded if item.get("id") == canonical_id), {})
+    suite = (canonical.get("config") or {}).get("suite") or {}
+    summary = optimize_reliability.summarize_case_reliability(
+        optimize_reliability.comparisons_from_history(history),
+        cases=optimize_reliability.case_metadata(suite.get("cases") or []),
+        sort_by=sort_by,
+        descending=descending,
+        viewer_user=viewer,
+    )
+    summary["source"] = history["source"]
+    summary["reference_arm"] = reference_arm
+    summary["candidate_arm"] = candidate_arm
+    summary["truncated"] = truncated
+    return summary
 
 
 @router.get("/evaluations/{evaluation_id}", response_model=EvaluationDetail)

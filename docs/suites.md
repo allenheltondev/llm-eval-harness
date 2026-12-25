@@ -734,6 +734,38 @@ judge's reasoning, assertion details and error messages would push past that,
 they are cut shorter — dropped entirely (`null`) if need be — and the result
 carries `truncated: true`. A text cut short ends in `…`.
 
+## Optimizing a suite from its history
+
+**Optimize** in the Evals tab previews which past evaluations of a named suite
+are *compatible* with it — the same case definitions (matched by case id, so
+reordering changes nothing), the same rubric and judge, and the same pass
+threshold — within a date window. The latest completed run of the suite in the
+window states the definition; everything else is listed as excluded with its
+reason (a changed case, a different rubric or threshold, an unfinished or
+out-of-window run, or history recorded by another user, which is reported
+without detail). Picking a reference and a candidate arm pairs their per-case
+outcomes; repeats stay inside their own evaluation and are never pooled, and
+a missing result, an error and a failure are kept distinct. The same selection
+is `GET /api/v1/evaluations/optimize-history?suite_name=…` (with `since`,
+`until`, `reference_arm`, `candidate_arm` and `execution=cloud` as needed).
+
+With both arms picked, **Optimize** also shows a **case reliability** table, one
+row per case: how many comparisons it has evidence for (and a *low evidence* mark
+under three paired ones), each arm's pass rate with its denominator, the
+candidate-minus-reference difference, regressions caught, repeat disagreement,
+and cost and duration. A regression is a comparison where the reference passed
+a case and the candidate failed it; each comparison counts once in the totals,
+however many cases catch it. Opening a row lists its failure patterns (secrets in
+judge reasons are redacted before grouping), the regressions only that case
+catches, and its overlap with other cases on the comparisons where both are
+paired. Cost and duration show as missing where they were not recorded; an
+unknown cost is never counted as free. The same numbers are
+`GET /api/v1/evaluations/optimize-reliability?suite_name=…&reference_arm=…&candidate_arm=…`
+(with `since`, `until`, `execution`, and `sort_by`/`descending` for the table's
+order: `id`, `candidate_pass_rate`, `regressions_caught`, `cost_mean` or `evidence`).
+Each reference evaluation is paired with each candidate evaluation in the window,
+up to 1,000 comparisons; past that the request is refused rather than cut short.
+
 ## Not built yet
 
 - **Launching suites from the web UI.** A suite evaluation already appears in
