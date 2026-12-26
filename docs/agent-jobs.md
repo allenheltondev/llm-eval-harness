@@ -231,20 +231,42 @@ Updraft job.
    A suite version is an immutable, hashed list of tasks that any number of benchmarks launch
    from. The catalog lists Updraft's teams and the repository's open issues labeled
    `updraft:team-run`, so the preflight names a team Updraft has no pool for and an issue
-   without the label before anything is sent. A preflight shows the jobs left to send, what the catalog would
+   without the label before anything is sent. A team is runnable only with at least one enabled
+   agent, read from the catalog's `pools` (every pool, each agent with `enabled`), or from
+   `teams` (only what can run) when an older Updraft sends no `pools`. Adding a
+   team or launching a suite version refuses one that is not, and the preflight has a blocker:
+   `team_unknown` (no such pool) or `team_no_enabled_agent` (naming its disabled agents). A preflight shows the jobs left to send, what the catalog would
    refuse and an estimated cost from each team's earlier jobs. It is information only and does
-   not gate a dispatch.
+   not gate a dispatch, except that the jobs of a team that is not runnable are not sent (they come back in
+   `blocked`): Updraft would answer `400 invalid_team` and refuse the request's other teams too.
+   The catalog is of the active config, and Updraft keeps each task and trial on the config its first
+   accepted request found. So a task and trial that may have started are never held back by it: their
+   jobs are sent, with a `team_config_pinned` warning, and Updraft decides. A team held back or refused
+   while the others start cannot join that task and trial later, whatever changes in Updraft: it needs a
+   new benchmark (`new_benchmark_needed`). When Updraft refuses one team (`invalid_team`, which also
+   covers a team its workflow cannot run, such as a builder who would be the only reviewer), that team's
+   jobs are refused with Updraft's `message` and the others are sent again under the same `runKey`.
+   Nimbus records each task and trial before its first request, with the config version its catalog
+   described, and names that `configVersion` in every request of it, so what was checked is what runs.
+   Only a plain refusal of the first request removes the record: after a lost answer or a crash the run
+   counts as possibly started. With `single_agent_teams`, the record also says which pools were one enabled
+   agent in that config; a team it does not show to be one is held back (`team_unverified`) and needs a
+   new benchmark, whatever the active config says.
 2. **Dispatch.** Each task and trial is one `POST {UpdraftUrl}/api/team-runs` with the
    installation's team run key: `{repository, issue, workflow, actor, teams, runKey, tags:
    {benchmarkId, taskId, trial}, baseSha?}`. The `runKey` is `benchmarkId:taskId:trial`; the
    tags are Nimbus's own and Updraft repeats them on each job without reading them. Updraft
-   starts one job per team, once per run key, so a resend starts only what has not started; throttled teams are resent. Later
+   starts one job per team, once per run key, so a resend starts only what has not started. Updraft does not queue a job it has no room for (`429`,
+   `throttled`): `nimbus bench run` and `nimbus bench suite launch`/`dispatch` keep sending it
+   until it starts ([cli.md](cli.md#more-jobs-than-updraft-runs-at-once)); the app sends it
+   again on the next Run. Later
    requests of a task (another trial, a team added afterwards) send the `baseSha` the first was
    answered with, so every job of a task starts from one commit. If a request gets no answer
    before the task's base is known, Updraft may have pinned that trial anyway, so the task's
    other trials are held (`held`) until a later pass replays it, with the same run key and no
    `baseSha`, and learns the pin. A refused replay (a 429 included) keeps the task held: only
-   an answer naming the base releases it. Jobs get the normal review,
+   an answer naming the base releases it. One dispatch at a time sends a task and trial: jobs another one
+   is sending are `held` too, for at most a minute if that one died. Jobs get the normal review,
    revisions and CI, and are never merged. The issue must carry `updraft:team-run`, applied by the actor. A task that names a `base`
    in its suite file sends it as `baseSha` with its first request.
 3. **Ingest.** Each `Job Finished` event is stored with its `tags` (`{benchmarkId, taskId, team,
@@ -295,8 +317,9 @@ A task's hidden tests are a test suite no entrant sees. They are Nimbus's, start
 | Qualify | `nimbus bench validate`, on the machine that holds the suite | Isolation, the base gate, the reference gate, repeats and fault sensitivity. An `ok` task is recorded for exactly what was checked. |
 | Dispatch | `nimbus bench run` | Refuses a task whose hidden tests have no `ok` record. Records on the stack which tasks are graded and under which validation (`PUT /agent-jobs/benchmarks/{id}/grading`: task ids, validation keys and the hidden commit, nothing of the tests), and dispatches nothing if that fails. Sends Updraft the issue and the `base` commit, nothing else. |
 | Grade | `nimbus bench grade`, after the jobs finish | Each job's pull request head, the hidden paths over it, the command, in the suite's container image. The run is read from its JUnit report and held to the test cases the reference ran. |
-| Record | `PUT /agent-jobs/benchmarks/{id}/grades` | One grade per job: `{status, reason, passed, failed, total, sha, head_sha, validation, duration_ms, graded_at}`, stored beside the bench (`BENCHMARK#{id}` / `GRADE#{stack}#{jobId}`). The commands' output stays on the grading machine. |
-| Report | `GET /agent-jobs/benchmarks/{id}` | `hidden_tests`, `hidden_tests_passed` and `head_sha` on every trial; `hidden_test_pass_rate` per arm, tag, tier and input size; the `hidden_tests` pair. |
+| Record | `PUT /agent-jobs/benchmarks/{id}/grades` | One grade per job: `{status, reason, passed, failed, total, sha, head_sha, validation, tests_digest, duration_ms, graded_at, graded_by}`, stored beside the bench (`BENCHMARK#{id}` / `GRADE#{stack}#{jobId}`), up to 200 a request. Held to the same rules as `record_bench_grades`, by the same code: each to its job and the task's recorded definition; the same grade again changes nothing; a different one is refused per job unless the body has `regrade: true` and a `justification`, kept with the superseding grade in the job's history; a grader `error` is kept as an attempt, never a grade. The commands' output stays on the grading machine. |
+| Record (stored benches) | `POST /benches/{id}/validations`, `POST /suites/{id}/revisions/{rev}/validations`, `POST /benches/{id}/grades` | The same evidence recorded for a bench or suite built on the stack (the `record_bench_validation` and `record_bench_grades` MCP tools): held to the task's frozen grading fixture, idempotent, history kept, nothing run. See [Grading evidence](mcp-server.md#grading-evidence). |
+| Report | `GET /agent-jobs/benchmarks/{id}` | `hidden_tests`, `hidden_tests_passed` and `head_sha` on every trial; `hidden_test_pass_rate` per arm, tag, tier and input size; the `hidden_tests` pair; for a graded benchmark, `grading.ungraded_jobs` and `grading.stale_jobs`. For a stored bench, each graded task is held to the validation of its fixture and each pinned task to its `base`; a task whose fixture's current validation is not `ok` counts no grade and is in `grading.invalidated_tasks`. |
 
 A grade's `status` is `passed`, `failed`, `error` (the grader could not run or timed out, its
 report could not be read, or the job's pull request has no recorded head: it says nothing of
