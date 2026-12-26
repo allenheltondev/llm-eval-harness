@@ -1542,6 +1542,80 @@ export interface BenchmarkTask {
   results: Record<string, BenchmarkCellResult>
 }
 
+/** One normalized attempt in a trajectory comparison (#122). */
+export interface TrajectoryAttempt {
+  source: 'native_run' | 'updraft_job'
+  evidence_level: 'detailed' | 'step_summary' | 'aggregate' | 'identity_only'
+  identity: {
+    attempt_id: string | null
+    task_id: string | null
+    benchmark_id: string | null
+    arm: string | null
+    trial: number | null
+    repository: string | null
+    issue: number | null
+    kind: string | null
+  }
+  starting_revision: string | null
+  task_fingerprint: string | null
+  outcome: {
+    status: string | null
+    outcome_class: string
+    verification_passed: boolean | null
+    error: unknown
+  }
+  credited_step: {
+    index: number
+    source_id: string | null
+    kind: string | null
+    agent: string | null
+    model: string | null
+    effort: string | null
+  } | null
+  steps: Array<{
+    index: number
+    kind: string | null
+    source_id: string | null
+    name?: string | null
+    agent?: string | null
+    model?: string | null
+    outcome?: string | null
+    error?: unknown
+    credited: boolean
+    missing_fields: string[]
+  }>
+  usage: Record<string, unknown> | null
+  missing_fields: string[]
+}
+
+/** `GET /agent-jobs/trajectory-compare` — two attempts side by side (#122). */
+export interface TrajectoryComparison {
+  attempts: [TrajectoryAttempt, TrajectoryAttempt]
+  flags: Array<{ code: string; severity: string; message: string }>
+  paired_conclusion: {
+    level: 'detailed' | 'outcome_only' | 'none'
+    allowed: boolean
+    reasons: string[]
+  }
+}
+
+export type TrajectorySource = 'run' | 'job' | 'benchmark'
+
+export interface TrajectoryCompareParams {
+  left_source: TrajectorySource
+  right_source: TrajectorySource
+  left_id?: string
+  right_id?: string
+  left_benchmark_id?: string
+  left_case_id?: string
+  left_arm?: string
+  left_trial?: number
+  right_benchmark_id?: string
+  right_case_id?: string
+  right_arm?: string
+  right_trial?: number
+}
+
 export interface BenchmarkTierRecommendation {
   metric: 'success' | 'merge_ready' | 'hidden_tests'
   margin?: number
