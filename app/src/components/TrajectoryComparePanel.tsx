@@ -6,14 +6,24 @@
  * offered for them.
  */
 
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Alert, Button, Card, CardBody, CardHeader } from '@readysetcloud/ui'
 import { api } from '../api'
-import type { TrajectoryAttempt, TrajectoryComparison, TrajectorySource } from '../api'
+import type {
+  TrajectoryAnalysis,
+  TrajectoryAttempt,
+  TrajectoryCompareParams,
+  TrajectoryComparison,
+  TrajectorySide,
+  TrajectorySource
+} from '../api'
 import TrajectoryTraceAttach from './TrajectoryTraceAttach'
 import TrajectoryMetricsTable from './TrajectoryMetricsTable'
 import TrajectoryLanes from './TrajectoryLanes'
-import TrajectoryFilterExport from './TrajectoryFilterExport'
+import TrajectoryFilterExport, {
+  NO_FILTERS,
+  type TrajectoryFilters
+} from './TrajectoryFilterExport'
 
 export interface TrajectorySideSelection {
   source: TrajectorySource
@@ -30,6 +40,41 @@ export interface TrajectoryComparePanelProps {
 }
 
 const inputClass = 'rounded border border-border bg-background px-2 py-1 text-sm w-full'
+
+interface AttachedTrace {
+  name: string
+  text: string
+}
+type Traces = Partial<Record<TrajectorySide, AttachedTrace>>
+/** What the lanes and metrics on screen were computed from. */
+interface View {
+  traces: Traces
+  filters: TrajectoryFilters
+}
+type Selections = Record<TrajectorySide, TrajectorySideSelection>
+
+const message = (caught: unknown) => (caught instanceof Error ? caught.message : String(caught))
+
+function params(side: TrajectorySide, value: TrajectorySideSelection) {
+  const trial = value.trial ? Number(value.trial) : undefined
+  return {
+    [`${side}_source`]: value.source,
+    ...(value.source === 'benchmark'
+      ? {
+          [`${side}_benchmark_id`]: value.benchmarkId || undefined,
+          [`${side}_case_id`]: value.caseId || undefined,
+          [`${side}_arm`]: value.arm || undefined,
+          [`${side}_trial`]: Number.isNaN(trial) ? undefined : trial
+        }
+      : { [`${side}_id`]: value.id || undefined })
+  }
+}
+
+const selectionParams = (selections: Selections) =>
+  ({
+    ...params('left', selections.left),
+    ...params('right', selections.right)
+  }) as unknown as TrajectoryCompareParams
 
 function SidePicker({
   label,
@@ -99,7 +144,10 @@ function SidePicker({
 function AttemptView({ attempt }: { attempt: TrajectoryAttempt }) {
   const identity = attempt.identity
   return (
-    <div className="space-y-2 text-sm" data-testid={`trajectory-attempt-${identity.attempt_id}`}>
+    <div
+      className="min-w-0 space-y-2 break-words text-sm"
+      data-testid={`trajectory-attempt-${identity.attempt_id}`}
+    >
       <p className="font-mono text-xs">{identity.attempt_id ?? 'unknown attempt'}</p>
       <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
         <dt className="text-muted-foreground">Task</dt>
@@ -164,8 +212,22 @@ export default function TrajectoryComparePanel({
   const [result, setResult] = useState<TrajectoryComparison | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  // What is on screen: the selections it came from, which the pickers may since have left.
+  const [compared, setCompared] = useState<Selections | null>(null)
+  const [analysis, setAnalysis] = useState<TrajectoryAnalysis | null>(null)
+  const [analysisError, setAnalysisError] = useState<string | null>(null)
+  const [traces, setTraces] = useState<Traces>({})
+  const [problems, setProblems] = useState<Partial<Record<TrajectorySide, string[]>>>({})
+  /** Which comparison the filter controls belong to; a new one starts them afresh. */
+  const [generation, setGeneration] = useState(0)
+  // Answers for an earlier comparison are dropped. Changes to one comparison run in
+  // turn, each on the last accepted view, so none overwrites another still in flight.
+  const latest = useRef(0)
+  const view = useRef<View>({ traces: {}, filters: NO_FILTERS })
+  const queue = useRef(Promise.resolve())
 
-  // A new prefilled selection (two runs ticked in History) replaces the old.
+  // A new prefilled selection (two runs ticked in History) replaces the old, and
+  // drops what was shown and attached for it.
   const initialKey = JSON.stringify([initialLeft, initialRight])
   useEffect(() => {
     const [nextLeft, nextRight] = JSON.parse(initialKey) as [
@@ -174,40 +236,123 @@ export default function TrajectoryComparePanel({
     ]
     setLeft(nextLeft)
     setRight(nextRight)
+    latest.current += 1
+    setResult(null)
+    setError(null)
+    setLoading(false)
   }, [initialKey])
 
-  function params(side: 'left' | 'right', value: TrajectorySideSelection) {
-    const trial = value.trial ? Number(value.trial) : undefined
-    return {
-      [`${side}_source`]: value.source,
-      ...(value.source === 'benchmark'
-        ? {
-            [`${side}_benchmark_id`]: value.benchmarkId || undefined,
-            [`${side}_case_id`]: value.caseId || undefined,
-            [`${side}_arm`]: value.arm || undefined,
-            [`${side}_trial`]: Number.isNaN(trial) ? undefined : trial
-          }
-        : { [`${side}_id`]: value.id || undefined })
-    }
+  /**
+   * Lanes, metrics and exports for a changed view. State changes only when the
+   * server accepts it: a refused trace keeps whatever was shown before.
+   */
+  function analyze(
+    selections: Selections,
+    change: (current: View) => View,
+    attaching?: TrajectorySide
+  ) {
+    const comparison = latest.current
+    queue.current = queue.current.then(async () => {
+      if (comparison !== latest.current) return
+      const next = change(view.current)
+      setAnalysisError(null)
+      try {
+        const answer = await api.benchmarks.trajectoryAnalyze({
+          ...selectionParams(selections),
+          left_trace: next.traces.left?.text,
+          right_trace: next.traces.right?.text,
+          action_types: next.filters.actionType ? [next.filters.actionType] : undefined,
+          file: next.filters.file || undefined,
+          errors_only: next.filters.errorsOnly
+        })
+        if (comparison !== latest.current) return
+        if (attaching) {
+          const refused = answer.attachments[attaching]?.errors ?? []
+          setProblems(current => ({
+            ...current,
+            [attaching]: refused.map(e => `${e.code}: ${e.message}`)
+          }))
+          if (refused.length > 0) return
+        }
+        view.current = next
+        setTraces(next.traces)
+        setAnalysis(answer)
+      } catch (caught) {
+        if (comparison === latest.current) setAnalysisError(message(caught))
+      }
+    })
   }
 
-  async function compare() {
+  /** A fresh comparison, or (`keep`) the same one with its sides swapped. */
+  async function compare(selections: Selections, keep?: View) {
+    const comparison = ++latest.current
     setLoading(true)
     setError(null)
     try {
-      setResult(
-        await api.benchmarks.trajectoryCompare({
-          ...params('left', left),
-          ...params('right', right)
-        } as unknown as Parameters<typeof api.benchmarks.trajectoryCompare>[0])
-      )
+      const next = await api.benchmarks.trajectoryCompare(selectionParams(selections))
+      if (comparison !== latest.current) return
+      view.current = keep ?? { traces: {}, filters: NO_FILTERS }
+      setResult(next)
+      setCompared(selections)
+      setAnalysis(null)
+      setAnalysisError(null)
+      setProblems({})
+      setTraces(view.current.traces)
+      if (!keep) setGeneration(current => current + 1)
+      analyze(selections, current => current)
     } catch (caught) {
+      if (comparison !== latest.current) return
       setResult(null)
-      setError(caught instanceof Error ? caught.message : String(caught))
+      setError(message(caught))
     } finally {
-      setLoading(false)
+      if (comparison === latest.current) setLoading(false)
     }
   }
+
+  function swap() {
+    if (!compared) return
+    const swapped = { left: compared.right, right: compared.left }
+    setLeft(swapped.left)
+    setRight(swapped.right)
+    // After any change still in flight, so that it is swapped too.
+    queue.current = queue.current.then(() => {
+      const { traces, filters } = view.current
+      void compare(swapped, { traces: { left: traces.right, right: traces.left }, filters })
+    })
+  }
+
+  async function attach(side: TrajectorySide, file: File) {
+    if (!compared) return
+    try {
+      const trace = { name: file.name, text: await file.text() }
+      analyze(
+        compared,
+        current => ({ ...current, traces: { ...current.traces, [side]: trace } }),
+        side
+      )
+    } catch (caught) {
+      setProblems(current => ({ ...current, [side]: [message(caught)] }))
+    }
+  }
+
+  function remove(side: TrajectorySide) {
+    if (!compared) return
+    setProblems(current => ({ ...current, [side]: [] }))
+    analyze(compared, current => ({
+      ...current,
+      traces: { ...current.traces, [side]: undefined }
+    }))
+  }
+
+  const attachProps = (side: TrajectorySide) => ({
+    side,
+    name: traces[side]?.name ?? null,
+    attachment: analysis?.attachments[side] ?? null,
+    problems: problems[side] ?? [],
+    onAttach: (file: File) => void attach(side, file),
+    onProblem: (problem: string) => setProblems(current => ({ ...current, [side]: [problem] })),
+    onRemove: () => remove(side)
+  })
 
   return (
     <Card role="region" aria-labelledby="trajectory-compare-heading">
@@ -227,7 +372,7 @@ export default function TrajectoryComparePanel({
           loading={loading}
           loadingLabel="Loading…"
           data-testid="trajectory-compare-btn"
-          onClick={() => void compare()}
+          onClick={() => void compare({ left, right })}
         >
           Compare
         </Button>
@@ -254,15 +399,30 @@ export default function TrajectoryComparePanel({
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
               <AttemptView attempt={result.attempts[0]} />
               <AttemptView attempt={result.attempts[1]} />
-              <TrajectoryTraceAttach side="left" />
-              <TrajectoryTraceAttach side="right" />
-              <TrajectoryFilterExport />
-              <TrajectoryLanes rows={[]} />
-              <TrajectoryMetricsTable rows={[{ metric: 'outcome', unit: 'class',
-                left: result.attempts[0]?.outcome?.outcome_class ?? null,
-                right: result.attempts[1]?.outcome?.outcome_class ?? null,
-                delta: null, explanation: 'Outcome classes are not subtracted.' }]} />
+              <TrajectoryTraceAttach {...attachProps('left')} />
+              <TrajectoryTraceAttach {...attachProps('right')} />
             </div>
+            {analysisError && (
+              <Alert variant="error" data-testid="trajectory-analysis-error">
+                {analysisError}
+              </Alert>
+            )}
+            {analysis && (
+              <>
+                <TrajectoryFilterExport
+                  key={generation}
+                  actionTypes={analysis.action_types}
+                  counts={analysis.counts}
+                  exports={analysis.exports}
+                  onFilter={filters =>
+                    compared && analyze(compared, current => ({ ...current, filters }))
+                  }
+                  onSwap={swap}
+                />
+                <TrajectoryLanes lanes={analysis.lanes} />
+                <TrajectoryMetricsTable rows={analysis.metrics} />
+              </>
+            )}
           </div>
         )}
       </CardBody>

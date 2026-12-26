@@ -14,6 +14,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
+from pydantic import BaseModel, ConfigDict, Field
 
 from nimbus.agentjobs.benches import BenchStore, pinned_base, progress, tag_summary
 from nimbus.agentjobs.benchmark import BENCHMARK_ID as BENCHMARK_ID_PATTERN
@@ -24,6 +25,7 @@ from nimbus.agentjobs.grades import GradeStore, GradingRequest, attach
 from nimbus.agentjobs.production import benchmark_context, production_comparison
 from nimbus.agentjobs.store import AgentJobStore
 from nimbus.agentjobs.trajectory import compare_attempts, select_benchmark_attempt
+from nimbus.agentjobs.trajectory_analysis import analyze
 from nimbus.agentjobs.validations import ValidationStore
 from nimbus.config import Settings, get_settings
 from nimbus.errors import AppError, BadRequestError, NotFoundError
@@ -519,18 +521,84 @@ def compare_trajectories(
         "right", right_source, right_id, right_benchmark_id, right_case_id, right_arm,
         right_trial, since, until, repo, store,
     )
+    return compare_attempts(
+        left, right, left_source=left_kind, right_source=right_kind, **_viewer(request)
+    )
+
+
+def _viewer(request: Request) -> dict[str, Any]:
+    """Who is asking, as the trajectory engines take it."""
     claims = getattr(request.state, "user", None)
     principal = principal_from_claims(claims)
     tenant = None
     if isinstance(claims, dict):
         tenant = claims.get("custom:tenant_id") or claims.get("tenant_id")
-    return compare_attempts(
+    return {
+        "viewer_user": principal.user if principal else None,
+        "viewer_tenants": frozenset({str(tenant)}) if tenant else None,
+    }
+
+
+class TrajectoryAnalysisRequest(BaseModel):
+    """Two selections as ``trajectory-compare`` takes them, plus this request's traces
+    and filters."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    left_source: Literal["run", "job", "benchmark"]
+    right_source: Literal["run", "job", "benchmark"]
+    left_id: str | None = None
+    right_id: str | None = None
+    left_benchmark_id: str | None = None
+    left_case_id: str | None = None
+    left_arm: str | None = None
+    left_trial: int | None = Field(default=None, ge=1)
+    right_benchmark_id: str | None = None
+    right_case_id: str | None = None
+    right_arm: str | None = None
+    right_trial: int | None = Field(default=None, ge=1)
+    since: datetime | None = None
+    until: datetime | None = None
+    #: A trace file's text. Validated, used for this answer and discarded.
+    left_trace: str | None = None
+    right_trace: str | None = None
+    action_types: list[str] | None = None
+    file: str | None = None
+    errors_only: bool = False
+
+
+@router.post("/agent-jobs/trajectory-analysis")
+def analyze_trajectories(
+    body: TrajectoryAnalysisRequest,
+    request: Request,
+    repo: HistoryRepo = Depends(get_repo),
+    store: AgentJobStore | None = Depends(get_agent_job_store),
+) -> dict[str, Any]:
+    """The comparison's lanes, metrics and exports (#123-#126). Writes nothing."""
+    (left, left_kind), (right, right_kind) = (
+        _attempt_record(
+            side,
+            *(
+                getattr(body, f"{side}_{name}")
+                for name in ("source", "id", "benchmark_id", "case_id", "arm", "trial")
+            ),
+            body.since,
+            body.until,
+            repo,
+            store,
+        )
+        for side in ("left", "right")
+    )
+    return analyze(
         left,
         right,
         left_source=left_kind,
         right_source=right_kind,
-        viewer_user=principal.user if principal else None,
-        viewer_tenants=frozenset({str(tenant)}) if tenant else None,
+        traces={"left": body.left_trace, "right": body.right_trace},
+        action_types=body.action_types,
+        file=body.file,
+        errors_only=body.errors_only,
+        **_viewer(request),
     )
 
 

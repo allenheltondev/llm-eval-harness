@@ -64,6 +64,9 @@ export default defineConfig({
 
   webServer: [
     {
+      // The ordinary app on :8000, plus the synthetic runs and jobs the trajectory
+      // journeys compare (see server/tests/e2e_server.py).
+      //
       // The throwaway sqlite file (+ its WAL/SHM siblings) is removed right
       // here, as part of the server's own startup command, rather than in a
       // Playwright `globalSetup` script: `globalSetup` runs *after*
@@ -72,7 +75,7 @@ export default defineConfig({
       // open connections — a later pooled connection would reopen the
       // (now-recreated-empty) path and see "no such table". Deleting before
       // `uv run` even starts is the only ordering that is actually hermetic.
-      command: `rm -f ${E2E_DB_PATH} ${E2E_DB_PATH}-wal ${E2E_DB_PATH}-shm && uv run uvicorn nimbus.main:app --port 8000`,
+      command: `rm -f ${E2E_DB_PATH} ${E2E_DB_PATH}-wal ${E2E_DB_PATH}-shm && uv run python -m tests.e2e_server`,
       cwd: '../server',
       env: {
         NIMBUS_FAKE_MODEL: '1',

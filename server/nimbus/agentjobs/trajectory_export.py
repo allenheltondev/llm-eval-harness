@@ -183,8 +183,9 @@ def export_html(comparison: dict[str, Any]) -> str:
         parts.append("<table><tr><th>Metric</th><th>Left</th><th>Right</th>"
                      "<th>Delta</th></tr>")
         for row in safe["metrics"]:
-            cells = "".join(f"<td>{html.escape(str(row.get(k)))}</td>"
-                            for k in ("metric", "left", "right", "delta"))
+            cells = "".join(
+                f"<td>{html.escape('unavailable' if row.get(k) is None else str(row[k]))}</td>"
+                for k in ("metric", "left", "right", "delta"))
             parts.append(f"<tr>{cells}</tr>")
         parts.append("</table>")
     for flag in safe.get("flags") or []:

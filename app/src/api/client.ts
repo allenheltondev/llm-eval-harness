@@ -54,6 +54,8 @@ import type {
   RunStreamEvent,
   RunSummary,
   ToolsResponse,
+  TrajectoryAnalysis,
+  TrajectoryAnalysisRequest,
   TrajectoryCompareParams,
   TrajectoryComparison,
   UpdraftSettings
@@ -378,6 +380,18 @@ const benchmarks = {
   ): Promise<TrajectoryComparison> =>
     http.get<TrajectoryComparison>('/agent-jobs/trajectory-compare', {
       query: { ...params },
+      signal: options.signal
+    }),
+
+  /**
+   * `POST /agent-jobs/trajectory-analysis` — the same selection with attached
+   * traces and filters: lanes, metrics and exports (#127). Stores nothing.
+   */
+  trajectoryAnalyze: (
+    body: TrajectoryAnalysisRequest,
+    options: CallOptions = {}
+  ): Promise<TrajectoryAnalysis> =>
+    http.post<TrajectoryAnalysis>('/agent-jobs/trajectory-analysis', body, {
       signal: options.signal
     })
 }

@@ -1442,6 +1442,62 @@ export interface TrajectoryComparison {
   }
 }
 
+/** One timeline event: a recorded call, a job step or a trace event. */
+export interface TrajectoryEvent {
+  id: string
+  type: string
+  action?: string
+  target?: string
+  path?: string
+  status?: string
+  timestamp?: string
+  duration_ms?: number
+  summary?: string
+}
+
+export interface TrajectoryLaneRow {
+  left: TrajectoryEvent | null
+  right: TrajectoryEvent | null
+  match: 'matched' | 'left_only' | 'right_only'
+  ambiguous: boolean
+  explanation: string
+}
+
+export interface TrajectoryMetricRow {
+  metric: string
+  unit: string
+  left: number | string | null
+  right: number | string | null
+  delta: number | null
+  coverage?: { left: string; right: string }
+  source?: { left: string; right: string }
+  explanation: string
+}
+
+export interface TrajectoryAttachment {
+  ok: boolean
+  errors: Array<{ code: string; message: string; path?: string }>
+  warnings: Array<{ code: string; message: string; path?: string }>
+  evidence_label: string
+  events: TrajectoryEvent[]
+}
+
+export type TrajectorySide = 'left' | 'right'
+
+/** `POST /agent-jobs/trajectory-analysis` — traces, lanes, metrics and exports (#127). */
+export interface TrajectoryAnalysis {
+  attachments: Record<TrajectorySide, TrajectoryAttachment | null>
+  lanes: {
+    rows: TrajectoryLaneRow[]
+    jumps: { first_divergence: number | null; failures: number[]; retries: number[] }
+    explanation: string
+  }
+  counts: Record<TrajectorySide, { filtered: number; total: number }>
+  action_types: string[]
+  metrics: TrajectoryMetricRow[]
+  exports: { json: string; html: string }
+}
+
 export type TrajectorySource = 'run' | 'job' | 'benchmark'
 
 export interface TrajectoryCompareParams {
@@ -1457,6 +1513,14 @@ export interface TrajectoryCompareParams {
   right_case_id?: string
   right_arm?: string
   right_trial?: number
+}
+
+export interface TrajectoryAnalysisRequest extends TrajectoryCompareParams {
+  left_trace?: string
+  right_trace?: string
+  action_types?: string[]
+  file?: string
+  errors_only?: boolean
 }
 
 export interface BenchmarkTierRecommendation {

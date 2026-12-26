@@ -172,6 +172,10 @@ the response says what paired conclusion the pair supports (`detailed`,
 `outcome_only`, or `none`) rather than implying one. The same comparison is
 `GET /api/v1/agent-jobs/trajectory-compare` with `left_source`/`right_source`
 (`run`, `job` or `benchmark`) and each side's id or case/arm/trial.
+`POST /api/v1/agent-jobs/trajectory-analysis` takes the same selection with
+attached traces and filters, and returns the lanes, metrics and exports below;
+it stores nothing. See [trajectory-comparison.md](trajectory-comparison.md) for
+the two UI workflows.
 
 ## What this can and cannot tell you
 
