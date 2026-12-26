@@ -13,7 +13,7 @@ import pytest
 
 from nimbus.agentjobs import trajectory_export
 from nimbus.agentjobs import trajectory_verification as verification
-from nimbus.agentjobs.trajectory import compare_attempts
+from nimbus.agentjobs.trajectory import TrajectoryError, compare_attempts
 from nimbus.agentjobs.trajectory_alignment import align_timelines
 from nimbus.agentjobs.trajectory_analysis import analyze, export_analysis
 from nimbus.agentjobs.trajectory_export import share_link, swap_comparison
@@ -379,3 +379,12 @@ def test_alignment_takes_attempts_or_traces_and_bounds_long_ones() -> None:
     }
     assert "at most 2 events" in aligned["explanation"]
     assert align_timelines(None, events)["lanes"]["left"]["total"] == 0
+
+
+def test_comparison_redacts_nested_lists_and_refuses_an_unknown_source() -> None:
+    run = verification.native_run_record()
+    run["tool_transcript"][0]["input"] = {"headers": [{"Authorization": "secret-value"}]}
+    comparison = compare_attempts(run, run, left_source="native_run", right_source="native_run")
+    assert "secret-value" not in json.dumps(comparison)
+    with pytest.raises(TrajectoryError, match="native run or an Updraft job"):
+        compare_attempts(run, run, left_source="spreadsheet", right_source="native_run")
