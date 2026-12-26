@@ -165,6 +165,7 @@ answers `400 agent_jobs_unavailable`.
 | `GET /agent-jobs?limit=&cursor=` | Stored jobs, newest first. |
 | `GET /agent-jobs/{stack}%23{jobId}` | One job. |
 | `GET /agent-jobs/compare` | A comparison of jobs grouped by model (below). |
+| `GET /agent-jobs/trajectory-compare` | Two attempts side by side (below). |
 | `GET /agent-jobs/benchmarks` | Benchmarks seen in a window (see [Benchmarks](#benchmarks)). |
 | `GET /agent-jobs/benchmarks/{benchmarkId}` | One benchmark, compared task by task. |
 | `GET /agent-jobs/benchmark-comparison?benchmark=A&benchmark=B` | Whether benchmarks are comparable. |
@@ -209,6 +210,23 @@ first step that wrote code. A review job is credited to its first review step. T
 inside an implement job's loop judged the work and did not do it, so it never gets the credit.
 If a job reports no step of the kind it needs, for example an implement job whose only reported
 step is its reviewer, no step is credited and the job is grouped as `unknown`.
+
+### Comparing two attempts
+
+**Compare attempts** (in History, with two runs ticked, and on a benchmark's
+page) puts two attempts at the same task side by side. Each side is a native
+run, an Updraft job, or a benchmark attempt picked by case, arm and trial —
+repeated trials are distinct attempts and must be named. Native recorded
+calls and Updraft job steps are normalized separately, preserving ordering,
+source ids, the credited step and missing fields, and each side states its
+evidence level (detailed transcript, step summary, aggregate, or identity
+only), its starting revision where one was recorded, and its outcome.
+Mismatched or unverifiable inputs — different tasks, different or missing
+starting revisions, unresolved outcomes, mixed evidence — are flagged, and
+the response says what paired conclusion the pair supports (`detailed`,
+`outcome_only`, or `none`) rather than implying one. The same comparison is
+`GET /api/v1/agent-jobs/trajectory-compare` with `left_source`/`right_source`
+(`run`, `job` or `benchmark`) and each side's id or case/arm/trial.
 
 ## What this can and cannot tell you
 

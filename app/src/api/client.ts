@@ -58,6 +58,8 @@ import type {
   RunStreamEvent,
   RunSummary,
   ToolsResponse,
+  TrajectoryCompareParams,
+  TrajectoryComparison,
   UpdraftSettings
 } from './types'
 
@@ -393,6 +395,19 @@ const benchmarks = {
    */
   production: (benchmarkId: string, options: CallOptions = {}): Promise<ProductionComparison> =>
     http.get<ProductionComparison>(`/agent-jobs/benchmarks/${encode(benchmarkId)}/production`, {
+      signal: options.signal
+    }),
+
+  /**
+   * `GET /agent-jobs/trajectory-compare` — two attempts (native runs, Updraft
+   * jobs, or benchmark case/arm/trial selections) side by side (#122).
+   */
+  trajectoryCompare: (
+    params: TrajectoryCompareParams,
+    options: CallOptions = {}
+  ): Promise<TrajectoryComparison> =>
+    http.get<TrajectoryComparison>('/agent-jobs/trajectory-compare', {
+      query: { ...params },
       signal: options.signal
     })
 }
