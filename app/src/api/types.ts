@@ -1672,6 +1672,8 @@ export interface CatalogAgent {
   adapter: string
   model: string
   effort?: string
+  /** Only in `pools`; absent means enabled. */
+  enabled?: boolean
 }
 
 /**
@@ -1687,8 +1689,10 @@ export interface BenchmarkCatalog {
   issues?: { number: number; title: string }[]
   issuesTruncated?: boolean
   repositories?: { repository: string }[]
-  /** The teams (pools) a team run can name. */
-  teams?: { name: string }[]
+  /** The teams (pools with an enabled agent) a team run can name, with those agents. */
+  teams?: { name: string; agents?: CatalogAgent[] }[]
+  /** Every pool with every agent, `enabled` or not; absent from an older Updraft. */
+  pools?: { name: string; agents: CatalogAgent[] }[]
 }
 
 export interface BenchTask {
@@ -1739,6 +1743,8 @@ export interface BenchCellResult {
   trial: number | null
   status: number | null
   disposition: string | null
+  /** Updraft's own words for a refusal, and whether only a new benchmark helps. */
+  message?: string | null
   job_id?: string | null
   base_sha?: string | null
 }
@@ -1769,6 +1775,8 @@ export interface BenchTeamEstimate {
 export interface BenchPreflight {
   benchmark_id: string
   ready: boolean
+  /** The Updraft config version checked; `null` when its catalog could not be read. */
+  config_version?: number | null
   cells: {
     total: number
     dispatched: number
@@ -1794,14 +1802,25 @@ export interface BenchPreflight {
   warnings: BenchPreflightIssue[]
 }
 
+/** A cell that was not sent, and why: its team has no enabled agent, for one. */
+export interface BenchBlockedCell {
+  task_id: string
+  team: string
+  trial: number
+  reasons: { code: string; message: string }[]
+}
+
 export interface BenchDispatchResult {
   benchmark_id: string
   sent: BenchCellResult[]
   refused: BenchCellResult[]
   remaining: number
-  /** Cells waiting for an unanswered trial of their task to name its base: sent in a later pass. */
+  /** Cells waiting for an unanswered trial of their task to name its base, or that another
+   *  dispatch is sending: settled in a later pass. */
   held: number
   total: number
+  /** Cells Nimbus did not send, the same ones on every call of a pass; absent with none. */
+  blocked?: BenchBlockedCell[]
 }
 
 /* -------------------------------------------------------------------------- */
