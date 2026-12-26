@@ -1459,6 +1459,92 @@ export interface TrajectoryCompareParams {
   right_trial?: number
 }
 
+/** A lane event as `trajectory-analyze` returns it. */
+export interface TrajectoryEvent {
+  id: string
+  type: string
+  path?: string
+  target?: string
+  status?: string
+  summary?: string
+  duration_ms?: number
+}
+
+export interface TrajectoryRow {
+  left: TrajectoryEvent | null
+  right: TrajectoryEvent | null
+  match: 'matched' | 'left_only' | 'right_only'
+  ambiguous: boolean
+  explanation: string
+}
+
+export interface TrajectoryMetric {
+  metric: string
+  unit: string
+  left: number | string | null
+  right: number | string | null
+  delta: number | null
+  coverage?: { left: string; right: string }
+  explanation: string
+}
+
+export interface TrajectoryProblem {
+  code: string
+  message: string
+  path?: string
+}
+
+/** What the server made of one side's attached trace. */
+export interface TrajectoryTraceResult {
+  ok: boolean
+  errors: TrajectoryProblem[]
+  warnings: TrajectoryProblem[]
+  event_count: number
+  evidence_label: string
+}
+
+export interface TrajectoryFilters {
+  action_types: string[] | null
+  file: string | null
+  errors_only: boolean
+}
+
+/** `POST /agent-jobs/trajectory-analyze`: works on what it is sent and stores nothing. */
+export interface TrajectoryAnalyzeRequest {
+  attempts: TrajectoryComparison['attempts']
+  flags: TrajectoryComparison['flags']
+  paired_conclusion: TrajectoryComparison['paired_conclusion']
+  traces: { left: string | null; right: string | null }
+  filters: TrajectoryFilters
+  share_base_url?: string
+  export?: 'json' | 'html'
+}
+
+export interface TrajectoryAnalysis {
+  traces: { left: TrajectoryTraceResult | null; right: TrajectoryTraceResult | null }
+  alignment: {
+    rows: TrajectoryRow[]
+    first_divergence_index: number | null
+    jumps: { first_divergence: number | null; failures: number[]; retries: number[] }
+    summary_only: boolean
+    explanation: string
+  }
+  /** Indexes into `alignment.rows` that the filters keep. */
+  visible_rows: number[]
+  counts: {
+    left: { filtered: number; total: number }
+    right: { filtered: number; total: number }
+  }
+  metrics: TrajectoryMetric[]
+  share: {
+    ok: boolean
+    url: string | null
+    requires_reattachment: boolean
+    errors: TrajectoryProblem[]
+  } | null
+  export: { format: 'json' | 'html'; content: string } | null
+}
+
 export interface BenchmarkTierRecommendation {
   metric: 'success' | 'merge_ready' | 'hidden_tests'
   margin?: number

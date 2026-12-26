@@ -1,7 +1,8 @@
 """``/agent-jobs``: finished Updraft jobs, and how their models compare.
 
 Read-only but for a benchmark's grades (``PUT .../grades``), which Nimbus measures itself
-(:mod:`nimbus.agentjobs.grades`).
+(:mod:`nimbus.agentjobs.grades`). ``POST .../trajectory-analyze`` computes over its
+request and stores nothing.
 
 The jobs are written by the ingest Lambda (:mod:`nimbus.agentjobs.lambda_app`)
 into the shared table; a server without that table (``NIMBUS_EVAL_TABLE`` unset,
@@ -14,6 +15,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
+from pydantic import BaseModel, ConfigDict, Field
 
 from nimbus.agentjobs.benches import BenchStore, pinned_base, progress, tag_summary
 from nimbus.agentjobs.benchmark import BENCHMARK_ID as BENCHMARK_ID_PATTERN
@@ -24,6 +26,7 @@ from nimbus.agentjobs.grades import GradeStore, GradingRequest, attach
 from nimbus.agentjobs.production import benchmark_context, production_comparison
 from nimbus.agentjobs.store import AgentJobStore
 from nimbus.agentjobs.trajectory import compare_attempts, select_benchmark_attempt
+from nimbus.agentjobs.trajectory_view import analyze
 from nimbus.agentjobs.validations import ValidationStore
 from nimbus.config import Settings, get_settings
 from nimbus.errors import AppError, BadRequestError, NotFoundError
@@ -531,6 +534,61 @@ def compare_trajectories(
         right_source=right_kind,
         viewer_user=principal.user if principal else None,
         viewer_tenants=frozenset({str(tenant)}) if tenant else None,
+    )
+
+
+class AnalyzedAttempt(BaseModel):
+    """One attempt as ``trajectory-compare`` returned it (extra fields kept)."""
+
+    model_config = ConfigDict(extra="allow")
+
+    source: Literal["native_run", "updraft_job"]
+    evidence_level: str
+    identity: dict[str, Any]
+    steps: list[dict[str, Any]]
+
+
+class AttachedTraces(BaseModel):
+    """Each side's attached trace file, as text."""
+
+    left: str | None = None
+    right: str | None = None
+
+
+class TrajectoryFilters(BaseModel):
+    action_types: list[str] | None = None
+    file: str | None = None
+    errors_only: bool = False
+
+
+class TrajectoryAnalysisRequest(BaseModel):
+    attempts: list[AnalyzedAttempt] = Field(min_length=2, max_length=2)
+    flags: list[dict[str, Any]] = Field(default_factory=list)
+    paired_conclusion: dict[str, Any] | None = None
+    traces: AttachedTraces = Field(default_factory=AttachedTraces)
+    filters: TrajectoryFilters = Field(default_factory=TrajectoryFilters)
+    share_base_url: str | None = None
+    export: Literal["json", "html"] | None = None
+
+
+@router.post("/agent-jobs/trajectory-analyze")
+def analyze_trajectories(body: TrajectoryAnalysisRequest) -> dict[str, Any]:
+    """Validate attached traces (#123) and answer with metrics (#124), aligned lanes
+    (#125) and, when asked, a share link or a redacted export (#126).
+
+    Works only on what the request carries: nothing is read or stored, so access
+    stays where the attempts were fetched (``trajectory-compare``).
+    """
+    return analyze(
+        [attempt.model_dump() for attempt in body.attempts],
+        flags=body.flags,
+        paired_conclusion=body.paired_conclusion,
+        traces=body.traces.model_dump(),
+        action_types=body.filters.action_types,
+        file=body.filters.file,
+        errors_only=body.filters.errors_only,
+        share_base_url=body.share_base_url,
+        export_format=body.export,
     )
 
 

@@ -34,7 +34,9 @@ import {
   type HistoryFilters
 } from '../../stores'
 import CompareView from './CompareView'
-import TrajectoryComparePanel from '../../components/TrajectoryComparePanel'
+import TrajectoryComparePanel, {
+  type TrajectorySideSelection
+} from '../../components/TrajectoryComparePanel'
 import RunDetailView from './RunDetailView'
 
 const STATUS_OPTIONS = ['completed', 'error', 'cancelled']
@@ -51,6 +53,22 @@ function formatTokens(run: RunSummary): string {
 
 function formatCost(run: RunSummary): string {
   return formatUsd(run.metrics?.cost_usd)
+}
+
+/** The two stored attempts a copied comparison link names (#126), if the address has them. */
+function linkedComparison(
+  search: string
+): [TrajectorySideSelection, TrajectorySideSelection] | null {
+  const query = new URLSearchParams(search)
+  const side = (name: 'left' | 'right'): TrajectorySideSelection | null => {
+    const id = query.get(`${name}_id`)
+    const source = query.get(`${name}_source`)
+    if (!id || (source !== 'native_run' && source !== 'updraft_job')) return null
+    return { source: source === 'native_run' ? 'run' : 'job', id }
+  }
+  const left = side('left')
+  const right = side('right')
+  return left && right ? [left, right] : null
 }
 
 /* -------------------------------------------------------------------------- */
@@ -518,6 +536,7 @@ export default function HistoryPage({ runId = null, onSelectRun }: HistoryPagePr
   }
 
   const comparing = compareIds.length === 2
+  const [linked] = useState(() => linkedComparison(window.location.search))
 
   return (
     <div className="space-y-4" data-testid="history-page">
@@ -633,10 +652,10 @@ export default function HistoryPage({ runId = null, onSelectRun }: HistoryPagePr
 
       {cloudRunsFilter && <CloudRunsPanel filters={filters} />}
 
-      {comparing && (
+      {(comparing || linked) && (
         <TrajectoryComparePanel
-          initialLeft={{ source: 'run', id: compareIds[0] }}
-          initialRight={{ source: 'run', id: compareIds[1] }}
+          initialLeft={comparing ? { source: 'run', id: compareIds[0] } : linked?.[0]}
+          initialRight={comparing ? { source: 'run', id: compareIds[1] } : linked?.[1]}
         />
       )}
 

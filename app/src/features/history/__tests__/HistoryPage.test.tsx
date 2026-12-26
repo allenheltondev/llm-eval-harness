@@ -608,3 +608,23 @@ describe('HistoryPage: Cloud runs filter', () => {
     expect(screen.getAllByTestId('cloud-run-row')).toHaveLength(1)
   })
 })
+
+describe('HistoryPage comparison links (#127)', () => {
+  function open(search: string) {
+    window.history.replaceState(null, '', `/${search}#/history`)
+    render(<HistoryPage />)
+    window.history.replaceState(null, '', '/')
+  }
+
+  it('opens the comparison a link names', () => {
+    open('?left_id=run-a&left_source=native_run&right_id=prod%23job-1&right_source=updraft_job')
+    expect(screen.getByTestId('trajectory-left-id')).toHaveValue('run-a')
+    expect(screen.getByTestId('trajectory-right-source')).toHaveValue('job')
+    expect(screen.getByTestId('trajectory-right-id')).toHaveValue('prod#job-1')
+  })
+
+  it('ignores a link that names only one side', () => {
+    open('?left_id=run-a&left_source=native_run')
+    expect(screen.queryByTestId('trajectory-compare-btn')).not.toBeInTheDocument()
+  })
+})

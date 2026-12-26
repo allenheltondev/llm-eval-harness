@@ -109,6 +109,7 @@ answers `400 agent_jobs_unavailable`.
 | `GET /agent-jobs/{stack}%23{jobId}` | One job. |
 | `GET /agent-jobs/compare` | A comparison of jobs grouped by model (below). |
 | `GET /agent-jobs/trajectory-compare` | Two attempts side by side (below). |
+| `POST /agent-jobs/trajectory-analyze` | Traces, metrics, lanes, filters, share link and export for a compared pair. Stores nothing. |
 | `GET /agent-jobs/benchmarks` | Benchmarks seen in a window (see [Benchmarks](#benchmarks)). |
 | `GET /agent-jobs/benchmarks/{benchmarkId}` | One benchmark, compared task by task. |
 | `PUT /agent-jobs/benchmarks/{benchmarkId}/grades` | Record the hidden-test grade of the benchmark's jobs (see [Hidden tests](#hidden-tests)). |
@@ -172,6 +173,9 @@ the response says what paired conclusion the pair supports (`detailed`,
 `outcome_only`, or `none`) rather than implying one. The same comparison is
 `GET /api/v1/agent-jobs/trajectory-compare` with `left_source`/`right_source`
 (`run`, `job` or `benchmark`) and each side's id or case/arm/trial.
+
+Both UI workflows, the trace format and how to verify them are in
+[Trajectory comparison](trajectory-comparison.md).
 
 ## What this can and cannot tell you
 

@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import posixpath
 import re
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 ACTION_MAPPING = {
@@ -156,8 +156,10 @@ def _detailed(side: dict[str, Any]) -> dict[str, tuple[Any, str]]:
     stamps = []
     for e in events:
         try:
-            stamps.append(datetime.fromisoformat(
-                str(e["timestamp"]).replace("Z", "+00:00")) if e.get("timestamp") else None)
+            stamp = datetime.fromisoformat(
+                str(e["timestamp"]).replace("Z", "+00:00")) if e.get("timestamp") else None
+            # A stamp with no offset is read as UTC, so it can be subtracted from one with.
+            stamps.append(stamp.replace(tzinfo=stamp.tzinfo or UTC) if stamp else None)
         except ValueError:
             stamps.append(None)
     baseline = next((s for s in stamps if s), None)
