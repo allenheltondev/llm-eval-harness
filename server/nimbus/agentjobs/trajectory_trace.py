@@ -68,7 +68,8 @@ def _attempt_identifiers(attempt: Any) -> dict[str, Any]:
         "job_id": attempt.get("job_id") or attempt.get("id") or identity.get("attempt_id"),
         "stack": attempt.get("stack"),
         "case_id": attempt.get("case_id") or attempt.get("task_id") or identity.get("task_id"),
-        "trial": attempt.get("trial") if attempt.get("trial") is not None else identity.get("trial"),
+        "trial": (attempt.get("trial") if attempt.get("trial") is not None
+                  else identity.get("trial")),
         "revision": (attempt.get("revision") or attempt.get("base_sha")
                      or attempt.get("starting_revision")),
     }

@@ -81,7 +81,8 @@ def align_timelines(left: Any, right: Any, *, max_events: int = MAX_EVENTS) -> d
                                 "once, so occurrence order chose this pairing."
                                 if ambiguous else
                                 "Same normalized type and target on both sides.")})
-            i += 1; j += 1
+            i += 1
+            j += 1
         elif j < m and (i >= n or dp[i][j + 1] >= dp[i + 1][j]):
             rows.append({"left": None, "right": right_events[j], "match": "right_only",
                          "key": list(rkeys[j]), "ambiguous": False,
@@ -105,9 +106,9 @@ def align_timelines(left: Any, right: Any, *, max_events: int = MAX_EVENTS) -> d
             if not event:
                 continue
             key = tuple(row["key"])
-            if key in failed_keys or str(event.get("status") or "").lower() == "retry":
-                if idx not in retries:
-                    retries.append(idx)
+            retried = key in failed_keys or str(event.get("status") or "").lower() == "retry"
+            if retried and idx not in retries:
+                retries.append(idx)
             if _failed(event):
                 failed_keys.add(key)
     explanation = ("Step-level summary view: only step summaries exist, so no "

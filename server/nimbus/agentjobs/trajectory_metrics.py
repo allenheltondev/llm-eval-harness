@@ -138,8 +138,8 @@ def _detailed(side: dict[str, Any]) -> dict[str, tuple[Any, str]]:
     if events is None:
         return {k: (None, "unavailable") for k in keys}
     kinds = [_classify(e) for e in events]
-    reads = [e for e, k in zip(events, kinds) if k == "read"]
-    edits = [e for e, k in zip(events, kinds) if k == "edit"]
+    reads = [e for e, k in zip(events, kinds, strict=True) if k == "read"]
+    edits = [e for e, k in zip(events, kinds, strict=True) if k == "edit"]
     read_paths = [p for p in (_event_path(e) for e in reads) if p]
     edit_paths = [p for p in (_event_path(e) for e in edits) if p]
     read_cov = "partial" if len(read_paths) < len(reads) else "full"
@@ -161,7 +161,7 @@ def _detailed(side: dict[str, Any]) -> dict[str, tuple[Any, str]]:
         except ValueError:
             stamps.append(None)
     baseline = next((s for s in stamps if s), None)
-    for e, k, s in zip(events, kinds, stamps):
+    for k, s in zip(kinds, stamps, strict=True):
         if k == "edit":
             if baseline and s:
                 first_edit = (s - baseline).total_seconds()
@@ -173,7 +173,7 @@ def _detailed(side: dict[str, Any]) -> dict[str, tuple[Any, str]]:
         "distinct_files_read": (len(set(read_paths)), read_cov),
         "distinct_files_changed": (len(set(edit_paths)), edit_cov),
         "repeated_reads": (len(read_paths) - len(set(read_paths)), read_cov),
-        "failed_commands": (sum(1 for e, k in zip(events, kinds)
+        "failed_commands": (sum(1 for e, k in zip(events, kinds, strict=True)
                                 if k in ("command", "test") and _failed(e)), "full"),
         "test_invocations": (sum(1 for k in kinds if k == "test"), "full"),
         "recovered_errors": (recovered, "full"),
