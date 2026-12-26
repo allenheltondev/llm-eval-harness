@@ -14,6 +14,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
+from pydantic import BaseModel, Field
 
 from nimbus.agentjobs.benches import BenchStore, pinned_base, progress, tag_summary
 from nimbus.agentjobs.benchmark import BENCHMARK_ID as BENCHMARK_ID_PATTERN
@@ -24,6 +25,7 @@ from nimbus.agentjobs.grades import GradeStore, GradingRequest, attach
 from nimbus.agentjobs.production import benchmark_context, production_comparison
 from nimbus.agentjobs.store import AgentJobStore
 from nimbus.agentjobs.trajectory import compare_attempts, select_benchmark_attempt
+from nimbus.agentjobs.trajectory_analysis import analyze, export_analysis
 from nimbus.agentjobs.validations import ValidationStore
 from nimbus.config import Settings, get_settings
 from nimbus.errors import AppError, BadRequestError, NotFoundError
@@ -480,6 +482,48 @@ def _attempt_record(
     )
 
 
+def _compare(
+    request: Request,
+    left_selection: dict[str, Any],
+    right_selection: dict[str, Any],
+    since: datetime | None,
+    until: datetime | None,
+    repo: HistoryRepo,
+    store: AgentJobStore | None,
+) -> dict[str, Any]:
+    """Load both selected attempts and compare them as the signed-in viewer."""
+    records = [
+        _attempt_record(
+            side,
+            selection["source"],
+            selection["id"],
+            selection["benchmark_id"],
+            selection["case_id"],
+            selection["arm"],
+            selection["trial"],
+            since,
+            until,
+            repo,
+            store,
+        )
+        for side, selection in (("left", left_selection), ("right", right_selection))
+    ]
+    (left, left_kind), (right, right_kind) = records
+    claims = getattr(request.state, "user", None)
+    principal = principal_from_claims(claims)
+    tenant = None
+    if isinstance(claims, dict):
+        tenant = claims.get("custom:tenant_id") or claims.get("tenant_id")
+    return compare_attempts(
+        left,
+        right,
+        left_source=left_kind,
+        right_source=right_kind,
+        viewer_user=principal.user if principal else None,
+        viewer_tenants=frozenset({str(tenant)}) if tenant else None,
+    )
+
+
 # Declared before ``/agent-jobs/{job_ref:path}``, which would take it as an id.
 @router.get("/agent-jobs/trajectory-compare")
 def compare_trajectories(
@@ -511,27 +555,108 @@ def compare_trajectories(
     flagged and no paired conclusion is offered for them. A native-only
     comparison needs no agent-job table.
     """
-    left, left_kind = _attempt_record(
-        "left", left_source, left_id, left_benchmark_id, left_case_id, left_arm,
-        left_trial, since, until, repo, store,
+    return _compare(
+        request,
+        {
+            "source": left_source,
+            "id": left_id,
+            "benchmark_id": left_benchmark_id,
+            "case_id": left_case_id,
+            "arm": left_arm,
+            "trial": left_trial,
+        },
+        {
+            "source": right_source,
+            "id": right_id,
+            "benchmark_id": right_benchmark_id,
+            "case_id": right_case_id,
+            "arm": right_arm,
+            "trial": right_trial,
+        },
+        since,
+        until,
+        repo,
+        store,
     )
-    right, right_kind = _attempt_record(
-        "right", right_source, right_id, right_benchmark_id, right_case_id, right_arm,
-        right_trial, since, until, repo, store,
+
+
+class TrajectorySide(BaseModel):
+    """One side's selection, as the query parameters of the comparison name it."""
+
+    source: Literal["run", "job", "benchmark"]
+    id: str | None = None
+    benchmark_id: str | None = None
+    case_id: str | None = None
+    arm: str | None = None
+    trial: int | None = Field(default=None, ge=1)
+
+
+class TrajectoryAnalysisRequest(BaseModel):
+    left: TrajectorySide
+    right: TrajectorySide
+    since: datetime | None = None
+    until: datetime | None = None
+    #: A trace file's text, checked for this request only and never stored.
+    left_trace: str | None = None
+    right_trace: str | None = None
+    action_types: list[str] | None = None
+    file: str | None = None
+    errors_only: bool = False
+
+
+class TrajectoryExportRequest(TrajectoryAnalysisRequest):
+    format: Literal["json", "html"]
+
+
+def _analysis(
+    request: Request,
+    body: TrajectoryAnalysisRequest,
+    repo: HistoryRepo,
+    store: AgentJobStore | None,
+) -> dict[str, Any]:
+    comparison = _compare(
+        request,
+        body.left.model_dump(),
+        body.right.model_dump(),
+        body.since,
+        body.until,
+        repo,
+        store,
     )
-    claims = getattr(request.state, "user", None)
-    principal = principal_from_claims(claims)
-    tenant = None
-    if isinstance(claims, dict):
-        tenant = claims.get("custom:tenant_id") or claims.get("tenant_id")
-    return compare_attempts(
-        left,
-        right,
-        left_source=left_kind,
-        right_source=right_kind,
-        viewer_user=principal.user if principal else None,
-        viewer_tenants=frozenset({str(tenant)}) if tenant else None,
+    return analyze(
+        comparison,
+        left_trace=body.left_trace,
+        right_trace=body.right_trace,
+        action_types=body.action_types,
+        file=body.file,
+        errors_only=body.errors_only,
     )
+
+
+@router.post("/agent-jobs/trajectory-analysis")
+def analyze_trajectories(
+    request: Request,
+    body: TrajectoryAnalysisRequest,
+    repo: HistoryRepo = Depends(get_repo),
+    store: AgentJobStore | None = Depends(get_agent_job_store),
+) -> dict[str, Any]:
+    """Timeline, metrics and filters for a comparison, with any attached traces.
+
+    Read-only despite the method: a POST only so that a trace can be sent. Access
+    is checked again, as for the comparison.
+    """
+    return _analysis(request, body, repo, store)
+
+
+@router.post("/agent-jobs/trajectory-export")
+def export_trajectories(
+    request: Request,
+    body: TrajectoryExportRequest,
+    repo: HistoryRepo = Depends(get_repo),
+    store: AgentJobStore | None = Depends(get_agent_job_store),
+) -> dict[str, str]:
+    """The same analysis as a redacted JSON or standalone HTML download."""
+    return export_analysis(_analysis(request, body, repo, store), body.format)
 
 
 @router.get("/agent-jobs/{job_ref:path}")

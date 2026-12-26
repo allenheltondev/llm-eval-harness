@@ -9,11 +9,16 @@
 import { useEffect, useState } from 'react'
 import { Alert, Button, Card, CardBody, CardHeader } from '@readysetcloud/ui'
 import { api } from '../api'
-import type { TrajectoryAttempt, TrajectoryComparison, TrajectorySource } from '../api'
-import TrajectoryTraceAttach from './TrajectoryTraceAttach'
-import TrajectoryMetricsTable from './TrajectoryMetricsTable'
-import TrajectoryLanes from './TrajectoryLanes'
-import TrajectoryFilterExport from './TrajectoryFilterExport'
+import type {
+  TrajectoryAnalysisRequest,
+  TrajectoryAttempt,
+  TrajectoryComparison,
+  TrajectorySideRef,
+  TrajectorySource
+} from '../api'
+import type { AttachedTrace } from './TrajectoryTraceAttach'
+import TrajectoryResult from './TrajectoryResult'
+import { NO_FILTERS, type TrajectoryFilters } from './TrajectoryFilterExport'
 
 export interface TrajectorySideSelection {
   source: TrajectorySource
@@ -155,13 +160,37 @@ function AttemptView({ attempt }: { attempt: TrajectoryAttempt }) {
   )
 }
 
+/** One side as the API names it: only the fields its source uses, blanks left out. */
+function sideRef(value: TrajectorySideSelection): TrajectorySideRef {
+  if (value.source !== 'benchmark') return { source: value.source, id: value.id || undefined }
+  const trial = value.trial ? Number(value.trial) : undefined
+  return {
+    source: value.source,
+    benchmark_id: value.benchmarkId || undefined,
+    case_id: value.caseId || undefined,
+    arm: value.arm || undefined,
+    trial: Number.isNaN(trial) ? undefined : trial
+  }
+}
+
+type Sides<T> = { left: T; right: T }
+
+interface Compared {
+  refs: Sides<TrajectorySideRef>
+  result: TrajectoryComparison
+}
+
+const NO_TRACES: Sides<AttachedTrace | null> = { left: null, right: null }
+
 export default function TrajectoryComparePanel({
   initialLeft = { source: 'run' },
   initialRight = { source: 'run' }
 }: TrajectoryComparePanelProps) {
   const [left, setLeft] = useState<TrajectorySideSelection>(initialLeft)
   const [right, setRight] = useState<TrajectorySideSelection>(initialRight)
-  const [result, setResult] = useState<TrajectoryComparison | null>(null)
+  const [compared, setCompared] = useState<Compared | null>(null)
+  const [traces, setTraces] = useState(NO_TRACES)
+  const [filters, setFilters] = useState<TrajectoryFilters>(NO_FILTERS)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -174,39 +203,59 @@ export default function TrajectoryComparePanel({
     ]
     setLeft(nextLeft)
     setRight(nextRight)
+    setCompared(null)
+    setTraces(NO_TRACES)
+    setFilters(NO_FILTERS)
   }, [initialKey])
 
-  function params(side: 'left' | 'right', value: TrajectorySideSelection) {
-    const trial = value.trial ? Number(value.trial) : undefined
-    return {
-      [`${side}_source`]: value.source,
-      ...(value.source === 'benchmark'
-        ? {
-            [`${side}_benchmark_id`]: value.benchmarkId || undefined,
-            [`${side}_case_id`]: value.caseId || undefined,
-            [`${side}_arm`]: value.arm || undefined,
-            [`${side}_trial`]: Number.isNaN(trial) ? undefined : trial
-          }
-        : { [`${side}_id`]: value.id || undefined })
+  async function compare(nextLeft = left, nextRight = right, nextTraces = traces) {
+    const refs = { left: sideRef(nextLeft), right: sideRef(nextRight) }
+    // Traces and filters belong to one pair: a different pair starts without them.
+    const samePair = compared !== null && JSON.stringify(compared.refs) === JSON.stringify(refs)
+    if (nextTraces === traces && !samePair) {
+      setTraces(NO_TRACES)
+      setFilters(NO_FILTERS)
+    } else {
+      setTraces(nextTraces)
     }
-  }
-
-  async function compare() {
+    setCompared(null)
     setLoading(true)
     setError(null)
-    try {
-      setResult(
-        await api.benchmarks.trajectoryCompare({
-          ...params('left', left),
-          ...params('right', right)
-        } as unknown as Parameters<typeof api.benchmarks.trajectoryCompare>[0])
+    const params = Object.fromEntries(
+      (['left', 'right'] as const).flatMap(side =>
+        Object.entries(refs[side])
+          .filter(([, value]) => value !== undefined)
+          .map(([key, value]) => [`${side}_${key}`, value])
       )
+    )
+    try {
+      const result = await api.benchmarks.trajectoryCompare(
+        params as unknown as Parameters<typeof api.benchmarks.trajectoryCompare>[0]
+      )
+      setCompared({ refs, result })
     } catch (caught) {
-      setResult(null)
       setError(caught instanceof Error ? caught.message : String(caught))
     } finally {
       setLoading(false)
     }
+  }
+
+  function swap() {
+    setLeft(right)
+    setRight(left)
+    void compare(right, left, { left: traces.right, right: traces.left })
+  }
+
+  const result = compared?.result
+  const request: TrajectoryAnalysisRequest | null = compared && {
+    ...compared.refs,
+    left_trace: traces.left?.text,
+    right_trace: traces.right?.text,
+    action_types: filters.actionType.trim()
+      ? filters.actionType.split(',').map(type => type.trim())
+      : undefined,
+    file: filters.file.trim() || undefined,
+    errors_only: filters.errorsOnly || undefined
   }
 
   return (
@@ -236,7 +285,7 @@ export default function TrajectoryComparePanel({
             {error}
           </Alert>
         )}
-        {result && (
+        {result && request && (
           <div className="space-y-4" data-testid="trajectory-result">
             {result.flags.map(flag => (
               <Alert
@@ -254,15 +303,15 @@ export default function TrajectoryComparePanel({
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
               <AttemptView attempt={result.attempts[0]} />
               <AttemptView attempt={result.attempts[1]} />
-              <TrajectoryTraceAttach side="left" />
-              <TrajectoryTraceAttach side="right" />
-              <TrajectoryFilterExport />
-              <TrajectoryLanes rows={[]} />
-              <TrajectoryMetricsTable rows={[{ metric: 'outcome', unit: 'class',
-                left: result.attempts[0]?.outcome?.outcome_class ?? null,
-                right: result.attempts[1]?.outcome?.outcome_class ?? null,
-                delta: null, explanation: 'Outcome classes are not subtracted.' }]} />
             </div>
+            <TrajectoryResult
+              request={request}
+              traces={traces}
+              filters={filters}
+              onTraces={setTraces}
+              onFilters={setFilters}
+              onSwap={swap}
+            />
           </div>
         )}
       </CardBody>

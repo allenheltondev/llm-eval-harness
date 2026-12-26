@@ -109,6 +109,8 @@ answers `400 agent_jobs_unavailable`.
 | `GET /agent-jobs/{stack}%23{jobId}` | One job. |
 | `GET /agent-jobs/compare` | A comparison of jobs grouped by model (below). |
 | `GET /agent-jobs/trajectory-compare` | Two attempts side by side (below). |
+| `POST /agent-jobs/trajectory-analysis` | A pair's timeline, metrics and filtered counts, with any attached traces. Stores nothing. |
+| `POST /agent-jobs/trajectory-export` | The same as a redacted JSON or HTML download. |
 | `GET /agent-jobs/benchmarks` | Benchmarks seen in a window (see [Benchmarks](#benchmarks)). |
 | `GET /agent-jobs/benchmarks/{benchmarkId}` | One benchmark, compared task by task. |
 | `PUT /agent-jobs/benchmarks/{benchmarkId}/grades` | Record the hidden-test grade of the benchmark's jobs (see [Hidden tests](#hidden-tests)). |
@@ -157,6 +159,8 @@ If a job reports no step of the kind it needs, for example an implement job whos
 step is its reviewer, no step is credited and the job is grouped as `unknown`.
 
 ### Comparing two attempts
+
+The UI workflows, sample traces and how to verify them: [trajectory-comparison.md](trajectory-comparison.md).
 
 **Compare attempts** (in History, with two runs ticked, and on a benchmark's
 page) puts two attempts at the same task side by side. Each side is a native

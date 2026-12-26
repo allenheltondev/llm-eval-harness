@@ -54,8 +54,11 @@ import type {
   RunStreamEvent,
   RunSummary,
   ToolsResponse,
+  TrajectoryAnalysis,
+  TrajectoryAnalysisRequest,
   TrajectoryCompareParams,
   TrajectoryComparison,
+  TrajectoryExport,
   UpdraftSettings
 } from './types'
 
@@ -379,7 +382,26 @@ const benchmarks = {
     http.get<TrajectoryComparison>('/agent-jobs/trajectory-compare', {
       query: { ...params },
       signal: options.signal
-    })
+    }),
+
+  /**
+   * `POST /agent-jobs/trajectory-analysis` — timeline, metrics and filtered
+   * counts for a pair, with any attached traces. Stores nothing.
+   */
+  trajectoryAnalysis: (
+    body: TrajectoryAnalysisRequest,
+    options: CallOptions = {}
+  ): Promise<TrajectoryAnalysis> =>
+    http.post<TrajectoryAnalysis>('/agent-jobs/trajectory-analysis', body, {
+      signal: options.signal
+    }),
+
+  /** `POST /agent-jobs/trajectory-export` — the same, as a redacted download. */
+  trajectoryExport: (
+    body: TrajectoryAnalysisRequest & { format: 'json' | 'html' },
+    options: CallOptions = {}
+  ): Promise<TrajectoryExport> =>
+    http.post<TrajectoryExport>('/agent-jobs/trajectory-export', body, { signal: options.signal })
 }
 
 /* -------------------------------------------------------------------------- */

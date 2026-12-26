@@ -1444,6 +1444,92 @@ export interface TrajectoryComparison {
 
 export type TrajectorySource = 'run' | 'job' | 'benchmark'
 
+export interface TrajectorySideRef {
+  source: TrajectorySource
+  id?: string
+  benchmark_id?: string
+  case_id?: string
+  arm?: string
+  trial?: number
+}
+
+/** `POST /agent-jobs/trajectory-analysis` — the pair, with any attached traces (#127). */
+export interface TrajectoryAnalysisRequest {
+  left: TrajectorySideRef
+  right: TrajectorySideRef
+  /** A trace file's text, checked for this request only. */
+  left_trace?: string
+  right_trace?: string
+  action_types?: string[]
+  file?: string
+  errors_only?: boolean
+}
+
+export interface TrajectoryAttachment {
+  ok: boolean
+  errors: Array<{ code: string; message: string; path?: string }>
+  warnings: Array<{ code: string; message: string; path?: string }>
+  event_count: number
+  evidence_label: string
+}
+
+export interface TrajectoryEvent {
+  id: string
+  type: string
+  target?: string
+  path?: string
+  status?: string
+  error?: string
+  duration_ms?: number
+  summary?: string
+}
+
+export interface TrajectoryTimelineRow {
+  left: TrajectoryEvent | null
+  right: TrajectoryEvent | null
+  match: 'matched' | 'left_only' | 'right_only'
+  explanation: string
+  left_filtered_out: boolean
+  right_filtered_out: boolean
+}
+
+export interface TrajectoryTimeline {
+  rows: TrajectoryTimelineRow[]
+  first_divergence_index: number | null
+  jumps: { first_divergence: number | null; failures: number[]; retries: number[] }
+  summary_only: boolean
+  bounded: { truncated: boolean; limit: number; left_total: number; right_total: number }
+  explanation: string
+}
+
+export interface TrajectoryMetricRow {
+  metric: string
+  unit: string
+  left: number | string | null
+  right: number | string | null
+  delta: number | null
+  coverage: { left: string; right: string }
+  source: { left: string; right: string }
+  explanation: string
+}
+
+export interface TrajectoryAnalysis {
+  attachments: { left: TrajectoryAttachment | null; right: TrajectoryAttachment | null }
+  evidence: { left: string; right: string }
+  timeline: TrajectoryTimeline
+  metrics: TrajectoryMetricRow[]
+  counts: {
+    left: { filtered: number; total: number }
+    right: { filtered: number; total: number }
+  }
+}
+
+export interface TrajectoryExport {
+  filename: string
+  media_type: string
+  content: string
+}
+
 export interface TrajectoryCompareParams {
   left_source: TrajectorySource
   right_source: TrajectorySource

@@ -1,0 +1,33 @@
+{
+  "format": "nimbus.trajectory-trace",
+  "version": 1,
+  "events": [
+    {
+      "id": "e1",
+      "type": "read",
+      "path": "src/example.py",
+      "status": "success",
+      "timestamp": "2026-01-01T00:00:00Z",
+      "duration_ms": 12,
+      "summary": "Read the example module"
+    },
+    {
+      "id": "e2",
+      "type": "edit",
+      "path": "src/example.py",
+      "status": "success",
+      "timestamp": "2026-01-01T00:00:05Z",
+      "duration_ms": 30,
+      "summary": "Edited the example module"
+    },
+    {
+      "id": "e3",
+      "type": "test",
+      "target": "tests/test_example.py",
+      "status": "success",
+      "timestamp": "2026-01-01T00:00:09Z",
+      "duration_ms": 400,
+      "summary": "Ran the example tests"
+    }
+  ]
+}
