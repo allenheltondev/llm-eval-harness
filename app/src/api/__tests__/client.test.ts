@@ -720,3 +720,31 @@ describe('api.mcpKeys (#131)', () => {
     expect(bodyOf(spy, 1)).toEqual({ label: 'laptop', scopes: ['all:read'], days: 30 })
   })
 })
+
+describe('api.benchmarks trajectory traces', () => {
+  it('GETs the example trace', async () => {
+    const spy = mockFetch(jsonResponse({ format: 'nimbus.trajectory-trace' }))
+
+    await api.benchmarks.exampleTrajectoryTrace()
+
+    expect(urlOf(spy)).toBe(`${BASE}/agent-jobs/trajectory-trace/example`)
+  })
+
+  it('POSTs the file itself, naming the attempt in the query', async () => {
+    const spy = mockFetch(jsonResponse({ ok: false, errors: [] }))
+    const file = new Blob(['{"not": "reformatted"}'])
+
+    await api.benchmarks.checkTrajectoryTrace(file, {
+      side: 'left',
+      attempt_id: 'prod#job-1',
+      trial: null
+    })
+
+    expect(urlOf(spy)).toBe(
+      `${BASE}/agent-jobs/trajectory-trace?side=left&attempt_id=prod%23job-1`
+    )
+    expect(spy.mock.calls[0][1]?.method).toBe('POST')
+    expect(spy.mock.calls[0][1]?.body).toBe(file)
+    expect(headersOf(spy)['content-type']).toBe('application/json')
+  })
+})

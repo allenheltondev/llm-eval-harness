@@ -3,6 +3,9 @@
 Read-only but for a benchmark's grades (``PUT .../grades``), which Nimbus measures itself
 (:mod:`nimbus.agentjobs.grades`).
 
+``POST .../trajectory-trace`` takes a file but writes nothing: it answers what of a user's
+trace may be shown (:mod:`nimbus.agentjobs.trajectory_trace`).
+
 The jobs are written by the ingest Lambda (:mod:`nimbus.agentjobs.lambda_app`)
 into the shared table; a server without that table (``NIMBUS_EVAL_TABLE`` unset,
 e.g. a laptop on SQLite) has none to serve and answers 400 ``agent_jobs_unavailable``.
@@ -14,6 +17,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
+from fastapi.concurrency import run_in_threadpool
 
 from nimbus.agentjobs.benches import BenchStore, pinned_base, progress, tag_summary
 from nimbus.agentjobs.benchmark import BENCHMARK_ID as BENCHMARK_ID_PATTERN
@@ -24,6 +28,7 @@ from nimbus.agentjobs.grades import GradeStore, GradingRequest, attach
 from nimbus.agentjobs.production import benchmark_context, production_comparison
 from nimbus.agentjobs.store import AgentJobStore
 from nimbus.agentjobs.trajectory import compare_attempts, select_benchmark_attempt
+from nimbus.agentjobs.trajectory_trace import MAX_TRACE_BYTES, attach_trace, example_trace
 from nimbus.agentjobs.validations import ValidationStore
 from nimbus.config import Settings, get_settings
 from nimbus.errors import AppError, BadRequestError, NotFoundError
@@ -532,6 +537,43 @@ def compare_trajectories(
         viewer_user=principal.user if principal else None,
         viewer_tenants=frozenset({str(tenant)}) if tenant else None,
     )
+
+
+@router.get("/agent-jobs/trajectory-trace/example")
+def example_trajectory_trace() -> dict[str, Any]:
+    """A synthetic trace to download and adapt (#123)."""
+    return example_trace()
+
+
+@router.post("/agent-jobs/trajectory-trace")
+async def check_trajectory_trace(
+    request: Request,
+    side: Literal["left", "right"],
+    attempt_id: str | None = None,
+    task_id: str | None = None,
+    trial: int | None = None,
+    starting_revision: str | None = None,
+) -> dict[str, Any]:
+    """Check a user's trace file against one compared attempt (#123).
+
+    The body is the file itself. The query carries the identifiers the comparison
+    showed for that attempt. Nothing is stored and no job is read or changed: the
+    browser holds the attachment this returns.
+    """
+    body = bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        # Enough to know it is too large; the validator says so.
+        if len(body) > MAX_TRACE_BYTES:
+            break
+    attempt = {
+        "identity": {"attempt_id": attempt_id, "task_id": task_id, "trial": trial},
+        "starting_revision": starting_revision,
+    }
+    result = await run_in_threadpool(
+        attach_trace, None, side, bytes(body), attempt=attempt
+    )
+    return {key: result[key] for key in ("ok", "errors", "warnings", "attachment")}
 
 
 @router.get("/agent-jobs/{job_ref:path}")

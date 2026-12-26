@@ -3,13 +3,15 @@
  * run, an Updraft job, or a benchmark case/arm/trial, and see identity,
  * starting revision, outcome and evidence level on each side. Mismatched or
  * unverifiable inputs are flagged by the server and no paired conclusion is
- * offered for them.
+ * offered for them. Either attempt of the current comparison can carry a
+ * user-supplied coding trace (#123).
  */
 
 import { useEffect, useState } from 'react'
 import { Alert, Button, Card, CardBody, CardHeader } from '@readysetcloud/ui'
 import { api } from '../api'
 import type { TrajectoryAttempt, TrajectoryComparison, TrajectorySource } from '../api'
+import TrajectoryTrace, { ExampleTraceDownload } from './TrajectoryTrace'
 
 export interface TrajectorySideSelection {
   source: TrajectorySource
@@ -158,6 +160,8 @@ export default function TrajectoryComparePanel({
   const [left, setLeft] = useState<TrajectorySideSelection>(initialLeft)
   const [right, setRight] = useState<TrajectorySideSelection>(initialRight)
   const [result, setResult] = useState<TrajectoryComparison | null>(null)
+  // Counts the comparisons shown, so attached traces never outlive theirs.
+  const [generation, setGeneration] = useState(0)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -197,6 +201,7 @@ export default function TrajectoryComparePanel({
           ...params('right', right)
         } as unknown as Parameters<typeof api.benchmarks.trajectoryCompare>[0])
       )
+      setGeneration(count => count + 1)
     } catch (caught) {
       setResult(null)
       setError(caught instanceof Error ? caught.message : String(caught))
@@ -217,6 +222,7 @@ export default function TrajectoryComparePanel({
           <SidePicker label="First attempt" side="left" value={left} onChange={setLeft} />
           <SidePicker label="Second attempt" side="right" value={right} onChange={setRight} />
         </div>
+        <ExampleTraceDownload />
         <Button
           variant="secondary"
           size="sm"
@@ -248,8 +254,12 @@ export default function TrajectoryComparePanel({
                 : 'No paired conclusion is supported for this pair.'}
             </p>
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-              <AttemptView attempt={result.attempts[0]} />
-              <AttemptView attempt={result.attempts[1]} />
+              {(['left', 'right'] as const).map((side, index) => (
+                <div key={`${generation}-${side}`} className="min-w-0 space-y-3">
+                  <AttemptView attempt={result.attempts[index]} />
+                  <TrajectoryTrace side={side} attempt={result.attempts[index]} />
+                </div>
+              ))}
             </div>
           </div>
         )}

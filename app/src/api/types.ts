@@ -1444,6 +1444,62 @@ export interface TrajectoryComparison {
 
 export type TrajectorySource = 'run' | 'job' | 'benchmark'
 
+/** One validated event of a user-supplied trace (#123): display fields only. */
+export interface TrajectoryTraceEvent {
+  id?: string
+  type?: string
+  action?: string
+  target?: string
+  path?: string
+  status?: string
+  timestamp?: string
+  duration_ms?: number
+  summary?: string
+}
+
+export interface TrajectoryTraceIssue {
+  code: string
+  message: string
+  path?: string
+}
+
+export interface TrajectoryTraceAttachment {
+  evidence_label: 'user-supplied'
+  source: 'browser_attachment'
+  side: 'left' | 'right'
+  trace: {
+    format: string
+    version: number
+    attempt: {
+      job_id?: string
+      stack?: string
+      case_id?: string
+      trial?: number
+      revision?: string
+    }
+    events: TrajectoryTraceEvent[]
+  }
+  event_count: number
+  warnings: TrajectoryTraceIssue[]
+}
+
+/** `POST /agent-jobs/trajectory-trace` — what of a trace file may be shown. */
+export interface TrajectoryTraceCheck {
+  ok: boolean
+  errors: TrajectoryTraceIssue[]
+  warnings: TrajectoryTraceIssue[]
+  attachment: TrajectoryTraceAttachment | null
+}
+
+/** The side a trace is for, and the identifiers the comparison showed for it. */
+export interface TrajectoryTraceParams {
+  side: 'left' | 'right'
+  attempt_id?: string | null
+  task_id?: string | null
+  trial?: number | null
+  starting_revision?: string | null
+}
+
 export interface TrajectoryCompareParams {
   left_source: TrajectorySource
   right_source: TrajectorySource

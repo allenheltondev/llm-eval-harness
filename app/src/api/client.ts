@@ -56,6 +56,8 @@ import type {
   ToolsResponse,
   TrajectoryCompareParams,
   TrajectoryComparison,
+  TrajectoryTraceCheck,
+  TrajectoryTraceParams,
   UpdraftSettings
 } from './types'
 
@@ -378,6 +380,27 @@ const benchmarks = {
   ): Promise<TrajectoryComparison> =>
     http.get<TrajectoryComparison>('/agent-jobs/trajectory-compare', {
       query: { ...params },
+      signal: options.signal
+    }),
+
+  /** `GET /agent-jobs/trajectory-trace/example` -> a synthetic trace to download (#123). */
+  exampleTrajectoryTrace: (options: CallOptions = {}): Promise<Record<string, unknown>> =>
+    http.get<Record<string, unknown>>('/agent-jobs/trajectory-trace/example', {
+      signal: options.signal
+    }),
+
+  /**
+   * `POST /agent-jobs/trajectory-trace` -> a trace file checked against one compared
+   * attempt (#123). The file is the body; nothing is stored.
+   */
+  checkTrajectoryTrace: (
+    file: Blob,
+    params: TrajectoryTraceParams,
+    options: CallOptions = {}
+  ): Promise<TrajectoryTraceCheck> =>
+    http.post<TrajectoryTraceCheck>('/agent-jobs/trajectory-trace', undefined, {
+      query: { ...params },
+      rawBody: file,
       signal: options.signal
     })
 }

@@ -109,6 +109,8 @@ answers `400 agent_jobs_unavailable`.
 | `GET /agent-jobs/{stack}%23{jobId}` | One job. |
 | `GET /agent-jobs/compare` | A comparison of jobs grouped by model (below). |
 | `GET /agent-jobs/trajectory-compare` | Two attempts side by side (below). |
+| `GET /agent-jobs/trajectory-trace/example` | A synthetic coding trace to download and adapt (see [Attaching a coding trace](#attaching-a-coding-trace)). |
+| `POST /agent-jobs/trajectory-trace` | Check a coding trace against one compared attempt. Stores nothing. |
 | `GET /agent-jobs/benchmarks` | Benchmarks seen in a window (see [Benchmarks](#benchmarks)). |
 | `GET /agent-jobs/benchmarks/{benchmarkId}` | One benchmark, compared task by task. |
 | `PUT /agent-jobs/benchmarks/{benchmarkId}/grades` | Record the hidden-test grade of the benchmark's jobs (see [Hidden tests](#hidden-tests)). |
@@ -172,6 +174,47 @@ the response says what paired conclusion the pair supports (`detailed`,
 `outcome_only`, or `none`) rather than implying one. The same comparison is
 `GET /api/v1/agent-jobs/trajectory-compare` with `left_source`/`right_source`
 (`run`, `job` or `benchmark`) and each side's id or case/arm/trial.
+
+#### Attaching a coding trace
+
+A job records its steps, not what happened inside them. If you have that
+detail, attach it to either attempt of the current comparison as a JSON file.
+**Download example trace** gives a starting point:
+
+```json
+{
+  "format": "nimbus.trajectory-trace",
+  "version": 1,
+  "attempt": {"job_id": "…", "stack": "…", "case_id": "…", "trial": 1, "revision": "…"},
+  "events": [
+    {"id": "1", "type": "file_edit", "path": "src/a.py", "status": "ok",
+     "timestamp": "2026-01-01T12:00:00Z", "duration_ms": 40, "summary": "…"}
+  ]
+}
+```
+
+- **Identifiers** are all optional, but the ones given must match the attempt:
+  `job_id` (the job or run id), `stack`, `case_id`, `trial` and `revision` (the
+  full starting revision). A mismatch refuses the file. An identifier the
+  attempt does not record, such as a native run's revision, only warns. The
+  example's identifiers are made up, so replace or remove them.
+- **Events:** at least one, and each needs a `type` or an `action`. The other
+  fields shown (`id`, `target`, `path`, `status`, `timestamp`, `duration_ms`,
+  `summary`) are optional. Ids must be unique, timestamps ISO-8601 and durations
+  0 or more.
+- **Limits:** 1 MiB and 5000 events.
+- **What is kept:** only those event fields. Inputs, outputs, arguments,
+  commands and anything else are dropped. Known secret forms
+  (`api_key=`, `password=`, `secret=`, `token=`, bearer tokens, `sk-` keys and
+  passwords in URLs) are replaced with `[redacted]`. This matches patterns and
+  cannot recognise every secret, so check a file before you share it.
+
+The attachment is labelled **user-supplied**, lives only in your browser tab,
+and is gone when you compare again or leave the page. It changes neither the
+job nor what the comparison concludes. `POST /api/v1/agent-jobs/trajectory-trace`
+takes the file as its body, with `side` (`left` or `right`) and the attempt's
+`attempt_id`, `task_id`, `trial` and `starting_revision` in the query. It
+answers `ok`, `errors`, `warnings` and `attachment`.
 
 ## What this can and cannot tell you
 
