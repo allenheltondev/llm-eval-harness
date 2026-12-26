@@ -109,6 +109,8 @@ answers `400 agent_jobs_unavailable`.
 | `GET /agent-jobs/{stack}%23{jobId}` | One job. |
 | `GET /agent-jobs/compare` | A comparison of jobs grouped by model (below). |
 | `GET /agent-jobs/trajectory-compare` | Two attempts side by side (below). |
+| `GET /agent-jobs/trajectory-trace/example` | A synthetic coding trace to download (below). |
+| `POST /agent-jobs/trajectory-trace/validate` | Check a user-supplied coding trace; stores nothing (below). |
 | `GET /agent-jobs/benchmarks` | Benchmarks seen in a window (see [Benchmarks](#benchmarks)). |
 | `GET /agent-jobs/benchmarks/{benchmarkId}` | One benchmark, compared task by task. |
 | `PUT /agent-jobs/benchmarks/{benchmarkId}/grades` | Record the hidden-test grade of the benchmark's jobs (see [Hidden tests](#hidden-tests)). |
@@ -172,6 +174,57 @@ the response says what paired conclusion the pair supports (`detailed`,
 `outcome_only`, or `none`) rather than implying one. The same comparison is
 `GET /api/v1/agent-jobs/trajectory-compare` with `left_source`/`right_source`
 (`run`, `job` or `benchmark`) and each side's id or case/arm/trial.
+
+### Attaching a coding trace
+
+Under each attempt of a comparison you can attach a JSON trace of what the agent did,
+preview it, replace it or remove it. It is shown as **user-supplied evidence**: neither
+Nimbus nor Updraft recorded it. It stays in the browser page, goes when you compare again
+or leave, and changes no job, run or paired conclusion. To be checked, the file is sent to
+your Nimbus server (`POST /api/v1/agent-jobs/trajectory-trace/validate` with `content`, the
+file's text, and optionally `attempt`), which stores nothing.
+
+**Download an example trace** gives a synthetic file in the format:
+
+```json
+{
+  "format": "nimbus.trajectory-trace",
+  "version": 1,
+  "attempt": {
+    "job_id": "job-1",
+    "stack": "prod",
+    "case_id": "case-115",
+    "trial": 2,
+    "revision": "<starting commit sha>"
+  },
+  "events": [
+    {
+      "id": "e1",
+      "type": "file_edit",
+      "path": "src/example.py",
+      "status": "ok",
+      "timestamp": "2026-01-01T12:00:00Z",
+      "duration_ms": 40,
+      "summary": "Handled the empty-input case."
+    }
+  ]
+}
+```
+
+- **`attempt`**: every identifier is optional. One that contradicts the attempt refuses the
+  file; one the attempt does not record (a native run has no stack or revision) is a
+  warning. `job_id` may also be written as `stack#jobId`.
+- **`events`**: 1 to 5,000, each with a `type` or an `action`. `id` is unique, `timestamp`
+  is ISO-8601 and `duration_ms` is 0 or more. `target`, `path`, `status` and `summary` are
+  text.
+- **Kept and dropped**: only the event fields above are kept. `input`, `output`,
+  `arguments`, `command` and unknown fields are dropped. Recognized secrets (`api_key=`,
+  `password=`, `secret=`, `token=`, bearer tokens, `sk-` keys, GitHub tokens, AWS access
+  key ids) in kept text become `[redacted]`. This is pattern matching, not a guarantee:
+  do not put secrets in a trace.
+- **Refused whole**, with a code: `oversized` (over 1 MiB), `malformed_json`,
+  `unsupported_format`, `unsupported_version`, `identity_mismatch`, `malformed_event`,
+  `too_many_events`.
 
 ## What this can and cannot tell you
 

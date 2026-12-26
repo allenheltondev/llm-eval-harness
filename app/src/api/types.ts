@@ -1459,6 +1459,41 @@ export interface TrajectoryCompareParams {
   right_trial?: number
 }
 
+/** An allowlisted event of a user-supplied coding trace (#123). */
+export interface TraceEvent {
+  id?: string | number
+  type?: string
+  action?: string
+  target?: string
+  path?: string
+  status?: string
+  timestamp?: string
+  duration_ms?: number
+  summary?: string
+}
+
+/** Why a trace was refused, or what about it could not be checked. */
+export interface TraceIssue {
+  code: string
+  message: string
+  path?: string
+}
+
+/** `POST /agent-jobs/trajectory-trace/validate` — nothing of it is stored. */
+export interface TraceValidation {
+  ok: boolean
+  errors: TraceIssue[]
+  warnings: TraceIssue[]
+  trace: {
+    format: string
+    version: number
+    attempt: Record<string, string | number>
+    events: TraceEvent[]
+  } | null
+  evidence_label: 'user-supplied'
+  event_count: number
+}
+
 export interface BenchmarkTierRecommendation {
   metric: 'success' | 'merge_ready' | 'hidden_tests'
   margin?: number

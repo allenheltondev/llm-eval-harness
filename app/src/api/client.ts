@@ -55,6 +55,8 @@ import type {
   RunSummary,
   ToolsResponse,
   TrajectoryCompareParams,
+  TraceValidation,
+  TrajectoryAttempt,
   TrajectoryComparison,
   UpdraftSettings
 } from './types'
@@ -367,6 +369,32 @@ const benchmarks = {
     http.get<ProductionComparison>(`/agent-jobs/benchmarks/${encode(benchmarkId)}/production`, {
       signal: options.signal
     }),
+
+  /** `GET /agent-jobs/trajectory-trace/example` -> a synthetic trace to download (#123). */
+  traceExample: (options: CallOptions = {}): Promise<unknown> =>
+    http.get<unknown>('/agent-jobs/trajectory-trace/example', { signal: options.signal }),
+
+  /**
+   * `POST /agent-jobs/trajectory-trace/validate` — check a trace file against the attempt
+   * it is being attached to, and get back only what may be shown (#123).
+   */
+  validateTrace: (
+    content: string,
+    attempt: TrajectoryAttempt,
+    options: CallOptions = {}
+  ): Promise<TraceValidation> =>
+    http.post<TraceValidation>(
+      '/agent-jobs/trajectory-trace/validate',
+      {
+        content,
+        attempt: {
+          source: attempt.source,
+          identity: attempt.identity,
+          starting_revision: attempt.starting_revision
+        }
+      },
+      { signal: options.signal }
+    ),
 
   /**
    * `GET /agent-jobs/trajectory-compare` — two attempts (native runs, Updraft

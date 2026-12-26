@@ -3,13 +3,15 @@
  * run, an Updraft job, or a benchmark case/arm/trial, and see identity,
  * starting revision, outcome and evidence level on each side. Mismatched or
  * unverifiable inputs are flagged by the server and no paired conclusion is
- * offered for them.
+ * offered for them. Each attempt shown can take a user-supplied coding trace
+ * (#123).
  */
 
 import { useEffect, useState } from 'react'
 import { Alert, Button, Card, CardBody, CardHeader } from '@readysetcloud/ui'
 import { api } from '../api'
 import type { TrajectoryAttempt, TrajectoryComparison, TrajectorySource } from '../api'
+import TrajectoryTraceAttachment from './TrajectoryTraceAttachment'
 
 export interface TrajectorySideSelection {
   source: TrajectorySource
@@ -151,6 +153,19 @@ function AttemptView({ attempt }: { attempt: TrajectoryAttempt }) {
   )
 }
 
+async function downloadExampleTrace() {
+  const example = await api.benchmarks.traceExample()
+  const blob = new Blob([JSON.stringify(example, null, 2) + '\n'], { type: 'application/json' })
+  const url = URL.createObjectURL(blob)
+  const anchor = document.createElement('a')
+  anchor.href = url
+  anchor.download = 'trajectory-trace.example.json'
+  document.body.appendChild(anchor)
+  anchor.click()
+  anchor.remove()
+  URL.revokeObjectURL(url)
+}
+
 export default function TrajectoryComparePanel({
   initialLeft = { source: 'run' },
   initialRight = { source: 'run' }
@@ -160,6 +175,9 @@ export default function TrajectoryComparePanel({
   const [result, setResult] = useState<TrajectoryComparison | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [exampleError, setExampleError] = useState<string | null>(null)
+  // Which comparison is shown: traces belong to one, and go when it is replaced.
+  const [generation, setGeneration] = useState(0)
 
   // A new prefilled selection (two runs ticked in History) replaces the old.
   const initialKey = JSON.stringify([initialLeft, initialRight])
@@ -197,11 +215,21 @@ export default function TrajectoryComparePanel({
           ...params('right', right)
         } as unknown as Parameters<typeof api.benchmarks.trajectoryCompare>[0])
       )
+      setGeneration(previous => previous + 1)
     } catch (caught) {
       setResult(null)
       setError(caught instanceof Error ? caught.message : String(caught))
     } finally {
       setLoading(false)
+    }
+  }
+
+  async function download() {
+    setExampleError(null)
+    try {
+      await downloadExampleTrace()
+    } catch (caught) {
+      setExampleError(caught instanceof Error ? caught.message : String(caught))
     }
   }
 
@@ -227,6 +255,13 @@ export default function TrajectoryComparePanel({
         >
           Compare
         </Button>
+        <p className="text-sm text-muted-foreground">
+          After comparing, you can attach your own coding trace to either attempt.{' '}
+          <button type="button" className="underline" onClick={() => void download()}>
+            Download an example trace
+          </button>
+        </p>
+        {exampleError && <Alert variant="error">{exampleError}</Alert>}
         {error && (
           <Alert variant="error" data-testid="trajectory-error">
             {error}
@@ -248,8 +283,12 @@ export default function TrajectoryComparePanel({
                 : 'No paired conclusion is supported for this pair.'}
             </p>
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-              <AttemptView attempt={result.attempts[0]} />
-              <AttemptView attempt={result.attempts[1]} />
+              {(['first attempt', 'second attempt'] as const).map((label, index) => (
+                <div key={`${generation}-${label}`} className="min-w-0 space-y-3">
+                  <AttemptView attempt={result.attempts[index]} />
+                  <TrajectoryTraceAttachment label={label} attempt={result.attempts[index]} />
+                </div>
+              ))}
             </div>
           </div>
         )}

@@ -1,7 +1,8 @@
 """``/agent-jobs``: finished Updraft jobs, and how their models compare.
 
 Read-only but for a benchmark's grades (``PUT .../grades``), which Nimbus measures itself
-(:mod:`nimbus.agentjobs.grades`).
+(:mod:`nimbus.agentjobs.grades`). Checking a user-supplied trace is a ``POST`` that stores
+nothing (:mod:`nimbus.agentjobs.trajectory_trace`).
 
 The jobs are written by the ingest Lambda (:mod:`nimbus.agentjobs.lambda_app`)
 into the shared table; a server without that table (``NIMBUS_EVAL_TABLE`` unset,
@@ -14,6 +15,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
+from pydantic import BaseModel
 
 from nimbus.agentjobs.benches import BenchStore, pinned_base, progress, tag_summary
 from nimbus.agentjobs.benchmark import BENCHMARK_ID as BENCHMARK_ID_PATTERN
@@ -24,6 +26,7 @@ from nimbus.agentjobs.grades import GradeStore, GradingRequest, attach
 from nimbus.agentjobs.production import benchmark_context, production_comparison
 from nimbus.agentjobs.store import AgentJobStore
 from nimbus.agentjobs.trajectory import compare_attempts, select_benchmark_attempt
+from nimbus.agentjobs.trajectory_trace import example_trace, validate_trace
 from nimbus.agentjobs.validations import ValidationStore
 from nimbus.config import Settings, get_settings
 from nimbus.errors import AppError, BadRequestError, NotFoundError
@@ -532,6 +535,29 @@ def compare_trajectories(
         viewer_user=principal.user if principal else None,
         viewer_tenants=frozenset({str(tenant)}) if tenant else None,
     )
+
+
+class TraceCheckBody(BaseModel):
+    """A trace file's text, and the compared attempt it is being attached to."""
+
+    content: str
+    attempt: dict[str, Any] | None = None
+
+
+@router.get("/agent-jobs/trajectory-trace/example")
+def get_example_trace() -> dict[str, Any]:
+    """The downloadable synthetic example of the trace format (#123)."""
+    return example_trace()
+
+
+@router.post("/agent-jobs/trajectory-trace/validate")
+def check_trace(body: TraceCheckBody) -> dict[str, Any]:
+    """Check a user-supplied trace and return what may be shown of it (#123).
+
+    Stores nothing: the attachment lives in the browser, and no job or run is
+    touched. A refused trace is a 200 with ``ok: false`` and the reasons.
+    """
+    return validate_trace(body.content, attempt=body.attempt)
 
 
 @router.get("/agent-jobs/{job_ref:path}")

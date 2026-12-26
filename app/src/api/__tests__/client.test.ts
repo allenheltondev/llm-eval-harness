@@ -610,6 +610,33 @@ describe('api.benchmarks', () => {
     expect(urlOf(spy, 0)).toBe(`${BASE}/agent-jobs/benchmark-comparison?benchmark=a%2F1&benchmark=b`)
     expect(answer.comparable).toBe(true)
   })
+
+  it('fetches the example trace and sends a file to be checked against its attempt', async () => {
+    const spy = mockFetch(jsonResponse({ version: 1 }), jsonResponse({ ok: true }))
+
+    await api.benchmarks.traceExample()
+    await api.benchmarks.validateTrace('{}', {
+      source: 'updraft_job',
+      identity: { attempt_id: 'prod#job-1' },
+      starting_revision: 'abc',
+      steps: []
+    } as unknown as Parameters<typeof api.benchmarks.validateTrace>[1])
+
+    expect(urlsOf(spy)).toEqual([
+      `${BASE}/agent-jobs/trajectory-trace/example`,
+      `${BASE}/agent-jobs/trajectory-trace/validate`
+    ])
+    expect(methodsOf(spy)).toEqual(['GET', 'POST'])
+    // Only the identifiers go along, not the attempt's recorded steps.
+    expect(bodyOf(spy, 1)).toEqual({
+      content: '{}',
+      attempt: {
+        source: 'updraft_job',
+        identity: { attempt_id: 'prod#job-1' },
+        starting_revision: 'abc'
+      }
+    })
+  })
 })
 
 describe('api.benches', () => {
