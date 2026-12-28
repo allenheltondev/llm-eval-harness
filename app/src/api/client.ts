@@ -18,6 +18,7 @@ import type {
   BenchTaskCreate,
   ProductionComparison,
   BenchPreflight,
+  CompatibleHistory,
   StoredBench,
   SuiteLaunch,
   SuiteRun,
@@ -46,6 +47,8 @@ import type {
   McpTestResult,
   ModelComparison,
   ModelListResponse,
+  OptimizeParams,
+  OptimizeSuiteList,
   Page,
   RunDetail,
   RunListFilters,
@@ -234,6 +237,29 @@ const evaluations = {
   ): Promise<ModelComparison> =>
     http.get<ModelComparison>('/evaluations/compare', {
       query: { ids, baseline: options.baseline },
+      signal: options.signal
+    }),
+
+  /**
+   * `GET /evaluations/optimize?suite=..` — the past evaluations of a suite that can be
+   * compared, and why each other one cannot; with both arms, their outcomes case by case.
+   * A 400 names a window or a choice of arms that cannot be used (`optimize_window_inverted`,
+   * `optimize_window_invalid`, `optimize_arm_selection_incomplete`, `optimize_same_arm`,
+   * `optimize_unknown_arm`).
+   */
+  optimize: (params: OptimizeParams, options: CallOptions = {}): Promise<CompatibleHistory> =>
+    http.get<CompatibleHistory>('/evaluations/optimize', {
+      query: { ...params },
+      signal: options.signal
+    }),
+
+  /** `GET /evaluations/optimize/suites` — the suites `optimize` can be asked about. */
+  optimizeSuites: (
+    params: Pick<OptimizeParams, 'execution'> = {},
+    options: CallOptions = {}
+  ): Promise<OptimizeSuiteList> =>
+    http.get<OptimizeSuiteList>('/evaluations/optimize/suites', {
+      query: { execution: params.execution },
       signal: options.signal
     }),
 

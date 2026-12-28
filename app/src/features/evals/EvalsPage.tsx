@@ -1,6 +1,7 @@
 /**
  * The Evals tab: a determinism-evaluation launcher, a results panel for
- * whichever evaluation is selected, and the list of past evaluations.
+ * whichever evaluation is selected, and the list of past evaluations. Optimize,
+ * above them, compares two arms of a suite from that same history.
  *
  * Only one evaluation is ever "followed" client-side (`evalStore.activeEvaluationId`);
  * selecting a running/pending row attaches to it with `followEvaluation` so its
@@ -30,6 +31,7 @@ import EvalResultView from './EvalResultView'
 import EvaluationDetailView, { sourceLabel } from './EvaluationDetailView'
 import EvaluationTags from './EvaluationTags'
 import ModelComparisonView from './ModelComparisonView'
+import OptimizePanel from './OptimizePanel'
 import { useEvalStore } from '../../stores'
 import { api } from '../../api'
 import type { EvaluationDetail, EvaluationListParams, EvaluationStatus } from '../../api'
@@ -64,6 +66,10 @@ interface EvalsPageProps {
   compareIds?: string[] | null
   /** Told when a comparison is opened (the ids) or closed (`null`), so the address bar follows. */
   onCompare?: (evaluationIds: string[] | null) => void
+  /** Whether Optimize is open on arrival — the `#/evals/optimize` link. */
+  optimizing?: boolean
+  /** Told when Optimize is opened or closed, so the address bar follows. */
+  onOptimize?: (open: boolean) => void
 }
 
 /** Most models one comparison may hold; the API refuses more. */
@@ -78,7 +84,9 @@ export default function EvalsPage({
   evaluationId = null,
   onSelectEvaluation,
   compareIds = null,
-  onCompare
+  onCompare,
+  optimizing = false,
+  onOptimize
 }: EvalsPageProps = {}) {
   const evaluations = useEvalStore(state => state.evaluations)
   const listLoading = useEvalStore(state => state.listLoading)
@@ -100,6 +108,7 @@ export default function EvalsPage({
   const [tagFilter, setTagFilter] = useState<string[]>([])
   // Suite evaluations ticked for a model comparison.
   const [checkedIds, setCheckedIds] = useState<string[]>([])
+  const [optimizeOpen, setOptimizeOpen] = useState(optimizing)
   // An evaluation opened by link need not be on the loaded page of the list
   // (an older one, or one from the other lane), so it is fetched on its own.
   const [linked, setLinked] = useState<EvaluationDetail | null>(null)
@@ -145,6 +154,9 @@ export default function EvalsPage({
   useEffect(() => {
     setSelectedIdState(evaluationId)
   }, [evaluationId])
+  useEffect(() => {
+    setOptimizeOpen(optimizing)
+  }, [optimizing])
 
   const listed = evaluations.find(row => row.id === selectedId) ?? null
 
@@ -222,6 +234,14 @@ export default function EvalsPage({
           }}
         />
       )}
+
+      <OptimizePanel
+        open={optimizeOpen}
+        onToggle={open => {
+          setOptimizeOpen(open)
+          onOptimize?.(open)
+        }}
+      />
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 lg:gap-6">
         <DeterminismLauncher onStarted={id => setSelectedId(id)} />

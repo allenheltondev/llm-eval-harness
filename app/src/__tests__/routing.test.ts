@@ -73,6 +73,19 @@ describe('routing', () => {
   })
 })
 
+describe('the Optimize route', () => {
+  it('opens Optimize on the Evals tab, and round-trips', () => {
+    expect(parseRoute('#/evals/optimize')).toEqual({ tab: 'evals', optimize: true })
+    expect(routeHash({ tab: 'evals', optimize: true })).toBe('#/evals/optimize')
+  })
+
+  it('does not mistake the word "optimize" for an evaluation id elsewhere', () => {
+    expect(parseRoute('#/evals/optimized')).toEqual({ tab: 'evals', evaluationId: 'optimized' })
+    expect(parseRoute('#/history/optimize')).toEqual({ tab: 'history' })
+    expect(routeHash({ tab: 'history', optimize: true })).toBe('#/history')
+  })
+})
+
 describe('compare routes', () => {
   it('opens a comparison from its link', () => {
     expect(parseRoute('#/evals/compare/a,b,c')).toEqual({

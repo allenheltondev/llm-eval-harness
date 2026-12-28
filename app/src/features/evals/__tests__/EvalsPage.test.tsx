@@ -30,7 +30,9 @@ vi.mock('../../../api', async importOriginal => {
       evaluations: {
         ...actual.api.evaluations,
         get: getEvaluationMock,
-        compare: compareEvaluationsMock
+        compare: compareEvaluationsMock,
+        // Never settles: what Optimize does once open is its own test's.
+        optimizeSuites: vi.fn(() => new Promise(() => {}))
       }
     }
   }
@@ -594,6 +596,41 @@ describe('EvalsPage: comparing models', () => {
     fireEvent.click(screen.getByTestId('model-compare-close'))
 
     expect(screen.getByTestId('evals-page')).toBeInTheDocument()
+  })
+})
+
+describe('EvalsPage: Optimize', () => {
+  const toggle = () => screen.getByTestId('optimize-toggle')
+
+  it('is offered, closed, above the rest of the page', () => {
+    render(<EvalsPage />)
+
+    expect(toggle()).toHaveTextContent('Optimize')
+    expect(screen.queryByTestId('optimize-form')).not.toBeInTheDocument()
+  })
+
+  it('opens and closes, telling the address bar', () => {
+    const onOptimize = vi.fn()
+    render(<EvalsPage onOptimize={onOptimize} />)
+
+    fireEvent.click(toggle())
+    expect(screen.getByTestId('optimize-form')).toBeInTheDocument()
+    expect(onOptimize).toHaveBeenLastCalledWith(true)
+
+    fireEvent.click(toggle())
+    expect(screen.queryByTestId('optimize-form')).not.toBeInTheDocument()
+    expect(onOptimize).toHaveBeenLastCalledWith(false)
+  })
+
+  it('is open when arrived at by link, and follows the address bar from there', () => {
+    const { rerender } = render(<EvalsPage optimizing />)
+    expect(screen.getByTestId('optimize-form')).toBeInTheDocument()
+
+    rerender(<EvalsPage optimizing={false} />)
+    expect(screen.queryByTestId('optimize-form')).not.toBeInTheDocument()
+
+    rerender(<EvalsPage optimizing />)
+    expect(screen.getByTestId('optimize-form')).toBeInTheDocument()
   })
 })
 

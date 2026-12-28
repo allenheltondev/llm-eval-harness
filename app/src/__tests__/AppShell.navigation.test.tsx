@@ -11,14 +11,25 @@ vi.mock('../features/evals/EvalsPage', () => ({
   default: ({
     onSelectEvaluation,
     compareIds,
-    onCompare
+    onCompare,
+    optimizing,
+    onOptimize
   }: {
     onSelectEvaluation: (id: string | null) => void
     compareIds: string[] | null
     onCompare: (ids: string[] | null) => void
+    optimizing: boolean
+    onOptimize: (open: boolean) => void
   }) => (
     <div>
       <span data-testid="compare-ids">{compareIds ? compareIds.join('+') : 'none'}</span>
+      <span data-testid="optimizing">{String(optimizing)}</span>
+      <button type="button" onClick={() => onOptimize(true)}>
+        open optimize
+      </button>
+      <button type="button" onClick={() => onOptimize(false)}>
+        close optimize
+      </button>
       <button type="button" onClick={() => onCompare(['eval-1', 'eval-2'])}>
         compare evaluations
       </button>
@@ -93,6 +104,31 @@ describe('AppShell selection routes', () => {
     go('#/evals/compare/a,b,c')
 
     expect(screen.getByTestId('compare-ids')).toHaveTextContent('a+b+c')
+  })
+
+  it('puts Optimize in the address bar, and takes it out again', () => {
+    render(<AppShell />)
+    go('#/evals')
+    expect(screen.getByTestId('optimizing')).toHaveTextContent('false')
+
+    fireEvent.click(screen.getByRole('button', { name: 'open optimize' }))
+    expect(window.location.hash).toBe('#/evals/optimize')
+    expect(screen.getByTestId('optimizing')).toHaveTextContent('true')
+
+    fireEvent.click(screen.getByRole('button', { name: 'close optimize' }))
+    expect(window.location.hash).toBe('#/evals')
+    expect(screen.getByTestId('optimizing')).toHaveTextContent('false')
+  })
+
+  it('keeps Optimize open when the selection is cleared, as filtering the list does', () => {
+    render(<AppShell />)
+    go('#/evals/optimize')
+
+    fireEvent.click(screen.getByRole('button', { name: 'clear evaluation' }))
+    expect(window.location.hash).toBe('#/evals/optimize')
+
+    fireEvent.click(screen.getByRole('button', { name: 'pick evaluation' }))
+    expect(window.location.hash).toBe('#/evals/eval-7')
   })
 
   it('puts the picked run in the address bar, and takes it out again', () => {

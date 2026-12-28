@@ -463,6 +463,41 @@ describe('api.evaluations', () => {
     expect(urlOf(spy)).toBe(`${BASE}/evaluations/compare?ids=e1&ids=e2&baseline=e2`)
   })
 
+  it('asks which past evaluations of a suite can be compared, sending only what is set', async () => {
+    const spy = mockFetch(jsonResponse({ source: null }), jsonResponse({ source: null }))
+
+    await api.evaluations.optimize({ suite: 'support & sales' })
+    await api.evaluations.optimize({
+      suite: 's',
+      since: '2026-08-01T00:00:00.000Z',
+      until: '2026-08-31T23:59:59.999Z',
+      reference_arm: 'primary',
+      candidate_arm: 'fallback',
+      execution: 'cloud'
+    })
+
+    expect(urlOf(spy)).toBe(`${BASE}/evaluations/optimize?suite=support+%26+sales`)
+    expect(Object.fromEntries(new URL(urlOf(spy, 1)).searchParams)).toEqual({
+      suite: 's',
+      since: '2026-08-01T00:00:00.000Z',
+      until: '2026-08-31T23:59:59.999Z',
+      reference_arm: 'primary',
+      candidate_arm: 'fallback',
+      execution: 'cloud'
+    })
+  })
+
+  it('lists the suites Optimize can be asked about, in either lane', async () => {
+    const listed = { items: [{ name: 's', evaluations: 2 }], truncated: false }
+    const spy = mockFetch(jsonResponse(listed), jsonResponse(listed))
+
+    expect(await api.evaluations.optimizeSuites()).toEqual(listed)
+    await api.evaluations.optimizeSuites({ execution: 'cloud' })
+
+    expect(urlOf(spy)).toBe(`${BASE}/evaluations/optimize/suites`)
+    expect(urlOf(spy, 1)).toBe(`${BASE}/evaluations/optimize/suites?execution=cloud`)
+  })
+
   it('forwards execution:"cloud" on create', async () => {
     const spy = mockFetch(jsonResponse({ id: 'e1', status: 'pending' }, 202))
 

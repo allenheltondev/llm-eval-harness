@@ -41,6 +41,8 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Iterator
 from contextlib import aclosing
 from datetime import datetime
+from itertools import islice
+from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi import status as http_status
@@ -63,6 +65,7 @@ from nimbus.evals import cloud as evals_cloud
 from nimbus.evals import compare as evals_compare
 from nimbus.evals import engine as evals_engine
 from nimbus.evals import jobs as evals_jobs
+from nimbus.evals import optimize as evals_optimize
 from nimbus.evals.cloud import (
     EvalWriterFactory,
     Invoker,
@@ -77,6 +80,7 @@ from nimbus.evals.schemas import EvaluationRequest
 from nimbus.mcp import client as mcp_client
 from nimbus.mcp.store import build_mcp_store
 from nimbus.schemas.runs import EvaluationDetail, Page, RunDetail, RunSummary
+from nimbus.spend import principal_from_claims
 from nimbus.store import history
 from nimbus.store.repo import HistoryRepo, get_history_repo, get_repo
 
@@ -423,6 +427,99 @@ def compare_evaluations(
     """
     loaded = [_load_evaluation(evaluation_id, repo, table).model_dump() for evaluation_id in ids]
     return evals_compare.build_comparison(loaded, baseline=baseline)
+
+
+#: The most evaluations one Optimize request reads, newest first. Each row holds a whole suite
+#: and its result (up to about 400 KB), so this is a guard for a very long history.
+MAX_OPTIMIZE_EVALUATIONS = 2000
+#: Rows per read while walking the history.
+HISTORY_PAGE_SIZE = 100
+
+
+def _stored_evaluations(
+    execution: str | None, repo: HistoryRepo, table: EvalTable | None
+) -> Iterator[dict[str, Any]]:
+    """A lane's whole evaluation history, newest first, read a page at a time."""
+    cursor: str | None = None
+    while True:
+        page = list_evaluations(
+            kind=None,
+            status=None,
+            tag=None,
+            cursor=cursor,
+            limit=HISTORY_PAGE_SIZE,
+            execution=execution,
+            repo=repo,
+            table=table,
+        )
+        yield from (dict(detail) for detail in page.items)
+        cursor = page.next_cursor
+        if cursor is None:
+            return
+
+
+def _viewer(claims: dict | None) -> str | None:
+    """The caller, as an evaluation of theirs records its owner; ``None`` without sign-in."""
+    principal = principal_from_claims(claims)
+    return None if principal is None else principal.user
+
+
+# Both declared before ``/evaluations/{evaluation_id}``, as ``compare`` is.
+@router.get("/evaluations/optimize")
+def optimize_evaluations(
+    suite: str = Query(min_length=1),
+    since: str | None = None,
+    until: str | None = None,
+    reference_arm: str | None = None,
+    candidate_arm: str | None = None,
+    execution: str | None = None,
+    repo: HistoryRepo = Depends(get_repo),
+    table: EvalTable | None = Depends(get_eval_table),
+    claims: dict | None = Depends(get_claims),
+):
+    """The past evaluations of ``suite`` that can be compared, and why each other one cannot.
+
+    Reads only stored results (:func:`nimbus.evals.optimize.select_compatible_history`), so it
+    costs no model calls. ``since``/``until`` (a time, or a date for that whole UTC day) bound
+    when an evaluation ran, both inclusive. ``reference_arm`` with ``candidate_arm`` adds the
+    two arms' outcomes, case by case. A ``400`` names what is wrong with a window or a choice of
+    arms (``optimize_window_inverted``, ``optimize_window_invalid``,
+    ``optimize_arm_selection_incomplete``, ``optimize_same_arm``, ``optimize_unknown_arm``).
+
+    As in the listing, ``?execution=cloud`` reads the cloud lane instead of this server's
+    history. With sign-in on, evaluations of other users are excluded as ``restricted``.
+    ``truncated`` says the history holds more than the newest
+    :data:`MAX_OPTIMIZE_EVALUATIONS`, which are all that was read.
+    """
+    stored = _stored_evaluations(execution, repo, table)
+    selection = evals_optimize.select_compatible_history(
+        islice(stored, MAX_OPTIMIZE_EVALUATIONS),
+        suite_name=suite,
+        since=since,
+        until=until,
+        reference_arm=reference_arm,
+        candidate_arm=candidate_arm,
+        viewer_user=_viewer(claims),
+    )
+    return {**selection, "truncated": next(stored, None) is not None}
+
+
+@router.get("/evaluations/optimize/suites")
+def list_optimize_suites(
+    execution: str | None = None,
+    repo: HistoryRepo = Depends(get_repo),
+    table: EvalTable | None = Depends(get_eval_table),
+    claims: dict | None = Depends(get_claims),
+):
+    """The suites ``/evaluations/optimize`` can be asked about, the last one run first.
+
+    ``{items: [{name, evaluations}], truncated}``, over the same evaluations it reads.
+    """
+    stored = _stored_evaluations(execution, repo, table)
+    items = evals_optimize.source_suites(
+        islice(stored, MAX_OPTIMIZE_EVALUATIONS), viewer_user=_viewer(claims)
+    )
+    return {"items": items, "truncated": next(stored, None) is not None}
 
 
 @router.get("/evaluations/{evaluation_id}", response_model=EvaluationDetail)

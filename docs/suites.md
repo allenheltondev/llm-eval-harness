@@ -283,6 +283,71 @@ proves a fallback still *works*, only that what was proven is what would run; re
 `--all-arms` and saving again is what makes a stale plan current. Prompt files are read the same
 way they are for a run, so a reworded prompt file is caught.
 
+## Optimize: arms from past evaluations
+
+Every evaluation of a suite stays in history, so two arms can often be compared without running
+anything. **Optimize**, at the top of the Evals tab (`#/evals/optimize`), takes a source suite and a
+window of dates and sorts what it finds: the evaluations that **can be compared**, with how their
+cases came out, and the ones **left out**, each with the reason. Then choose a reference arm and a
+candidate arm to see every case's outcome in both.
+
+### What makes evaluations compatible
+
+The latest completed evaluation of the suite in the window sets the terms. Another is compatible when
+it has the same:
+
+- **cases**: the same case ids, and every field of each case the same (`input`, `expected`,
+  `criteria`, `assert`, `critical`, ...) except `category`. Their order does not matter.
+- **rubric**: the same `rubric`, judge (`provider`, `model_id`, `system_prompt`) and `panel`, in any
+  order.
+- **pass threshold**: the same `pass_threshold`.
+
+The model, the system prompt and `repeats` are what arms vary, and tags are labels, so none of them is
+compared. To compare evaluations from before the suite changed, end the window before the change.
+
+### Why an evaluation is left out
+
+The first of these that applies:
+
+| `reason` | Meaning |
+|---|---|
+| `restricted` | It belongs to another signed-in user. It is counted, and nothing else about it is shown. |
+| `not_suite` | It is a `determinism` or `grade` evaluation. |
+| `different_suite` | It ran a suite with another `name`, or with none. |
+| `outside_window` | It ran before or after the dates. |
+| `incomplete` | It is still running, was cancelled, failed, or has no result. |
+| `malformed` | Its record cannot be lined up: a case id missing or repeated, a `pass_threshold` that is not a number, or a time or result that cannot be read. |
+| `incompatible_case_definition` | A case was added, removed or changed. |
+| `incompatible_rubric` | It was judged by another rubric, judge or panel. |
+| `incompatible_threshold` | Its cases pass at another score. |
+
+### Outcomes and pairs
+
+Each case is `passed`, `failed`, `error` (it has a result and no verdict: the run never answered, or the
+judge did not) or `missing` (the result says nothing about it). A missing case does not exclude its
+evaluation.
+
+Nothing is pooled. An arm evaluated twice has two outcomes for every case, each with its own repeats
+and runs. A case is **paired** only when each arm has exactly one compatible evaluation and it passed or
+failed the case, so when an arm has several, narrow the dates and times until it has one.
+
+### Over HTTP
+
+`GET /api/v1/evaluations/optimize?suite=NAME` returns `source` (the terms, and the evaluation that set
+them), `window`, `compatible` (oldest first), `exclusions` and `arms`. All of these are optional:
+
+| Parameter | Meaning |
+|---|---|
+| `since`, `until` | The window, both ends included: a time (`2026-08-01T14:00:00Z`; no offset means UTC), or a date for that whole UTC day. |
+| `reference_arm`, `candidate_arm` | Both together: add `paired`, each case's outcomes in the two arms. |
+| `execution=cloud` | Read the cloud lane's evaluations, as in the listing. |
+
+It reads stored results only, the newest 2,000 evaluations; `truncated: true` says there are more. A
+`400` names what cannot be used: `optimize_window_inverted`, `optimize_window_invalid`,
+`optimize_arm_selection_incomplete` (one arm without the other), `optimize_same_arm` or
+`optimize_unknown_arm` (no compatible evaluation ran as that arm).
+`GET /api/v1/evaluations/optimize/suites` lists the suites there is history of.
+
 ## Assertions
 
 Some requirements do not need a judge: “must mention store credit”, “must be

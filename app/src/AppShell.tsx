@@ -193,9 +193,17 @@ function TabPage({ route, navigate }: { route: Route; navigate: (next: Route) =>
       return (
         <EvalsPage
           evaluationId={route.evaluationId ?? null}
-          onSelectEvaluation={id => navigate({ tab: 'evals', evaluationId: id ?? undefined })}
+          onSelectEvaluation={id =>
+            // Clearing the selection (as filtering the list does) leaves Optimize as it was.
+            navigate({
+              tab: 'evals',
+              ...(id ? { evaluationId: id } : { optimize: route.optimize })
+            })
+          }
           compareIds={route.compareIds ?? null}
           onCompare={ids => navigate({ tab: 'evals', compareIds: ids ?? undefined })}
+          optimizing={route.optimize ?? false}
+          onOptimize={open => navigate({ tab: 'evals', optimize: open || undefined })}
         />
       )
     case 'history':

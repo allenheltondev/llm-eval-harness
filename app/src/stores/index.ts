@@ -1,13 +1,14 @@
 /**
  * Public surface of the store layer.
  *
- * Eleven independent slices, each a plain zustand store:
+ * Independent slices, each a plain zustand store:
  *
  *   runConfigStore   workbench form state (persisted)
  *   runStore         the active run: stream, tools, metrics
  *   modelStore       the model catalog
  *   historyStore     paged past runs + detail cache
  *   evalStore        evaluations list + the followed evaluation
+ *   optimizeStore    a suite's comparable past evaluations + two arms' outcomes
  *   guardrailStore   guardrail list, details, versions, CRUD
  *   mcpServerStore   saved MCP servers, CRUD, connection tests
  *   settingsStore    UI preferences (persisted)
@@ -102,6 +103,18 @@ export {
   type EvalActions,
   type EvalStore
 } from './evalStore'
+
+export {
+  useOptimizeStore,
+  isInverted,
+  windowOf,
+  INITIAL_OPTIMIZE_STATE,
+  type OptimizeWindow,
+  type OptimizeQuestion,
+  type OptimizeStateData,
+  type OptimizeActions,
+  type OptimizeStore
+} from './optimizeStore'
 
 export {
   useGuardrailStore,

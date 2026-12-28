@@ -286,6 +286,11 @@ configuration it ran with, and a link to every run. Each evaluation has its own 
 (`/#/evals/<id>`, and `/#/runs/<id>` for a run), which is what the CLI prints and what **Copy
 link** gives you.
 
+**Optimize**, at the top of the Evals tab, puts that history to use: pick a suite and some dates, and
+it shows which evaluations can be compared (same cases, rubric and pass threshold), why the others
+cannot, and how two arms did case by case, without running anything. See
+[docs/suites.md](docs/suites.md#optimize-arms-from-past-evaluations).
+
 Deployed history is **kept forever** by default. To expire it, deploy with
 `HISTORY_RETENTION_DAYS=365 make deploy-backend` (the `HistoryRetentionDays` stack parameter);
 evaluations and their runs then expire that many days after they were written. Progress events —
