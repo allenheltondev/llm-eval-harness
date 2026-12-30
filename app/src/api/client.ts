@@ -45,6 +45,8 @@ import type {
   McpServerUpdate,
   McpTestResult,
   ModelComparison,
+  OptimizeBacktest,
+  OptimizeBacktestParams,
   OptimizeHistoryParams,
   OptimizeHistoryPreview,
   ModelListResponse,
@@ -248,6 +250,20 @@ const evaluations = {
     options: CallOptions = {}
   ): Promise<OptimizeHistoryPreview> =>
     http.get<OptimizeHistoryPreview>('/evaluations/optimize-history', {
+      query: { ...params },
+      signal: options.signal
+    }),
+
+  /**
+   * `GET /evaluations/optimize-backtest` — cases chosen from the history before
+   * `split_at`, tested on the regressions recorded at or after it (#118). Too
+   * little history is a 200 with `feasible: false`; an arm that never ran is a 400.
+   */
+  optimizeBacktest: (
+    params: OptimizeBacktestParams,
+    options: CallOptions = {}
+  ): Promise<OptimizeBacktest> =>
+    http.get<OptimizeBacktest>('/evaluations/optimize-backtest', {
       query: { ...params },
       signal: options.signal
     }),

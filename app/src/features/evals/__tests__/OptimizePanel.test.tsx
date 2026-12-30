@@ -117,6 +117,38 @@ describe('OptimizePanel', () => {
     })
   })
 
+  it('offers a backtest of the previewed history for two different arms (#118)', async () => {
+    optimizeMock.mockResolvedValue(preview())
+    render(<OptimizePanel suiteNames={['support']} />)
+    expect(screen.queryByTestId('optimize-backtest')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('optimize-preview-btn'))
+    const backtest = await screen.findByTestId('optimize-backtest')
+    // The server lists the arms by name, so these are the ones it picked to start with.
+    expect(backtest).toHaveTextContent(
+      'Each reference evaluation is compared with the nearest candidate one'
+    )
+    fireEvent.change(screen.getByTestId('backtest-max_cases'), { target: { value: '2' } })
+
+    // Swapped, it is another question, so it starts afresh.
+    fireEvent.change(screen.getByTestId('optimize-reference'), { target: { value: 'reference' } })
+    expect(screen.queryByTestId('optimize-backtest')).not.toBeInTheDocument()
+    fireEvent.change(screen.getByTestId('optimize-candidate'), { target: { value: 'candidate' } })
+    expect(screen.getByTestId('optimize-backtest')).toHaveTextContent(
+      'Each candidate evaluation is compared with the nearest reference one'
+    )
+    expect(screen.getByTestId('backtest-max_cases')).toHaveValue(null)
+  })
+
+  it('has nothing to backtest with a single arm', async () => {
+    optimizeMock.mockResolvedValue(
+      preview({ arms: [{ arm: 'reference', evaluations: ['eval-ref'], count: 1 }] })
+    )
+    render(<OptimizePanel suiteNames={['support']} />)
+    fireEvent.click(screen.getByTestId('optimize-preview-btn'))
+    await waitFor(() => expect(screen.getByTestId('optimize-preview')).toBeInTheDocument())
+    expect(screen.queryByTestId('optimize-backtest')).not.toBeInTheDocument()
+  })
+
   it('shows an empty state with no suites and an error state on failure', async () => {
     const { rerender } = render(<OptimizePanel suiteNames={[]} />)
     expect(screen.getByText(/No suites in this history/)).toBeInTheDocument()

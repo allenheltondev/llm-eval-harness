@@ -722,6 +722,128 @@ export interface OptimizeHistoryParams {
   execution?: 'cloud'
 }
 
+/** Why cases could not be chosen as asked, or a backtest had nothing to work on. */
+export interface OptimizeReason {
+  code: string
+  message: string
+  case_id?: string
+}
+
+/** Cases chosen within limits (`evals/optimize_selection.py`, #117). */
+export interface OptimizeSelection {
+  feasible: boolean
+  selected_ids: string[]
+  selected: Array<{
+    id: string
+    /** `pinned`, `required_tag_coverage` or `distinct_regression_detection`. */
+    reason: string
+    tags: string[]
+    /** Estimates; `null` when unknown, which is never free. */
+    cost_usd: number | null
+    runtime_s: number | null
+  }>
+  omitted: Array<{ id: string; reason: string }>
+  reasons: OptimizeReason[]
+  constraints: {
+    max_cases: number | null
+    max_cost_usd: number | null
+    max_runtime_s: number | null
+    pinned_ids: string[]
+    required_tags: string[]
+  }
+  totals: {
+    case_count: number
+    /** `null` when any selected case's is unknown. */
+    cost_usd: number | null
+    runtime_s: number | null
+    detections: number
+  }
+  /** How the cases are chosen, in words. */
+  heuristic: string
+}
+
+/** One side of a backtest's split; the dates are `null` when it is empty. */
+export interface BacktestSide {
+  count: number
+  /** Candidate evaluation ids, oldest first. */
+  comparison_ids: string[]
+  from: string | null
+  to: string | null
+}
+
+/** A held-out comparison that regressed. */
+export interface BacktestRegression {
+  /** The candidate evaluation that regressed. */
+  evaluation_id: string
+  /** Its page in this app, as a hash route. */
+  link: string
+  reference_evaluation_id: string | null
+  ts: string
+  /** Every case that passed on the reference and failed here. */
+  regressed_cases: string[]
+  /** The selected ones among them; empty for a miss. */
+  caught_by: string[]
+}
+
+/** An evaluation a backtest left out. Another user's has no id and no link. */
+export interface BacktestExclusion {
+  evaluation_id: string | null
+  reason: string
+  message: string
+  link: string | null
+  /** Which side it would have been on, for a comparison that could be dated. */
+  side?: 'training' | 'heldout'
+}
+
+/** `GET /evaluations/optimize-backtest` (`evals/optimize_backtest.py`, #118). */
+export interface OptimizeBacktest {
+  suite_name: string
+  reference_arm: string
+  candidate_arm: string
+  split_at: string
+  training: BacktestSide
+  heldout: BacktestSide
+  /** `false` when nothing could be selected: `reasons` says why. */
+  feasible: boolean
+  /** Chosen from the training side alone. */
+  selection: OptimizeSelection
+  reasons: OptimizeReason[]
+  constraints: OptimizeSelection['constraints']
+  exclusions: BacktestExclusion[]
+  heldout_results: {
+    regressions_total: number
+    detected: number
+    missed: number
+    /** 0 – 1; `null` when nothing regressed, or nothing could be selected. */
+    detection_rate: number | null
+    detected_comparison_ids: string[]
+    missed_comparison_ids: string[]
+    detected_links: BacktestRegression[]
+    missed_links: BacktestRegression[]
+  }
+  /** `historical estimate`: shown wherever the result is. */
+  label: string
+  is_estimate: true
+  /** Older history was not read. */
+  truncated: boolean
+}
+
+export interface OptimizeBacktestParams {
+  suite_name: string
+  reference_arm: string
+  candidate_arm: string
+  /** ISO 8601. Comparisons before it choose the cases; the rest test the choice. */
+  split_at: string
+  since?: string
+  until?: string
+  max_cases?: number
+  max_cost_usd?: number
+  max_runtime_s?: number
+  pinned_ids?: string[]
+  required_tags?: string[]
+  execution?: 'cloud'
+}
+
 /** Local determinism metrics merged with the judge's metrics (`evals/metrics.py`). */
 export interface EvaluationMetrics {
   runs_analyzed?: number

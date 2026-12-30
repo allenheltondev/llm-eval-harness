@@ -749,6 +749,43 @@ a missing result, an error and a failure are kept distinct. The same selection
 is `GET /api/v1/evaluations/optimize-history?suite_name=…` (with `since`,
 `until`, `reference_arm`, `candidate_arm` and `execution=cloud` as needed).
 
+### Backtesting a selection
+
+That a few cases caught the regressions of the past does not mean they would have
+caught the next one. **Backtest a selection**, shown once two arms are chosen,
+tries it on history the choice has not seen. You pick a split: comparisons before
+it are the *training* side and choose the cases, comparisons at or after it are
+*held out* and only test the choice.
+
+- Each candidate evaluation is compared with the reference evaluation nearest to
+  it in time (from before the split, with the nearest from before it, if there is
+  one) and dated by the later of the two. A comparison is on one side whole,
+  repeats included, and a tie with the split is held out.
+- Everything the selection uses comes from the training side: the regressions
+  each case caught, its category (which is its tag, for **Required tags**), and
+  its cost and runtime — what the candidate's runs of it took, all repeats, judge
+  excluded, over the newest training evaluations. How anything after the split
+  turned out never changes which cases are chosen. A cost or runtime nobody
+  recorded is unknown, never free: under a limit on it, such a case is left out.
+- A held-out comparison regressed when a case passed on the reference and failed
+  on the candidate. It is *detected* if a selected case is one of those that
+  failed and *missed* if none is, and each links to its evaluation and to the
+  side-by-side comparison. With no held-out regression there is no detection
+  rate, rather than 0% or 100%.
+- An evaluation of the suite that could not be used is listed as excluded, with
+  the reason and a link; another user's is only counted.
+
+The result is labelled a **historical estimate** because that is what it is: what
+the selected cases would have caught in these stored evaluations, not what they
+will catch next.
+
+The same backtest is `GET /api/v1/evaluations/optimize-backtest` with
+`suite_name`, `reference_arm`, `candidate_arm` and `split_at` (and `since`,
+`until`, `max_cases`, `max_cost_usd`, `max_runtime_s`, `execution=cloud`, and
+`pinned_ids` and `required_tags`, repeated once per value, as needed). It makes no
+model calls. Too little history on either side is not an error: `feasible` is
+`false`, nothing is selected, and the reason is `insufficient_history`.
+
 ## Not built yet
 
 - **Launching suites from the web UI.** A suite evaluation already appears in
