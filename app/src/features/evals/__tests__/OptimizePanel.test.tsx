@@ -8,6 +8,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import type { OptimizeHistoryPreview } from '../../../api'
 
 const optimizeMock = vi.fn()
+const backtestMock = vi.fn()
 
 vi.mock('../../../api', async importOriginal => {
   const actual = await importOriginal<typeof import('../../../api')>()
@@ -15,7 +16,11 @@ vi.mock('../../../api', async importOriginal => {
     ...actual,
     api: {
       ...actual.api,
-      evaluations: { ...actual.api.evaluations, optimizeHistory: optimizeMock }
+      evaluations: {
+        ...actual.api.evaluations,
+        optimizeHistory: optimizeMock,
+        optimizeBacktest: backtestMock
+      }
     }
   }
 })
@@ -76,6 +81,7 @@ function preview(overrides: Partial<OptimizeHistoryPreview> = {}): OptimizeHisto
 
 beforeEach(() => {
   optimizeMock.mockReset()
+  backtestMock.mockReset()
 })
 
 describe('OptimizePanel', () => {
@@ -115,6 +121,37 @@ describe('OptimizePanel', () => {
       reference_arm: 'candidate',
       candidate_arm: 'reference'
     })
+  })
+
+  it('offers a backtest of the previewed history once two different arms are picked', async () => {
+    const window = { since: '2026-10-01T00:00:00+00:00', until: null }
+    optimizeMock.mockResolvedValue(preview({ window }))
+    backtestMock.mockReturnValue(new Promise(() => {}))
+    render(<OptimizePanel suiteNames={['support', 'billing']} />)
+    fireEvent.click(screen.getByTestId('optimize-preview-btn'))
+    await waitFor(() => expect(screen.getByTestId('optimize-backtest')).toBeInTheDocument())
+
+    // The form above can move on; the backtest is of the history on screen.
+    fireEvent.change(screen.getByTestId('optimize-suite'), { target: { value: 'billing' } })
+    fireEvent.change(screen.getByLabelText('Case limit'), { target: { value: '3' } })
+    fireEvent.click(screen.getByTestId('optimize-backtest-run'))
+    expect(backtestMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        suite_name: 'support',
+        reference_arm: 'candidate',
+        candidate_arm: 'reference',
+        since: window.since,
+        max_cases: 3
+      })
+    )
+    expect(screen.getByTestId('optimize-backtest-run')).toBeDisabled()
+
+    fireEvent.change(screen.getByTestId('optimize-candidate'), { target: { value: 'candidate' } })
+    expect(screen.queryByTestId('optimize-backtest')).not.toBeInTheDocument()
+    fireEvent.change(screen.getByTestId('optimize-reference'), { target: { value: 'reference' } })
+    // Another pair of arms is another backtest: nothing of the last one is left.
+    expect(screen.getByTestId('optimize-backtest-run')).toBeEnabled()
+    expect(screen.getByLabelText('Case limit')).toHaveValue(null)
   })
 
   it('shows an empty state with no suites and an error state on failure', async () => {

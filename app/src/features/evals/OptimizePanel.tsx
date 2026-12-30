@@ -2,13 +2,15 @@
  * Optimize: pick a source suite and a date window, preview the compatible
  * evaluation history, and select reference/candidate arms for paired
  * outcomes (#115). Reads `GET /evaluations/optimize-history`; the server
- * decides compatibility and explains every exclusion.
+ * decides compatibility and explains every exclusion. With two arms picked,
+ * a case selection can be backtested on their history (#118).
  */
 
 import { useState } from 'react'
 import { Alert, Button, Card, CardBody, CardHeader, EmptyState } from '@readysetcloud/ui'
 import { api } from '../../api'
 import type { OptimizeHistoryPreview } from '../../api'
+import OptimizeBacktestPanel from './OptimizeBacktestPanel'
 
 export interface OptimizePanelProps {
   /** Suite names seen in the loaded evaluation history. */
@@ -239,6 +241,24 @@ export default function OptimizePanel({ suiteNames, execution }: OptimizePanelPr
                 decidable pair ({preview.paired.reference_arm} vs {preview.paired.candidate_arm}
                 ); error and missing outcomes are never counted as failures.
               </p>
+            )}
+
+            {referenceArm && candidateArm && referenceArm !== candidateArm && (
+              <OptimizeBacktestPanel
+                // Another history or another pair of arms is another backtest: start clean.
+                key={JSON.stringify([
+                  preview.source.suite_name,
+                  preview.window,
+                  referenceArm,
+                  candidateArm,
+                  execution
+                ])}
+                suiteName={preview.source.suite_name}
+                preview={preview}
+                referenceArm={referenceArm}
+                candidateArm={candidateArm}
+                execution={execution}
+              />
             )}
           </div>
         )}

@@ -45,6 +45,8 @@ import type {
   McpServerUpdate,
   McpTestResult,
   ModelComparison,
+  OptimizeBacktest,
+  OptimizeBacktestParams,
   OptimizeHistoryParams,
   OptimizeHistoryPreview,
   ModelListResponse,
@@ -248,6 +250,20 @@ const evaluations = {
     options: CallOptions = {}
   ): Promise<OptimizeHistoryPreview> =>
     http.get<OptimizeHistoryPreview>('/evaluations/optimize-history', {
+      query: { ...params },
+      signal: options.signal
+    }),
+
+  /**
+   * `GET /evaluations/optimize-backtest` — select cases from one side of a date
+   * and test them on the other (#118). Too little history to split is a 200
+   * with `feasible: false`, not an error.
+   */
+  optimizeBacktest: (
+    params: OptimizeBacktestParams,
+    options: CallOptions = {}
+  ): Promise<OptimizeBacktest> =>
+    http.get<OptimizeBacktest>('/evaluations/optimize-backtest', {
       query: { ...params },
       signal: options.signal
     }),

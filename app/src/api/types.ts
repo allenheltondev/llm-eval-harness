@@ -722,6 +722,96 @@ export interface OptimizeHistoryParams {
   execution?: 'cloud'
 }
 
+/** One side of a backtest's split (`evals/optimize_backtest.py`); dates are `null` when empty. */
+export interface OptimizeBacktestPeriod {
+  count: number
+  /** Oldest first. A comparison is named by its candidate evaluation. */
+  comparison_ids: string[]
+  from: string | null
+  to: string | null
+}
+
+/** A held-out comparison where the candidate failed a case the reference passed. */
+export interface OptimizeBacktestRegression {
+  evaluation_id: string
+  /** The app's own `#/evals/<id>` address. */
+  link: string
+  reference_evaluation_id: string | null
+  reference_link: string | null
+  ts: string
+  regressed_case_ids: string[]
+  /** The selected cases that caught it; empty when the selection missed it. */
+  detected_by: string[]
+}
+
+/**
+ * `GET /evaluations/optimize-backtest` — a selection made from the comparisons
+ * before `split_at`, tested on those at or after it (#118). Always an estimate.
+ */
+export interface OptimizeBacktest {
+  suite_name: string
+  reference_arm: string
+  candidate_arm: string
+  split_at: string
+  training: OptimizeBacktestPeriod
+  heldout: OptimizeBacktestPeriod
+  /** `false` when nothing could be selected, and so nothing was tested: see `reasons`. */
+  feasible: boolean
+  reasons: Array<{ code: string; message: string; case_id?: string; tag?: string; tags?: string[] }>
+  /** The budgeted selection (`evals/optimize_selection.py`), from training alone. */
+  selection: {
+    selected_ids: string[]
+    selected: Array<{
+      id: string
+      reason: string
+      tags: string[]
+      /** Estimated; `null` is unknown, never free. */
+      cost_usd: number | null
+      runtime_s: number | null
+    }>
+    omitted: Array<{ id: string; reason: string }>
+    totals: { case_count: number; cost_usd: number | null; runtime_s: number | null }
+  }
+  exclusions: Array<{
+    /** `null`, with no link, for another user's history. */
+    evaluation_id: string | null
+    reason: string
+    message: string
+    link: string | null
+  }>
+  heldout_results: {
+    regressions_total: number
+    detected: number
+    missed: number
+    /** `null` when no held-out comparison regressed: there is nothing to take a rate of. */
+    detection_rate: number | null
+    detected_comparison_ids: string[]
+    missed_comparison_ids: string[]
+    missed_links: Array<{ evaluation_id: string; link: string }>
+    regressions: OptimizeBacktestRegression[]
+  }
+  /** What the result calls itself: "historical estimate". */
+  label: string
+  is_estimate: true
+  truncated: boolean
+}
+
+export interface OptimizeBacktestParams {
+  suite_name: string
+  reference_arm: string
+  candidate_arm: string
+  /** ISO-8601. A comparison at exactly this moment is held out. */
+  split_at: string
+  since?: string
+  until?: string
+  max_cases?: number
+  max_cost_usd?: number
+  max_runtime_s?: number
+  pinned_ids?: string[]
+  required_tags?: string[]
+  execution?: 'cloud'
+}
+
 /** Local determinism metrics merged with the judge's metrics (`evals/metrics.py`). */
 export interface EvaluationMetrics {
   runs_analyzed?: number

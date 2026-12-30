@@ -749,6 +749,45 @@ a missing result, an error and a failure are kept distinct. The same selection
 is `GET /api/v1/evaluations/optimize-history?suite_name=…` (with `since`,
 `until`, `reference_arm`, `candidate_arm` and `execution=cloud` as needed).
 
+### Backtesting a selection
+
+A smaller selection of cases always looks good on the history it was chosen
+from. With a reference and a candidate arm picked, **Backtest a selection** tries
+one on history it has not seen: it chooses cases from the comparisons before a
+date, then reports which of the regressions after it those cases would have
+caught.
+
+- **A comparison** is one candidate evaluation against the reference arm's latest
+  evaluation at the time (or its first, when the reference had not run yet),
+  dated by the later of the two. It *regressed* when the candidate failed a case
+  the reference passed.
+- **The split.** Comparisons before **Split at** are training; those at or after it
+  are held out. A comparison stays on one side with all of its repeats. A
+  reference evaluation that training used is not unseen, so a later comparison
+  against it is excluded: run the reference arm again after the split too.
+- **Training decides the selection, alone.** Which case caught which regression, and
+  what each case costs and takes, are worked out from the training side, so no
+  held-out outcome can change what is selected. Cost and runtime are what the
+  case's runs averaged over the candidate's latest three training evaluations,
+  times the suite's repeats, without judging. A figure no run recorded is
+  unknown, never free: under a spend or runtime limit that case is not selected.
+- **Limits** on cases, spend and runtime are optional. *Pinned* cases are always
+  selected and every *required tag* (a case's [category](#categories-of-work)) is
+  covered; when they cannot all be met, the result says why and selects nothing.
+
+The result gives both sides' dates, every held-out regression as detected (and by
+which cases) or missed, and what was excluded and why, each linked to its
+evaluation. It is a **historical estimate** and is labelled as one: it says how a
+selection would have done on this history, not how it will do. With no held-out
+regression there is no detection rate (`null`), and a history without a usable
+comparison on each side of the split selects nothing (`feasible: false`,
+`insufficient_history`).
+
+The same backtest is `GET /api/v1/evaluations/optimize-backtest` with `suite_name`,
+`reference_arm`, `candidate_arm` and `split_at` (and, as needed, `max_cases`,
+`max_cost_usd`, `max_runtime_s`, repeated `pinned_ids` and `required_tags`, `since`,
+`until` and `execution=cloud`).
+
 ## Not built yet
 
 - **Launching suites from the web UI.** A suite evaluation already appears in

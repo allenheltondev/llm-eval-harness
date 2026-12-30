@@ -58,7 +58,7 @@ from nimbus.errors import (
     NotFoundError,
     UpstreamError,
 )
-from nimbus.evals import admission, optimize_history
+from nimbus.evals import admission, optimize_backtest, optimize_history
 from nimbus.evals import cloud as evals_cloud
 from nimbus.evals import compare as evals_compare
 from nimbus.evals import engine as evals_engine
@@ -426,8 +426,33 @@ def compare_evaluations(
     return evals_compare.build_comparison(loaded, baseline=baseline)
 
 
-#: How much history one optimize preview reads before it says it truncated.
+#: How much history one optimize request reads before it says it truncated.
 MAX_OPTIMIZE_HISTORY = 500
+
+
+def _suite_history(
+    execution: str | None, repo: HistoryRepo, table: EvalTable | None
+) -> tuple[list[dict], bool]:
+    """One lane's stored suite evaluations, newest first, and whether the read was cut short."""
+    loaded: list[dict] = []
+    cursor: str | None = None
+    while True:
+        if execution == "cloud":
+            page = evals_cloud.list_evaluations(
+                evals_cloud.require_table(table), kind="suite", cursor=cursor, limit=100
+            )
+            items, cursor = page.items, page.next_cursor
+            loaded.extend(item.model_dump() for item in items)
+        else:
+            records, cursor = repo.list_evaluations(kind="suite", cursor=cursor, limit=100)
+            loaded.extend(
+                EvaluationDetail.model_validate(record).model_dump() for record in records
+            )
+        if len(loaded) >= MAX_OPTIMIZE_HISTORY:
+            truncated = cursor is not None or len(loaded) > MAX_OPTIMIZE_HISTORY
+            return loaded[:MAX_OPTIMIZE_HISTORY], truncated
+        if cursor is None:
+            return loaded, False
 
 
 # Declared before ``/evaluations/{evaluation_id}``, like ``compare`` above.
@@ -451,27 +476,7 @@ def optimize_history_preview(
     Naming both arms adds their paired per-case outcomes. History recorded by
     another signed-in user is excluded as restricted, without detail.
     """
-    loaded: list[dict] = []
-    cursor: str | None = None
-    truncated = False
-    while True:
-        if execution == "cloud":
-            page = evals_cloud.list_evaluations(
-                evals_cloud.require_table(table), kind="suite", cursor=cursor, limit=100
-            )
-            items, cursor = page.items, page.next_cursor
-            loaded.extend(item.model_dump() for item in items)
-        else:
-            records, cursor = repo.list_evaluations(kind="suite", cursor=cursor, limit=100)
-            loaded.extend(
-                EvaluationDetail.model_validate(record).model_dump() for record in records
-            )
-        if len(loaded) >= MAX_OPTIMIZE_HISTORY:
-            truncated = cursor is not None
-            loaded = loaded[:MAX_OPTIMIZE_HISTORY]
-            break
-        if cursor is None:
-            break
+    loaded, truncated = _suite_history(execution, repo, table)
     principal = principal_from_claims(claims)
     preview = optimize_history.select_compatible_history(
         loaded,
@@ -484,6 +489,62 @@ def optimize_history_preview(
     )
     preview["truncated"] = truncated
     return preview
+
+
+@router.get("/evaluations/optimize-backtest")
+def optimize_backtest_result(
+    suite_name: str,
+    reference_arm: str,
+    candidate_arm: str,
+    split_at: datetime,
+    since: datetime | None = None,
+    until: datetime | None = None,
+    max_cases: int | None = Query(default=None, ge=1),
+    max_cost_usd: float | None = Query(default=None, ge=0, allow_inf_nan=False),
+    max_runtime_s: float | None = Query(default=None, ge=0, allow_inf_nan=False),
+    pinned_ids: list[str] = Query(default_factory=list),
+    required_tags: list[str] = Query(default_factory=list),
+    execution: str | None = None,
+    repo: HistoryRepo = Depends(get_repo),
+    table: EvalTable | None = Depends(get_eval_table),
+    claims: dict | None = Depends(get_claims),
+):
+    """Backtest a budgeted case selection on one suite's history (#118).
+
+    Cases are selected from the comparisons before ``split_at``, within the
+    limits and with the pins and required tags given, and tested on those at or
+    after it: which later regressions they would have caught, and which they
+    miss. Reads the same history as ``optimize-history``, plus the runs of the
+    latest training evaluations for what each case costs and takes. A history
+    too short to split is a ``200`` with ``feasible: false`` and its reason.
+    """
+
+    def run_metrics(run_id: str) -> dict | None:
+        try:
+            return get_run(run_id, repo, table).metrics
+        except NotFoundError:
+            return None
+
+    loaded, truncated = _suite_history(execution, repo, table)
+    principal = principal_from_claims(claims)
+    result = optimize_backtest.backtest_history(
+        loaded,
+        suite_name=suite_name,
+        reference_arm=reference_arm,
+        candidate_arm=candidate_arm,
+        split_at=split_at,
+        run_metrics=run_metrics,
+        since=since,
+        until=until,
+        viewer_user=principal.user if principal else None,
+        max_cases=max_cases,
+        max_cost_usd=max_cost_usd,
+        max_runtime_s=max_runtime_s,
+        pinned_ids=pinned_ids,
+        required_tags=required_tags,
+    )
+    result["truncated"] = truncated
+    return result
 
 
 @router.get("/evaluations/{evaluation_id}", response_model=EvaluationDetail)

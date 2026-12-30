@@ -463,6 +463,28 @@ describe('api.evaluations', () => {
     expect(urlOf(spy)).toBe(`${BASE}/evaluations/compare?ids=e1&ids=e2&baseline=e2`)
   })
 
+  it('backtests a selection, repeating pins and tags and leaving out unset limits', async () => {
+    const spy = mockFetch(jsonResponse({ feasible: true }))
+
+    const result = await api.evaluations.optimizeBacktest({
+      suite_name: 'support',
+      reference_arm: 'pro',
+      candidate_arm: 'lite',
+      split_at: '2026-11-15T00:00:00.000Z',
+      max_cases: 5,
+      max_cost_usd: undefined,
+      pinned_ids: ['refund', 'hours'],
+      required_tags: []
+    })
+
+    expect(urlOf(spy)).toBe(
+      `${BASE}/evaluations/optimize-backtest?suite_name=support&reference_arm=pro` +
+        '&candidate_arm=lite&split_at=2026-11-15T00%3A00%3A00.000Z&max_cases=5' +
+        '&pinned_ids=refund&pinned_ids=hours'
+    )
+    expect(result).toEqual({ feasible: true })
+  })
+
   it('forwards execution:"cloud" on create', async () => {
     const spy = mockFetch(jsonResponse({ id: 'e1', status: 'pending' }, 202))
 
