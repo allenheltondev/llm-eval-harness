@@ -48,7 +48,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any
 
@@ -72,6 +72,9 @@ REASONS = (
 #: on purpose (it labels the question); unknown fields are kept, so a field a
 #: newer server adds still changes the definition instead of being ignored.
 _LABEL_ONLY = frozenset({"category"})
+
+#: How many stored runs :func:`comparisons` reads to say what cases cost and take.
+MAX_USAGE_RUNS = 500
 
 
 class OptimizeHistoryError(AppError):
@@ -137,6 +140,27 @@ def case_definitions(suite: Mapping[str, Any]) -> dict[str, dict[str, Any]] | No
             return None
         definitions[case_id] = {key: value for key, value in case.items() if key not in _LABEL_ONLY}
     return definitions
+
+
+def _labelled_cases(evaluation: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The evaluation's cases by id, each with its tags and whether it is critical.
+
+    A case's tag is its category: the author's, else the one the judge gave it in
+    this evaluation (:mod:`nimbus.evals.categories`). A case with neither has none.
+    """
+    results = (evaluation.get("result") or {}).get("cases") or []
+    judged = {case.get("id"): case.get("category") for case in results if isinstance(case, Mapping)}
+    cases = []
+    for case in sorted(_suite_of(evaluation)["cases"], key=lambda case: str(case["id"])):
+        category = case.get("category") or judged.get(case["id"])
+        cases.append(
+            {
+                "id": str(case["id"]),
+                "tags": [category] if category else [],
+                "critical": bool(case.get("critical")),
+            }
+        )
+    return cases
 
 
 def rubric_definition(evaluation: Mapping[str, Any]) -> dict[str, Any]:
@@ -312,6 +336,84 @@ def _paired(
     }
 
 
+def comparisons(
+    preview: Mapping[str, Any],
+    load_run: Callable[[str], Any | None],
+    *,
+    max_runs: int = MAX_USAGE_RUNS,
+) -> list[dict[str, Any]]:
+    """The two paired arms as comparisons to find regressions in (#116), newest first.
+
+    One per candidate evaluation, and named by it: its outcomes beside those of the
+    reference evaluation nearest to it in time (the earlier on a tie), which is the
+    one it ran next to when a suite's arms are run together. A candidate that broke
+    a case is then one regression, however many reference evaluations there are.
+
+    ``usage`` is what each case takes when the candidate arm runs it at the source
+    suite's repeats: the mean of the runs that answered, times the repeats.
+    ``load_run`` returns a stored run, or ``None`` when it is gone. What no run
+    recorded is ``None``, never ``0``. At most ``max_runs`` runs are read, whole
+    evaluations at a time from the newest; the rest have no ``usage``.
+    """
+    paired, repeats = preview["paired"], preview["source"]["repeats"]
+    by_arm: dict[str, list[dict[str, Any]]] = {}
+    for entry in preview["compatible"]:  # oldest first
+        by_arm.setdefault(entry["arm"], []).append(entry)
+
+    found = []
+    readable = max_runs
+    for entry in reversed(by_arm[paired["candidate_arm"]]):
+        ts = _parse_ts(entry["ts"])
+        nearest = min(
+            by_arm[paired["reference_arm"]], key=lambda other: abs(_parse_ts(other["ts"]) - ts)
+        )
+        usage: dict[str, dict[str, float | None]] = {}
+        readable -= sum(len(case["run_ids"]) for case in entry["cases"])
+        if readable >= 0:
+            usage = {
+                case["id"]: _usage(case["run_ids"], repeats, load_run) for case in entry["cases"]
+            }
+        found.append(
+            {
+                "id": entry["evaluation_id"],
+                "reference_evaluation_id": nearest["evaluation_id"],
+                "reference": _outcomes(nearest),
+                "candidate": _outcomes(entry),
+                "usage": usage,
+            }
+        )
+    return found
+
+
+def _outcomes(entry: Mapping[str, Any]) -> dict[str, str | None]:
+    """Case id to outcome, with ``None`` for a case that has no result."""
+    return {
+        case["id"]: None if case["outcome"] == "missing" else case["outcome"]
+        for case in entry["cases"]
+    }
+
+
+def _usage(
+    run_ids: list[str], repeats: int, load_run: Callable[[str], Any | None]
+) -> dict[str, float | None]:
+    """What ``repeats`` runs like ``run_ids`` cost and take, or ``None`` where none says."""
+    costs: list[float] = []
+    seconds: list[float] = []
+    for run in map(load_run, run_ids):
+        metrics = (run.metrics if run is not None else None) or {}
+        if metrics.get("cost_usd") is not None:
+            costs.append(metrics["cost_usd"])
+        # The model's own latency, plus its tool calls. Several providers report no
+        # latency at all, which a run stores as 0: that is unknown, not instant.
+        if metrics.get("latency_ms"):
+            tools = sum(call.get("duration_ms") or 0 for call in run.tool_transcript or [])
+            seconds.append((metrics["latency_ms"] + tools) / 1000)
+    return {
+        "cost_usd": sum(costs) / len(costs) * repeats if costs else None,
+        "duration_s": sum(seconds) / len(seconds) * repeats if seconds else None,
+    }
+
+
 def select_compatible_history(
     evaluations: list[dict[str, Any]],
     *,
@@ -415,6 +517,8 @@ def select_compatible_history(
             "suite_name": suite_name,
             "definition_fingerprint": _fingerprint(canonical),
             "case_ids": case_ids,
+            "cases": _labelled_cases(canonical_eval),
+            "repeats": _suite_of(canonical_eval).get("repeats", 1),
             "pass_threshold": canonical["pass_threshold"],
             "rubric_fingerprint": _fingerprint(canonical["rubric"]),
             "canonical_evaluation_id": canonical_eval.get("id"),

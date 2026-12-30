@@ -676,6 +676,10 @@ export interface OptimizeHistoryPreview {
     suite_name: string
     definition_fingerprint: string
     case_ids: string[]
+    /** The same cases, labelled: a case's tag is its category. Absent on older servers. */
+    cases?: Array<{ id: string; tags: string[]; critical: boolean }>
+    /** Runs per case. Absent on older servers. */
+    repeats?: number
     pass_threshold: number
     rubric_fingerprint: string
     canonical_evaluation_id: string | null
@@ -720,6 +724,69 @@ export interface OptimizeHistoryParams {
   reference_arm?: string
   candidate_arm?: string
   execution?: 'cloud'
+}
+
+/** One case of a budgeted selection, chosen or not, and why (`evals/optimize_selection.py`). */
+export interface OptimizeSelectionCase {
+  id: string
+  /** `pinned`, `required_tag` or `additional_detections` when selected; else what ruled it out. */
+  reason: string
+  /** The reason in words. */
+  message: string
+  tags: string[]
+  /** One evaluation of the case, estimated; `null` is unknown, never free. */
+  cost_usd: number | null
+  runtime_s: number | null
+}
+
+/** `GET /evaluations/optimize-selection` — a smaller suite within a budget (#117). */
+export interface OptimizeSelection {
+  /** `false` when the constraints cannot all be met: nothing is selected, and `reasons` say why. */
+  feasible: boolean
+  selected_ids: string[]
+  /** In the order they were chosen. */
+  selected: Array<OptimizeSelectionCase & { new_detections: string[] }>
+  omitted: OptimizeSelectionCase[]
+  reasons: Array<{ code: string; message: string }>
+  /** The constraints as they were asked for; `null` is no limit. */
+  constraints: {
+    max_cases: number | null
+    max_cost_usd: number | null
+    max_runtime_s: number | null
+    pinned_ids: string[]
+    required_tags: string[]
+  }
+  totals: {
+    cases: number
+    /** `null` when any selected case has no known cost; `known_cost_usd` is then the rest. */
+    cost_usd: number | null
+    known_cost_usd: number
+    unknown_cost_count: number
+    /** The cases one after another; `null` when any selected case has no known runtime. */
+    runtime_s: number | null
+    known_runtime_s: number
+    unknown_runtime_count: number
+    /** Distinct past regressions the selection catches, of those any case catches. */
+    detections: number
+    detections_available: number
+  }
+  covered_tags: string[]
+  /** How cases are chosen, in words. */
+  heuristic: string
+  /** Each candidate evaluation, and the reference evaluation it was compared with. */
+  comparisons: Array<{ id: string; reference_evaluation_id: string }>
+  /** Runs per case the estimates assume: the source suite's. */
+  repeats: number
+  truncated: boolean
+}
+
+/** The history to select from, and the constraints. An absent limit is no limit; `0` is zero. */
+export interface OptimizeSelectionParams extends OptimizeHistoryParams {
+  max_cases?: number
+  max_cost_usd?: number
+  max_runtime_s?: number
+  pinned_ids?: string[]
+  required_tags?: string[]
 }
 
 /** Local determinism metrics merged with the judge's metrics (`evals/metrics.py`). */

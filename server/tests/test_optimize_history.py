@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from copy import deepcopy
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -13,7 +14,11 @@ from fastapi import FastAPI
 
 from nimbus.config import Settings
 from nimbus.errors import register_exception_handlers
-from nimbus.evals.optimize_history import OptimizeHistoryError, select_compatible_history
+from nimbus.evals.optimize_history import (
+    OptimizeHistoryError,
+    comparisons,
+    select_compatible_history,
+)
 from nimbus.routers import runs
 from nimbus.store import db
 from nimbus.store.repo import get_history_repo
@@ -245,6 +250,126 @@ def test_arm_selection_errors() -> None:
     assert unknown.value.code == "optimize_unknown_arm"
     with pytest.raises(OptimizeHistoryError):
         select_compatible_history(history, suite_name="support", reference_arm="reference")
+
+
+def test_the_source_labels_its_cases_with_the_authors_category_else_the_judges() -> None:
+    cases = [
+        {"id": "refund", "input": "?", "category": "api", "critical": True},
+        {"id": "hours", "input": "?"},
+        {"id": "tone", "input": "?"},
+    ]
+    judged = [
+        {"id": "refund", "status": "passed", "category": "api"},
+        {"id": "hours", "status": "passed", "category": "ui"},
+        {"id": "tone", "status": "passed", "category": None},
+    ]
+    source = select_compatible_history(
+        [evaluation("only", cases=cases, result_cases=judged)], suite_name="support"
+    )["source"]
+    assert source["cases"] == [
+        {"id": "hours", "tags": ["ui"], "critical": False},
+        {"id": "refund", "tags": ["api"], "critical": True},
+        {"id": "tone", "tags": [], "critical": False},
+    ]
+    assert [case["id"] for case in source["cases"]] == source["case_ids"]
+    assert source["repeats"] == 2
+
+
+def paired(*evaluations: dict[str, Any]) -> dict[str, Any]:
+    return select_compatible_history(
+        list(evaluations),
+        suite_name="support",
+        reference_arm="reference",
+        candidate_arm="candidate",
+    )
+
+
+def run(cost: float | None = None, latency_ms: int = 0, *tools_ms: int) -> SimpleNamespace:
+    """A stored run, as far as its usage goes."""
+    return SimpleNamespace(
+        metrics={"cost_usd": cost, "latency_ms": latency_ms},
+        tool_transcript=[{"duration_ms": duration} for duration in tools_ms] or None,
+    )
+
+
+def test_each_candidate_evaluation_is_compared_with_the_reference_nearest_in_time() -> None:
+    found = comparisons(
+        paired(
+            evaluation("ref-1", ts="2026-11-01T00:00:00+00:00"),
+            evaluation("ref-2", ts="2026-11-03T00:00:00+00:00"),
+            evaluation("early", ts="2026-10-01T00:00:00+00:00", arm="candidate"),
+            evaluation("tie", ts="2026-11-02T00:00:00+00:00", arm="candidate"),
+            evaluation("just-before", ts="2026-11-02T23:00:00+00:00", arm="candidate"),
+            evaluation("late", ts="2026-12-01T00:00:00+00:00", arm="candidate"),
+            evaluation("other", ts="2026-11-02T22:00:00+00:00", arm="another"),
+        ),
+        lambda run_id: None,
+    )
+    # Newest first, one per candidate evaluation however many references there are.
+    assert [(one["id"], one["reference_evaluation_id"]) for one in found] == [
+        ("late", "ref-2"),
+        ("just-before", "ref-2"),
+        ("tie", "ref-1"),
+        ("early", "ref-1"),
+    ]
+
+
+def test_a_comparison_keeps_errors_and_missing_results_apart_from_failures() -> None:
+    [found] = comparisons(
+        paired(
+            evaluation("ref", ts="2026-11-01T00:00:00+00:00"),
+            evaluation(
+                "cand", arm="candidate", result_cases=[{"id": "refund", "status": "judge_error"}]
+            ),
+        ),
+        lambda run_id: None,
+    )
+    assert found["reference"] == {"refund": "passed", "hours": "failed"}
+    assert found["candidate"] == {"refund": "error", "hours": None}
+
+
+def test_usage_is_the_candidates_mean_run_at_the_source_suites_repeats() -> None:
+    runs_by_id = {
+        "r1": run(0.01, 1000, 200, 300),
+        "r2": run(0.03, 2000),
+        "r3": run(None, 0),
+        # "r4" is gone from the history.
+    }
+    [found] = comparisons(
+        paired(
+            evaluation("ref", ts="2026-11-01T00:00:00+00:00"),
+            evaluation("cand", arm="candidate", suite={"repeats": 5}),
+        ),
+        runs_by_id.get,
+    )
+    assert found["usage"]["refund"] == {
+        "cost_usd": pytest.approx(0.02 * 5),
+        "duration_s": pytest.approx(1.75 * 5),  # 1.5 s with its tool calls, and 2 s
+    }
+    # Unpriced, and a provider that reports no latency: unknown, not free and instant.
+    assert found["usage"]["hours"] == {"cost_usd": None, "duration_s": None}
+
+
+def test_usage_is_read_from_the_newest_evaluations_up_to_a_limit() -> None:
+    read: list[str] = []
+
+    def load_run(run_id: str) -> SimpleNamespace:
+        read.append(run_id)
+        return run(0.01, 1000)
+
+    found = comparisons(
+        paired(
+            evaluation("ref", ts="2026-11-01T00:00:00+00:00"),
+            evaluation("old", ts="2026-11-02T00:00:00+00:00", arm="candidate"),
+            evaluation("mid", ts="2026-11-03T00:00:00+00:00", arm="candidate"),
+            evaluation("new", ts="2026-11-04T00:00:00+00:00", arm="candidate"),
+        ),
+        load_run,
+        max_runs=8,
+    )
+    # Four runs each: two evaluations are exactly eight, and the oldest is left unread.
+    assert [bool(one["usage"]) for one in found] == [True, True, False]
+    assert len(read) == 8
 
 
 def test_no_compatible_history_is_an_empty_preview_not_an_error() -> None:

@@ -47,6 +47,8 @@ import type {
   ModelComparison,
   OptimizeHistoryParams,
   OptimizeHistoryPreview,
+  OptimizeSelection,
+  OptimizeSelectionParams,
   ModelListResponse,
   Page,
   RunDetail,
@@ -248,6 +250,20 @@ const evaluations = {
     options: CallOptions = {}
   ): Promise<OptimizeHistoryPreview> =>
     http.get<OptimizeHistoryPreview>('/evaluations/optimize-history', {
+      query: { ...params },
+      signal: options.signal
+    }),
+
+  /**
+   * `GET /evaluations/optimize-selection` — a smaller suite chosen from that history within
+   * a budget, with why each case is in or out (#117). Constraints that cannot all be met
+   * are an answer with `feasible: false`, not an error.
+   */
+  optimizeSelection: (
+    params: OptimizeSelectionParams,
+    options: CallOptions = {}
+  ): Promise<OptimizeSelection> =>
+    http.get<OptimizeSelection>('/evaluations/optimize-selection', {
       query: { ...params },
       signal: options.signal
     }),

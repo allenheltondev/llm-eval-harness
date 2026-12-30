@@ -463,6 +463,26 @@ describe('api.evaluations', () => {
     expect(urlOf(spy)).toBe(`${BASE}/evaluations/compare?ids=e1&ids=e2&baseline=e2`)
   })
 
+  it('asks for a budgeted selection: a zero limit is sent, an absent one is not', async () => {
+    const spy = mockFetch(jsonResponse({ feasible: true, selected_ids: [] }))
+
+    const selection = await api.evaluations.optimizeSelection({
+      suite_name: 'support',
+      reference_arm: 'primary',
+      candidate_arm: 'fallback',
+      max_cases: undefined,
+      max_cost_usd: 0,
+      pinned_ids: ['a', 'b c'],
+      required_tags: []
+    })
+
+    expect(urlOf(spy)).toBe(
+      `${BASE}/evaluations/optimize-selection?suite_name=support&reference_arm=primary` +
+        '&candidate_arm=fallback&max_cost_usd=0&pinned_ids=a&pinned_ids=b+c'
+    )
+    expect(selection.feasible).toBe(true)
+  })
+
   it('forwards execution:"cloud" on create', async () => {
     const spy = mockFetch(jsonResponse({ id: 'e1', status: 'pending' }, 202))
 

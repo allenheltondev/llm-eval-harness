@@ -749,6 +749,66 @@ a missing result, an error and a failure are kept distinct. The same selection
 is `GET /api/v1/evaluations/optimize-history?suite_name=…` (with `since`,
 `until`, `reference_arm`, `candidate_arm` and `execution=cloud` as needed).
 
+### A smaller suite within a budget
+
+With two arms paired, **Build a smaller suite within a budget** previews which
+cases of the suite to keep. Set any of three limits (case count, estimated
+spend, serial runtime), pin the cases that must stay, and require tags; a
+case's tag is its [category](#categories-of-work). They all apply together. The
+preview lists every case as selected or omitted, each with its reason, and the
+totals. It runs nothing and saves nothing.
+
+Cases are chosen for the **past regressions** they catch. Each candidate
+evaluation is compared with the reference evaluation nearest to it in time, and
+a case catches that evaluation when the reference passed it and the candidate
+failed it. The choice is greedy:
+
+1. Every pinned case.
+2. For the required tags no pin carries, the case carrying the most of those
+   still uncovered, then the one catching the most regressions not yet caught.
+   A choice that would leave another required tag impossible to cover within
+   the limits is passed over.
+3. The case catching the most regressions not yet caught, repeatedly, until no
+   case that fits adds one.
+
+Ties go to the lower cost, then the lower runtime, then the case id, so of two
+cases catching the same regressions the cheaper one wins, and the same history
+always gives the same answer. Cases that would catch nothing new are left out
+even when there is room. Greedy is not optimal: another choice can sometimes
+catch more within the same limits.
+
+**What a case costs, and how long it takes,** is estimated for one evaluation on
+the candidate arm: the mean of its stored runs, times the suite's `repeats`,
+averaged over the evaluations. Runtime is the model's latency plus its tool
+calls, one case after another; an evaluation runs up to three at once, so it
+finishes sooner. As with [`max_cost_usd`](#a-budget), the judge is not included.
+At most 500 runs are read, the newest evaluations' first.
+
+**Unknown is not free.** A case with no recorded cost (an unpriced model, runs
+since deleted) is never selected while a spend limit is set, nor one with no
+recorded latency under a runtime limit. Only Bedrock and Ollama report a
+latency, so a runtime limit rules out every case run on another provider.
+Without the limit such a case can be selected, and that total is `null`.
+
+**Refused, not relaxed.** When the constraints cannot all be met, nothing is
+selected (`feasible: false`) and `reasons` says what stands in the way: a pin
+that is not in the suite, pins over a limit, a required tag carried by no case
+or only by cases of unknown cost or runtime, or required tags that no choice of
+cases covers within the limits.
+
+The same selection is `GET /api/v1/evaluations/optimize-selection`: the
+parameters of `optimize-history`, both arms included, plus `max_cases`,
+`max_cost_usd`, `max_runtime_s`, `pinned_ids` and `required_tags` (repeat the
+last two for more than one). Each case's `reason` is a code:
+
+| `reason` | Meaning |
+|---|---|
+| `pinned`, `required_tag`, `additional_detections` | Selected: it was pinned, it covers a required tag, or it catches regressions nothing selected before it does (`new_detections`, as candidate evaluation ids). |
+| `unknown_cost`, `unknown_runtime` | A limit is set on something not known about the case. |
+| `exceeds_max_cases`, `exceeds_max_cost_usd`, `exceeds_max_runtime_s` | It would catch something new, but does not fit in what is left. |
+| `no_additional_detections`, `no_detections` | The selection already catches all it caught, or it caught nothing. |
+| `infeasible` | The constraints were refused, so nothing is selected. |
+
 ## Not built yet
 
 - **Launching suites from the web UI.** A suite evaluation already appears in

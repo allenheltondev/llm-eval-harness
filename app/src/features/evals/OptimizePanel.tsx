@@ -2,13 +2,16 @@
  * Optimize: pick a source suite and a date window, preview the compatible
  * evaluation history, and select reference/candidate arms for paired
  * outcomes (#115). Reads `GET /evaluations/optimize-history`; the server
- * decides compatibility and explains every exclusion.
+ * decides compatibility and explains every exclusion. Once two arms are
+ * paired, a smaller suite can be selected from that history within a budget
+ * (`OptimizeSelectionPanel`).
  */
 
 import { useState } from 'react'
 import { Alert, Button, Card, CardBody, CardHeader, EmptyState } from '@readysetcloud/ui'
 import { api } from '../../api'
-import type { OptimizeHistoryPreview } from '../../api'
+import type { OptimizeHistoryParams, OptimizeHistoryPreview } from '../../api'
+import OptimizeSelectionPanel from './OptimizeSelectionPanel'
 
 export interface OptimizePanelProps {
   /** Suite names seen in the loaded evaluation history. */
@@ -23,6 +26,8 @@ export default function OptimizePanel({ suiteNames, execution }: OptimizePanelPr
   const [since, setSince] = useState('')
   const [until, setUntil] = useState('')
   const [preview, setPreview] = useState<OptimizeHistoryPreview | null>(null)
+  // The request `preview` answered: the controls may have moved on since.
+  const [previewed, setPreviewed] = useState<OptimizeHistoryParams | null>(null)
   const [referenceArm, setReferenceArm] = useState('')
   const [candidateArm, setCandidateArm] = useState('')
   const [loading, setLoading] = useState(false)
@@ -35,7 +40,7 @@ export default function OptimizePanel({ suiteNames, execution }: OptimizePanelPr
     setLoading(true)
     setError(null)
     try {
-      const result = await api.evaluations.optimizeHistory({
+      const params: OptimizeHistoryParams = {
         suite_name: suite,
         ...(since ? { since: new Date(since).toISOString() } : {}),
         ...(until ? { until: new Date(until).toISOString() } : {}),
@@ -43,8 +48,10 @@ export default function OptimizePanel({ suiteNames, execution }: OptimizePanelPr
           ? { reference_arm: referenceArm, candidate_arm: candidateArm }
           : {}),
         ...(execution ? { execution } : {})
-      })
+      }
+      const result = await api.evaluations.optimizeHistory(params)
       setPreview(result)
+      setPreviewed(params)
       if (!withArms) {
         setReferenceArm(result.arms[0]?.arm ?? '')
         setCandidateArm(result.arms[1]?.arm ?? '')
@@ -239,6 +246,18 @@ export default function OptimizePanel({ suiteNames, execution }: OptimizePanelPr
                 decidable pair ({preview.paired.reference_arm} vs {preview.paired.candidate_arm}
                 ); error and missing outcomes are never counted as failures.
               </p>
+            )}
+
+            {preview.paired && previewed && (
+              <OptimizeSelectionPanel
+                // Pins and tags belong to the history they were picked from.
+                key={JSON.stringify(previewed)}
+                history={previewed}
+                cases={
+                  preview.source.cases ??
+                  preview.source.case_ids.map(id => ({ id, tags: [], critical: false }))
+                }
+              />
             )}
           </div>
         )}

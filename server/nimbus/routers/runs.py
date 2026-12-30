@@ -58,7 +58,7 @@ from nimbus.errors import (
     NotFoundError,
     UpstreamError,
 )
-from nimbus.evals import admission, optimize_history
+from nimbus.evals import admission, optimize_history, optimize_selection
 from nimbus.evals import cloud as evals_cloud
 from nimbus.evals import compare as evals_compare
 from nimbus.evals import engine as evals_engine
@@ -73,7 +73,8 @@ from nimbus.evals.cloud import (
 from nimbus.evals.ddb_reader import EvalTable
 from nimbus.evals.events import EvalCompleteEvent
 from nimbus.evals.judge import JudgeFactory, get_judge_factory
-from nimbus.evals.schemas import EvaluationRequest
+from nimbus.evals.optimize_reliability import summarize_case_reliability
+from nimbus.evals.schemas import MAX_SUITE_CASES, EvaluationRequest
 from nimbus.mcp import client as mcp_client
 from nimbus.mcp.store import build_mcp_store
 from nimbus.schemas.runs import EvaluationDetail, Page, RunDetail, RunSummary
@@ -484,6 +485,61 @@ def optimize_history_preview(
     )
     preview["truncated"] = truncated
     return preview
+
+
+@router.get("/evaluations/optimize-selection")
+def optimize_selection_preview(
+    max_cases: int | None = Query(default=None, ge=0),
+    max_cost_usd: float | None = Query(default=None, ge=0, allow_inf_nan=False),
+    max_runtime_s: float | None = Query(default=None, ge=0, allow_inf_nan=False),
+    pinned_ids: list[str] = Query(default=[], max_length=MAX_SUITE_CASES),
+    required_tags: list[str] = Query(default=[], max_length=MAX_SUITE_CASES),
+    preview: dict = Depends(optimize_history_preview),
+    repo: HistoryRepo = Depends(get_repo),
+    table: EvalTable | None = Depends(get_eval_table),
+):
+    """Preview a smaller suite that fits a budget, chosen from its history (#117).
+
+    Takes ``optimize-history``'s own parameters, both arms included, and selects
+    from exactly what that shows: the cases that catch the most of the candidate
+    arm's past regressions within every limit set, with the pinned cases and a
+    case for every required tag always in it. Costs and runtimes are what the
+    candidate arm's stored runs recorded, so this makes no model calls.
+
+    Constraints that cannot all be met are a ``200`` with ``feasible: false`` and
+    the reasons, never a selection that ignores one of them.
+    """
+    if "paired" not in preview:
+        raise optimize_history.OptimizeHistoryError(
+            "Select a reference arm and a candidate arm: a regression is between the two",
+            code="optimize_arm_selection_incomplete",
+        )
+
+    def load_run(run_id: str) -> RunDetail | None:
+        try:
+            return get_run(run_id, repo, table)
+        except NotFoundError:
+            return None  # Deleted or expired: what it cost is unknown now.
+
+    comparisons = optimize_history.comparisons(preview, load_run)
+    reliability = summarize_case_reliability(comparisons, cases=preview["source"]["cases"])
+    selection = optimize_selection.select_budgeted_cases(
+        optimize_selection.candidates_from_reliability(reliability),
+        max_cases=max_cases,
+        max_cost_usd=max_cost_usd,
+        max_runtime_s=max_runtime_s,
+        pinned_ids=pinned_ids,
+        required_tags=required_tags,
+    )
+    return {
+        **selection,
+        "comparisons": [
+            {key: comparison[key] for key in ("id", "reference_evaluation_id")}
+            for comparison in comparisons
+        ],
+        "repeats": preview["source"]["repeats"],
+        "truncated": preview["truncated"],
+    }
 
 
 @router.get("/evaluations/{evaluation_id}", response_model=EvaluationDetail)
