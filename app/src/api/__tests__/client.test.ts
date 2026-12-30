@@ -445,6 +445,28 @@ describe('api.evaluations', () => {
     )
   })
 
+  it('backtests with repeated pins and tags, leaving out limits that are not set', async () => {
+    const spy = mockFetch(jsonResponse({ feasible: true }))
+
+    const result = await api.evaluations.optimizeBacktest({
+      suite_name: 'support',
+      reference_arm: 'primary',
+      candidate_arm: 'bedrock:nova',
+      split_at: '2026-11-15T10:00:00.000Z',
+      max_cases: 5,
+      max_cost_usd: undefined,
+      pinned_ids: ['refund', 'hours'],
+      required_tags: []
+    })
+
+    expect(urlOf(spy)).toBe(
+      `${BASE}/evaluations/optimize-backtest?suite_name=support&reference_arm=primary` +
+        '&candidate_arm=bedrock%3Anova&split_at=2026-11-15T10%3A00%3A00.000Z&max_cases=5' +
+        '&pinned_ids=refund&pinned_ids=hours'
+    )
+    expect(result.feasible).toBe(true)
+  })
+
   it('compares evaluations with one repeated ids parameter', async () => {
     const comparison = { arms: [], ranking: [], winner: null, tied: [], cases: [], split_cases: [] }
     const spy = mockFetch(jsonResponse(comparison))

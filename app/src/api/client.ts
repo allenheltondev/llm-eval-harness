@@ -45,6 +45,8 @@ import type {
   McpServerUpdate,
   McpTestResult,
   ModelComparison,
+  OptimizeBacktest,
+  OptimizeBacktestParams,
   OptimizeHistoryParams,
   OptimizeHistoryPreview,
   ModelListResponse,
@@ -248,6 +250,20 @@ const evaluations = {
     options: CallOptions = {}
   ): Promise<OptimizeHistoryPreview> =>
     http.get<OptimizeHistoryPreview>('/evaluations/optimize-history', {
+      query: { ...params },
+      signal: options.signal
+    }),
+
+  /**
+   * `GET /evaluations/optimize-backtest` — cases chosen from the comparisons
+   * before `split_at`, scored on the regressions at or after it (#118). A
+   * selection that cannot be made is a 200 with `feasible: false` and `reasons`.
+   */
+  optimizeBacktest: (
+    params: OptimizeBacktestParams,
+    options: CallOptions = {}
+  ): Promise<OptimizeBacktest> =>
+    http.get<OptimizeBacktest>('/evaluations/optimize-backtest', {
       query: { ...params },
       signal: options.signal
     }),

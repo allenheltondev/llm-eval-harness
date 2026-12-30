@@ -749,6 +749,49 @@ a missing result, an error and a failure are kept distinct. The same selection
 is `GET /api/v1/evaluations/optimize-history?suite_name=…` (with `since`,
 `until`, `reference_arm`, `candidate_arm` and `execution=cloud` as needed).
 
+### Backtesting a smaller suite
+
+Once two arms are paired, **Backtest on unseen comparisons** answers what a
+smaller suite would have caught. Pick a moment to split the history at. The
+comparisons before it are *training* and choose the cases; those at or after it
+are *held-out* and only score the choice, so nothing that happened later can
+influence it.
+
+A comparison is one candidate evaluation against the latest reference
+evaluation that had run by then (or the first one, when none had), dated by the
+later of the two. Each candidate evaluation is used once, so a comparison and
+all its repeats stay on one side of the split; a reference evaluation can serve
+several candidates. A comparison *regressed* when the reference passed a case
+and the candidate failed it.
+
+Cases are chosen for the training regressions they catch, counting only those
+that no chosen case already catches, around any pinned cases and required tags
+(a case's tag is its `category`) and within the limits you set. What a case
+costs and how long it takes is the mean of what its runs recorded in the
+candidate's training evaluations (the latest 400 runs at most, and not the
+judge's share). A figure that was not recorded is unknown, never free: under a
+cost or runtime limit, a case whose cost or runtime is unknown is not chosen.
+(Only runs on Bedrock and Ollama record a latency, so on the other providers a
+case's runtime is unknown.)
+
+The result shows the dates each side covers, then the held-out regressions the
+chosen cases would have caught and the ones they would have missed, each linked
+to its evaluation. A missed one is marked *novel* when no case that caught it
+had caught anything in training. Evaluations that could not be used are listed
+with a link and the reason; another user's are only counted. The detection rate
+is the share of held-out regressions caught, and there is none when nothing
+regressed. With no usable comparison on one side of the split the answer is
+`insufficient_history`, and nothing is chosen or scored.
+
+**These are estimates from history, not a forecast.** They say what a selection
+would have caught in the held-out period, and nothing about regressions that
+have not happened yet.
+
+The same backtest is `GET /api/v1/evaluations/optimize-backtest` with
+`suite_name`, `reference_arm`, `candidate_arm` and `split_at` (and `max_cases`,
+`max_cost_usd`, `max_runtime_s`, `since`, `until` and `execution=cloud` as
+needed; repeat `pinned_ids` and `required_tags` for more than one).
+
 ## Not built yet
 
 - **Launching suites from the web UI.** A suite evaluation already appears in

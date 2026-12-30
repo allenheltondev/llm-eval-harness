@@ -722,6 +722,124 @@ export interface OptimizeHistoryParams {
   execution?: 'cloud'
 }
 
+/** One side of a backtest's split (`evals/optimize_backtest.py::_side`). */
+export interface OptimizeBacktestSide {
+  count: number
+  comparison_ids: string[]
+  /** When its first and last comparisons were made; `null` when it has none. */
+  from: string | null
+  to: string | null
+  /** How many of them regressed, whichever case caught it. */
+  regressions: number
+}
+
+/** A held-out comparison that regressed (`evals/optimize_backtest.py::_score`). */
+export interface OptimizeBacktestRegression {
+  /** The candidate's evaluation, and its page in this app. */
+  evaluation_id: string
+  link: string
+  /** The same evaluation side by side with its reference. */
+  compare_link: string | null
+  ts: string
+  /** Every case that caught it, and the selected ones among them. */
+  caught_by: string[]
+  detected_by: string[]
+  /** No case that caught it had caught anything in training. */
+  novel: boolean
+}
+
+/** Something a backtest left out. Another user's history has no id, link or side. */
+export interface OptimizeBacktestExclusion {
+  evaluation_id: string | null
+  reason: string
+  message: string
+  link: string | null
+  side: 'training' | 'heldout' | null
+}
+
+/**
+ * `GET /evaluations/optimize-backtest` — cases chosen from the history before a
+ * split and scored on the rest (#118). Every figure is an estimate from history.
+ */
+export interface OptimizeBacktest {
+  label: string
+  is_estimate: boolean
+  split_at: string
+  training: OptimizeBacktestSide
+  heldout: OptimizeBacktestSide
+  /** `false` when nothing could be selected; `reasons` says why, and nothing is scored. */
+  feasible: boolean
+  reasons: Array<{
+    code: string
+    message: string
+    /** The case or tags it is about. The message does not always name them. */
+    case_id?: string
+    tag?: string
+    tags?: string[]
+  }>
+  selection: {
+    selected_ids: string[]
+    selected: Array<{
+      id: string
+      reason: string
+      tags: string[]
+      cost_usd: number | null
+      runtime_s: number | null
+    }>
+    omitted: Array<{ id: string; reason: string }>
+    /** `null` when any selected case's cost, or runtime, is unknown. */
+    totals: { case_count: number; cost_usd: number | null; runtime_s: number | null }
+  }
+  constraints: {
+    max_cases: number | null
+    max_cost_usd: number | null
+    max_runtime_s: number | null
+    pinned_ids: string[]
+    required_tags: string[]
+  }
+  /** What the selection was given, worked out from the training comparisons alone. */
+  selection_inputs: Array<{
+    id: string
+    tags: string[]
+    detections: string[]
+    cost_usd: number | null
+    runtime_s: number | null
+  }>
+  exclusions: OptimizeBacktestExclusion[]
+  heldout_results: {
+    regressions_total: number
+    detected: number
+    missed: number
+    /** 0 – 1; `null` when no held-out comparison regressed. */
+    detection_rate: number | null
+    detected_comparison_ids: string[]
+    missed_comparison_ids: string[]
+    detected_links: OptimizeBacktestRegression[]
+    missed_links: OptimizeBacktestRegression[]
+  }
+  source: OptimizeHistoryPreview['source']
+  reference_arm: string
+  candidate_arm: string
+  truncated: boolean
+}
+
+export interface OptimizeBacktestParams {
+  suite_name: string
+  reference_arm: string
+  candidate_arm: string
+  /** Comparisons before this moment choose the cases; those at or after it score them. */
+  split_at: string
+  since?: string
+  until?: string
+  max_cases?: number
+  max_cost_usd?: number
+  max_runtime_s?: number
+  pinned_ids?: string[]
+  /** A case's tag is its category. */
+  required_tags?: string[]
+  execution?: 'cloud'
+}
+
 /** Local determinism metrics merged with the judge's metrics (`evals/metrics.py`). */
 export interface EvaluationMetrics {
   runs_analyzed?: number

@@ -1,6 +1,6 @@
 /**
  * OptimizePanel: preview compatible history, show exclusions with reasons,
- * and pair two arms (#115).
+ * pair two arms (#115), and offer the paired history for backtesting (#118).
  */
 
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -8,6 +8,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import type { OptimizeHistoryPreview } from '../../../api'
 
 const optimizeMock = vi.fn()
+const backtestMock = vi.fn()
 
 vi.mock('../../../api', async importOriginal => {
   const actual = await importOriginal<typeof import('../../../api')>()
@@ -15,7 +16,11 @@ vi.mock('../../../api', async importOriginal => {
     ...actual,
     api: {
       ...actual.api,
-      evaluations: { ...actual.api.evaluations, optimizeHistory: optimizeMock }
+      evaluations: {
+        ...actual.api.evaluations,
+        optimizeHistory: optimizeMock,
+        optimizeBacktest: backtestMock
+      }
     }
   }
 })
@@ -76,6 +81,7 @@ function preview(overrides: Partial<OptimizeHistoryPreview> = {}): OptimizeHisto
 
 beforeEach(() => {
   optimizeMock.mockReset()
+  backtestMock.mockReset()
 })
 
 describe('OptimizePanel', () => {
@@ -114,6 +120,53 @@ describe('OptimizePanel', () => {
       suite_name: 'support',
       reference_arm: 'candidate',
       candidate_arm: 'reference'
+    })
+  })
+
+  it('backtests the history that was paired, not what the controls say since', async () => {
+    const compatible = ['01', '08', '15'].map(day => ({
+      ...preview().compatible[1],
+      evaluation_id: `eval-${day}`,
+      ts: `2026-11-${day}T00:00:00Z`
+    }))
+    optimizeMock.mockResolvedValueOnce(preview()).mockResolvedValue(
+      preview({
+        compatible: [preview().compatible[0], ...compatible],
+        paired: {
+          reference_arm: 'reference',
+          candidate_arm: 'candidate',
+          reference_evaluations: ['eval-ref'],
+          candidate_evaluations: compatible.map(entry => entry.evaluation_id),
+          cases: [],
+          paired_cases: 0
+        }
+      })
+    )
+    backtestMock.mockReturnValue(new Promise(() => {}))
+    render(<OptimizePanel suiteNames={['support', 'billing']} execution="cloud" />)
+    fireEvent.change(screen.getByTestId('optimize-since'), { target: { value: '2026-10-01' } })
+    fireEvent.click(screen.getByTestId('optimize-preview-btn'))
+    await screen.findByTestId('optimize-paired-btn')
+    // Nothing to backtest until two arms are paired.
+    expect(screen.queryByTestId('backtest')).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByTestId('optimize-paired-btn'))
+    await screen.findByTestId('backtest')
+    // Only the candidate's evaluations count towards the split.
+    expect(screen.getByText(/3 candidate evaluations ran/)).toBeInTheDocument()
+
+    fireEvent.change(screen.getByTestId('optimize-suite'), { target: { value: 'billing' } })
+    fireEvent.change(screen.getByTestId('optimize-since'), { target: { value: '' } })
+    fireEvent.click(screen.getByTestId('backtest-run'))
+    expect(backtestMock).toHaveBeenCalledWith({
+      suite_name: 'support',
+      since: '2026-10-01T00:00:00.000Z',
+      reference_arm: 'reference',
+      candidate_arm: 'candidate',
+      execution: 'cloud',
+      split_at: '2026-11-15T00:00:00.000Z',
+      pinned_ids: [],
+      required_tags: []
     })
   })
 
