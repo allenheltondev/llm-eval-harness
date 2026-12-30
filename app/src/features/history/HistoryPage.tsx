@@ -1,6 +1,7 @@
 /**
  * The History tab: a filterable, paged list of past runs with a detail panel,
- * a two-run compare mode and an NDJSON export.
+ * a two-attempt compare mode (by case and model, from either list) and an NDJSON
+ * export.
  *
  * Row selection state (detail vs. compare) lives here rather than in the
  * store — it is purely a view concern, and keeping it local means switching
@@ -24,6 +25,7 @@ import {
 import { statusTone } from '../../components/status'
 import { useNotify } from '../../components/notify'
 import { COST_ESTIMATE_NOTE, formatUsd } from '../../components/cost'
+import { saveFile } from '../../components/download'
 import { api } from '../../api'
 import type { Page, RunDetail, RunSummary } from '../../api'
 import {
@@ -112,26 +114,88 @@ function FilterBar({ filters }: { filters: HistoryFilters }) {
 }
 
 /* -------------------------------------------------------------------------- */
+/* Picking attempts to compare                                                */
+/* -------------------------------------------------------------------------- */
+
+/** The runs picked to compare (at most two), and how a row changes them. */
+interface ComparePicks {
+  ids: string[]
+  toggle: (runId: string, checked: boolean) => void
+}
+
+function CompareCheckbox({
+  runId,
+  picks,
+  testId
+}: {
+  runId: string
+  picks: ComparePicks
+  testId: string
+}) {
+  const checked = picks.ids.includes(runId)
+  return (
+    <input
+      type="checkbox"
+      aria-label={`Compare run ${runId}`}
+      data-testid={testId}
+      className="h-4 w-4 rounded border-border text-primary-600"
+      checked={checked}
+      disabled={picks.ids.length === 2 && !checked}
+      onChange={event => picks.toggle(runId, event.target.checked)}
+    />
+  )
+}
+
+/**
+ * How far the picking has got. A picked run can be on no page shown (filtered out, or in the
+ * cloud list since closed), where nothing is left to uncheck: it is named, and can be cleared.
+ */
+function CompareHint({ picks, onClear }: { picks: ComparePicks; onClear: () => void }) {
+  const [first] = picks.ids
+  return (
+    <div className="mb-3 flex min-h-8 flex-wrap items-center gap-2 text-xs text-muted-foreground">
+      <p role="status" data-testid="history-compare-hint">
+        {picks.ids.length === 0 &&
+          'Check two runs to compare them as attempts at a task: two models, or two trials of one.'}
+        {picks.ids.length === 1 &&
+          `Run ${first.slice(0, 8)} picked. Check a second run, of the same case or prompt, to compare the evidence each one left.`}
+        {picks.ids.length === 2 && 'Two attempts picked: their comparison is below the list.'}
+      </p>
+      {picks.ids.length > 0 && (
+        <Button variant="ghost" size="sm" data-testid="history-compare-clear" onClick={onClear}>
+          Clear
+        </Button>
+      )}
+    </div>
+  )
+}
+
+/** What a run was an attempt at: its model and, for a suite's run, its case. */
+function RunIdentity({ run }: { run: RunSummary }) {
+  return (
+    <>
+      {run.model_id}
+      {run.case_id && (
+        <span className="block text-xs text-muted-foreground" data-testid="history-run-case">
+          case {run.case_id}
+        </span>
+      )}
+    </>
+  )
+}
+
+/* -------------------------------------------------------------------------- */
 /* Row                                                                        */
 /* -------------------------------------------------------------------------- */
 
 interface RunRowProps {
   run: RunSummary
   selected: boolean
-  compareChecked: boolean
-  compareDisabled: boolean
+  picks: ComparePicks
   onSelect: () => void
-  onToggleCompare: (checked: boolean) => void
 }
 
-function RunRow({
-  run,
-  selected,
-  compareChecked,
-  compareDisabled,
-  onSelect,
-  onToggleCompare
-}: RunRowProps) {
+function RunRow({ run, selected, picks, onSelect }: RunRowProps) {
   const [confirmingDelete, setConfirmingDelete] = useState(false)
   const [deleting, setDeleting] = useState(false)
   const remove = useHistoryStore(state => state.remove)
@@ -149,6 +213,7 @@ function RunRow({
     // `remove` reports failure through the store's `error` (shown above the
     // table) rather than throwing, so success is "the row is gone".
     if (!useHistoryStore.getState().items.some(item => item.id === run.id)) {
+      picks.toggle(run.id, false)
       notify('Run deleted', { variant: 'success' })
     }
   }
@@ -163,20 +228,14 @@ function RunRow({
       onClick={onSelect}
     >
       <td className="py-2 pr-3" onClick={event => event.stopPropagation()}>
-        <input
-          type="checkbox"
-          aria-label={`Compare run ${run.id}`}
-          data-testid="history-compare-checkbox"
-          className="h-4 w-4 rounded border-border text-primary-600"
-          checked={compareChecked}
-          disabled={compareDisabled}
-          onChange={event => onToggleCompare(event.target.checked)}
-        />
+        <CompareCheckbox runId={run.id} picks={picks} testId="history-compare-checkbox" />
       </td>
       <td className="py-2 pr-4 text-sm text-muted-foreground whitespace-nowrap">
         {formatTs(run.ts)}
       </td>
-      <td className="py-2 pr-4 text-sm font-mono text-foreground break-all">{run.model_id}</td>
+      <td className="py-2 pr-4 text-sm font-mono text-foreground break-all">
+        <RunIdentity run={run} />
+      </td>
       <td className="py-2 pr-4">
         <StatusBadge tone={statusTone(run.status)} role={undefined}>
           {run.status}
@@ -246,15 +305,7 @@ function ExportButton({ filters }: { filters: HistoryFilters }) {
     try {
       await api.runs.exportAll(filters, { onEvent: run => rows.push(run) })
       const ndjson = rows.map(run => JSON.stringify(run)).join('\n') + (rows.length > 0 ? '\n' : '')
-      const blob = new Blob([ndjson], { type: 'application/x-ndjson' })
-      const url = URL.createObjectURL(blob)
-      const anchor = document.createElement('a')
-      anchor.href = url
-      anchor.download = 'llm-eval-harness-runs.ndjson'
-      document.body.appendChild(anchor)
-      anchor.click()
-      anchor.remove()
-      URL.revokeObjectURL(url)
+      saveFile('llm-eval-harness-runs.ndjson', ndjson, 'application/x-ndjson')
       notify(`Exported ${rows.length.toLocaleString()} ${rows.length === 1 ? 'run' : 'runs'}`, {
         variant: 'success'
       })
@@ -313,7 +364,7 @@ function ListSkeleton({ text, testId }: { text: string; testId: string }) {
  * list/paging is built around). Additive to the model/status filters:
  * whichever of those is set is carried onto the cloud query too.
  */
-function CloudRunsPanel({ filters }: { filters: HistoryFilters }) {
+function CloudRunsPanel({ filters, picks }: { filters: HistoryFilters; picks: ComparePicks }) {
   const [items, setItems] = useState<RunSummary[]>([])
   const [nextCursor, setNextCursor] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
@@ -403,6 +454,7 @@ function CloudRunsPanel({ filters }: { filters: HistoryFilters }) {
                 <table className="w-full text-left" data-testid="cloud-runs-table">
                   <thead>
                     <tr className="border-b border-border text-xs font-medium text-muted-foreground uppercase tracking-wide">
+                      <th className="py-2 pr-3">Compare</th>
                       <th className="py-2 pr-4">Time</th>
                       <th className="py-2 pr-4">Model</th>
                       <th className="py-2 pr-4">Status</th>
@@ -417,11 +469,18 @@ function CloudRunsPanel({ filters }: { filters: HistoryFilters }) {
                         className="border-b border-border last:border-0"
                         data-testid="cloud-run-row"
                       >
+                        <td className="py-2 pr-3">
+                          <CompareCheckbox
+                            runId={run.id}
+                            picks={picks}
+                            testId="cloud-compare-checkbox"
+                          />
+                        </td>
                         <td className="py-2 pr-4 text-sm text-muted-foreground whitespace-nowrap">
                           {formatTs(run.ts)}
                         </td>
                         <td className="py-2 pr-4 text-sm font-mono text-foreground break-all">
-                          {run.model_id}
+                          <RunIdentity run={run} />
                         </td>
                         <td className="py-2 pr-4">
                           <StatusBadge tone={statusTone(run.status)} role={undefined}>
@@ -516,6 +575,7 @@ export default function HistoryPage({ runId = null, onSelectRun }: HistoryPagePr
     })
   }
 
+  const picks: ComparePicks = { ids: compareIds, toggle: toggleCompare }
   const comparing = compareIds.length === 2
 
   return (
@@ -581,6 +641,7 @@ export default function HistoryPage({ runId = null, onSelectRun }: HistoryPagePr
 
             {items.length > 0 && (
               <>
+                <CompareHint picks={picks} onClear={() => setCompareIds([])} />
                 <div className="overflow-x-auto">
                   <table className="w-full text-left" data-testid="history-table">
                     <thead>
@@ -600,10 +661,8 @@ export default function HistoryPage({ runId = null, onSelectRun }: HistoryPagePr
                           key={run.id}
                           run={run}
                           selected={selectedRunId === run.id}
-                          compareChecked={compareIds.includes(run.id)}
-                          compareDisabled={comparing && !compareIds.includes(run.id)}
+                          picks={picks}
                           onSelect={() => selectRun(selectedRunId === run.id ? null : run.id)}
-                          onToggleCompare={checked => toggleCompare(run.id, checked)}
                         />
                       ))}
                     </tbody>
@@ -630,7 +689,7 @@ export default function HistoryPage({ runId = null, onSelectRun }: HistoryPagePr
         </Card>
       </section>
 
-      {cloudRunsFilter && <CloudRunsPanel filters={filters} />}
+      {cloudRunsFilter && <CloudRunsPanel filters={filters} picks={picks} />}
 
       {comparing ? (
         <CompareView runIds={[compareIds[0], compareIds[1]]} onClose={() => setCompareIds([])} />

@@ -4,6 +4,8 @@ import { describe, expect, it } from 'vitest'
 import type { BenchmarkTrialResult } from '../../../api'
 import {
   armRows,
+  attemptAt,
+  attemptsOf,
   basisText,
   cellStatus,
   duration,
@@ -12,11 +14,13 @@ import {
   headlineLabel,
   headlineOf,
   inputSizeMatrix,
+  nearestAttempt,
   pairMetric,
   pct,
   signedPoints,
   ranLabel,
   shortSha,
+  suggestedPair,
   tagMatrix,
   taskRows,
   tierView,
@@ -25,7 +29,7 @@ import {
   versusBaseline,
   type ArmRow
 } from '../benchmarkView'
-import { arm, cell, ran, rate, report } from './fixtures'
+import { arm, cell, ran, rate, report, trialsOf } from './fixtures'
 
 describe('headline', () => {
   it('is merge readiness when the report says so, else success', () => {
@@ -543,5 +547,85 @@ describe('ranLabel', () => {
     })
     expect(ranLabel(ran({ status: 'pending' }))).toMatchObject({ text: 'pending', tone: 'muted' })
     expect(shortSha(null)).toBe('—')
+  })
+})
+
+describe('attempts to compare', () => {
+  /** Two arms over two tasks, three trials each; some have no finished job. */
+  const attempts = attemptsOf(
+    report({
+      arms: ['flash', 'nano'],
+      tasks: [
+        {
+          task_id: 'basket',
+          ran: ran(),
+          results: {
+            flash: trialsOf('b-flash', ['success', 'failure', null]),
+            nano: trialsOf('b-nano', [null, 'success', 'excluded'])
+          }
+        },
+        {
+          task_id: 'checkout',
+          ran: ran(),
+          results: { flash: trialsOf('c-flash', [null, null, 'success']) }
+        }
+      ]
+    })
+  )
+  const ids = (pair: ReturnType<typeof suggestedPair>) => pair?.map(({ jobId }) => jobId)
+
+  it('are every trial of every task and arm, finished or not', () => {
+    expect(attempts).toHaveLength(9)
+    expect(attempts[1]).toEqual({
+      taskId: 'basket',
+      arm: 'flash',
+      trial: 2,
+      jobId: 's#b-flash-2',
+      outcome: 'failure'
+    })
+    expect(attempts[2]).toMatchObject({ trial: 3, jobId: null, outcome: 'pending' })
+  })
+
+  it('are read from a cell that lists no trials as its one job', () => {
+    const single = { ...cell(true), id: 's#only' }
+    const only = attemptsOf(
+      report({ arms: ['flash'], tasks: [{ task_id: 't', ran: ran(), results: { flash: single } }] })
+    )
+    expect(only).toEqual([
+      { taskId: 't', arm: 'flash', trial: 1, jobId: 's#only', outcome: 'success' }
+    ])
+  })
+
+  it('start from two arms on one trial where both have it', () => {
+    // flash's first is trial 1, which nano has not finished: any of nano's then.
+    expect(ids(suggestedPair(attempts, 'basket'))).toEqual(['s#b-flash-1', 's#b-nano-2'])
+    const both = attempts.filter(({ trial }) => trial !== 1)
+    expect(ids(suggestedPair(both, 'basket'))).toEqual(['s#b-flash-2', 's#b-nano-2'])
+  })
+
+  it('start from two trials of an arm that ran alone', () => {
+    const alone = attempts.filter(({ arm: of }) => of === 'flash')
+    expect(ids(suggestedPair(alone, 'basket'))).toEqual(['s#b-flash-1', 's#b-flash-2'])
+  })
+
+  it('need two finished jobs', () => {
+    expect(suggestedPair(attempts, 'checkout')).toBeNull()
+    expect(suggestedPair(attempts, 'no-such-task')).toBeNull()
+  })
+
+  it('keep as much of the last pick as was run', () => {
+    const near = (taskId: string, of: string, trial: number) =>
+      nearestAttempt(attempts, { taskId, arm: of, trial })?.jobId
+    expect(near('basket', 'nano', 2)).toBe('s#b-nano-2')
+    expect(near('basket', 'nano', 1)).toBe('s#b-nano-2')
+    // The arm never ran: the same trial of one that did, else anything finished.
+    expect(near('basket', 'gone', 3)).toBe('s#b-nano-3')
+    expect(near('basket', 'gone', 9)).toBe('s#b-flash-1')
+    expect(near('no-such-task', 'flash', 1)).toBeUndefined()
+  })
+
+  it('are only ever the very trial picked once one is', () => {
+    expect(attemptAt(attempts, { taskId: 'basket', arm: 'flash', trial: 3 })?.jobId).toBeNull()
+    expect(attemptAt(attempts, { taskId: 'basket', arm: 'flash', trial: 4 })).toBeUndefined()
   })
 })

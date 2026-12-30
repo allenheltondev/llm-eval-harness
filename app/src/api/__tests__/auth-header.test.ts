@@ -97,6 +97,22 @@ describe('JSON requests', () => {
     expect(onForbidden).not.toHaveBeenCalled()
   })
 
+  it('do not report a 403 trajectory_restricted: one run is not theirs, the stack still is', async () => {
+    const onForbidden = vi.fn()
+    setAuthTokenProvider({ getToken: async () => 'tok', onForbidden })
+    mockFetch(
+      jsonResponse(
+        { error: { code: 'trajectory_restricted', message: 'The left attempt is …', detail: null } },
+        403
+      )
+    )
+    await expect(http.get('/trajectories/compare')).rejects.toMatchObject({
+      status: 403,
+      code: 'trajectory_restricted'
+    })
+    expect(onForbidden).not.toHaveBeenCalled()
+  })
+
   it('tolerate a provider without an onForbidden hook', async () => {
     setAuthTokenProvider({ getToken: async () => 'tok' })
     mockFetch(jsonResponse({}, 403))

@@ -275,6 +275,14 @@ class _Job(NamedTuple):
     index: int
     run_config: RunRequest
     case_id: str | None = None
+    #: Who the evaluation belongs to, on a stack that knows.
+    user: str | None = None
+
+    @property
+    def attribution(self) -> dict[str, str]:
+        """What the run's row records of where it came from (``execute_run``)."""
+        known = {"user": self.user, "case_id": self.case_id}
+        return {name: value for name, value in known.items() if value is not None}
 
 
 def _determinism_jobs(request: EvaluationRequest) -> list[_Job]:
@@ -296,11 +304,14 @@ def _suite_jobs(suite: Suite) -> list[_Job]:
 def planned_jobs(request: EvaluationRequest) -> list[_Job]:
     """Every run ``request`` will make (none for ``grade``, which re-reads stored runs)."""
     if request.kind == "determinism":
-        return _determinism_jobs(request)
-    if request.kind == "suite":
+        jobs = _determinism_jobs(request)
+    elif request.kind == "suite":
         assert request.suite is not None
-        return _suite_jobs(request.suite)
-    return []
+        jobs = _suite_jobs(request.suite)
+    else:
+        return []
+    user = request.principal.user if request.principal is not None else None
+    return [job._replace(user=user) for job in jobs]
 
 
 async def _execute_once(
@@ -325,6 +336,7 @@ async def _execute_once(
         settings=deps.settings,
         model_factory=deps.model_factory,
         repo=deps.repo,
+        attribution=job.attribution,
     )
     timeout_seconds = deps.settings.run_timeout_seconds
     deadline = asyncio.timeout(timeout_seconds or None)

@@ -13,6 +13,7 @@ import json
 from typing import Any
 
 import pytest
+from sqlmodel import Session
 
 from nimbus.config import Settings
 from nimbus.engine.fake_model import FakeModel, Text
@@ -25,7 +26,7 @@ from nimbus.evals.schemas import (
     MAX_SUITE_RUNS,
     EvaluationRequest,
 )
-from nimbus.store import db
+from nimbus.store import db, history
 from tests.test_evals_seam import Recorder, RecordingStore
 
 # --------------------------------------------------------------------------- #
@@ -186,6 +187,20 @@ async def test_each_case_is_run_and_judged_on_its_own_terms(initialized_db):
     assert result["reasoning"] == "1/2 cases passed (threshold 0.70); failed: store-hours"
     assert result["suite"] == {"name": "support", "repeats": 1, "pass_threshold": 0.7}
     assert recorder.types[-1] == "eval_complete"
+
+
+async def test_every_run_records_the_case_it_is_of(initialized_db):
+    """On its own row, so that two attempts at a case can be found and shown to be of one."""
+    answers = AnswerBook({REFUND["input"]: "No.", HOURS["input"]: "10am."})
+
+    terminal, _ = await run_suite(
+        suite_request([REFUND, HOURS], repeats=2), answers, RoutingJudge([], default=0.9)
+    )
+
+    with Session(db.get_engine()) as session:
+        runs = [history.get_run(session, run_id) for run_id in terminal["run_ids"]]
+    assert [run.config["case_id"] for run in runs] == ["refund-window"] * 2 + ["store-hours"] * 2
+    assert all("user" not in run.config for run in runs)
 
 
 async def test_the_judge_sees_the_reference_the_criteria_and_the_suite_rubric(initialized_db):

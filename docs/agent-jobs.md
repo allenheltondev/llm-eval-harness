@@ -267,6 +267,9 @@ Updraft job.
    varies within a team, or trials were excluded. A ranking also needs 20 decided, paired
    tasks: trials of one task do not add to that.
 
+To see what two of a benchmark's jobs did on one task, press **Compare** on the task in the
+Benchmarks tab and pick each by arm and trial: see [attempt-comparison.md](attempt-comparison.md).
+
 ### Hidden tests
 
 A task's hidden tests are a test suite no entrant sees. They are Nimbus's, start to finish:

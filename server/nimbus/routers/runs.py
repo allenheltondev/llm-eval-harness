@@ -161,6 +161,7 @@ async def create_run(
             settings=settings,
             model_factory=model_factory,
             repo=repo,
+            attribution={"user": principal.user} if principal is not None else None,
         ),
         principal,
         settings,

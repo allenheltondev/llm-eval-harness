@@ -19,6 +19,9 @@ const TONES: Record<string, StatusBadgeTone> = {
   streaming: 'primary',
   grading: 'primary',
   idle: 'neutral',
+  // software factory jobs and their steps
+  succeeded: 'success',
+  timed_out: 'error',
   // suite cases
   passed: 'success',
   failed: 'error',

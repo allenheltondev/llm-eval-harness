@@ -91,6 +91,17 @@ async def test_list_runs_page_envelope_and_summary_shape(client, make_run):
         }
 
 
+async def test_a_suites_run_is_listed_with_its_case(client, make_run):
+    make_run(config={"case_id": "refund-1", "user": "ada"})
+    make_run(config={})
+
+    listed = (await client.get("/api/v1/runs")).json()["items"]
+
+    # Only the case: who started it stays in the run's detail.
+    assert sorted(item.get("case_id", "-") for item in listed) == ["-", "refund-1"]
+    assert not any("user" in item or "config" in item for item in listed)
+
+
 async def test_list_runs_pagination_walks_all_pages(client, make_run):
     for i in range(25):
         make_run(user_prompt=f"p{i}")

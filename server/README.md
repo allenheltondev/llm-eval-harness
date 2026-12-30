@@ -75,6 +75,7 @@ bearer token when a Cognito pool is configured (`nimbus/auth.py`).
 | `tools` | `GET /tools` |
 | `runs` | `POST,GET /runs` (POST executes a run; `stream=true` returns NDJSON) · `GET,DELETE /runs/{id}` · `POST,GET /evaluations` · `GET /evaluations/{id}` · `GET /evaluations/{id}/events` (NDJSON) · `DELETE /evaluations/{id}` |
 | `guardrails` | `GET,POST /guardrails` · `GET,PUT,DELETE /guardrails/{id}` · `GET,POST /guardrails/{id}/versions` |
+| `trajectories` | `GET /trajectories/compare` — two runs or agent jobs, on the evidence each left ([docs](../docs/attempt-comparison.md)) |
 
 ## Testing & linting
 

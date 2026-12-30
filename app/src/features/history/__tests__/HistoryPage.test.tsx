@@ -13,9 +13,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { ToastProvider } from '@readysetcloud/ui'
 import type { RunDetail, RunSummary } from '../../../api'
+import { comparison, nativeAttempt } from '../../trajectory/__tests__/fixtures'
 
 const exportAllMock = vi.fn()
 const runsListMock = vi.fn()
+const compareMock = vi.fn()
 
 vi.mock('../../../api', async importOriginal => {
   const actual = await importOriginal<typeof import('../../../api')>()
@@ -23,7 +25,8 @@ vi.mock('../../../api', async importOriginal => {
     ...actual,
     api: {
       ...actual.api,
-      runs: { ...actual.api.runs, exportAll: exportAllMock, list: runsListMock }
+      runs: { ...actual.api.runs, exportAll: exportAllMock, list: runsListMock },
+      trajectories: { compare: compareMock }
     }
   }
 })
@@ -81,6 +84,9 @@ const getRunDetail = vi.fn().mockResolvedValue(null)
 
 beforeEach(() => {
   exportAllMock.mockReset()
+  compareMock.mockReset()
+  // Still comparing, unless a test answers: most only look at what is around it.
+  compareMock.mockReturnValue(new Promise(() => {}))
   runsListMock.mockReset()
   runsListMock.mockResolvedValue({ items: [], next_cursor: null })
   setFilters.mockClear()
@@ -402,6 +408,96 @@ describe('HistoryPage: compare', () => {
     const compareView = screen.getByTestId('compare-view')
     const runDetails = within(compareView).getAllByTestId('run-detail-view')
     expect(runDetails.map(el => el.getAttribute('data-run-id'))).toEqual(['r2', 'r3'])
+  })
+})
+
+describe('HistoryPage: attempts at a case', () => {
+  it('names the case of a suite’s run beside its model', () => {
+    useHistoryStore.setState({ items: [summary('r1', { case_id: 'refund-1' }), summary('r2')] })
+    render(<HistoryPage />)
+
+    const rows = screen.getAllByTestId('history-row')
+    expect(within(rows[0]).getByTestId('history-run-case')).toHaveTextContent('case refund-1')
+    expect(within(rows[1]).queryByTestId('history-run-case')).not.toBeInTheDocument()
+  })
+
+  it('says what to do next while attempts are being picked', () => {
+    render(<HistoryPage />)
+    const hint = screen.getByTestId('history-compare-hint')
+    const checkboxes = screen.getAllByTestId('history-compare-checkbox')
+    expect(hint).toHaveTextContent('Check two runs to compare them')
+    expect(screen.queryByTestId('history-compare-clear')).not.toBeInTheDocument()
+    fireEvent.click(checkboxes[0])
+    expect(hint).toHaveTextContent('Run r1 picked. Check a second run')
+    fireEvent.click(checkboxes[1])
+    expect(hint).toHaveTextContent('Two attempts picked: their comparison is below')
+  })
+
+  it('clears a pick that no list shows any longer', () => {
+    render(<HistoryPage />)
+    fireEvent.click(screen.getAllByTestId('history-compare-checkbox')[0])
+    // A filter now leaves it out: there is no checkbox of its own to uncheck.
+    act(() => useHistoryStore.setState({ items: [summary('r2')] }))
+    expect(screen.getByTestId('history-compare-hint')).toHaveTextContent('Run r1 picked')
+    fireEvent.click(screen.getByTestId('history-compare-clear'))
+    expect(screen.getByTestId('history-compare-hint')).toHaveTextContent('Check two runs')
+  })
+
+  it('does not keep a deleted run picked', async () => {
+    remove.mockImplementationOnce(async (id: string) => {
+      useHistoryStore.setState(state => ({ items: state.items.filter(item => item.id !== id) }))
+    })
+    render(<HistoryPage />)
+    const row = screen.getAllByTestId('history-row')[0]
+    fireEvent.click(within(row).getByTestId('history-compare-checkbox'))
+    fireEvent.click(within(row).getByTestId('history-delete-btn'))
+    await act(async () => {
+      fireEvent.click(within(row).getByTestId('history-delete-confirm'))
+    })
+    expect(screen.getByTestId('history-compare-hint')).toHaveTextContent('Check two runs')
+  })
+
+  it('compares the evidence of the two runs above both in full', async () => {
+    compareMock.mockResolvedValueOnce(comparison([nativeAttempt('r1'), nativeAttempt('r2')]))
+    render(<HistoryPage />)
+    const checkboxes = screen.getAllByTestId('history-compare-checkbox')
+    fireEvent.click(checkboxes[0])
+    expect(compareMock).not.toHaveBeenCalled()
+    fireEvent.click(checkboxes[1])
+
+    const view = screen.getByTestId('compare-view')
+    const evidence = await within(view).findByTestId('attempt-comparison')
+    expect(compareMock.mock.calls[0].slice(0, 2)).toEqual([
+      { source: 'native_run', id: 'r1' },
+      { source: 'native_run', id: 'r2' }
+    ])
+    const [first] = within(view).getAllByTestId('run-detail-view')
+    expect(evidence.compareDocumentPosition(first)).toBe(Node.DOCUMENT_POSITION_FOLLOWING)
+  })
+
+  it('compares a run in the list with one of the cloud lane’s', async () => {
+    runsListMock.mockResolvedValueOnce({
+      items: [summary('cloud-1', { case_id: 'refund-1' }), summary('cloud-2')],
+      next_cursor: null
+    })
+    render(<HistoryPage />)
+    fireEvent.click(screen.getByTestId('history-cloud-filter'))
+    const [first, second] = await screen.findAllByTestId('cloud-compare-checkbox')
+    expect(screen.getAllByTestId('cloud-run-row')[0]).toHaveTextContent('case refund-1')
+
+    fireEvent.click(screen.getAllByTestId('history-compare-checkbox')[0])
+    fireEvent.click(first)
+
+    expect(compareMock.mock.calls[0].slice(0, 2)).toEqual([
+      { source: 'native_run', id: 'r1' },
+      { source: 'native_run', id: 'cloud-1' }
+    ])
+    // Two are picked: the rest wait for one to be put back, in either list.
+    expect(second).toBeDisabled()
+    expect(screen.getAllByTestId('history-compare-checkbox')[1]).toBeDisabled()
+    fireEvent.click(first)
+    expect(second).toBeEnabled()
+    expect(screen.queryByTestId('compare-view')).not.toBeInTheDocument()
   })
 })
 

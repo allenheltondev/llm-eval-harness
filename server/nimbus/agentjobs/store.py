@@ -75,6 +75,15 @@ def utc_iso(value: str | None, fallback: datetime) -> str:
     return fallback.astimezone(UTC).isoformat()
 
 
+def primary_step_index(job: Mapping[str, Any]) -> int | None:
+    """Where in ``job["steps"]`` the step the job is credited to is (:func:`primary_step`)."""
+    wanted = ("review",) if job.get("kind") == "review" else AUTHOR_STEP_KINDS
+    for index, step in enumerate(job.get("steps") or []):
+        if isinstance(step, Mapping) and step.get("kind") in wanted:
+            return index
+    return None
+
+
 def primary_step(job: Mapping[str, Any]) -> dict[str, Any] | None:
     """The step a job is credited to when it is compared by model.
 
@@ -88,12 +97,8 @@ def primary_step(job: Mapping[str, Any]) -> dict[str, Any] | None:
     another step would credit the wrong model (an implement job whose only
     reported step is its reviewer), so such a job is grouped as unknown instead.
     """
-    steps = [s for s in job.get("steps") or [] if isinstance(s, Mapping)]
-    wanted = ("review",) if job.get("kind") == "review" else AUTHOR_STEP_KINDS
-    for step in steps:
-        if step.get("kind") in wanted:
-            return dict(step)
-    return None
+    index = primary_step_index(job)
+    return None if index is None else dict(job["steps"][index])
 
 
 def build_item(

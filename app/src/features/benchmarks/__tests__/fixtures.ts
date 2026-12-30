@@ -82,6 +82,25 @@ export function cell(
   return { outcome, merge_ready: mergeReady }
 }
 
+/**
+ * A task/arm run several times, one job each. A trial given as `null` has no finished job.
+ * Its jobs are `s#<name>-1`, `s#<name>-2`, ...
+ */
+export function trialsOf(
+  name: string,
+  outcomes: (BenchmarkTrialResult['outcome'] | null)[]
+): BenchmarkCellResult {
+  return {
+    outcome: 'success',
+    trials: outcomes.map((outcome, index) => ({
+      outcome: outcome ?? 'pending',
+      merge_ready: outcome === 'success',
+      id: outcome ? `s#${name}-${index + 1}` : null,
+      trial: index + 1
+    }))
+  }
+}
+
 /** What a task's jobs ran with: all one commit and issue text unless overridden. */
 export function ran(overrides: Partial<BenchmarkTaskRan> = {}): BenchmarkTaskRan {
   const base = 'a'.repeat(40)

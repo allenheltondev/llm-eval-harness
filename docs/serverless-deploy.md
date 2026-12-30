@@ -159,7 +159,8 @@ could not be counted.
 - **Identity is the token's.** The server overwrites any `principal` a request body carries. Runs
   and evaluations on a stack with no auth (local use) are not counted.
 - **Where it shows.** An evaluation's stored `config` carries `user` (and `user_email`, when the
-  token has one). A direct run is counted but its row does not name the user.
+  token has one). A run's carries `user`, whether it was started alone or by an evaluation. That
+  is also who may [compare it](attempt-comparison.md#who-may-compare-what) with another.
 
 ## Deploy flow
 

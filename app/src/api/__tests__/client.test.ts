@@ -612,6 +612,27 @@ describe('api.benchmarks', () => {
   })
 })
 
+describe('api.trajectories', () => {
+  it('names both attempts and what each one is', async () => {
+    const spy = mockFetch(jsonResponse({ attempts: [], flags: [], paired_conclusion: {} }))
+    const controller = new AbortController()
+
+    await api.trajectories.compare(
+      { source: 'native_run', id: 'run 1' },
+      { source: 'updraft_job', id: 'prod#job-1' },
+      { signal: controller.signal }
+    )
+
+    expect(spy.mock.calls[0][1]?.method).toBe('GET')
+    expect(spy.mock.calls[0][1]?.signal).toBe(controller.signal)
+    // A job's id has a `#`, which would end the URL if it were not encoded.
+    expect(urlOf(spy)).toBe(
+      `${BASE}/trajectories/compare?left=run+1&left_source=native_run` +
+        '&right=prod%23job-1&right_source=updraft_job'
+    )
+  })
+})
+
 describe('api.benches', () => {
   it('adds teams and tasks and dispatches with only a pass', async () => {
     const spy = mockFetch(

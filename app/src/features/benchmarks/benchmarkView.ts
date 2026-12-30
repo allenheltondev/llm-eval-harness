@@ -461,6 +461,81 @@ export const EXCLUDED_REASONS: Record<string, string> = {
 }
 
 /* -------------------------------------------------------------------------- */
+/* Attempts: one trial of a task and arm each                                 */
+/* -------------------------------------------------------------------------- */
+
+/** Which attempt: the case (a task of the benchmark), the arm and the trial. */
+export interface AttemptPick {
+  taskId: string
+  arm: string
+  trial: number
+}
+
+export interface BenchmarkAttempt extends AttemptPick {
+  /** The id its job is read by, or `null` for a trial with no finished job to read. */
+  jobId: string | null
+  outcome: BenchmarkTrialResult['outcome']
+}
+
+/** Every trial of every task and arm, in the report's order. */
+export function attemptsOf(report: BenchmarkReport): BenchmarkAttempt[] {
+  return report.tasks.flatMap(task =>
+    report.arms.flatMap(arm => {
+      const cell = task.results[arm]
+      if (!cell) return []
+      const trials = cell.trials && cell.trials.length > 0 ? cell.trials : [cell]
+      return trials.map((trial, index) => ({
+        taskId: task.task_id,
+        arm,
+        trial: trial.trial ?? index + 1,
+        jobId: trial.id ?? null,
+        outcome: trial.outcome
+      }))
+    })
+  )
+}
+
+/** The attempt picked, finished or not; `undefined` once the report has no such trial. */
+export function attemptAt(
+  attempts: BenchmarkAttempt[],
+  pick: AttemptPick
+): BenchmarkAttempt | undefined {
+  return attempts.find(
+    ({ taskId, arm, trial }) => taskId === pick.taskId && arm === pick.arm && trial === pick.trial
+  )
+}
+
+/**
+ * The finished attempt at a case nearest to the one wanted: of its arm and trial, else its
+ * arm, else its trial, else any. `undefined` when none of the case's jobs has finished.
+ */
+export function nearestAttempt(
+  attempts: BenchmarkAttempt[],
+  wanted: AttemptPick
+): BenchmarkAttempt | undefined {
+  const finished = attempts.filter(({ jobId, taskId }) => jobId && taskId === wanted.taskId)
+  const ofArm = finished.filter(({ arm }) => arm === wanted.arm)
+  const ofTrial = ({ trial }: BenchmarkAttempt) => trial === wanted.trial
+  return ofArm.find(ofTrial) ?? ofArm[0] ?? finished.find(ofTrial) ?? finished[0]
+}
+
+/**
+ * Two attempts at a case to start comparing from: its first finished one, against another
+ * arm's of the same trial where there is one, else against another trial of its own arm.
+ * `null` when the case has fewer than two finished attempts.
+ */
+export function suggestedPair(
+  attempts: BenchmarkAttempt[],
+  taskId: string
+): [BenchmarkAttempt, BenchmarkAttempt] | null {
+  const [left, ...rest] = attempts.filter(({ jobId, taskId: of }) => jobId && of === taskId)
+  if (!left || rest.length === 0) return null
+  const others = rest.filter(({ arm }) => arm !== left.arm)
+  const right = others.find(({ trial }) => trial === left.trial) ?? others[0] ?? rest[0]
+  return [left, right]
+}
+
+/* -------------------------------------------------------------------------- */
 /* Formatting and scales                                                      */
 /* -------------------------------------------------------------------------- */
 

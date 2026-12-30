@@ -11,7 +11,15 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, computed_field
+from pydantic import (
+    AliasPath,
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    computed_field,
+    model_serializer,
+)
 
 from nimbus.evals import tags as tagging
 
@@ -33,6 +41,18 @@ class RunSummary(BaseModel):
     model_id: str
     status: str
     metrics: dict[str, Any] | None = None
+    #: The suite case the run is of, so that two attempts at one case can be found in the
+    #: listing. Left out of a run outside a suite, whose row is what it was before cases
+    #: were recorded.
+    case_id: str | None = Field(default=None, validation_alias=AliasPath("config", "case_id"))
+
+    # No return annotation: it would stand in for the row's own schema in the API's docs.
+    @model_serializer(mode="wrap")
+    def _omit_no_case(self, handler: SerializerFunctionWrapHandler):
+        data = handler(self)
+        if self.case_id is None:
+            data.pop("case_id", None)
+        return data
 
 
 class RunDetail(BaseModel):

@@ -26,10 +26,12 @@ import {
 import type { BenchmarkReport, BenchmarkTaskRan } from '../../api'
 import { selectBaseline, useBenchmarkStore } from '../../stores'
 import { BenchEditor, NewBenchForm } from './BenchBuilder'
+import CompareAttempts from './CompareAttempts'
 import ProductionCard from './ProductionCard'
 import { SuitesPanel } from './SuitesPanel'
 import {
   armRows,
+  attemptsOf,
   EXCLUDED_REASONS,
   basisText,
   duration,
@@ -41,12 +43,14 @@ import {
   pct,
   ranLabel,
   signedPoints,
+  suggestedPair,
   tagMatrix,
   taskRows,
   tierView,
   usd,
   versusBaseline,
   type ArmRow,
+  type AttemptPick,
   type CellStatus,
   type CellView
 } from './benchmarkView'
@@ -313,7 +317,7 @@ function Report({ report, baseline }: { report: BenchmarkReport; baseline: strin
             Nothing has finished yet. Results fill in here as each job finishes; press Refresh to
             check.
           </Alert>
-          <TasksCard report={report} />
+          <Tasks key={report.benchmark_id} report={report} />
         </>
       ) : (
         <Charts report={report} rows={rows} families={families} baseline={baseline} label={label} />
@@ -351,7 +355,7 @@ function Charts({
       {report.tiers && Object.keys(report.tiers).length > 0 && (
         <ProductionCard benchmarkId={report.benchmark_id} />
       )}
-      <TasksCard report={report} />
+      <Tasks key={report.benchmark_id} report={report} />
     </>
   )
 }
@@ -850,12 +854,45 @@ function TierCard({ report, label }: { report: BenchmarkReport; label: string })
 
 const STATUSES: CellStatus[] = ['pass', 'fail', 'tie', 'error', 'pending', 'excluded']
 
-function TasksCard({ report }: { report: BenchmarkReport }) {
+type AttemptPair = [AttemptPick, AttemptPick]
+
+/** Every task, and under them the comparison of two attempts when a task's was asked for. */
+function Tasks({ report }: { report: BenchmarkReport }) {
+  // `opened` counts the times one was: asking again starts over from the task's own two.
+  const [comparison, setComparison] = useState<{ initial: AttemptPair; opened: number } | null>(
+    null
+  )
+  return (
+    <>
+      <TasksCard
+        report={report}
+        onCompare={initial => setComparison(last => ({ initial, opened: (last?.opened ?? 0) + 1 }))}
+      />
+      {comparison && (
+        <CompareAttempts
+          key={comparison.opened}
+          report={report}
+          initial={comparison.initial}
+          onClose={() => setComparison(null)}
+        />
+      )}
+    </>
+  )
+}
+
+function TasksCard({
+  report,
+  onCompare
+}: {
+  report: BenchmarkReport
+  onCompare: (pair: AttemptPair) => void
+}) {
   const rows = taskRows(report)
   const shown = STATUSES.filter(status =>
     rows.some(row => row.cells.some(cell => cell.status === status))
   )
   const partial = rows.some(row => row.cells.some(cell => isPartial(cell)))
+  const attempts = useMemo(() => attemptsOf(report), [report])
   let lastTier: string | null | undefined
   return (
     <Card role="region" aria-labelledby="tasks-heading" data-testid="card-tasks">
@@ -866,7 +903,9 @@ function TasksCard({ report }: { report: BenchmarkReport }) {
           </h3>
           <p className="text-xs text-muted-foreground">
             Every task and arm. With repeated trials, the cell shows how many passed. Beside each
-            task: the commit its jobs started from, or why its arms do not compare.
+            task: the commit its jobs started from, or why its arms do not compare. Compare sets two
+            of its attempts side by side on the evidence each one left: two arms, or two trials of
+            one.
           </p>
         </div>
         <StatusLegend statuses={shown} />
@@ -893,17 +932,21 @@ function TasksCard({ report }: { report: BenchmarkReport }) {
                     {arm}
                   </th>
                 ))}
+                <th scope="col">
+                  <span className="sr-only">Compare attempts</span>
+                </th>
               </tr>
             </thead>
             <tbody>
               {rows.flatMap(row => {
+                const pair = suggestedPair(attempts, row.taskId)
                 const out: ReactNode[] = []
                 if (row.tier !== lastTier && rows.some(r => r.tier)) {
                   lastTier = row.tier
                   out.push(
                     <tr key={`tier-${row.tier ?? 'none'}`}>
                       <th
-                        colSpan={report.arms.length + 1}
+                        colSpan={report.arms.length + 2}
                         scope="colgroup"
                         className="pt-2 text-left text-[11px] font-semibold uppercase tracking-wide text-muted-foreground"
                       >
@@ -930,6 +973,19 @@ function TasksCard({ report }: { report: BenchmarkReport }) {
                         </span>
                       </td>
                     ))}
+                    <td className="pl-2">
+                      {pair && (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          aria-label={`Compare attempts at ${row.taskId}`}
+                          data-testid={`task-compare-${row.taskId}`}
+                          onClick={() => onCompare(pair)}
+                        >
+                          Compare
+                        </Button>
+                      )}
+                    </td>
                   </tr>
                 )
                 return out

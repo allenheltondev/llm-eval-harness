@@ -144,6 +144,28 @@ async def test_an_evaluation_is_attributed_and_counted_at_its_real_cost(make_cli
     assert store.total("user-1", today()) == reported_cost_micros(detail)
 
 
+async def test_every_run_records_who_started_it(make_client):
+    """A run's own row, whether it was started alone or by an evaluation: comparing two
+    attempts checks it (nimbus.trajectory)."""
+    client = make_client()
+    alone = (await client.post("/api/v1/runs", json=run_body())).json()
+    accepted = await client.post("/api/v1/evaluations", json=body(runs=2))
+    detail = await finished(client, accepted.json()["id"])
+
+    for run_id in [alone["id"], *detail["run_ids"]]:
+        config = (await client.get(f"/api/v1/runs/{run_id}")).json()["config"]
+        assert config["user"] == "user-1"
+        assert "user_email" not in config and "case_id" not in config
+
+
+async def test_a_run_no_one_signed_in_for_records_no_one(make_client):
+    client = make_client(claims=None)
+
+    run = (await client.post("/api/v1/runs", json=run_body())).json()
+
+    assert "user" not in run["config"]
+
+
 async def test_an_unauthenticated_stack_records_and_counts_nothing(make_client, store):
     client = make_client(claims=None)
 
