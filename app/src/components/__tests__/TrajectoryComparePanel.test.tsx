@@ -160,6 +160,36 @@ describe('TrajectoryComparePanel', () => {
     expect(screen.getByText(/not of the same task/)).toBeInTheDocument()
   })
 
+  it('renders the metrics table when the server sends one', async () => {
+    compareMock.mockResolvedValue(
+      comparison({
+        metrics: {
+          rows: [
+            {
+              metric: 'tool_calls',
+              unit: 'calls',
+              left: null,
+              right: 4,
+              delta: null,
+              delta_percent: null,
+              source: { left: 'unavailable', right: 'steps' },
+              coverage: { left: 'unavailable', right: 'full' },
+              explanation: 'Tool calls is unavailable on the left side.'
+            }
+          ],
+          action_mapping: {},
+          usage_aliases: {},
+          path_normalization: [],
+          notes: []
+        }
+      })
+    )
+    render(<TrajectoryComparePanel />)
+    fireEvent.click(screen.getByTestId('trajectory-compare-btn'))
+    await waitFor(() => expect(screen.getByTestId('trajectory-metrics')).toBeInTheDocument())
+    expect(screen.getByTestId('metric-tool_calls')).toHaveTextContent('Unavailable')
+  })
+
   it('shows an error state when the comparison cannot be loaded', async () => {
     compareMock.mockRejectedValue(new Error('agent jobs unavailable'))
     render(<TrajectoryComparePanel />)
