@@ -16,6 +16,7 @@
  *   server/nimbus/engine/schemas.py    (RunRequest)
  *   server/nimbus/schemas/runs.py      (Page, RunSummary, RunDetail, EvaluationDetail)
  *   server/nimbus/guardrails/schemas.py
+ *   server/nimbus/trajectory.py        (TrajectoryComparison)
  *   server/nimbus/routers/*.py
  *   server/nimbus/errors.py            (error envelope)
  */
@@ -251,6 +252,8 @@ export interface RunSummary {
   model_id: string
   status: string
   metrics: RunMetrics | null
+  /** The suite case the run executed; absent for a run outside a suite. */
+  case_id?: string
 }
 
 /** The `metrics` JSON persisted on a run row (mirrors `MetricsEvent`). */
@@ -289,6 +292,8 @@ export interface RunStoredConfig {
   max_tool_iterations: number
   guardrail: Required<RunGuardrailConfig> | null
   stream: boolean
+  /** The suite case the run executed; present only on a suite's runs. */
+  case_id?: string
   [key: string]: unknown
 }
 
@@ -1587,6 +1592,147 @@ export interface ProductionComparison {
   window: { since: string; until: string }
   benchmark_window: { since: string; until: string }
   truncated: boolean
+}
+
+/* -------------------------------------------------------------------------- */
+/* Two attempts compared (`GET /trajectories/compare`, #122) — trajectory.py   */
+/* -------------------------------------------------------------------------- */
+
+/** What an attempt is: a run Nimbus executed, or a coding-agent job Updraft reported. */
+export type AttemptSource = 'native_run' | 'updraft_job'
+
+/** One attempt, by its id: a run's, or a job's `{stack}#{jobId}`. */
+export interface AttemptRef {
+  source: AttemptSource
+  id: string
+}
+
+/** How much an attempt recorded: every tool call, a summary of each step, totals, or neither. */
+export type EvidenceLevel = 'detailed' | 'step_summary' | 'aggregate' | 'identity_only'
+
+export interface AttemptIdentity {
+  attempt_id: string | null
+  /** A run's suite case, or a job's benchmark task. */
+  task_id: string | null
+  benchmark_id: string | null
+  /** A run's model, or a job's team. */
+  arm: string | null
+  trial: number | null
+  repository: string | null
+  issue: number | null
+  kind: string | null
+}
+
+export interface AttemptOutcome {
+  status: string | null
+  outcome: string | null
+  verification_passed: boolean | null
+  /** What those say of the attempt; `unresolved` when they do not decide it. */
+  outcome_class: 'success' | 'failure' | 'unresolved'
+  /** Native runs only: the run's own error. */
+  error?: unknown
+}
+
+/** What was used, as the source reported it. A `null` cost is unknown, never zero. */
+export interface AttemptUsage {
+  cost_usd: number | null
+  [key: string]: unknown
+}
+
+interface AttemptStepBase {
+  /** The id its source gave it: a tool call's, or an agent run's. */
+  source_id: string | null
+  /** The step the attempt's outcome is credited to. Never one of a native run's calls. */
+  credited: boolean
+  /** The fields that are `null` because nothing was recorded. */
+  missing_fields: string[]
+}
+
+/** One recorded tool call of a native run. */
+export interface ToolCallStep extends AttemptStepBase {
+  name: string | null
+  input: unknown
+  output: unknown
+  duration_ms: number | null
+  /** `null` with `error` not among `missing_fields`: the call did not fail. */
+  error: unknown
+}
+
+/** One agent's step of an Updraft job, summarized. */
+export interface AgentStep extends AttemptStepBase {
+  kind: string | null
+  agent: string | null
+  adapter: string | null
+  model: string | null
+  effort: string | null
+  /** `response` when the provider named the model, `configured` when only the config did. */
+  model_source: string | null
+  usage: AttemptUsage | null
+  outcome: string | null
+  verification_passed: boolean | null
+  publication: string | null
+  review: { verdict?: string; [key: string]: unknown } | null
+}
+
+interface AttemptBase {
+  evidence_level: EvidenceLevel
+  identity: AttemptIdentity
+  /** The commit it started from; a native run starts from its prompts alone. */
+  starting_revision: string | null
+  task_fingerprint: string | null
+  /** What the fingerprint is of. Two kinds are never compared. */
+  task_fingerprint_kind: 'prompt' | 'issue'
+  outcome: AttemptOutcome
+  usage: AttemptUsage | null
+  missing_fields: string[]
+}
+
+/** Each source is normalized by its own rules, so a side's steps depend on its source. */
+export type TrajectoryAttempt = AttemptBase &
+  (
+    | { source: 'native_run'; credited_step: null; steps: ToolCallStep[] }
+    | {
+        source: 'updraft_job'
+        credited_step: {
+          /** Its place in `steps`. */
+          index: number
+          source_id: string | null
+          kind: string | null
+          agent: string | null
+          model: string | null
+          effort: string | null
+        } | null
+        steps: AgentStep[]
+      }
+  )
+
+/** Something that does not match between the two attempts, or cannot be checked. */
+export interface TrajectoryFlag {
+  code:
+    | 'same_attempt'
+    | 'different_task'
+    | 'unverifiable_task'
+    | 'different_starting_revision'
+    | 'unverifiable_starting_revision'
+    | 'mixed_evidence_levels'
+    | 'outcome_unresolved'
+    | (string & {})
+  /** `error`: a known mismatch. `warning`: not verifiable, or limits what the pair shows. */
+  severity: 'error' | 'warning' | (string & {})
+  message: string
+}
+
+/** `GET /trajectories/compare`. Also the export document, as it stands. */
+export interface TrajectoryComparison {
+  /** Left, then right. */
+  attempts: [TrajectoryAttempt, TrajectoryAttempt]
+  flags: TrajectoryFlag[]
+  /** How far the pair may be compared: `none` is a refusal, with its reasons. */
+  paired_conclusion: {
+    level: 'detailed' | 'outcome_only' | 'none'
+    allowed: boolean
+    reasons: string[]
+  }
 }
 
 /* -------------------------------------------------------------------------- */

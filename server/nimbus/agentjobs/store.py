@@ -88,11 +88,16 @@ def primary_step(job: Mapping[str, Any]) -> dict[str, Any] | None:
     another step would credit the wrong model (an implement job whose only
     reported step is its reviewer), so such a job is grouped as unknown instead.
     """
-    steps = [s for s in job.get("steps") or [] if isinstance(s, Mapping)]
+    index = primary_step_index(job)
+    return None if index is None else dict(job["steps"][index])
+
+
+def primary_step_index(job: Mapping[str, Any]) -> int | None:
+    """Where :func:`primary_step` is in the job's ``steps``; ``None`` when no step is credited."""
     wanted = ("review",) if job.get("kind") == "review" else AUTHOR_STEP_KINDS
-    for step in steps:
-        if step.get("kind") in wanted:
-            return dict(step)
+    for index, step in enumerate(job.get("steps") or []):
+        if isinstance(step, Mapping) and step.get("kind") in wanted:
+            return index
     return None
 
 

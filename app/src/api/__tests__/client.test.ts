@@ -612,6 +612,27 @@ describe('api.benchmarks', () => {
   })
 })
 
+describe('api.trajectories (#122)', () => {
+  it('compares two attempts by source and id, a job’s # escaped', async () => {
+    const answer = { attempts: [], flags: [], paired_conclusion: { level: 'none' } }
+    const spy = mockFetch(jsonResponse(answer))
+    const controller = new AbortController()
+
+    const result = await api.trajectories.compare(
+      { source: 'native_run', id: 'run-1' },
+      { source: 'updraft_job', id: 'prod#job-1' },
+      { signal: controller.signal }
+    )
+
+    expect(urlOf(spy)).toBe(
+      `${BASE}/trajectories/compare?left=run-1&left_source=native_run` +
+        '&right=prod%23job-1&right_source=updraft_job'
+    )
+    expect(spy.mock.calls[0][1]?.signal).toBe(controller.signal)
+    expect(result).toEqual(answer)
+  })
+})
+
 describe('api.benches', () => {
   it('adds teams and tasks and dispatches with only a pass', async () => {
     const spy = mockFetch(

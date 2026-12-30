@@ -203,6 +203,7 @@ async def execute_run(
     model_factory: ModelFactory | None = None,
     repo: HistoryRepo | None = None,
     mcp_store: McpServerStore | None = None,
+    case_id: str | None = None,
 ) -> AsyncIterator[RunEvent]:
     """Run ``request`` through a Strands Agent, yielding the run's event stream.
 
@@ -214,6 +215,10 @@ async def execute_run(
     ``request.mcp_servers`` are resolved through ``mcp_store`` (by default the
     store these settings resolve to) before the run row exists, so an unknown
     id is an ordinary 400; connecting to them happens in-band.
+
+    ``case_id`` is the suite case this run executes, if any. It is kept in the run's
+    ``config`` beside the settings, so the run can later be told apart by its task
+    (:mod:`nimbus.trajectory`); it changes nothing about how the run executes.
     """
     resolved_settings = settings or get_settings()
     if repo is None:
@@ -242,7 +247,7 @@ async def execute_run(
         model_id=request.model_id,
         system_prompt=request.system_prompt,
         user_prompt=request.user_prompt,
-        config=request.stored_config(),
+        config={**request.stored_config(), **({"case_id": case_id} if case_id else {})},
         status="running",
     )
     run_id = record.id

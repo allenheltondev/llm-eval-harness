@@ -15,6 +15,7 @@ import type {
   BenchmarkPair,
   BenchmarkRate,
   BenchmarkReport,
+  BenchmarkTask,
   BenchmarkTaskRan,
   BenchmarkTierRecommendation,
   BenchmarkTrialResult
@@ -400,6 +401,7 @@ export interface TaskRow {
   tier: string | null
   ran: BenchmarkTaskRan | null
   cells: ({ arm: string } & CellView)[]
+  attempts: AttemptOption[]
 }
 
 /** Tasks by tier (easiest first, untiered last), then id; each with a cell per arm. */
@@ -415,8 +417,50 @@ export function taskRows(report: BenchmarkReport): TaskRow[] {
       taskId: row.task_id,
       tier: row.tier ?? null,
       ran: row.ran ?? null,
-      cells: report.arms.map(arm => ({ arm, ...cellStatus(row.results[arm], headline) }))
+      cells: report.arms.map(arm => ({ arm, ...cellStatus(row.results[arm], headline) })),
+      attempts: attemptsOf(report.arms, row.results)
     }))
+}
+
+/** One trial of a task/arm: what a reader picks to compare two attempts (#122). */
+export interface AttemptOption {
+  arm: string
+  trial: number
+  /** The job behind it (`{stack}#{jobId}`); `null` until it has finished. */
+  id: string | null
+  outcome: BenchmarkTrialResult['outcome']
+}
+
+/** An attempt with a job to compare. */
+export type FinishedAttempt = AttemptOption & { id: string }
+
+/** Every trial of a task, arm by arm in the report's order. */
+function attemptsOf(arms: string[], results: BenchmarkTask['results']): AttemptOption[] {
+  return arms.flatMap(arm => {
+    const cell = results[arm]
+    if (!cell) return []
+    const trials = cell.trials && cell.trials.length > 0 ? cell.trials : [cell]
+    return trials.map((trial, index) => ({
+      arm,
+      trial: trial.trial ?? index + 1,
+      id: trial.id ?? null,
+      outcome: trial.outcome
+    }))
+  })
+}
+
+export const isFinished = (attempt: AttemptOption): attempt is FinishedAttempt =>
+  attempt.id !== null
+
+/**
+ * The two attempts a comparison of a task opens on: its first arm's first finished trial,
+ * against the next arm's -- or, when only one arm has finished, against that arm's next
+ * trial. `null` with fewer than two finished.
+ */
+export function firstPair(attempts: AttemptOption[]): [FinishedAttempt, FinishedAttempt] | null {
+  const [left, ...rest] = attempts.filter(isFinished)
+  const right = rest.find(attempt => attempt.arm !== left.arm) ?? rest[0]
+  return right ? [left, right] : null
 }
 
 /** A commit as people read it: its first 7 characters. */

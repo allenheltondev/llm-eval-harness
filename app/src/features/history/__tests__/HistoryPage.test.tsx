@@ -13,9 +13,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { ToastProvider } from '@readysetcloud/ui'
 import type { RunDetail, RunSummary } from '../../../api'
+import { comparison, nativeRun } from '../../../components/__tests__/attemptFixtures'
 
 const exportAllMock = vi.fn()
 const runsListMock = vi.fn()
+const compareMock = vi.fn()
 
 vi.mock('../../../api', async importOriginal => {
   const actual = await importOriginal<typeof import('../../../api')>()
@@ -23,7 +25,8 @@ vi.mock('../../../api', async importOriginal => {
     ...actual,
     api: {
       ...actual.api,
-      runs: { ...actual.api.runs, exportAll: exportAllMock, list: runsListMock }
+      runs: { ...actual.api.runs, exportAll: exportAllMock, list: runsListMock },
+      trajectories: { compare: compareMock }
     }
   }
 })
@@ -83,6 +86,9 @@ beforeEach(() => {
   exportAllMock.mockReset()
   runsListMock.mockReset()
   runsListMock.mockResolvedValue({ items: [], next_cursor: null })
+  compareMock.mockReset()
+  // Never settles: only the tests that read the comparison answer it.
+  compareMock.mockReturnValue(new Promise(() => {}))
   setFilters.mockClear()
   loadFirstPage.mockClear()
   loadMore.mockClear()
@@ -402,6 +408,54 @@ describe('HistoryPage: compare', () => {
     const compareView = screen.getByTestId('compare-view')
     const runDetails = within(compareView).getAllByTestId('run-detail-view')
     expect(runDetails.map(el => el.getAttribute('data-run-id'))).toEqual(['r2', 'r3'])
+  })
+})
+
+describe('HistoryPage: comparing two attempts', () => {
+  it('compares the two checked runs on what each recorded, above their full detail', async () => {
+    compareMock.mockResolvedValueOnce(
+      comparison([nativeRun('r1'), nativeRun('r2', { identity: { arm: 'nova' } })])
+    )
+    render(<HistoryPage />)
+    const checkboxes = screen.getAllByTestId('history-compare-checkbox')
+    fireEvent.click(checkboxes[0])
+    expect(compareMock).not.toHaveBeenCalled()
+    fireEvent.click(checkboxes[1])
+
+    expect(compareMock).toHaveBeenCalledWith(
+      { source: 'native_run', id: 'r1' },
+      { source: 'native_run', id: 'r2' },
+      expect.anything()
+    )
+    const compareView = screen.getByTestId('compare-view')
+    expect(await within(compareView).findByTestId('attempt-verdict')).toHaveTextContent(
+      'Only the outcomes compare'
+    )
+    expect(within(compareView).getByTestId('attempt-facts')).toHaveTextContent('Evidence')
+    expect(within(compareView).getAllByTestId('run-detail-view')).toHaveLength(2)
+  })
+
+  it('still shows both runs when they could not be compared', async () => {
+    compareMock.mockRejectedValueOnce(new Error('The right attempt is not available to you'))
+    render(<HistoryPage />)
+    for (const checkbox of screen.getAllByTestId('history-compare-checkbox')) {
+      fireEvent.click(checkbox)
+    }
+
+    expect(await screen.findByText('The right attempt is not available to you')).toBeInTheDocument()
+    expect(screen.getAllByTestId('run-detail-view')).toHaveLength(2)
+  })
+
+  it('names the case of a suite’s run, so attempts at one case can be picked', () => {
+    useHistoryStore.setState({
+      items: [summary('r1', { case_id: 'refund-window' }), summary('r2')]
+    })
+    render(<HistoryPage />)
+
+    const [first, second] = screen.getAllByTestId('history-row')
+    expect(within(first).getByTestId('history-run-case')).toHaveTextContent('case refund-window')
+    expect(within(second).queryByTestId('history-run-case')).not.toBeInTheDocument()
+    expect(screen.getByTestId('history-compare-hint')).toHaveTextContent('repeated trials')
   })
 })
 

@@ -325,6 +325,7 @@ async def _execute_once(
         settings=deps.settings,
         model_factory=deps.model_factory,
         repo=deps.repo,
+        case_id=job.case_id,
     )
     timeout_seconds = deps.settings.run_timeout_seconds
     deadline = asyncio.timeout(timeout_seconds or None)

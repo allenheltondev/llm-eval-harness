@@ -9,6 +9,7 @@
 import { http } from './http'
 import { getNdjson, streamNdjson, type StreamOptions } from './stream'
 import type {
+  AttemptRef,
   BenchCreate,
   BenchDispatchResult,
   BenchmarkCatalog,
@@ -54,6 +55,7 @@ import type {
   RunStreamEvent,
   RunSummary,
   ToolsResponse,
+  TrajectoryComparison,
   UpdraftSettings
 } from './types'
 
@@ -368,6 +370,32 @@ const benchmarks = {
 }
 
 /* -------------------------------------------------------------------------- */
+/* Two attempts compared (#122)                                               */
+/* -------------------------------------------------------------------------- */
+
+const trajectories = {
+  /**
+   * `GET /trajectories/compare` -> what each attempt recorded, what does not match between
+   * them and how far they compare. A mismatch is part of the answer, not an error; a 403
+   * `trajectory_restricted` names the side the reader may not see.
+   */
+  compare: (
+    left: AttemptRef,
+    right: AttemptRef,
+    options: CallOptions = {}
+  ): Promise<TrajectoryComparison> =>
+    http.get<TrajectoryComparison>('/trajectories/compare', {
+      query: {
+        left: left.id,
+        left_source: left.source,
+        right: right.id,
+        right_source: right.source
+      },
+      signal: options.signal
+    })
+}
+
+/* -------------------------------------------------------------------------- */
 /* Benches: benchmarks built in the app                                       */
 /* -------------------------------------------------------------------------- */
 
@@ -531,6 +559,7 @@ export const api = {
   evaluations,
   guardrails,
   benchmarks,
+  trajectories,
   benches,
   suites,
   settings

@@ -112,10 +112,11 @@ export async function withAuthHeader(
 }
 
 /**
- * A 403 that is not about the account: `reauth_required` asks a signed-in, granted user
- * to sign in again before one action (minting an MCP key), so it must not lock them out.
+ * A 403 that is not about the account, so it must not lock a signed-in, granted user out:
+ * `reauth_required` asks them to sign in again before one action (minting an MCP key), and
+ * `trajectory_restricted` refuses one attempt that is somebody else's.
  */
-const NOT_ABOUT_THE_ACCOUNT = new Set(['reauth_required'])
+const NOT_ABOUT_THE_ACCOUNT = new Set(['reauth_required', 'trajectory_restricted'])
 
 /** Let the auth layer know the server rejected the session, or the account. */
 export function noteResponseStatus(status: number, code?: string): void {

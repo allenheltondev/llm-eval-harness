@@ -1,13 +1,14 @@
 /** benchmarkView: the report reshaped for charts, without deciding anything new. */
 
 import { describe, expect, it } from 'vitest'
-import type { BenchmarkTrialResult } from '../../../api'
+import type { BenchmarkCellResult, BenchmarkTrialResult } from '../../../api'
 import {
   armRows,
   basisText,
   cellStatus,
   duration,
   familySlots,
+  firstPair,
   frontier,
   headlineLabel,
   headlineOf,
@@ -23,7 +24,8 @@ import {
   ticks,
   usd,
   versusBaseline,
-  type ArmRow
+  type ArmRow,
+  type AttemptOption
 } from '../benchmarkView'
 import { arm, cell, ran, rate, report } from './fixtures'
 
@@ -451,6 +453,47 @@ describe('taskRows', () => {
     ])
     expect(rows[3].tier).toBeNull()
     expect(rows[3].cells[0].status).toBe('missing')
+  })
+})
+
+describe('a task’s attempts', () => {
+  const attempts = (results: Record<string, BenchmarkCellResult>) =>
+    taskRows(
+      report({ arms: ['baseline', 'flash'], tasks: [{ task_id: 't', ran: ran(), results }] })
+    )[0].attempts
+
+  it('are every trial of every arm, with the job behind each that has finished', () => {
+    expect(
+      attempts({
+        // Listed arm by arm in the report's order, not the results'.
+        flash: { outcome: 'failure', id: 's#f' },
+        baseline: {
+          outcome: 'pending',
+          trials: [
+            { outcome: 'success', id: 's#b1', trial: 1 },
+            { outcome: 'pending', id: null, trial: 2 }
+          ]
+        },
+        retired: { outcome: 'success', id: 's#x' }
+      })
+    ).toEqual([
+      { arm: 'baseline', trial: 1, id: 's#b1', outcome: 'success' },
+      { arm: 'baseline', trial: 2, id: null, outcome: 'pending' },
+      { arm: 'flash', trial: 1, id: 's#f', outcome: 'failure' }
+    ])
+    expect(attempts({})).toEqual([])
+  })
+
+  it('open on two arms, or on two trials of the only arm that finished', () => {
+    const at = (arm: string, trial: number, id: string | null = `${arm}${trial}`) =>
+      ({ arm, trial, id, outcome: id ? 'success' : 'pending' }) as AttemptOption
+    const ids = (options: AttemptOption[]) => firstPair(options)?.map(attempt => attempt.id)
+
+    expect(ids([at('a', 1), at('a', 2), at('b', 1)])).toEqual(['a1', 'b1'])
+    expect(ids([at('a', 1, null), at('a', 2), at('b', 1, null), at('b', 2)])).toEqual(['a2', 'b2'])
+    expect(ids([at('a', 1), at('a', 2), at('b', 1, null)])).toEqual(['a1', 'a2'])
+    expect(firstPair([at('a', 1), at('b', 1, null)])).toBeNull()
+    expect(firstPair([])).toBeNull()
   })
 })
 

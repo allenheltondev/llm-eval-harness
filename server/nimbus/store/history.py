@@ -53,6 +53,13 @@ class RunRecord:
     status: str
     error: Any | None
 
+    @property
+    def case_id(self) -> str | None:
+        """The suite case the run executed, from its config; ``None`` outside a suite, and for
+        a suite's runs from before it was recorded."""
+        value = self.config.get("case_id")
+        return value if isinstance(value, str) and value else None
+
 
 @dataclass
 class EvaluationRecord:

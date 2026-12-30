@@ -176,7 +176,18 @@ function RunRow({
       <td className="py-2 pr-4 text-sm text-muted-foreground whitespace-nowrap">
         {formatTs(run.ts)}
       </td>
-      <td className="py-2 pr-4 text-sm font-mono text-foreground break-all">{run.model_id}</td>
+      <td className="py-2 pr-4 text-sm font-mono text-foreground break-all">
+        {run.model_id}
+        {run.case_id && (
+          <span
+            className="block text-xs text-muted-foreground"
+            title="The suite case this run executed"
+            data-testid="history-run-case"
+          >
+            case {run.case_id}
+          </span>
+        )}
+      </td>
       <td className="py-2 pr-4">
         <StatusBadge tone={statusTone(run.status)} role={undefined}>
           {run.status}
@@ -581,6 +592,13 @@ export default function HistoryPage({ runId = null, onSelectRun }: HistoryPagePr
 
             {items.length > 0 && (
               <>
+                <p
+                  className="mb-2 text-xs text-muted-foreground"
+                  data-testid="history-compare-hint"
+                >
+                  Check two attempts at one case, by different models or repeated trials of one, to
+                  compare their outcomes, trajectories and the evidence each recorded.
+                </p>
                 <div className="overflow-x-auto">
                   <table className="w-full text-left" data-testid="history-table">
                     <thead>

@@ -26,6 +26,7 @@ import {
 import type { BenchmarkReport, BenchmarkTaskRan } from '../../api'
 import { selectBaseline, useBenchmarkStore } from '../../stores'
 import { BenchEditor, NewBenchForm } from './BenchBuilder'
+import CompareAttempts from './CompareAttempts'
 import ProductionCard from './ProductionCard'
 import { SuitesPanel } from './SuitesPanel'
 import {
@@ -34,6 +35,7 @@ import {
   basisText,
   duration,
   familySlots,
+  firstPair,
   frontier,
   headlineLabel,
   headlineOf,
@@ -48,7 +50,8 @@ import {
   versusBaseline,
   type ArmRow,
   type CellStatus,
-  type CellView
+  type CellView,
+  type TaskRow
 } from './benchmarkView'
 import {
   BarChart,
@@ -856,6 +859,8 @@ function TasksCard({ report }: { report: BenchmarkReport }) {
     rows.some(row => row.cells.some(cell => cell.status === status))
   )
   const partial = rows.some(row => row.cells.some(cell => isPartial(cell)))
+  // The task whose attempts are being compared; `asked` counts the asking (see CompareAttempts).
+  const [comparing, setComparing] = useState<{ taskId: string; asked: number } | null>(null)
   let lastTier: string | null | undefined
   return (
     <Card role="region" aria-labelledby="tasks-heading" data-testid="card-tasks">
@@ -866,7 +871,8 @@ function TasksCard({ report }: { report: BenchmarkReport }) {
           </h3>
           <p className="text-xs text-muted-foreground">
             Every task and arm. With repeated trials, the cell shows how many passed. Beside each
-            task: the commit its jobs started from, or why its arms do not compare.
+            task: the commit its jobs started from, or why its arms do not compare. Compare sets two
+            attempts of a task side by side, by arm and trial, on the evidence each recorded.
           </p>
         </div>
         <StatusLegend statuses={shown} />
@@ -893,6 +899,9 @@ function TasksCard({ report }: { report: BenchmarkReport }) {
                     {arm}
                   </th>
                 ))}
+                <th scope="col" className="pl-3">
+                  <span className="sr-only">Compare attempts</span>
+                </th>
               </tr>
             </thead>
             <tbody>
@@ -903,7 +912,7 @@ function TasksCard({ report }: { report: BenchmarkReport }) {
                   out.push(
                     <tr key={`tier-${row.tier ?? 'none'}`}>
                       <th
-                        colSpan={report.arms.length + 1}
+                        colSpan={report.arms.length + 2}
                         scope="colgroup"
                         className="pt-2 text-left text-[11px] font-semibold uppercase tracking-wide text-muted-foreground"
                       >
@@ -930,6 +939,17 @@ function TasksCard({ report }: { report: BenchmarkReport }) {
                         </span>
                       </td>
                     ))}
+                    <td className="pl-3">
+                      <CompareButton
+                        row={row}
+                        onCompare={() =>
+                          setComparing(current => ({
+                            taskId: row.taskId,
+                            asked: (current?.asked ?? 0) + 1
+                          }))
+                        }
+                      />
+                    </td>
                   </tr>
                 )
                 return out
@@ -937,8 +957,35 @@ function TasksCard({ report }: { report: BenchmarkReport }) {
             </tbody>
           </table>
         </div>
+        {comparing && (
+          <CompareAttempts
+            tasks={rows}
+            taskId={comparing.taskId}
+            asked={comparing.asked}
+            onTaskChange={taskId => setComparing({ ...comparing, taskId })}
+            onClose={() => setComparing(null)}
+          />
+        )}
       </CardBody>
     </Card>
+  )
+}
+
+/** Opens a task's attempts for comparison; needs two that have finished. */
+function CompareButton({ row, onCompare }: { row: TaskRow; onCompare: () => void }) {
+  const comparable = firstPair(row.attempts) !== null
+  return (
+    <Button
+      variant="ghost"
+      size="sm"
+      aria-label={`Compare attempts of ${row.taskId}`}
+      title={comparable ? undefined : 'Needs two finished attempts'}
+      disabled={!comparable}
+      onClick={onCompare}
+      data-testid={`compare-attempts-${row.taskId}`}
+    >
+      Compare
+    </Button>
   )
 }
 

@@ -273,6 +273,11 @@ default event bus, and
 `GET /api/v1/agent-jobs/compare` groups those jobs by model. See
 **[docs/agent-jobs.md](docs/agent-jobs.md)**.
 
+**Comparing two attempts.** Check two runs in History, or press Compare beside a benchmark task, to
+see both side by side: the task and commit each started from, its outcome, its tool calls or agent
+steps, and whether the evidence recorded lets the two be compared at all. See
+**[docs/trajectories.md](docs/trajectories.md)**.
+
 ### History: from the CLI, in the UI, kept
 
 Every evaluation is recorded with where it was started — the web UI, the CLI, or another API

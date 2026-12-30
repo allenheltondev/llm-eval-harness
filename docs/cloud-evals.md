@@ -52,6 +52,9 @@ TTL (`expiresAt`, epoch seconds) depends on what the item is:
 | Run record | `RUN#{run_id}` | `META` | same fields as the SQLite `runs` table (id, ts, model_id, system_prompt, user_prompt, config, output, tool_transcript, metrics, guardrail_trace, status, error — JSON columns as JSON strings), plus `evaluation_id`, `GSI1PK="RUN", GSI1SK={ts}` |
 | Agent job | `AGENTJOB#{stack}#{jobId}` | `META` | an Updraft `Job Finished` event, written by `AgentJobIngestFunction`, not the worker: `id, ts (finished-at, UTC ISO), received_at, stack, tenant_id, job_id, kind, repository, outcome, model, agent, job (JSON string), GSI1PK="AGENTJOB", GSI1SK={ts}` — see [agent-jobs.md](agent-jobs.md) |
 
+A run made for a suite case keeps that case's id in its `config` as `case_id`, in both lanes, and
+`GET /runs` lists it (rows of other runs have no `case_id`).
+
 Writer rules (worker):
 - Events are appended with a strictly increasing `seq` starting at 0; `META.seq_count`
   is updated after each append (eventually consistent is fine — readers use it as

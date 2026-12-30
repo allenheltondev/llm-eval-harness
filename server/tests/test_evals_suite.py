@@ -10,6 +10,7 @@ are all the real thing, because that is where a suite can quietly go wrong.
 from __future__ import annotations
 
 import json
+from dataclasses import asdict
 from typing import Any
 
 import pytest
@@ -26,6 +27,8 @@ from nimbus.evals.schemas import (
     EvaluationRequest,
 )
 from nimbus.store import db
+from nimbus.store.repo import SqliteHistoryRepo
+from nimbus.trajectory import NATIVE_RUN, compare_attempts
 from tests.test_evals_seam import Recorder, RecordingStore
 
 # --------------------------------------------------------------------------- #
@@ -186,6 +189,27 @@ async def test_each_case_is_run_and_judged_on_its_own_terms(initialized_db):
     assert result["reasoning"] == "1/2 cases passed (threshold 0.70); failed: store-hours"
     assert result["suite"] == {"name": "support", "repeats": 1, "pass_threshold": 0.7}
     assert recorder.types[-1] == "eval_complete"
+
+
+async def test_each_run_records_its_case_so_two_repeats_compare_as_one_task(initialized_db):
+    answers = AnswerBook({REFUND["input"]: "Within 30 days.", HOURS["input"]: "10am."})
+    request = suite_request([REFUND, HOURS], repeats=2)
+
+    terminal, _ = await run_suite(request, answers, RoutingJudge([], default=0.9))
+
+    repo = SqliteHistoryRepo()
+    refund, hours = (
+        [repo.get_run(run_id) for run_id in case["run_ids"]] for case in terminal["result"]["cases"]
+    )
+    assert [run.case_id for run in (*refund, *hours)] == ["refund-window"] * 2 + ["store-hours"] * 2
+
+    def compared(left, right):
+        return compare_attempts(
+            asdict(left), asdict(right), left_source=NATIVE_RUN, right_source=NATIVE_RUN
+        )
+
+    assert compared(*refund)["flags"] == []
+    assert [flag["code"] for flag in compared(refund[0], hours[0])["flags"]] == ["different_task"]
 
 
 async def test_the_judge_sees_the_reference_the_criteria_and_the_suite_rubric(initialized_db):

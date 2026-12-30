@@ -91,6 +91,16 @@ async def test_list_runs_page_envelope_and_summary_shape(client, make_run):
         }
 
 
+async def test_a_listed_run_names_its_suite_case_only_when_it_has_one(client, make_run):
+    make_run(config={"case_id": "refund-window"})
+    make_run(config={"case_id": ""})
+
+    items = (await client.get("/api/v1/runs")).json()["items"]
+
+    assert [item.get("case_id") for item in items] == [None, "refund-window"]
+    assert "case_id" not in items[0]
+
+
 async def test_list_runs_pagination_walks_all_pages(client, make_run):
     for i in range(25):
         make_run(user_prompt=f"p{i}")

@@ -1,12 +1,15 @@
 /**
  * Side-by-side comparison of exactly two runs.
  *
- * No diff library — the two `RunDetailView`s render in aligned columns and
- * this component just decides, from the cached detail rows, which top-level
- * fields differ so `RunDetailView` can ring-highlight them.
+ * `AttemptComparison` comes first: whether the two are attempts at one task, how
+ * far their evidence lets them be compared, and each one's trajectory. Below it,
+ * the full runs. No diff library — the two `RunDetailView`s render in aligned
+ * columns and this component just decides, from the cached detail rows, which
+ * top-level fields differ so `RunDetailView` can ring-highlight them.
  */
 
 import { Button, Card, CardBody, CardHeader } from '@readysetcloud/ui'
+import AttemptComparison from '../../components/AttemptComparison'
 import { useHistoryStore } from '../../stores'
 import type { RunDetail, RunMetrics } from '../../api'
 import RunDetailView, { type RunDetailHighlight } from './RunDetailView'
@@ -59,9 +62,15 @@ export default function CompareView({ runIds, onClose }: CompareViewProps) {
             </Button>
           )}
         </CardHeader>
-        <CardBody className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <RunDetailView runId={leftId} highlight={highlight} />
-          <RunDetailView runId={rightId} highlight={highlight} />
+        <CardBody className="space-y-4">
+          <AttemptComparison
+            left={{ source: 'native_run', id: leftId }}
+            right={{ source: 'native_run', id: rightId }}
+          />
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <RunDetailView runId={leftId} highlight={highlight} />
+            <RunDetailView runId={rightId} highlight={highlight} />
+          </div>
         </CardBody>
       </Card>
     </section>
