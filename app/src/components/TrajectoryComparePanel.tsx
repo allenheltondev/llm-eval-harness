@@ -10,6 +10,7 @@ import { useEffect, useState } from 'react'
 import { Alert, Button, Card, CardBody, CardHeader } from '@readysetcloud/ui'
 import { api } from '../api'
 import type { TrajectoryAttempt, TrajectoryComparison, TrajectorySource } from '../api'
+import TrajectoryTimeline from './TrajectoryTimeline'
 import TrajectoryTraceAttach from './TrajectoryTraceAttach'
 import TrajectoryMetricsTable from './TrajectoryMetricsTable'
 
@@ -153,6 +154,12 @@ function AttemptView({ attempt }: { attempt: TrajectoryAttempt }) {
   )
 }
 
+/** What an attempt is called on its lane of the timeline. */
+function attemptName({ identity }: TrajectoryAttempt): string {
+  const name = identity.arm ?? identity.attempt_id ?? 'unknown attempt'
+  return identity.trial === null ? name : `${name} · trial ${identity.trial}`
+}
+
 export default function TrajectoryComparePanel({
   initialLeft = { source: 'run' },
   initialRight = { source: 'run' }
@@ -249,6 +256,16 @@ export default function TrajectoryComparePanel({
                 ? `Paired conclusion supported: ${result.paired_conclusion.level.replace('_', ' ')}.`
                 : 'No paired conclusion is supported for this pair.'}
             </p>
+            {result.alignment && (
+              <TrajectoryTimeline
+                key={result.attempts.map(attempt => attempt.identity.attempt_id).join(' ')}
+                alignment={result.alignment}
+                names={{
+                  left: attemptName(result.attempts[0]),
+                  right: attemptName(result.attempts[1])
+                }}
+              />
+            )}
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
               <AttemptView attempt={result.attempts[0]} />
               <AttemptView attempt={result.attempts[1]} />

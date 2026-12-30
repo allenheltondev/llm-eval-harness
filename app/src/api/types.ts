@@ -1431,6 +1431,53 @@ export interface TrajectoryAttempt {
   missing_fields: string[]
 }
 
+/**
+ * One event on a timeline, as its attempt recorded it: a native run's tool call, an attached
+ * trace's event, or a job's step. Which fields it has depends on which it is.
+ */
+export interface TrajectoryEvent {
+  type?: string | null
+  action?: string | null
+  kind?: string | null
+  name?: string | null
+  agent?: string | null
+  model?: string | null
+  missing_fields?: string[]
+  [field: string]: unknown
+}
+
+export type TrajectorySide = 'left' | 'right'
+
+/** One row of two aligned timelines: a matched pair, or one side's event on its own (#125). */
+export interface TrajectoryAlignmentRow {
+  left: TrajectoryEvent | null
+  right: TrajectoryEvent | null
+  match: 'matched' | 'left_only' | 'right_only'
+  /** The normalized type and target the events were compared on. */
+  key: [string | null, string | null]
+  /** The action repeats, so which of the repeats correspond is a guess. */
+  ambiguous: boolean
+  /** The sides whose event failed, and those whose event retried an earlier failure. */
+  failed: TrajectorySide[]
+  retried: TrajectorySide[]
+  explanation: string
+}
+
+/** Two attempts' timelines, row by row, each in its recorded order (#125). */
+export interface TrajectoryAlignment {
+  rows: TrajectoryAlignmentRow[]
+  first_divergence_index: number | null
+  /** Row indices. */
+  jumps: { first_divergence: number | null; failures: number[]; retries: number[] }
+  lanes: Record<TrajectorySide, { total: number; matched: number }>
+  /** A side recorded only a summary, so steps are aligned by kind, not actions. */
+  summary_only: boolean
+  /** `false` when the sides recorded different things: an unmatched row is no divergence then. */
+  comparable: boolean
+  bounded: { truncated: boolean; limit: number; left_total: number; right_total: number }
+  explanation: string
+}
+
 /** `GET /agent-jobs/trajectory-compare` — two attempts side by side (#122). */
 export interface TrajectoryComparison {
   attempts: [TrajectoryAttempt, TrajectoryAttempt]
@@ -1440,6 +1487,8 @@ export interface TrajectoryComparison {
     allowed: boolean
     reasons: string[]
   }
+  /** Absent from a server older than #125. */
+  alignment?: TrajectoryAlignment
 }
 
 export type TrajectorySource = 'run' | 'job' | 'benchmark'

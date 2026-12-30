@@ -4,8 +4,8 @@
  */
 
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
-import type { TrajectoryAttempt, TrajectoryComparison } from '../../api'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import type { TrajectoryAlignment, TrajectoryAttempt, TrajectoryComparison } from '../../api'
 
 const compareMock = vi.fn()
 
@@ -90,6 +90,39 @@ function comparison(overrides: Partial<TrajectoryComparison> = {}): TrajectoryCo
   }
 }
 
+/** Two step summaries, the second with a revision the first did not need. */
+const ALIGNMENT: TrajectoryAlignment = {
+  rows: [
+    {
+      left: { kind: 'implement' },
+      right: { kind: 'implement' },
+      match: 'matched',
+      key: ['implement', null],
+      ambiguous: false,
+      failed: [],
+      retried: [],
+      explanation: 'The same kind of step, once on each side.'
+    },
+    {
+      left: null,
+      right: { kind: 'revision' },
+      match: 'right_only',
+      key: ['revision', null],
+      ambiguous: false,
+      failed: [],
+      retried: [],
+      explanation: 'Only on the right: the left has no such step.'
+    }
+  ],
+  first_divergence_index: 1,
+  jumps: { first_divergence: 1, failures: [], retries: [] },
+  lanes: { left: { total: 1, matched: 1 }, right: { total: 2, matched: 1 } },
+  summary_only: true,
+  comparable: true,
+  bounded: { truncated: false, limit: 500, left_total: 1, right_total: 2 },
+  explanation: 'Step-level view.'
+}
+
 beforeEach(() => {
   compareMock.mockReset()
 })
@@ -158,6 +191,46 @@ describe('TrajectoryComparePanel', () => {
       expect(screen.getByTestId('trajectory-conclusion')).toHaveTextContent('No paired conclusion')
     )
     expect(screen.getByText(/not of the same task/)).toBeInTheDocument()
+  })
+
+  it('shows the two timelines aligned, each lane named by its arm and trial', async () => {
+    compareMock.mockResolvedValue(comparison({ alignment: ALIGNMENT }))
+    render(<TrajectoryComparePanel />)
+    fireEvent.click(screen.getByTestId('trajectory-compare-btn'))
+    const timeline = within(await screen.findByTestId('trajectory-timeline'))
+    expect(timeline.getByRole('heading', { name: /^Left: kiro-ergo · trial 2 / })).toBeVisible()
+    expect(timeline.getByRole('heading', { name: /^Right: claude · trial 1 / })).toBeVisible()
+    expect(timeline.getByRole('button', { name: /^Right 2 revision right only/ })).toBeVisible()
+  })
+
+  it('names a lane by its attempt when no arm was recorded, and starts each pair afresh', async () => {
+    const pair = (ids: Array<string | null>) =>
+      comparison({
+        alignment: ALIGNMENT,
+        attempts: ids.map(attempt_id =>
+          attempt({ identity: { ...attempt().identity, attempt_id, arm: null, trial: null } })
+        ) as TrajectoryComparison['attempts']
+      })
+    compareMock.mockResolvedValueOnce(pair(['prod#job-1', null]))
+    render(<TrajectoryComparePanel />)
+    fireEvent.click(screen.getByTestId('trajectory-compare-btn'))
+    expect(await screen.findByRole('heading', { name: /^Left: prod#job-1 / })).toBeVisible()
+    expect(screen.getByRole('heading', { name: /^Right: unknown attempt / })).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: /^Right 2 revision/ }))
+    expect(screen.getByTestId('timeline-detail')).toBeVisible()
+
+    compareMock.mockResolvedValueOnce(pair(['prod#job-3', 'prod#job-4']))
+    fireEvent.click(screen.getByTestId('trajectory-compare-btn'))
+    expect(await screen.findByRole('heading', { name: /^Left: prod#job-3 / })).toBeVisible()
+    expect(screen.queryByTestId('timeline-detail')).not.toBeInTheDocument()
+  })
+
+  it('leaves the timeline out when the server sends none', async () => {
+    compareMock.mockResolvedValue(comparison())
+    render(<TrajectoryComparePanel />)
+    fireEvent.click(screen.getByTestId('trajectory-compare-btn'))
+    expect(await screen.findByTestId('trajectory-result')).toBeInTheDocument()
+    expect(screen.queryByTestId('trajectory-timeline')).not.toBeInTheDocument()
   })
 
   it('shows an error state when the comparison cannot be loaded', async () => {

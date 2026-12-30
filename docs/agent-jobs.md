@@ -171,7 +171,8 @@ starting revisions, unresolved outcomes, mixed evidence — are flagged, and
 the response says what paired conclusion the pair supports (`detailed`,
 `outcome_only`, or `none`) rather than implying one. The same comparison is
 `GET /api/v1/agent-jobs/trajectory-compare` with `left_source`/`right_source`
-(`run`, `job` or `benchmark`) and each side's id or case/arm/trial.
+(`run`, `job` or `benchmark`) and each side's id or case/arm/trial. Its `alignment` is
+the two timelines row by row ([below](#aligned-timelines-125)).
 
 ## What this can and cannot tell you
 
@@ -448,3 +449,32 @@ source and coverage, and an explanation. Action mapping and path
 normalization are returned with the rows; attempts are separate from
 successful actions, test invocations from test counts, credited-step usage
 from whole-job usage, and unavailable values are explicit, never zero.
+
+### Aligned timelines (#125)
+
+**Compare attempts** shows what each attempt did side by side, the same action on the same
+row. The lanes scroll together or independently (a narrow screen stacks them), and buttons
+jump to the first divergence and to each failure and retry. The events are one Tab stop: arrow
+keys move between them, Enter opens one with everything recorded of it, Escape closes it.
+
+`nimbus.agentjobs.trajectory_alignment.align_timelines` pairs the events. It takes attempts or
+lists of events, so an attached trace's `events` can be a side; the page aligns what the
+attempts themselves recorded, as the attach control does not send its file to the server yet.
+
+- **What pairs:** the same type of action on the same target. Types follow the #124 action
+  mapping by whole name (`read_file` and `view` are both `read`), and paths its normalization:
+  case counts, and an absolute path is not the relative one. A recorded call that names no
+  target is compared on its input: the path in it, a shell call's command, or else all of it.
+- **Order:** each side keeps its recorded order, events with one timestamp included. As many
+  events pair as can without crossing. An action both sides did in a different order stays
+  unmatched on both, and its row says so.
+- **Ambiguous matches:** when an action repeats, its type and target cannot tell which repeats
+  correspond. They are paired in the order they happened and the row is `ambiguous`.
+- **Jumps:** the first divergence is the first unmatched row. A failure is an event with an
+  error or a failed status. A retry is a success after a failure of the same action on the same
+  side, or an event whose status says it is one. A pair can fail on one side only.
+- **Summaries:** attempts that left only a step summary are aligned by the kind of their steps
+  (`summary_only`). Counts never become events. When the sides recorded different things, one
+  its actions and the other its steps, both are shown but `comparable` is `false`: their first
+  unmatched row is no divergence.
+- **Long traces:** the first 500 events of each side are aligned; `bounded` has the true totals.
