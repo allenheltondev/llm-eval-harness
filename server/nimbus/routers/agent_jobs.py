@@ -24,6 +24,7 @@ from nimbus.agentjobs.grades import GradeStore, GradingRequest, attach
 from nimbus.agentjobs.production import benchmark_context, production_comparison
 from nimbus.agentjobs.store import AgentJobStore
 from nimbus.agentjobs.trajectory import compare_attempts, select_benchmark_attempt
+from nimbus.agentjobs.trajectory_alignment import align_timelines
 from nimbus.agentjobs.validations import ValidationStore
 from nimbus.config import Settings, get_settings
 from nimbus.errors import AppError, BadRequestError, NotFoundError
@@ -510,6 +511,8 @@ def compare_trajectories(
     step and missing fields preserved; mismatched or unverifiable inputs are
     flagged and no paired conclusion is offered for them. A native-only
     comparison needs no agent-job table.
+
+    ``alignment`` is their two timelines, row by row (#125).
     """
     left, left_kind = _attempt_record(
         "left", left_source, left_id, left_benchmark_id, left_case_id, left_arm,
@@ -524,7 +527,7 @@ def compare_trajectories(
     tenant = None
     if isinstance(claims, dict):
         tenant = claims.get("custom:tenant_id") or claims.get("tenant_id")
-    return compare_attempts(
+    comparison = compare_attempts(
         left,
         right,
         left_source=left_kind,
@@ -532,6 +535,9 @@ def compare_trajectories(
         viewer_user=principal.user if principal else None,
         viewer_tenants=frozenset({str(tenant)}) if tenant else None,
     )
+    # From the attempts as normalized, so it holds nothing access or redaction kept out.
+    comparison["alignment"] = align_timelines(*comparison["attempts"])
+    return comparison
 
 
 @router.get("/agent-jobs/{job_ref:path}")
