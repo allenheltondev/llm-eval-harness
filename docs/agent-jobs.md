@@ -228,6 +228,61 @@ the response says what paired conclusion the pair supports (`detailed`,
 `GET /api/v1/agent-jobs/trajectory-compare` with `left_source`/`right_source`
 (`run`, `job` or `benchmark`) and each side's id or case/arm/trial.
 
+The response also carries `metrics` (#124, `nimbus.agentjobs.trajectory_metrics.compare_metrics`):
+a side-by-side table of outcome, tokens, cost, elapsed time, tool calls and errors, plus, where
+the evidence is detailed, distinct files read and changed, repeated reads, failed commands, test
+invocations, recovered errors and time to first edit. Each row has a unit, both values, the delta
+(right minus left), a percent change, the source and coverage (`full`, `partial` or
+`unavailable`) of each side, and an explanation. The response also lists the action mapping, the
+usage aliases and the path normalization rules it applied.
+
+- An unavailable value is `null`, never 0, and has no delta. A real 0 stays 0; against a zero
+  baseline the percent change is `null` and the explanation says so.
+- Whole-job token and cost rows use the job's own usage only. The credited step's usage appears
+  only in the `credited_step_*` rows.
+- Detailed-action rows come from detailed steps or an attached trace, and the row's source says
+  which. Summary-only steps make them unavailable; they are never inferred from counts.
+- Tool calls count attempts and `successful_tool_calls` the ones that succeeded. A test
+  invocation is one run of the tests (a `test` action, or a command such as `npm test` or
+  `pytest`), not a count of tests run or passed. A failed test run also counts in
+  `failed_commands`.
+- Actions map to read, edit, command or test by tool name (`ReadFile`, `read_file`, `Edit`,
+  `str_replace_editor` by its `command`, `Bash`, and so on). Paths are normalized before files
+  are counted: backslashes become `/`, repeated slashes and `.` segments go, `..` is resolved,
+  and case is kept. A read or edit with no path makes the file metrics `partial`.
+- Elapsed time uses the whole-job duration, else the sum of event durations when every event has
+  one. Time to first edit needs timestamps. `recovered_errors` counts failed actions later
+  followed by a success of the same type and target.
+
+### Timeline alignment (#125)
+
+`nimbus.agentjobs.trajectory_alignment.align_timelines(left, right, *,
+max_events=500)` aligns two event timelines into comparison rows. Each side
+is an event list or a #122 attempt dict (`steps`/`events` plus
+`evidence_level`). Events match on normalized type+target — the type is
+case-folded and whitespace-collapsed, the target takes #124's path
+normalization, and the same target with a different type does not match.
+Original order is preserved in both lanes and events are never re-sorted by
+timestamp, so parallel same-timestamp events keep their recorded order;
+repeated calls pair in occurrence order, and a matched key occurring more
+than once on either side is flagged `ambiguous` with an explanation.
+Unmatched and inserted events are preserved as `left_only`/`right_only`
+rows; when occurrence-order pairs would cross, the pairs that cannot be
+emitted without re-ordering a lane stay unmatched and say so. The result
+carries `rows`, `first_divergence_index` (first non-matched row or `None`),
+`jumps` (first divergence, failures, retries as row indices), per-lane
+`lanes` totals, `bounded` (per-lane truncation at `max_events` with the
+true totals), and a human-readable `explanation`. Summary-only attempts
+(`evidence_level` step_summary/aggregate/identity_only) align steps by
+kind, set `summary_only`, and state that no action sequence is inferred
+from counts. Inputs are never mutated. The `TrajectoryAlignmentLanes`
+component renders the result as synchronized lanes with an
+independent-scrolling toggle, jump buttons for first divergence, failures
+and retries, keyboard-accessible event detail, and a stacked narrow-screen
+view.
+No API route returns an alignment yet and the compare panel does not mount the
+component; both are follow-up work.
+
 ## What this can and cannot tell you
 
 The comparison reports `basis: "observational"` because these are real jobs, and different
