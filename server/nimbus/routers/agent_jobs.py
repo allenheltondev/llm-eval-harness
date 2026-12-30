@@ -15,14 +15,16 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
 
-from nimbus.agentjobs.benches import BenchStore, progress, tag_summary
+from nimbus.agentjobs.benches import BenchStore, pinned_base, progress, tag_summary
 from nimbus.agentjobs.benchmark import BENCHMARK_ID as BENCHMARK_ID_PATTERN
 from nimbus.agentjobs.benchmark import MAX_TRIALS, benchmark_report, comparability, list_runs
 from nimbus.agentjobs.compare import DEFAULT_KIND, GroupBy, compare_jobs
-from nimbus.agentjobs.grades import GradesRequest, GradeStore, GradingRequest, attach
+from nimbus.agentjobs.evidence import GradesBody, grading_definitions, record_grades, recorder
+from nimbus.agentjobs.grades import GradeStore, GradingRequest, attach
 from nimbus.agentjobs.production import benchmark_context, production_comparison
 from nimbus.agentjobs.store import AgentJobStore
 from nimbus.agentjobs.trajectory import compare_attempts, select_benchmark_attempt
+from nimbus.agentjobs.validations import ValidationStore
 from nimbus.config import Settings, get_settings
 from nimbus.errors import AppError, BadRequestError, NotFoundError
 from nimbus.evals.ddb_reader import build_table
@@ -269,11 +271,24 @@ def get_benchmark_report(
     if grades is not None:
         jobs = attach(jobs, grades.of(benchmark_id))
     described = bench is not None and not (arm or task or trials)
+    # What each graded task is held to, read as grades are written (one definition for
+    # both): a stored bench's graded task to its fixture, counted only while the current
+    # validation of exactly that fixture is ok; any other to the definition the CLI
+    # recorded.
+    expected = (
+        grading_definitions(benchmark_id, bench, grades, ValidationStore(store.table))
+        if grades is not None
+        else None
+    )
+    pinned: dict[str, str] = {}
+    if bench is not None:
+        pinned = {t["id"]: t["base"] for t in bench["tasks"] if pinned_base(t)}
     report = benchmark_report(
         jobs,
         benchmark_id,
         stack=stack,
-        grading=grades.expected(benchmark_id) if grades is not None else None,
+        grading=expected,
+        pinned_bases=pinned,
         arms=list(bench["teams"]) if described else arm,
         tasks=[t["id"] for t in bench["tasks"]] if described else task,
         trials=bench["trials"] if described else trials,
@@ -300,18 +315,31 @@ def get_benchmark_report(
 @router.put("/agent-jobs/benchmarks/{benchmark_id}/grades")
 def put_benchmark_grades(
     benchmark_id: str,
-    body: GradesRequest,
-    grades: GradeStore | None = Depends(get_grade_store),
+    body: GradesBody,
+    request: Request,
+    store: AgentJobStore | None = Depends(get_agent_job_store),
+    benches: BenchStore | None = Depends(get_optional_bench_store),
 ) -> dict[str, Any]:
     """Record the hidden-test grade of each named job of the benchmark (``nimbus bench
-    grade``). A job graded again is replaced."""
-    if grades is None:
+    grade``), by the same rules and the same code as ``POST /benches/{id}/grades``
+    (:func:`nimbus.agentjobs.evidence.record_grades`): each held to its job and its task's
+    grading definition, the same grade again a no-op, a different one only as a justified
+    ``regrade``, a grader error kept aside as an attempt."""
+    if store is None:
         raise AgentJobsUnavailableError(
             "Grades are stored in the deployed table; this server has none configured"
         )
     if not BENCHMARK_ID_PATTERN.match(benchmark_id):
         raise BadRequestError("Not a benchmark id", detail={"benchmark_id": benchmark_id})
-    return {"benchmark_id": benchmark_id, "recorded": grades.put(benchmark_id, body.grades)}
+    return record_grades(
+        benchmark_id=benchmark_id,
+        bench=benches.get(benchmark_id) if benches is not None else None,
+        body=body,
+        jobs=store,
+        grades=GradeStore(store.table),
+        validations=ValidationStore(store.table),
+        recorded_by=recorder(getattr(request.state, "user", None)),
+    )
 
 
 @router.put("/agent-jobs/benchmarks/{benchmark_id}/grading")
