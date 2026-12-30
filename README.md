@@ -284,7 +284,9 @@ Opening an evaluation shows everything recorded about it: the grade and metrics,
 per-case table (verdict, score for each repeat, the judge's reasoning, the case itself), the
 configuration it ran with, and a link to every run. Each evaluation has its own address
 (`/#/evals/<id>`, and `/#/runs/<id>` for a run), which is what the CLI prints and what **Copy
-link** gives you.
+link** gives you. **Optimize**, at the top of the same tab, finds a suite's past evaluations that asked
+the same questions and pairs two arms case by case
+([docs/suites.md](docs/suites.md#optimize-a-suites-compatible-history)).
 
 Deployed history is **kept forever** by default. To expire it, deploy with
 `HISTORY_RETENTION_DAYS=365 make deploy-backend` (the `HistoryRetentionDays` stack parameter);

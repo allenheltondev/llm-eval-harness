@@ -11,13 +11,20 @@ vi.mock('../features/evals/EvalsPage', () => ({
   default: ({
     onSelectEvaluation,
     compareIds,
-    onCompare
+    onCompare,
+    optimize,
+    onOptimize
   }: {
     onSelectEvaluation: (id: string | null) => void
     compareIds: string[] | null
     onCompare: (ids: string[] | null) => void
+    optimize: boolean
+    onOptimize: (open: boolean) => void
   }) => (
     <div>
+      <button type="button" aria-expanded={optimize} onClick={() => onOptimize(!optimize)}>
+        toggle optimize
+      </button>
       <span data-testid="compare-ids">{compareIds ? compareIds.join('+') : 'none'}</span>
       <button type="button" onClick={() => onCompare(['eval-1', 'eval-2'])}>
         compare evaluations
@@ -93,6 +100,26 @@ describe('AppShell selection routes', () => {
     go('#/evals/compare/a,b,c')
 
     expect(screen.getByTestId('compare-ids')).toHaveTextContent('a+b+c')
+  })
+
+  it('puts Optimize in the address bar, opens it from there, and closes it', () => {
+    render(<AppShell />)
+    go('#/evals')
+    const toggle = () => screen.getByRole('button', { name: 'toggle optimize' })
+    expect(toggle()).toHaveAttribute('aria-expanded', 'false')
+
+    fireEvent.click(toggle())
+    expect(window.location.hash).toBe('#/evals/optimize')
+    expect(toggle()).toHaveAttribute('aria-expanded', 'true')
+
+    fireEvent.click(toggle())
+    expect(window.location.hash).toBe('#/evals')
+
+    go('#/evals/optimize')
+    expect(toggle()).toHaveAttribute('aria-expanded', 'true')
+    // Opening an evaluation from the preview is a page of its own.
+    fireEvent.click(screen.getByRole('button', { name: 'pick evaluation' }))
+    expect(toggle()).toHaveAttribute('aria-expanded', 'false')
   })
 
   it('puts the picked run in the address bar, and takes it out again', () => {

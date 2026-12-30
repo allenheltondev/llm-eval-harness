@@ -44,14 +44,14 @@ const CASE_STATUS_LABELS: Record<string, string> = {
   judge_error: 'Not judged'
 }
 
-function caseStatus(status: string) {
+export function caseStatus(status: string) {
   // A case that errored did not fail its criteria -- it never got judged on
   // them -- so it reads as needing attention, not as a failure.
   const tone = status === 'error' ? 'warning' : statusTone(status)
   return { label: CASE_STATUS_LABELS[status] ?? status, tone }
 }
 
-function formatScore(value: number | null | undefined): string {
+export function formatScore(value: number | null | undefined): string {
   return value === null || value === undefined ? '—' : value.toFixed(2)
 }
 

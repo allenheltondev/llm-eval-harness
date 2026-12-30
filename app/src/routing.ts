@@ -10,6 +10,7 @@
  *   #/workbench  #/evals  #/history  #/benchmarks  #/guardrails  #/tools  #/settings  #/about
  *   #/evals/<evaluation id>
  *   #/evals/compare/<id>,<id>[,<id>...]   (suite evaluations of different models, side by side)
+ *   #/evals/optimize         (a suite's compatible history, and two arms paired)
  *   #/runs/<run id>          (the History tab, with that run open)
  *   #/benchmarks/<benchmark id>  (the Benchmarks tab, with that benchmark open)
  */
@@ -36,6 +37,8 @@ export interface Route {
   evaluationId?: string
   /** With `tab: 'evals'` — two or more suite evaluations to compare. */
   compareIds?: string[]
+  /** With `tab: 'evals'` — Optimize is open. */
+  optimize?: boolean
   /** With `tab: 'history'` — the run to open. */
   runId?: string
   /** With `tab: 'benchmarks'` — the benchmark to open. */
@@ -71,6 +74,7 @@ export function parseRoute(hash: string): Route {
       .filter((id): id is string => id !== undefined)
     return compareIds.length >= 2 ? { tab: 'evals', compareIds } : { tab: 'evals' }
   }
+  if (first === 'evals' && second === 'optimize') return { tab: 'evals', optimize: true }
   if (first === 'benchmarks') {
     const benchmarkId = decode(second)
     return benchmarkId ? { tab: 'benchmarks', benchmarkId } : { tab: 'benchmarks' }
@@ -87,6 +91,7 @@ export function routeHash(route: Route): string {
   if (route.tab === 'evals' && route.compareIds && route.compareIds.length >= 2) {
     return compareHref(route.compareIds)
   }
+  if (route.tab === 'evals' && route.optimize) return '#/evals/optimize'
   if (route.tab === 'evals' && route.evaluationId) return evaluationHref(route.evaluationId)
   if (route.tab === 'history' && route.runId) return runHref(route.runId)
   if (route.tab === 'benchmarks' && route.benchmarkId) {

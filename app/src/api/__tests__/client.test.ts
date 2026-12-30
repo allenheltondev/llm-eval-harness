@@ -445,6 +445,42 @@ describe('api.evaluations', () => {
     )
   })
 
+  it('lists the suites there is history for, in either lane', async () => {
+    const spy = mockFetch(jsonResponse({ items: [], truncated: false }))
+
+    await api.evaluations.suites()
+    await api.evaluations.suites({ execution: 'cloud' })
+
+    expect(urlsOf(spy)).toEqual([
+      `${BASE}/evaluations/suites`,
+      `${BASE}/evaluations/suites?execution=cloud`
+    ])
+  })
+
+  it("previews a suite's history, sending only what was asked", async () => {
+    const spy = mockFetch(jsonResponse({ compatible: [] }))
+
+    await api.evaluations.optimize({ suite: 'order triage' })
+    await api.evaluations.optimize({
+      suite: 's',
+      since: '2026-08-01T00:00:00.000Z',
+      until: '2026-08-31T23:59:59.999Z',
+      reference_arm: 'primary',
+      candidate_arm: 'nova/terse',
+      execution: 'cloud'
+    })
+
+    expect(urlOf(spy)).toBe(`${BASE}/evaluations/optimize?suite=order+triage`)
+    expect(Object.fromEntries(new URL(urlOf(spy, 1)).searchParams)).toEqual({
+      suite: 's',
+      since: '2026-08-01T00:00:00.000Z',
+      until: '2026-08-31T23:59:59.999Z',
+      reference_arm: 'primary',
+      candidate_arm: 'nova/terse',
+      execution: 'cloud'
+    })
+  })
+
   it('compares evaluations with one repeated ids parameter', async () => {
     const comparison = { arms: [], ranking: [], winner: null, tied: [], cases: [], split_cases: [] }
     const spy = mockFetch(jsonResponse(comparison))

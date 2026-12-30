@@ -8,6 +8,7 @@
  *   modelStore       the model catalog
  *   historyStore     paged past runs + detail cache
  *   evalStore        evaluations list + the followed evaluation
+ *   optimizeStore    a suite's compatible history + two of its arms paired
  *   guardrailStore   guardrail list, details, versions, CRUD
  *   mcpServerStore   saved MCP servers, CRUD, connection tests
  *   settingsStore    UI preferences (persisted)
@@ -102,6 +103,17 @@ export {
   type EvalActions,
   type EvalStore
 } from './evalStore'
+
+export {
+  useOptimizeStore,
+  INITIAL_OPTIMIZE_STATE,
+  NO_ARMS,
+  type OptimizeQuestion,
+  type OptimizeArms,
+  type OptimizeStateData,
+  type OptimizeActions,
+  type OptimizeStore
+} from './optimizeStore'
 
 export {
   useGuardrailStore,

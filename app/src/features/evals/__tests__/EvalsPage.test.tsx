@@ -30,7 +30,9 @@ vi.mock('../../../api', async importOriginal => {
       evaluations: {
         ...actual.api.evaluations,
         get: getEvaluationMock,
-        compare: compareEvaluationsMock
+        compare: compareEvaluationsMock,
+        // Never settles: what Optimize asks is its own tests' subject.
+        suites: vi.fn(() => new Promise(() => {}))
       }
     }
   }
@@ -594,6 +596,38 @@ describe('EvalsPage: comparing models', () => {
     fireEvent.click(screen.getByTestId('model-compare-close'))
 
     expect(screen.getByTestId('evals-page')).toBeInTheDocument()
+  })
+})
+
+describe('EvalsPage: Optimize', () => {
+  const button = () => screen.getByRole('button', { name: 'Optimize' })
+
+  it('opens and closes, and tells the address bar', () => {
+    const onOptimize = vi.fn()
+    render(<EvalsPage onOptimize={onOptimize} />)
+    expect(button()).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.queryByTestId('optimize')).not.toBeInTheDocument()
+
+    fireEvent.click(button())
+    expect(onOptimize).toHaveBeenLastCalledWith(true)
+    expect(button()).toHaveAttribute('aria-expanded', 'true')
+    expect(screen.getByRole('region', { name: 'Optimize a suite' })).toBeVisible()
+    // The button names what it opened.
+    expect(document.getElementById(button().getAttribute('aria-controls')!)).toContainElement(
+      screen.getByTestId('optimize')
+    )
+
+    fireEvent.click(button())
+    expect(onOptimize).toHaveBeenLastCalledWith(false)
+    expect(screen.queryByTestId('optimize')).not.toBeInTheDocument()
+  })
+
+  it('is open when it arrives by link, and follows the address bar after that', () => {
+    const { rerender } = render(<EvalsPage optimize />)
+    expect(screen.getByTestId('optimize')).toBeInTheDocument()
+
+    rerender(<EvalsPage optimize={false} />)
+    expect(screen.queryByTestId('optimize')).not.toBeInTheDocument()
   })
 })
 

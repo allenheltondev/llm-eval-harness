@@ -25,6 +25,7 @@ import type {
   SuiteSummary,
   SuiteVersion,
   EvalStreamEvent,
+  EvaluatedSuiteList,
   EvaluationDetail,
   EvaluationListParams,
   EvaluationRequest,
@@ -35,6 +36,8 @@ import type {
   GuardrailVersionListResponse,
   GuardrailVersionSummary,
   HealthResponse,
+  HistoryPreview,
+  HistoryPreviewParams,
   McpKey,
   McpKeyCreate,
   McpKeyList,
@@ -234,6 +237,27 @@ const evaluations = {
   ): Promise<ModelComparison> =>
     http.get<ModelComparison>('/evaluations/compare', {
       query: { ids, baseline: options.baseline },
+      signal: options.signal
+    }),
+
+  /** `GET /evaluations/suites` -> the named suites the caller has history for. */
+  suites: (
+    params: Pick<HistoryPreviewParams, 'execution'> = {},
+    options: CallOptions = {}
+  ): Promise<EvaluatedSuiteList> =>
+    http.get<EvaluatedSuiteList>('/evaluations/suites', {
+      query: { execution: params.execution },
+      signal: options.signal
+    }),
+
+  /**
+   * `GET /evaluations/optimize` -> a suite's compatible history, what was left out and why,
+   * and (with both arms) their outcomes paired. Makes no model calls. A 400 names what is
+   * wrong with the window or the arms (`optimize_window_inverted`, `optimize_unknown_arm`…).
+   */
+  optimize: (params: HistoryPreviewParams, options: CallOptions = {}): Promise<HistoryPreview> =>
+    http.get<HistoryPreview>('/evaluations/optimize', {
+      query: { ...params },
       signal: options.signal
     }),
 

@@ -1,6 +1,7 @@
 /**
  * The Evals tab: a determinism-evaluation launcher, a results panel for
- * whichever evaluation is selected, and the list of past evaluations.
+ * whichever evaluation is selected, and the list of past evaluations. Optimize
+ * (a suite's compatible history) opens above them.
  *
  * Only one evaluation is ever "followed" client-side (`evalStore.activeEvaluationId`);
  * selecting a running/pending row attaches to it with `followEvaluation` so its
@@ -30,6 +31,7 @@ import EvalResultView from './EvalResultView'
 import EvaluationDetailView, { sourceLabel } from './EvaluationDetailView'
 import EvaluationTags from './EvaluationTags'
 import ModelComparisonView from './ModelComparisonView'
+import OptimizeView from './OptimizeView'
 import { useEvalStore } from '../../stores'
 import { api } from '../../api'
 import type { EvaluationDetail, EvaluationListParams, EvaluationStatus } from '../../api'
@@ -64,6 +66,10 @@ interface EvalsPageProps {
   compareIds?: string[] | null
   /** Told when a comparison is opened (the ids) or closed (`null`), so the address bar follows. */
   onCompare?: (evaluationIds: string[] | null) => void
+  /** Whether Optimize is open — the `#/evals/optimize` link. */
+  optimize?: boolean
+  /** Told when Optimize is opened or closed, so the address bar can follow. */
+  onOptimize?: (open: boolean) => void
 }
 
 /** Most models one comparison may hold; the API refuses more. */
@@ -78,7 +84,9 @@ export default function EvalsPage({
   evaluationId = null,
   onSelectEvaluation,
   compareIds = null,
-  onCompare
+  onCompare,
+  optimize = false,
+  onOptimize
 }: EvalsPageProps = {}) {
   const evaluations = useEvalStore(state => state.evaluations)
   const listLoading = useEvalStore(state => state.listLoading)
@@ -95,6 +103,7 @@ export default function EvalsPage({
   const cancelEvaluation = useEvalStore(state => state.cancelEvaluation)
 
   const [selectedId, setSelectedIdState] = useState<string | null>(evaluationId)
+  const [optimizing, setOptimizing] = useState(optimize)
   const [cloudFilter, setCloudFilter] = useState(false)
   // Tags the list is narrowed to: an evaluation must carry every one.
   const [tagFilter, setTagFilter] = useState<string[]>([])
@@ -145,6 +154,15 @@ export default function EvalsPage({
   useEffect(() => {
     setSelectedIdState(evaluationId)
   }, [evaluationId])
+
+  useEffect(() => {
+    setOptimizing(optimize)
+  }, [optimize])
+
+  function toggleOptimize() {
+    setOptimizing(!optimizing)
+    onOptimize?.(!optimizing)
+  }
 
   const listed = evaluations.find(row => row.id === selectedId) ?? null
 
@@ -213,6 +231,21 @@ export default function EvalsPage({
 
   return (
     <div className="space-y-6" data-testid="evals-page">
+      <div className="flex justify-end">
+        <Button
+          variant="secondary"
+          aria-expanded={optimizing}
+          aria-controls="optimize-panel"
+          onClick={toggleOptimize}
+          data-testid="eval-optimize-btn"
+        >
+          <span aria-hidden="true">{optimizing ? '▾' : '▸'}</span> Optimize
+        </Button>
+      </div>
+      <div id="optimize-panel" hidden={!optimizing}>
+        {optimizing && <OptimizeView />}
+      </div>
+
       {compareIds && compareIds.length >= 2 && (
         <ModelComparisonView
           evaluationIds={compareIds}

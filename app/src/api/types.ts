@@ -659,6 +659,130 @@ export interface ModelComparison {
   categories?: ComparisonCategory[]
 }
 
+/* -- Optimize: a suite's compatible history (`evals/optimize.py`) ----------- */
+
+/** A suite there is history for: `GET /evaluations/suites`, the most recently run first. */
+export interface EvaluatedSuite {
+  name: string
+  /** How many of its evaluations were read, finished or not. */
+  evaluations: number
+  /** When the latest one ran. */
+  last_ts: string
+}
+
+export interface EvaluatedSuiteList {
+  items: EvaluatedSuite[]
+  /** There were more evaluations than were read, so an older suite may not be listed. */
+  truncated: boolean
+}
+
+/** Query of `GET /evaluations/optimize`. */
+export interface HistoryPreviewParams {
+  /** The suite's `name`. */
+  suite: string
+  /** ISO-8601, both inclusive; leave one out to leave that end open. */
+  since?: string
+  until?: string
+  /** Name both arms to have their outcomes paired. */
+  reference_arm?: string
+  candidate_arm?: string
+  /** As in the listing: the cloud lane's evaluations instead of this server's history. */
+  execution?: 'cloud'
+}
+
+/**
+ * How a case came out. `error` was asked but never decided (`status` says how); `missing`
+ * has no result at all. Neither is a failure.
+ */
+export type HistoryOutcome = 'passed' | 'failed' | 'error' | 'missing'
+
+/** Why an evaluation is not part of the compatible history. */
+export type HistoryExclusionReason =
+  | 'restricted'
+  | 'not_suite'
+  | 'different_suite'
+  | 'outside_window'
+  | 'incomplete'
+  | 'malformed'
+  | 'incompatible_case_definition'
+  | 'incompatible_rubric'
+  | 'incompatible_threshold'
+
+/** One case's result in one evaluation, with that evaluation's own repeats. */
+export interface HistoryCase {
+  id: string
+  outcome: HistoryOutcome
+  /** The stored status; `null` when the case is `missing`. */
+  status: SuiteCaseResult['status'] | null
+  score: number | null
+  /** One per repeat, in run order. */
+  scores: Array<number | null>
+  repeats: SuiteCaseRepeat[]
+  run_ids: string[]
+  error?: Record<string, unknown>
+}
+
+export interface CompatibleEvaluation {
+  evaluation_id: string
+  ts: string
+  /** `null` for an evaluation that was not run as a named arm. */
+  arm: string | null
+  status: EvaluationStatus | string
+  repeats: number | null
+  /** Every case, in `source.case_ids` order. */
+  cases: HistoryCase[]
+  counts: Record<HistoryOutcome, number>
+}
+
+export interface HistoryExclusion {
+  /** `null` when saying which would tell too much (`restricted`). */
+  evaluation_id: string | null
+  reason: HistoryExclusionReason
+  message: string
+  detail?: Record<string, unknown>
+}
+
+/** One case across two arms, each result still under the evaluation it came from. */
+export interface PairedHistoryCase {
+  id: string
+  reference: Array<HistoryCase & { evaluation_id: string }>
+  candidate: Array<HistoryCase & { evaluation_id: string }>
+  /** Each arm has exactly one evaluation, and it decided the case. */
+  paired: boolean
+}
+
+export interface PairedHistory {
+  reference_arm: string
+  candidate_arm: string
+  reference_evaluations: string[]
+  candidate_evaluations: string[]
+  cases: PairedHistoryCase[]
+  /** How many cases are `paired`. */
+  paired_cases: number
+}
+
+/** `GET /evaluations/optimize`. */
+export interface HistoryPreview {
+  /** What the latest evaluation fixed for the rest to match; `null` when there is none. */
+  source: {
+    suite_name: string
+    definition_fingerprint: string
+    case_ids: string[]
+    pass_threshold: number
+    rubric_fingerprint: string
+    canonical_evaluation_id: string
+  } | null
+  window: { since: string | null; until: string | null }
+  /** Oldest first. */
+  compatible: CompatibleEvaluation[]
+  exclusions: HistoryExclusion[]
+  arms: Array<{ arm: string | null; evaluations: string[]; count: number }>
+  /** Present when both arms were named. */
+  paired?: PairedHistory
+  /** The window held more evaluations than were read; the oldest were not. */
+  truncated: boolean
+}
+
 /** Local determinism metrics merged with the judge's metrics (`evals/metrics.py`). */
 export interface EvaluationMetrics {
   runs_analyzed?: number
