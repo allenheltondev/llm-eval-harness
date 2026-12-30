@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import json
 import time
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
@@ -436,6 +436,35 @@ def test_a_tag_filtered_walk_reaches_every_match(repo):
     ids = [record.id for record in seen]
     assert len(ids) == len(set(ids))
     assert set(ids) == wanted
+
+
+def test_list_evaluations_is_bounded_in_time_at_either_end_or_both(repo):
+    stored = [make_evaluation(repo, ts=BASE_TS + timedelta(hours=hour)).id for hour in range(5)]
+    second, fourth = BASE_TS + timedelta(hours=1), BASE_TS + timedelta(hours=3)
+
+    def listed(**window) -> list[str]:
+        return [record.id for record in repo.list_evaluations(**window)[0]]
+
+    # Newest first, and both ends are in.
+    assert listed(since=second, until=fourth) == [stored[3], stored[2], stored[1]]
+    assert listed(since=fourth) == [stored[4], stored[3]]
+    assert listed(until=second) == [stored[1], stored[0]]
+    assert listed(since=fourth, until=second) == []
+    # The same instants, however they are written: with no offset (UTC), or in another zone.
+    assert listed(since=fourth.replace(tzinfo=None)) == [stored[4], stored[3]]
+    west = timezone(timedelta(hours=-5))
+    assert listed(until=second.astimezone(west)) == [stored[1], stored[0]]
+
+
+def test_a_window_narrows_the_query_so_its_pages_are_full(repo):
+    """Unlike the filters, which DynamoDB applies to a page after it is read."""
+    stored = [make_evaluation(repo, ts=BASE_TS + timedelta(hours=hour)).id for hour in range(10)]
+    window = {"since": BASE_TS + timedelta(hours=2), "until": BASE_TS + timedelta(hours=5)}
+
+    records, pages = walk(lambda **page: repo.list_evaluations(**window, **page), limit=2)
+
+    assert [record.id for record in records] == stored[5:1:-1]
+    assert pages == 2
 
 
 def test_list_evaluations_limit_is_clamped(repo):

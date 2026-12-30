@@ -151,6 +151,25 @@ def now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def ts_range(since: datetime | None, until: datetime | None) -> tuple[str, str] | None:
+    """The ``GSI1SK`` range holding ``[since, until]``; ``None`` when neither is given.
+
+    A query takes one sort-key condition, so an open end is the first (or last)
+    time there is, and one ``between`` covers every window. The key is an item's
+    UTC ISO timestamp, which sorts as text the way it sorts in time.
+    """
+    if since is None and until is None:
+        return None
+    low, high = since or datetime.min, until or datetime.max
+    return _utc_iso(low), _utc_iso(high)
+
+
+def _utc_iso(value: datetime) -> str:
+    """``value`` as every ``GSI1SK`` is written; one with no offset is UTC already."""
+    aware = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+    return aware.astimezone(UTC).isoformat()
+
+
 # --------------------------------------------------------------------------- #
 # Cursors
 # --------------------------------------------------------------------------- #

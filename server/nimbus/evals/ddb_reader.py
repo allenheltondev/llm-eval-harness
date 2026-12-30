@@ -58,6 +58,7 @@ from nimbus.store.ddb_items import (
     expires_at,
     is_terminal,
     run_pk,
+    ts_range,
 )
 
 __all__ = [
@@ -107,10 +108,19 @@ class EvalTable:
         return response.get("Item")
 
     def list_evaluations(
-        self, *, limit: int = 25, cursor: str | None = None
+        self,
+        *,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        limit: int = 25,
+        cursor: str | None = None,
     ) -> tuple[list[dict[str, Any]], str | None]:
-        """Newest-first page of evaluation ``META`` items from the GSI1 ``EVAL`` partition."""
-        return self._list(EVAL_PARTITION, limit=limit, cursor=cursor)
+        """Newest-first page of evaluation ``META`` items from the GSI1 ``EVAL`` partition.
+
+        ``since`` and ``until`` (inclusive) are part of the query, not a filter on
+        the page: the index is keyed on time.
+        """
+        return self._list(EVAL_PARTITION, limit=limit, cursor=cursor, window=ts_range(since, until))
 
     def request_cancel(self, evaluation_id: str) -> None:
         """Put the ``CANCEL`` flag item; the worker polls for its presence."""
@@ -166,11 +176,19 @@ class EvalTable:
     # -- shared listing -------------------------------------------------- #
 
     def _list(
-        self, partition: str, *, limit: int, cursor: str | None
+        self,
+        partition: str,
+        *,
+        limit: int,
+        cursor: str | None,
+        window: tuple[str, str] | None = None,
     ) -> tuple[list[dict[str, Any]], str | None]:
+        condition = Key(GSI1_PK).eq(partition)
+        if window is not None:
+            condition = condition & Key(GSI1_SK).between(*window)
         kwargs: dict[str, Any] = {
             "IndexName": GSI1_INDEX_NAME,
-            "KeyConditionExpression": Key(GSI1_PK).eq(partition),
+            "KeyConditionExpression": condition,
             "ScanIndexForward": False,  # ts descending
             "Limit": limit,
         }

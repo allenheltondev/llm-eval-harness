@@ -293,12 +293,21 @@ class SqliteHistoryRepo:
         kind: str | None = None,
         status: str | None = None,
         tags: list[str] | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
         cursor: str | None = None,
         limit: int = 25,
     ) -> tuple[list[EvaluationRecord], str | None]:
         with self._session() as session:
             return history.list_evaluations(
-                session, kind=kind, status=status, tags=tags, cursor=cursor, limit=limit
+                session,
+                kind=kind,
+                status=status,
+                tags=tags,
+                since=since,
+                until=until,
+                cursor=cursor,
+                limit=limit,
             )
 
 

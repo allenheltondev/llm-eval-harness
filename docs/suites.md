@@ -283,6 +283,62 @@ proves a fallback still *works*, only that what was proven is what would run; re
 `--all-arms` and saving again is what makes a stale plan current. Prompt files are read the same
 way they are for a run, so a reworded prompt file is caught.
 
+## Optimize: a suite's compatible history
+
+Before changing a suite's model or prompt, look at what already ran. **Optimize** in the Evals tab
+(`#/evals/optimize`) takes a suite's `name` and a date window, finds the past evaluations that can be
+read together, says why each other one cannot, and lines up two [arms](#fallback-readiness) case by
+case. It reads stored results only, so it costs nothing.
+
+The latest completed evaluation of the suite in the window sets what the others have to match:
+
+| Must match | How it is compared |
+|---|---|
+| The cases | The same `id`s, in any order, and every field of each case unchanged. Only a case's `category` may differ: it labels the question without changing it. |
+| The rubric | `rubric`, the `grader`'s provider, model and system prompt, and the `panel`. |
+| `pass_threshold` | As a number. |
+
+The model, the system prompt, `repeats` and `tags` may all differ: the first two are what an arm
+varies. Edit a case and a new history starts from the next run; end the window before the edit to read
+the old one. Every evaluation left out is listed with its reason:
+
+| Reason | Meaning |
+|---|---|
+| `incompatible_case_definition` | A case was added, removed or changed. The message names the cases and the fields. |
+| `incompatible_rubric` | Another rubric, judge or panel, so the same answer could have scored differently. |
+| `incompatible_threshold` | Another `pass_threshold`. |
+| `incomplete` | It is still running, failed, was cancelled, or has no result. |
+| `malformed` | Its stored suite or result cannot be read (no cases, a repeated case id, a threshold that is not a number). |
+| `restricted` | Someone else ran it. On a stack with sign-in you optimize from your own evaluations (and any recorded without an owner); other people's are counted, and nothing else about them is shown. |
+| `different_suite`, `not_suite` | It ran another suite, or is not a suite evaluation. |
+| `outside_window` | It ran before or after the window. The API reads only the window, so it never returns this one. |
+
+**Reading the outcomes.** Each evaluation keeps its own repeats; two evaluations of an arm are two
+results for a case, never one with the runs of both. A case is `passed`, `failed`, `error` (it was asked
+and never decided: `status` says whether it did not run or was not judged) or `missing` (the result does
+not mention it). An error or a missing result is not a failure.
+
+**Pairing two arms.** An arm is known by the name it ran as, so give a suite `arms:` and run them with
+`nimbus eval --suite FILE --all-arms`; an evaluation run without one is listed but cannot be chosen. Pick
+a reference and a candidate, and every case shows both arms' outcomes. A case is *paired* only when each
+arm has exactly one evaluation in the window and both decided the case. With more than one, nothing says
+which should stand for the arm, so narrow the window until each has one.
+
+Over HTTP:
+
+```
+GET /api/v1/evaluations/suites
+GET /api/v1/evaluations/optimize?suite=NAME&since=2026-08-01&until=2026-08-31
+GET /api/v1/evaluations/optimize?suite=NAME&reference_arm=primary&candidate_arm=fallback
+```
+
+`suites` lists the named suites there is history for. `since` and `until` are ISO 8601 and inclusive, UTC
+unless they say otherwise; a date alone is that whole day. Both take `execution=cloud` for the cloud lane's
+evaluations. One request reads at most the newest 1,000 evaluations in the window, and `truncated: true`
+says there were more. A `400` names what is wrong: `optimize_window_inverted`, `optimize_window_invalid`,
+`optimize_arm_selection_incomplete` (one arm of the two), `optimize_same_arm`, or `optimize_unknown_arm` (no
+compatible evaluation ran as it).
+
 ## Assertions
 
 Some requirements do not need a judge: “must mention store credit”, “must be

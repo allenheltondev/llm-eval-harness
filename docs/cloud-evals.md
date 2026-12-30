@@ -71,6 +71,8 @@ Reader rules (FastAPI):
   `kind`, `status` and `tag` (repeatable; every tag named must be on the
   evaluation, read from `config.tags`) narrow each page after it is read, like a
   `FilterExpression`: a page may be short or empty with `next_cursor` still set.
+  `GET /evaluations/optimize` and `/evaluations/suites` read the same partition with
+  `?execution=cloud`; a preview's window is a `between` on `GSI1SK`, so nothing outside it is read.
 - `GET /runs/{id}`: SQLite first, then DDB `RUN#{id}/META` fallback.
   `GET /runs?execution=cloud`: GSI1 `RUN` partition listing.
 - `DELETE /evaluations/{id}` on a running cloud eval: put the CANCEL item, return 204

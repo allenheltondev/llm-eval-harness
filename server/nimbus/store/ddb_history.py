@@ -94,12 +94,22 @@ class DynamoHistoryRepo:
         return self._table.get_item(Key={"pk": pk, "sk": META_SK}).get("Item")
 
     def _page(
-        self, partition: str, *, limit: int, cursor: str | None
+        self,
+        partition: str,
+        *,
+        limit: int,
+        cursor: str | None,
+        since: datetime | None = None,
+        until: datetime | None = None,
     ) -> tuple[list[dict[str, Any]], str | None]:
         """One newest-first page of ``META`` items from a GSI1 partition."""
+        condition = _key(GSI1_PK).eq(partition)
+        window = ddb_items.ts_range(since, until)
+        if window is not None:
+            condition = condition & _key(GSI1_SK).between(*window)
         kwargs: dict[str, Any] = {
             "IndexName": GSI1_INDEX_NAME,
-            "KeyConditionExpression": _key(GSI1_PK).eq(partition),
+            "KeyConditionExpression": condition,
             "ScanIndexForward": False,  # ts descending
             "Limit": limit,
         }
@@ -312,6 +322,8 @@ class DynamoHistoryRepo:
         kind: str | None = None,
         status: str | None = None,
         tags: list[str] | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
         cursor: str | None = None,
         limit: int = 25,
     ) -> tuple[list[EvaluationRecord], str | None]:
@@ -319,8 +331,12 @@ class DynamoHistoryRepo:
 
         ``tags`` (every one must be present) narrows the page like the other
         filters: a page may come back short, or empty, with ``next_cursor`` set.
+        ``since`` and ``until`` do not: time is what the index is keyed on, so
+        they are part of the query and nothing outside them is read.
         """
-        items, next_cursor = self._page(EVAL_PARTITION, limit=_clamp_limit(limit), cursor=cursor)
+        items, next_cursor = self._page(
+            EVAL_PARTITION, limit=_clamp_limit(limit), cursor=cursor, since=since, until=until
+        )
         records = [ddb_items.evaluation_record(item) for item in items]
         if kind is not None:
             records = [record for record in records if record.kind == kind]

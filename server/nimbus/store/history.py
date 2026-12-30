@@ -22,7 +22,7 @@ import base64
 import json
 from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import and_, func, or_
@@ -390,6 +390,8 @@ def list_evaluations(
     kind: str | None = None,
     status: str | None = None,
     tags: list[str] | None = None,
+    since: datetime | None = None,
+    until: datetime | None = None,
     cursor: str | None = None,
     limit: int = 25,
 ) -> tuple[list[EvaluationRecord], str | None]:
@@ -397,7 +399,8 @@ def list_evaluations(
 
     ``tags`` keeps evaluations carrying every one of them. Tags live in the
     ``config`` JSON (see :mod:`nimbus.evals.tags`), so this filters in SQL with
-    SQLite's ``json_each`` and pages stay full.
+    SQLite's ``json_each`` and pages stay full. ``since`` and ``until`` bound
+    ``ts``, both inclusive; one without an offset is read as UTC.
     """
     limit = _clamp_limit(limit)
     stmt = select(Evaluation)
@@ -407,6 +410,10 @@ def list_evaluations(
         stmt = stmt.where(Evaluation.status == status)
     for tag in dict.fromkeys(tags or ()):
         stmt = stmt.where(_has_tag(tag))
+    if since is not None:
+        stmt = stmt.where(Evaluation.ts >= _column_ts(since))
+    if until is not None:
+        stmt = stmt.where(Evaluation.ts <= _column_ts(until))
     if cursor is not None:
         cursor_ts, cursor_id = _decode_cursor(cursor)
         stmt = stmt.where(
@@ -422,6 +429,12 @@ def list_evaluations(
     rows = rows[:limit]
     next_cursor = _encode_cursor(rows[-1].ts, rows[-1].id) if has_more and rows else None
     return [_evaluation_to_record(e) for e in rows], next_cursor
+
+
+def _column_ts(value: datetime) -> datetime:
+    """``value`` as the ``ts`` column holds it: UTC. SQLite keeps no offset, so one
+    given in another zone would otherwise be compared by its wall clock."""
+    return value if value.tzinfo is None else value.astimezone(UTC)
 
 
 def _has_tag(tag: str) -> Any:

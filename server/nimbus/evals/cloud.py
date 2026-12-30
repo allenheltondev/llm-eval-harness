@@ -433,6 +433,8 @@ def list_evaluations(
     kind: str | None = None,
     status: str | None = None,
     tags: list[str] | None = None,
+    since: datetime | None = None,
+    until: datetime | None = None,
     cursor: str | None = None,
     limit: int = 25,
 ) -> Page[EvaluationDetail]:
@@ -440,9 +442,12 @@ def list_evaluations(
 
     ``kind``/``status``/``tags`` are applied to the page after it is read (the index is
     keyed on time alone), so they narrow a page rather than fill one -- the same
-    semantics a DynamoDB ``FilterExpression`` would give.
+    semantics a DynamoDB ``FilterExpression`` would give. ``since`` and ``until``
+    are part of the query itself.
     """
-    items, next_cursor = table.list_evaluations(limit=limit, cursor=cursor)
+    items, next_cursor = table.list_evaluations(
+        since=since, until=until, limit=limit, cursor=cursor
+    )
     details = [evaluation_detail(item) for item in items]
     if kind is not None:
         details = [detail for detail in details if detail.kind == kind]
