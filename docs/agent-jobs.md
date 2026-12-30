@@ -254,6 +254,35 @@ usage aliases and the path normalization rules it applied.
   one. Time to first edit needs timestamps. `recovered_errors` counts failed actions later
   followed by a success of the same type and target.
 
+### Timeline alignment (#125)
+
+`nimbus.agentjobs.trajectory_alignment.align_timelines(left, right, *,
+max_events=500)` aligns two event timelines into comparison rows. Each side
+is an event list or a #122 attempt dict (`steps`/`events` plus
+`evidence_level`). Events match on normalized type+target — the type is
+case-folded and whitespace-collapsed, the target takes #124's path
+normalization, and the same target with a different type does not match.
+Original order is preserved in both lanes and events are never re-sorted by
+timestamp, so parallel same-timestamp events keep their recorded order;
+repeated calls pair in occurrence order, and a matched key occurring more
+than once on either side is flagged `ambiguous` with an explanation.
+Unmatched and inserted events are preserved as `left_only`/`right_only`
+rows; when occurrence-order pairs would cross, the pairs that cannot be
+emitted without re-ordering a lane stay unmatched and say so. The result
+carries `rows`, `first_divergence_index` (first non-matched row or `None`),
+`jumps` (first divergence, failures, retries as row indices), per-lane
+`lanes` totals, `bounded` (per-lane truncation at `max_events` with the
+true totals), and a human-readable `explanation`. Summary-only attempts
+(`evidence_level` step_summary/aggregate/identity_only) align steps by
+kind, set `summary_only`, and state that no action sequence is inferred
+from counts. Inputs are never mutated. The `TrajectoryAlignmentLanes`
+component renders the result as synchronized lanes with an
+independent-scrolling toggle, jump buttons for first divergence, failures
+and retries, keyboard-accessible event detail, and a stacked narrow-screen
+view.
+No API route returns an alignment yet and the compare panel does not mount the
+component; both are follow-up work.
+
 ## What this can and cannot tell you
 
 The comparison reports `basis: "observational"` because these are real jobs, and different
