@@ -2,8 +2,12 @@
 
 56 issues, three arms and three trials each: 504 cells that count, over 12 v5 benches and 3
 v6 reruns that replace 72 of theirs, plus a pilot. The totals are that benchmark's (234 full
-passes, 229 partial, 41 with no submission; merge wins 30, 6 and 5, 15 all failed). Which
-issue, arm or trial has which result is invented: nothing here is a finding.
+passes, 229 partial, 41 with no submission; merge wins 30, 6 and 5, 15 all failed), and so is
+each family's share of them. Which issue, arm or trial has which result is invented: nothing
+here is a finding.
+
+The exception is ``REAL``: the Claude cells of four issues, with the tests each passed. Seven of
+them (``DEFERRED``) were published and graded in jobs that then ended without a review.
 """
 
 from __future__ import annotations
@@ -49,6 +53,32 @@ NOTHING = (
     + ["unsent"] * 3
     + ["unknown"] * 3
 )
+#: Each family's full passes, partial passes and cells with no submission.
+SPLIT = {"mistral": (83, 77, 8), "claude": (74, 62, 32), "kiro": (77, 90, 1)}
+#: Hidden tests passed and run, by issue, for Claude's three trials; ``None``: it failed.
+REAL = {
+    "audio-enhancer-26": ((10, 10), (10, 10), (10, 10)),
+    "audio-enhancer-29": ((12, 12), (12, 12), (11, 12)),
+    "audio-enhancer-32": ((12, 13), (12, 13), (12, 13)),
+    "kids-and-dragons-810": ((13, 13), None, (13, 13)),
+}
+#: The cells whose review never ran, and what Updraft and its runner said of the job.
+DEFERRED = {
+    ("audio-enhancer-26", "claude-haiku", 1): ("deferred", "failed"),
+    ("audio-enhancer-26", "claude-haiku", 2): ("deferred", "failed"),
+    ("audio-enhancer-26", "claude-haiku", 3): ("deferred", "failed"),
+    ("audio-enhancer-29", "claude-haiku", 1): ("deferred", "failed"),
+    ("audio-enhancer-29", "claude-haiku", 2): ("not-started", "terminated"),
+    ("audio-enhancer-32", "claude-haiku", 1): ("deferred", "failed"),
+    ("kids-and-dragons-810", "claude-opus", 1): ("not-started", "canceled"),
+}
+#: Where ``REAL``'s issues stand in their repository's list: places of their tier no rerun has.
+NUMBERS = {
+    ("audio-enhancer", 9): 26,
+    ("audio-enhancer", 12): 29,
+    ("audio-enhancer", 15): 32,
+    ("kids-and-dragons", 2): 810,
+}
 SET_ID = "mistral-5"
 PILOT = "mistral5-pilot"
 TESTS = 10
@@ -60,11 +90,12 @@ def issues() -> list[dict[str, Any]]:
     found = []
     for repo, count in REPOS.items():
         for index in range(count):
+            number = NUMBERS.get((repo, index), index + 1)
             found.append(
                 {
-                    "id": f"{repo}-{index + 1}",
+                    "id": f"{repo}-{number}",
                     "repo": repo,
-                    "issue": index + 1,
+                    "issue": number,
                     "tier": TIERS[index % 3],
                     "issue_type": TYPES[len(found) % 4],
                 }
@@ -79,25 +110,46 @@ def issues() -> list[dict[str, Any]]:
 def cells(all_issues: list[dict[str, Any]]) -> dict[tuple[str, str, int], str]:
     """Each counted cell's result: ``full``, ``partial``, or one of ``NOTHING``."""
     results: dict[tuple[str, str, int], str] = {}
-    nothing, merged = list(NOTHING), 0
-    for issue in all_issues:
-        teams = list(TEAMS[issue["tier"]])
-        if issue["winner"]:
-            first = teams[FAMILY.index(issue["winner"])]
-            teams = [first, *(t for t in teams if t != first)]
-        keys = [(issue["id"], team, trial) for team in teams for trial in (1, 2, 3)]
-        if issue["winner"]:
-            passes = 6 if merged < 29 else 5
-            merged += 1
-            results |= {key: "full" if n < passes else "partial" for n, key in enumerate(keys)}
-        else:
-            # Three of the nine at most, one an arm, while any are left.
-            results |= {
-                key: nothing.pop() if nothing and n % 3 == 0 else "partial"
-                for n, key in enumerate(keys)
-            }
+    nothing = list(NOTHING)
+    for index, family in enumerate(FAMILY):
+        full, partial, none = SPLIT[family]
+        keys = []
+        for issue in all_issues:
+            team = TEAMS[issue["tier"]][index]
+            real = REAL.get(issue["id"]) if family == "claude" else None
+            for trial in (1, 2, 3):
+                key = (issue["id"], team, trial)
+                if real is None:
+                    # Passes go to the issues it won first, no submission to those nobody did.
+                    place = 0 if issue["winner"] == family else 1 if issue["winner"] else 2
+                    keys.append((place, trial, key))
+                    continue
+                score = real[trial - 1]
+                if score is None:
+                    results[key], none = nothing.pop(), none - 1
+                elif score[0] == score[1]:
+                    results[key], full = "full", full - 1
+                else:
+                    results[key], partial = "partial", partial - 1
+        keys.sort(key=lambda entry: entry[:2])
+        assert len(keys) == full + partial + none
+        for n, (_, _, key) in enumerate(keys):
+            results[key] = (
+                "full" if n < full else "partial" if n < full + partial else nothing.pop()
+            )
     assert not nothing
     return results
+
+
+def tests_of(key: tuple[str, str, int], result: str) -> tuple[int, int]:
+    """How many hidden tests a graded cell passed, and of how many."""
+    real = REAL.get(key[0])
+    if real and key[1].startswith("claude"):
+        found = real[key[2] - 1]
+        assert found
+        return found
+    total = real[0][1] if real else TESTS
+    return total if result == "full" else total // 2, total
 
 
 def _job(bench: str, key: tuple[str, str, int], result: str, at: datetime) -> dict[str, Any]:
@@ -124,6 +176,9 @@ def _job(bench: str, key: tuple[str, str, int], result: str, at: datetime) -> di
         body["pr"] = None
         body["outcome"] = "succeeded" if result == "unknown" else result
         body["updraftOutcome"] = None
+    if key in DEFERRED:
+        body["updraftOutcome"], body["outcome"] = DEFERRED[key]
+        body["steps"].append({"kind": "review", "agent": "codex", "outcome": DEFERRED[key][0]})
     return bench_detail(task, team, run=bench, **body)
 
 
@@ -156,12 +211,12 @@ class Loader:
         self.jobs.put(event, received_at=at)
         if result not in ("full", "partial"):
             return
-        passed = TESTS if result == "full" else 5
+        passed, total = tests_of(key, result)
         grade = {
             "status": "passed" if result == "full" else "failed",
             "passed": passed,
-            "failed": TESTS - passed,
-            "total": TESTS,
+            "failed": total - passed,
+            "total": total,
             "sha": "b" * 40,
             "head_sha": "a" * 40,
             "validation": "v1",

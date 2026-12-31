@@ -8,11 +8,17 @@ grades are the reports' own: nothing is graded, or judged comparable, a second w
 state, and every state is counted in every answer:
 
 * ``submitted``: it left a pull request or a head. ``graded`` when its hidden tests count.
+  A head with a grade that counts is a submission **whatever its job's outcome**: Updraft
+  reports a job as ``deferred`` or ``not-started`` when only its review was, after the agent
+  had finished and published. Such a cell's ``attribution`` is ``grade``.
 * ``failed``: its agent ran and submitted nothing (a timeout).
 * ``not_run``: it never started, with why (not dispatched, refused, throttled).
 * ``not_attributable``: stopped by the infrastructure or a person, not by its agent.
 * ``unresolved``: nothing says how it ended.
 * ``pending``: still running when last asked about.
+
+A cell may be given another state by a person (:mod:`nimbus.agentjobs.attributions`): its
+``attribution`` is then ``manual``. ``reported_state`` always keeps what was found without.
 
 **Scores.** A graded cell scores the share of its task's hidden tests it passed. The
 denominator is the most tests any graded cell of the task reported, so a run that crashed
@@ -44,6 +50,7 @@ from collections import Counter
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+from nimbus.agentjobs import attributions
 from nimbus.agentjobs.benchmark import BOOTSTRAP_RESAMPLES, bootstrap_mean_interval
 from nimbus.agentjobs.compare import MIN_SAMPLE
 from nimbus.agentjobs.groupings import ISSUE_TYPES, TIERS, ArmMap, task_metadata
@@ -68,6 +75,12 @@ SLICES = {"tier": "tier", "repo": "repo", "issue_type": "issue_type"}
 # --------------------------------------------------------------------------- #
 
 
+def _outcomes(job: Mapping[str, Any] | None) -> list[str]:
+    """What Updraft, then its runner, said of the whole job."""
+    job = job or {}
+    return [o for o in (job.get("updraft_outcome"), job.get("outcome")) if o]
+
+
 def cell_state(
     trial: Mapping[str, Any], job: Mapping[str, Any] | None, undelivered: str | None
 ) -> tuple[str, str | None]:
@@ -78,8 +91,10 @@ def cell_state(
         if undelivered in ("no_event", "event_rejected"):
             return "unresolved", undelivered
         return "not_run", undelivered or "no_job_on_record"
+    if trial.get("grade_passed") is not None:
+        return "submitted", None
     job = job or {}
-    outcomes = [o for o in (job.get("updraft_outcome"), job.get("outcome")) if o]
+    outcomes = _outcomes(job)
     if trial.get("excluded_reason") == "not_attributable":
         started = next((o for o in outcomes if o in NEVER_STARTED), None)
         if started:
@@ -101,8 +116,14 @@ def _tests(grade: Mapping[str, Any]) -> int:
 
 
 def _score_cells(cells: list[dict[str, Any]]) -> None:
-    """Give each graded cell its ``score``, against its task's fullest test count."""
+    """Settle which cells are ``graded``, and give each of those its ``score``, against its
+    task's fullest test count."""
     most: dict[str, int] = {}
+    for cell in cells:
+        verdict = cell.pop("verdict")
+        cell["graded"] = cell["state"] == "submitted" and verdict is not None
+        cell["full_pass"] = bool(verdict) if cell["graded"] else None
+        cell["score"] = None
     for cell in cells:
         if cell["graded"]:
             most[cell["task_id"]] = max(most.get(cell["task_id"], 0), _tests(cell["grade"]))
@@ -132,7 +153,8 @@ def bench_cells(
                 state, reason = cell_state(
                     trial, job, undelivered.get((task["task_id"], team, number))
                 )
-                graded = state == "submitted" and trial.get("hidden_tests_passed") is not None
+                verdict = trial.get("grade_passed")
+                by_grade = state == "submitted" and trial["outcome"] == "excluded"
                 step = primary_step(job) or {} if job else {}
                 found.append(
                     {
@@ -143,9 +165,13 @@ def bench_cells(
                         "job": trial.get("id"),
                         "state": state,
                         "reason": reason,
-                        "graded": graded,
-                        "full_pass": bool(trial["hidden_tests_passed"]) if graded else None,
-                        "score": None,
+                        "reported_state": state,
+                        "reported_reason": reason,
+                        "attribution": "grade" if by_grade else "reported",
+                        "job_outcomes": _outcomes(job),
+                        "verdict": verdict,
+                        "pull_request": trial.get("pull_request"),
+                        "pull_request_url": ((job or {}).get("pr") or {}).get("url"),
                         "grade": trial.get("hidden_tests") or {},
                         "cost_usd": trial.get("cost_usd"),
                         "duration_ms": trial.get("duration_ms"),
@@ -454,6 +480,29 @@ def merge_wins(
 # --------------------------------------------------------------------------- #
 
 
+def _attribute(
+    cells: list[dict[str, Any]], given: Mapping[attributions.CellKey, Mapping[str, Any]]
+) -> dict[str, Any]:
+    """Apply the states people gave, and list every cell that is not what its job reported."""
+    by_grade, manual, not_applied = [], [], []
+    for cell in cells:
+        key = attributions.cell_key(cell)
+        record = given.get(key)
+        why = attributions.apply(cell, record)
+        row = {field: cell[field] for field in ("benchmark_id", "task_id", "arm", "team", "trial")}
+        row |= {"job": cell["job"], "job_outcomes": cell["job_outcomes"]}
+        if cell["attribution"] == "grade":
+            by_grade.append(row)
+        if record and (cell["attribution"] == "manual" or why):
+            row |= {"from": cell["reported_state"], "to": record["state"]}
+            row |= {name: record[name] for name in ("reason", "by", "at")}
+            if why:
+                not_applied.append({**row, "why": why})
+            else:
+                manual.append(row)
+    return {"by_grade": by_grade, "manual": manual, "not_applied": not_applied}
+
+
 def _comparable(rans: list[Mapping[str, Any]]) -> bool:
     """Whether a task's cells, from one bench or several, all ran the same thing."""
     return all(ran["status"] == "comparable" for ran in rans) and (
@@ -476,11 +525,12 @@ def compare_arms(
     tags: Mapping[str, Mapping[str, Any]],
     decisions: Iterable[Mapping[str, Any]],
     supersedes: Iterable[Mapping[str, Any]] = (),
+    given: Mapping[attributions.CellKey, Mapping[str, Any]] | None = None,
     include_cells: bool = False,
 ) -> dict[str, Any]:
     """Compare every arm over ``sources``, the benches oldest first: each a ``report``, the
     stored ``bench`` or ``None``, its ``jobs`` by id and where its cells with no job stand
-    (``undelivered``)."""
+    (``undelivered``). ``given`` are the states people gave cells."""
     raw: list[dict[str, Any]] = []
     for source in sources:
         raw += bench_cells(source["report"], source["jobs"], source["undelivered"])
@@ -498,6 +548,7 @@ def compare_arms(
         cell["arm"], cell["family"] = mapping[team]["arm"], mapping[team]["family"]
     order = [source["report"]["benchmark_id"] for source in sources]
     cells, duplicates = dedupe(raw, order, supersedes)
+    attribution = _attribute(cells, given or {})
     _score_cells(cells)
 
     # What each task is, and whether its arms ran the same thing, from the benches it counts in.
@@ -617,6 +668,7 @@ def compare_arms(
         "benchmark_ids": order,
         "totals": {**summarize(cells), "all_cells": len(raw)},
         "duplicates": duplicates,
+        "attribution": attribution,
         "arms": arm_rows,
         "families": family_rows,
         "slices": slices,
@@ -664,6 +716,17 @@ def _warnings(result: Mapping[str, Any], mapping: Mapping[str, Mapping[str, Any]
             f"{len(unused)} declared replacement(s) were not made: the two benchmarks do not "
             "both have the task."
         )
+    attribution = result["attribution"]
+    if by_grade := attribution["by_grade"]:
+        ended = sorted({outcome for row in by_grade for outcome in row["job_outcomes"]})
+        found.append(
+            f"{len(by_grade)} cell(s) count as submitted on their hidden-test grade, though "
+            f"their jobs ended {', '.join(ended)}: the agent's work was already published."
+        )
+    if manual := attribution["manual"]:
+        found.append(f"{len(manual)} cell(s) were reclassified by hand; attribution says why.")
+    if stale := attribution["not_applied"]:
+        found.append(f"{len(stale)} reclassification(s) on record no longer apply to their cell.")
     if unmapped := sorted(team for team, m in mapping.items() if m["mapping"] == UNMAPPED):
         found.append("These teams are in no arm group: " + ", ".join(unmapped) + ".")
     if totals["states"]["pending"] or totals["outcomes"]["ungraded"]:

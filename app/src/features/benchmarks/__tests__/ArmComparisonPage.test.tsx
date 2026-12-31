@@ -8,7 +8,8 @@ import type {
   ArmSummary,
   BenchGroupings,
   BenchSet,
-  ComparedArm
+  ComparedArm,
+  ComparedCell
 } from '../../../api'
 
 const benchGroupings = { get: vi.fn(), compare: vi.fn(), tag: vi.fn(), saveSet: vi.fn() }
@@ -69,6 +70,70 @@ function arm(id: string, label: string, family: string, more: Partial<ComparedAr
     ...more
   }
 }
+
+function cell(
+  task_id: string,
+  id: string,
+  family: string,
+  trial: number,
+  more: Partial<ComparedCell> = {}
+): ComparedCell {
+  return {
+    benchmark_id: 'b6',
+    task_id,
+    arm: id,
+    family,
+    team: id,
+    trial,
+    job: `updraft#${id}-${trial}`,
+    state: 'submitted',
+    reason: null,
+    reported_state: 'submitted',
+    attribution: 'reported',
+    job_outcomes: ['succeeded'],
+    graded: true,
+    full_pass: true,
+    score: 1,
+    tests_passed: 10,
+    tests_total: 10,
+    cost_usd: 0.4,
+    duration_ms: 60000,
+    model: 'm',
+    effort: 'high',
+    pull_request: 7,
+    pull_request_url: 'https://github.com/acme/a/pull/7',
+    ...more
+  }
+}
+
+const nothing = { graded: false, full_pass: null, score: null, tests_passed: undefined }
+
+const cells = [
+  cell('a-1', 'mistral-nano', 'mistral', 1),
+  cell('a-1', 'claude-haiku', 'claude', 1, {
+    attribution: 'grade',
+    job_outcomes: ['deferred', 'failed']
+  }),
+  cell('a-1', 'claude-haiku', 'claude', 2, {
+    ...nothing,
+    state: 'failed',
+    reason: 'timed_out',
+    reported_state: 'failed',
+    job: null,
+    pull_request: null,
+    pull_request_url: null
+  }),
+  cell('a-1', 'claude-haiku', 'claude', 3, {
+    ...nothing,
+    state: 'not_run',
+    reason: 'reclassified',
+    attribution: 'manual',
+    pull_request_url: 'javascript:alert(1)'
+  }),
+  cell('a-1', 'kiro-ergo', 'kiro', 1, { model: null, effort: null, cost_usd: null }),
+  cell('a-2', 'mistral-nano', 'mistral', 1, { full_pass: false, score: 0.9, tests_passed: 9 }),
+  cell('a-2', 'kiro-ergo', 'kiro', 1, { ...nothing })
+]
 
 function pair(a: string, b: string, more: Partial<ArmPair> = {}): ArmPair {
   const metric = {
@@ -169,6 +234,8 @@ function comparison(overrides: Partial<ArmComparison> = {}): ArmComparison {
         winner: null
       }
     ],
+    attribution: { by_grade: [], manual: [], not_applied: [] },
+    cells,
     warnings: ['Not eligible for ranking: Kiro+Ergo.'],
     ...overrides
   }
@@ -265,6 +332,107 @@ describe('ArmComparisonPage', () => {
     const rows = within(card('arm-cells')).getAllByRole('row')
     expect(rows.at(-1)).toHaveTextContent('All arms')
     expect(rows[1]).toHaveTextContent('1 timed out, 1 dispatch refused')
+  })
+
+  it('names the cells counted on their grade, reclassified, or no longer so', async () => {
+    const of = (trial: number) => ({
+      benchmark_id: 'b6',
+      task_id: 'a-1',
+      arm: 'claude-haiku',
+      team: 'claude-haiku',
+      trial,
+      job: 'j',
+      job_outcomes: ['deferred', 'failed']
+    })
+    const change = {
+      from: 'submitted' as const,
+      to: 'not_run' as const,
+      reason: 'Wrong branch.',
+      by: 'allen',
+      at: '2026-12-31T10:00:00Z'
+    }
+    await open(
+      comparison({
+        attribution: {
+          by_grade: [of(1)],
+          manual: [{ ...of(3), ...change }],
+          not_applied: [{ ...of(2), ...change, by: null, why: 'the cell has another job now' }]
+        }
+      })
+    )
+    const notes = screen.getByTestId('arm-attribution')
+    expect(notes).toHaveTextContent('1 counted as submitted on their grade')
+    expect(notes).toHaveTextContent('a-1 Claude Haiku trial 1 (deferred, failed)')
+    expect(notes).toHaveTextContent(
+      'trial 3: submitted → not run, by allen on 2026-12-31. Wrong branch.'
+    )
+    expect(notes).toHaveTextContent('not applied, because the cell has another job now')
+  })
+
+  it('opens an issue to each cell, with why it has no score', async () => {
+    await open()
+    const drill = card('arm-drill')
+    const row = screen.getByTestId('drill-a-1')
+    expect(row).toHaveTextContent('Mistral Nano ★')
+    expect(row).toHaveTextContent('✓ 10/10 ‡')
+    expect(row).toHaveTextContent('✕ failed')
+    expect(row).toHaveTextContent('✕ not run ✎')
+    expect(screen.getByTestId('drill-a-2')).toHaveTextContent('9/10')
+    expect(screen.getByTestId('drill-a-2')).toHaveTextContent('ungraded')
+    expect(within(drill).getByText(/Kiro\+Ergo †/)).toBeInTheDocument()
+
+    const button = within(drill).getByRole('button', { name: 'a-1' })
+    fireEvent.click(button)
+    expect(button).toHaveAttribute('aria-expanded', 'true')
+    expect(drill).toHaveTextContent(
+      'submitted · counted on its grade; its job ended deferred, failed'
+    )
+    expect(drill).toHaveTextContent('failed, nothing submitted · timed out')
+    expect(drill).toHaveTextContent('reclassified by hand from submitted')
+    expect(drill).toHaveTextContent('not reported')
+    // Only a web address is made a link.
+    const links = within(drill).getAllByRole('link', { name: '#7' })
+    expect(links).toHaveLength(3)
+    for (const link of links) {
+      expect(link).toHaveAttribute('href', 'https://github.com/acme/a/pull/7')
+    }
+    fireEvent.click(button)
+    expect(within(drill).queryByRole('link')).toBeNull()
+  })
+
+  it('filters issues and says how many cells are left', async () => {
+    await open()
+    const count = screen.getByTestId('arm-drill-count')
+    expect(count).toHaveTextContent('2 of 2 issues, 7 of 7 cells.')
+    const show = screen.getByLabelText('Show')
+    for (const [value, left] of [
+      ['missing', '1 of 2 issues, 5 of 7 cells.'],
+      ['full', '1 of 2 issues, 5 of 7 cells.'],
+      ['none_full', '1 of 2 issues, 2 of 7 cells.']
+    ]) {
+      fireEvent.change(show, { target: { value } })
+      expect(count).toHaveTextContent(left)
+    }
+    fireEvent.change(show, { target: { value: 'all' } })
+    fireEvent.change(screen.getByLabelText('Find an issue'), { target: { value: 'A-2' } })
+    expect(count).toHaveTextContent('1 of 2 issues, 2 of 7 cells.')
+  })
+
+  it('uses a log scale, and says so, when one arm costs many times another', async () => {
+    const cost = { mean_usd: 11, total_usd: 55, reported: 5, jobs: 5, coverage: 1 }
+    await open(
+      comparison({
+        arms: [
+          arm('mistral-nano', 'Mistral Nano', 'mistral'),
+          arm('claude-opus', 'Claude Opus', 'claude', { cost })
+        ]
+      })
+    )
+    const chart = within(card('arm-cost')).getByRole('img')
+    expect(chart).toHaveTextContent('(log scale)')
+    expect(chart).toHaveTextContent('$1.00')
+    expect(chart).toHaveTextContent('$10.00')
+    expect(chart).not.toHaveTextContent('$100.00')
   })
 
   it('counts wins by family with what was not decided or not attributed', async () => {

@@ -1,10 +1,11 @@
 """What benchmarks are grouped by, so that several can be read as one.
 
-Three editable groupings, one tenant's, beside its benches on the shared table::
+Editable groupings, one tenant's, beside its benches on the shared table::
 
     pk  BENCHGROUPS   sk  SET#{set_id}      a canonical set: which benchmarks count together
     pk  BENCHGROUPS   sk  ARMS              which teams are which arm, family and tier
     pk  BENCHGROUPS   sk  TASK#{task_id}    a task's repo, tier and issue type
+    pk  BENCHGROUPS   sk  CELL#...          a cell's state as a person gave it (``attributions``)
 
 **A canonical set** names the benchmarks that are one result, those left out (a pilot) and
 why, and which of them supersedes another for the tasks both ran. It is not a suite version
@@ -33,6 +34,7 @@ from boto3.dynamodb.conditions import Attr, Key
 from botocore.exceptions import ClientError
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from nimbus.agentjobs import attributions
 from nimbus.agentjobs.grades import TASK_ID
 from nimbus.agentjobs.merges import BenchmarkId
 from nimbus.errors import BadRequestError, ConflictError, NotFoundError
@@ -43,6 +45,7 @@ PARTITION = "BENCHGROUPS"
 SET_PREFIX = "SET#"
 ARMS_SK = "ARMS"
 TASK_PREFIX = "TASK#"
+CELL_PREFIX = "CELL#"
 
 Tier = Literal["easy", "medium", "hard"]
 IssueType = Literal["ui", "algorithm", "backend", "integration"]
@@ -457,3 +460,25 @@ class GroupingStore:
             records.append(self._update(TASK_PREFIX + tags.task_id, change))
             kept += [{"task_id": tags.task_id, "field": field} for field in left]
         return {"tasks": records, "kept_manual": kept}
+
+    def given(self) -> dict[attributions.CellKey, dict[str, Any]]:
+        """Every cell somebody reclassified, withdrawn ones too, with its history."""
+        return {attributions.cell_key(record): record for record in self._all(CELL_PREFIX)}
+
+    def reclassify(
+        self, cells: Iterable[Mapping[str, Any]], *, state: str, reason: str, by: str | None
+    ) -> list[dict[str, Any]]:
+        """Record ``state`` for each cell, checked by the caller (``attributions.refusal``)."""
+        at, records = _now(), []
+        for cell in cells:
+            benchmark, task, team, trial = attributions.cell_key(cell)
+
+            def change(
+                before: dict[str, Any] | None, cell: Mapping[str, Any] = cell
+            ) -> dict[str, Any]:
+                return attributions.reclassified(
+                    before, cell, state=state, reason=reason, by=by, at=at
+                )
+
+            records.append(self._update(f"{CELL_PREFIX}{benchmark}#{task}#{trial}#{team}", change))
+        return records

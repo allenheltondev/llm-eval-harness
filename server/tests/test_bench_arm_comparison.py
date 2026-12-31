@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 from typing import Any
 
 import pytest
@@ -15,6 +16,8 @@ from nimbus.agentjobs.arm_compare import (
     merge_wins,
     summarize,
 )
+from nimbus.agentjobs.attributions import Reclassification, refusal
+from nimbus.agentjobs.benchmark import task_result
 from nimbus.agentjobs.groupings import (
     ArmGroup,
     ArmMap,
@@ -120,7 +123,12 @@ def test_every_cell_that_did_not_submit_is_counted_with_why(result):
         "not_attributable": {"microvm_gone": 6},
         "unresolved": {"unresolved_outcome": 3},
     }
-    score = 234 + 229 / 2
+    graded = [
+        arm_fixture.tests_of(key, made)
+        for key, made in arm_fixture.cells(arm_fixture.issues()).items()
+        if made in ("full", "partial")
+    ]
+    score = sum(passed / total for passed, total in graded)
     assert totals["submitted_mean"] == {"value": pytest.approx(score / 463), "n": 463}
     assert totals["reliability_adjusted"] == {
         "value": pytest.approx(score / 504),
@@ -130,6 +138,158 @@ def test_every_cell_that_did_not_submit_is_counted_with_why(result):
     }
     assert totals["attributable_adjusted"]["value"] == pytest.approx(score / 483)
     assert totals["full_pass"]["value"] == pytest.approx(234 / 504)
+
+
+def test_a_graded_submission_counts_though_its_review_never_ran(result):
+    """The seven cells whose jobs ended deferred or not-started after the agent published."""
+    found = {
+        (c["task_id"], c["team"], c["trial"]): c
+        for c in result["cells"]
+        if c["attribution"] == "grade"
+    }
+    assert found.keys() == arm_fixture.DEFERRED.keys()
+    for key, cell in found.items():
+        passed, total = arm_fixture.REAL[key[0]][key[2] - 1]
+        assert (cell["state"], cell["reason"], cell["graded"]) == ("submitted", None, True)
+        assert (cell["tests_passed"], cell["tests_total"]) == (passed, total)
+        assert cell["full_pass"] is (passed == total)
+        assert cell["job_outcomes"] == list(arm_fixture.DEFERRED[key])
+    assert len(result["attribution"]["by_grade"]) == 7
+    assert result["attribution"]["manual"] == result["attribution"]["not_applied"] == []
+    assert any(w.startswith("7 cell(s) count as submitted") for w in result["warnings"])
+
+    claude = next(f for f in result["families"] if f["id"] == "claude")
+    assert claude["states"]["submitted"] == 136
+    assert claude["outcomes"] == {
+        "full_pass": 74,
+        "partial": 62,
+        "no_submission": 32,
+        "ungraded": 0,
+        "pending": 0,
+    }
+    # The same seven in every slice, and in the issue-level pairs.
+    for slices in result["slices"].values():
+        inside = [s["families"]["claude"] for s in slices if "claude" in s["families"]]
+        assert sum(s["states"]["submitted"] for s in inside) == 136
+        assert sum(s["outcomes"]["full_pass"] for s in inside) == 74
+
+
+async def test_the_benchmarks_own_report_still_says_what_the_job_reported(server):
+    bench = "mistral5-audio-enhancer-easy-v5"
+    report = await call(server, "get_bench_report", {"benchmark_id": bench})
+    task = next(t for t in report["tasks"] if t["task_id"] == "audio-enhancer-26")
+    for trial_ in task["results"]["claude-haiku"]["trials"]:
+        assert (trial_["outcome"], trial_["excluded_reason"]) == ("excluded", "not_attributable")
+        assert trial_["hidden_tests_passed"] is None and trial_["grade_passed"] is True
+
+
+@pytest.mark.parametrize("updraft_outcome", ["deferred", "not-started", "error"])
+@pytest.mark.parametrize(
+    ("grade", "head"),
+    [
+        (None, "a" * 40),
+        ({"status": "not-run", "head_sha": None}, None),
+        ({"status": "error", "head_sha": "a" * 40}, "a" * 40),
+        ({"status": "passed", "head_sha": "c" * 40}, "a" * 40),
+        ({"status": "passed", "head_sha": "a" * 40, "validation": "old"}, "a" * 40),
+    ],
+)
+def test_an_excluded_job_with_no_grade_that_counts_stays_excluded(updraft_outcome, grade, head):
+    job = {
+        "outcome": "failed",
+        "updraft_outcome": updraft_outcome,
+        "pr": {"number": 1, "head_sha": head} if head else None,
+        "grade": {"hidden_tests": grade},
+    }
+    found = task_result(job, "v1")
+    assert found["grade_passed"] is None and found["outcome"] == "excluded"
+    assert cell_state(found, job, None)[0] in ("not_run", "not_attributable")
+
+
+def _ref(key: tuple[str, str, int], bench: str) -> dict[str, Any]:
+    return {"benchmark_id": bench, "task_id": key[0], "team": key[1], "trial": key[2]}
+
+
+async def _compared(server) -> tuple[dict[str, Any], dict[tuple[str, str, int], dict[str, Any]]]:
+    found = await call(
+        server, "compare_bench_arms", {"suite": arm_fixture.SET_ID, "include_cells": True}
+    )
+    return found, {(c["task_id"], c["team"], c["trial"]): c for c in found["cells"]}
+
+
+async def test_a_reclassified_cell_is_counted_so_with_its_reason_and_history(server):
+    key = ("audio-enhancer-26", "claude-haiku", 1)
+    cell = _ref(key, "mistral5-audio-enhancer-easy-v5")
+    asked = {"cells": [cell], "state": "not_attributable", "reason": "Wrong branch."}
+    [record] = (await call(server, "reclassify_bench_cell", asked))["cells"]
+    assert (record["state"], record["reason"]) == ("not_attributable", "Wrong branch.")
+    assert record["by"] and record["at"] and record["job"]
+
+    found, cells = await _compared(server)
+    assert found["totals"]["outcomes"]["full_pass"] == 233
+    assert found["totals"]["outcomes"]["no_submission"] == 42
+    assert found["totals"]["cells"] == 504
+    assert cells[key]["reported_state"] == "submitted" and cells[key]["score"] is None
+    [manual] = found["attribution"]["manual"]
+    assert (manual["from"], manual["to"]) == ("submitted", "not_attributable")
+    assert manual["reason"] == "Wrong branch." and manual["by"] == record["by"]
+    assert len(found["attribution"]["by_grade"]) == 6
+    assert any("reclassified by hand" in w for w in found["warnings"])
+
+    # Withdrawn, it is what its job and grade say again, and the record keeps both changes.
+    undo = {**asked, "state": "reported", "reason": "Checked: right branch."}
+    await call(server, "reclassify_bench_cell", undo)
+    found, cells = await _compared(server)
+    assert found["totals"]["outcomes"]["full_pass"] == 234
+    assert cells[key]["attribution"] == "grade" and found["attribution"]["manual"] == []
+    [listed] = (await call(server, "list_bench_groupings"))["cells"]
+    assert [(h["from"], h["to"], h["reason"]) for h in listed["history"]] == [
+        ("submitted", "not_attributable", "Wrong branch."),
+        ("not_attributable", "reported", "Checked: right branch."),
+    ]
+
+
+async def test_reclassifying_is_all_or_nothing_and_needs_a_grade_to_submit(server):
+    _, cells = await _compared(server)
+    good = _ref(("audio-enhancer-26", "claude-haiku", 1), "mistral5-audio-enhancer-easy-v5")
+    bare = next(c for c in cells.values() if c["reason"] == "microvm_gone")
+    bad = {k: bare[k] for k in ("benchmark_id", "task_id", "team", "trial")}
+    asked = {"cells": [good, bad], "state": "submitted", "reason": "x"}
+    said = await refused(server, "reclassify_bench_cell", asked)
+    assert "Nothing was reclassified" in said and "no hidden-test grade" in said
+    asked["cells"] = [{**good, "trial": 9}]
+    assert "No such cell" in await refused(server, "reclassify_bench_cell", asked)
+    assert (await call(server, "list_bench_groupings"))["cells"] == []
+
+    # Without a submission it can still be said why there was none.
+    asked = {"cells": [bad], "state": "failed", "reason": "Its agent crashed the machine."}
+    await call(server, "reclassify_bench_cell", asked)
+    found, _ = await _compared(server)
+    assert found["totals"]["reasons"]["failed"] == {"timed_out": 20, "reclassified": 1}
+
+
+async def test_a_reclassification_is_of_one_job_and_says_when_it_no_longer_applies(server, table):
+    key = ("audio-enhancer-26", "claude-haiku", 1)
+    cell = _ref(key, "mistral5-audio-enhancer-easy-v5")
+    asked = {"cells": [cell], "state": "failed", "reason": "x"}
+    await call(server, "reclassify_bench_cell", asked)
+    item = next(i for i in table.items if i["sk"].startswith("CELL#") and "group" in i)
+    item["group"] = json.dumps({**json.loads(item["group"]), "job": "s#retried"})
+    found, cells = await _compared(server)
+    assert cells[key]["state"] == "submitted" and found["attribution"]["manual"] == []
+    [left] = found["attribution"]["not_applied"]
+    assert left["why"] == "the cell has another job now"
+    assert any("no longer apply" in w for w in found["warnings"])
+
+
+def test_a_reclassification_names_each_cell_once_and_never_one_still_running():
+    cell = {"benchmark_id": "b", "task_id": "t", "team": "a", "trial": 1}
+    with pytest.raises(ValueError):
+        Reclassification(cells=[cell, cell], state="failed", reason="x")
+    with pytest.raises(ValueError):
+        Reclassification(cells=[cell], state="failed", reason="  ")
+    assert refusal({"reported_state": "pending", "verdict": None}, "failed")
+    assert refusal({"reported_state": "pending", "verdict": None}, "reported") is None
 
 
 def test_arms_families_and_every_slice_add_up_to_the_whole(result):
@@ -408,6 +568,7 @@ def test_a_partial_run_scores_against_the_tasks_full_test_count():
             "id": f"{passed}",
             "trial": 1,
             "hidden_tests_passed": ok,
+            "grade_passed": ok,
             "hidden_tests": {"passed": passed, "total": total},
         }
 

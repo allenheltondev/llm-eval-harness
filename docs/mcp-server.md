@@ -167,10 +167,11 @@ benchmark or record what its ranking rests on.
 | `list_bench_suites` / `get_bench_suite` | `suites:read` | Stored benchmark suites; one suite's revisions, or one version whole. |
 | `compare_benchmarks` | `suites:read` | Whether benchmarks can be compared, decided from what their jobs ran: each task on the same base commit and issue text everywhere, and one reviewer. |
 | `compare_bench_arms` | `bench:read` | Every arm and model family over a canonical set, or over `benchmark_ids`, as one result: submitted mean, reliability-adjusted mean, full passes, cell states with reasons, cost coverage, duration, merge wins, slices by tier, repo and issue type, and paired differences with bootstrap intervals. See [Several benchmarks as one](#several-benchmarks-as-one). |
-| `list_bench_groupings` | `bench:read` | What `compare_bench_arms` groups by: canonical sets, arms and tagged tasks, with where each tag came from. |
+| `list_bench_groupings` | `bench:read` | What `compare_bench_arms` groups by: canonical sets, arms, tagged tasks and reclassified cells, with where each came from. |
 | `save_bench_set` | `bench:write` | Name the benchmarks that are one result, which supersedes which, and those left out (a pilot) with why. Replaces the whole set. |
 | `save_bench_arms` | `bench:write` | Say which teams are one arm, its model family and its paired tier. |
 | `tag_bench_tasks` | `bench:write` | Set or correct tasks' repo, tier and issue type. A `backfill` never replaces a manual correction. |
+| `reclassify_bench_cell` | `bench:write` | Correct what `compare_bench_arms` counts a cell as, with a reason kept on record. Changes no job, grade, dispatch or merge decision. See [Reclassifying a cell](#reclassifying-a-cell). |
 | `list_suite_runs` | `suites:read` | The benchmarks launched from a suite version. |
 | `save_bench_suite` | `suites:write` | A new suite version from a stored bench, an earlier version (next revision or clone) or an exported document. Its hash covers each task's grading fixture and the version's `grading`: changing any fixture field is a new version. Never changes a version; spends nothing. |
 
@@ -314,6 +315,14 @@ cell with no submission as 0, whatever the cause; `attributable_adjusted` does s
 those the arm itself failed. Pending and ungraded cells are in neither, and `left_out` counts
 them.
 
+**A graded submission counts, whatever its job's outcome.** Updraft reports one outcome for a
+whole job, its review included. A job whose agent finished and published, and whose review was
+then deferred or never started, ends `deferred` or `not-started`: the words of a job that never
+ran. When the head it left has a hidden-test grade that counts, the cell is `submitted`, and
+`attribution.by_grade` lists it. A cell with no such grade keeps the state its job reports. The
+benchmark's own report (`get_bench_report`) still leaves these trials out as `excluded`, because
+it also judges reviews and merge readiness; their grade is in `grade_passed`.
+
 **States.** Each cell is `submitted`, `failed`, `not_run`, `not_attributable` (the
 infrastructure stopped it), `unresolved` or `pending`, and `reasons` says why. An arm has
 `ranking_eligible: false` while any of its jobs did not report a model or an effort, or
@@ -322,6 +331,25 @@ remains ungraded: show its numbers, and do not rank it.
 **Pairs.** A difference is taken issue by issue, between arms that ran the same base commit
 and issue text; the rest are counted in `not_comparable_tasks`. The 95% interval resamples
 issues, not trials, and is not adjusted for the number of pairs.
+
+### Reclassifying a cell
+
+`reclassify_bench_cell` (`POST /bench-groupings/cells`) says what cells were when their job's
+outcome is wrong about the agent and the grade does not already settle it:
+
+```json
+{"cells": [{"benchmark_id": "release-12", "task_id": "acme-12", "team": "opus", "trial": 1}],
+ "state": "not_attributable", "reason": "The agent was given the wrong branch."}
+```
+
+* `state` is `submitted`, `failed`, `not_run`, `not_attributable` or `unresolved`; `reported`
+  withdraws an earlier change.
+* `submitted` is refused for a cell with no grade that counts. A pending cell takes no state.
+* Either every cell named changes or none does.
+* Who, when, why and every earlier change are kept: `list_bench_groupings` returns them in
+  `cells`, and each comparison lists those in effect in `attribution.manual`.
+* It holds for the job the cell had. After a retry it is listed in `attribution.not_applied`
+  and counts for nothing.
 
 ## Grading evidence
 

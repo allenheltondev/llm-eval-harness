@@ -2477,6 +2477,54 @@ export interface ComparedTask {
   winner: string | null
 }
 
+export interface ComparedCell {
+  benchmark_id: string
+  task_id: string
+  arm: string
+  family: string
+  team: string
+  trial: number
+  job: string | null
+  state: ArmCellState
+  /** Why, for every state but `submitted`. */
+  reason: string | null
+  /** The state found before anybody reclassified the cell. */
+  reported_state: ArmCellState
+  /** `grade`: submitted by its grade, though its job ended without a review. */
+  attribution: 'reported' | 'grade' | 'manual'
+  /** What Updraft, then its runner, said of the whole job. */
+  job_outcomes: string[]
+  graded: boolean
+  full_pass: boolean | null
+  score: number | null
+  tests_passed?: number
+  tests_total?: number
+  cost_usd: number | null
+  duration_ms: number | null
+  model: string | null
+  effort: string | null
+  pull_request: number | null
+  pull_request_url: string | null
+}
+
+export interface AttributedCell {
+  benchmark_id: string
+  task_id: string
+  arm: string
+  team: string
+  trial: number
+  job: string | null
+  job_outcomes: string[]
+}
+
+export interface ReclassifiedCell extends AttributedCell {
+  from: ArmCellState
+  to: ArmCellState
+  reason: string
+  by: string | null
+  at: string
+}
+
 export interface ArmComparison {
   type: 'arm_comparison'
   benchmark_ids: string[]
@@ -2507,5 +2555,12 @@ export interface ArmComparison {
   }
   pairs: { arms: ArmPair[]; families: ArmPair[]; method: string }
   tasks: ComparedTask[]
+  attribution: {
+    by_grade: AttributedCell[]
+    manual: ReclassifiedCell[]
+    /** On record, for a cell that has since changed. */
+    not_applied: (ReclassifiedCell & { why: string })[]
+  }
+  cells: ComparedCell[]
   warnings: string[]
 }
