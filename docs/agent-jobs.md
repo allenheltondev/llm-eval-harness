@@ -170,6 +170,7 @@ answers `400 agent_jobs_unavailable`.
 | `GET /agent-jobs/benchmarks/{benchmarkId}` | One benchmark, compared task by task. |
 | `GET /agent-jobs/benchmark-comparison?benchmark=A&benchmark=B` | Whether benchmarks are comparable. |
 | `GET /agent-jobs/benchmarks/{benchmarkId}/production` | The benchmark's tier routes beside production outcomes (see [Benchmark vs production](#benchmark-vs-production)). |
+| `GET /attempts/compare?left_source=&left=&right_source=&right=` | Two attempts side by side, jobs or runs (see [Comparing two attempts](#comparing-two-attempts)). |
 
 `compare` takes these query parameters:
 
@@ -709,3 +710,81 @@ false approvals and rejections, and IDs for adjudication. Kappa is null when
 both raters always give the same constant label. Repeat with a second judge
 or a second review of the same patches to measure consistency. Keep calibration
 samples separate from final evaluation cases.
+
+## Comparing two attempts
+
+The reports above are about arms. This is about two single attempts: what each one's
+trajectory recorded, whether they are attempts at the same thing, and what the pair can
+support. In the app, press **Compare** beside a task on the Benchmarks tab and pick each side
+by task, arm and trial, or tick two runs on the History tab. The API is
+`GET /attempts/compare` with, for each side, a source and an id:
+
+| Source | Id | Its steps |
+|---|---|---|
+| `native_run` | A run's id | Every tool call the run recorded, in order: input, output, time and error. |
+| `updraft_job` | A job's `{stack}#{jobId}` | The job's steps, in order. Each is a summary of one agent run: who ran, on which model, what it used, how it ended. The step the job is [credited to](#the-api) is marked. |
+
+The two are read by separate rules and either may be on either side. Whatever an attempt did
+not record is `null` and named in `missing_fields`: a cost nobody reported is never `0`, and a
+model nobody named is never filled in from another step.
+
+**Flags** say where the two do not match, or cannot be shown to:
+
+| Flag | Meaning |
+|---|---|
+| `same_attempt` | Both sides are one attempt. |
+| `different_task` | Their task ids (for a run, the suite case it answered), issues, or issue texts (for two runs, prompts) differ. Any one that differs is enough, whatever else agrees. |
+| `unverifiable_task` | Nothing that identifies the task was recorded on both sides. |
+| `different_starting_revision` | They started from different commits. |
+| `unverifiable_starting_revision` | A job is on one side, and a side has no starting commit. Runs never have one, so a run beside a job always carries this. |
+| `mixed_evidence_levels` | One recorded more than the other: every call, step summaries, totals only, or the outcome only. |
+| `outcome_unresolved` | A side did not end in a known success or failure. Jobs are judged as in every report above. |
+
+**`paired_conclusion`** is what the pair supports, and nothing in the app goes past it:
+
+- `none`: any flag but `mixed_evidence_levels` refuses a conclusion. `reasons` lists which.
+- `outcome_only`: how the two ended compares, and nothing else. This is the most that mixed
+  evidence, or two jobs, can support.
+- `detailed`: both recorded every tool call, so what they did, used and took compares too. It is
+  still one pair, and says nothing about the arms: that is what a benchmark's report is for.
+
+**Who may compare what.** On a stack with sign-in, a run is compared only by the person who made
+it: anyone else gets `403 trajectory_restricted`, naming the side and nothing else. Jobs, and
+runs from before runs kept their user, belong to the stack, so anyone granted it may compare
+them.
+
+**Export JSON** saves the API's answer as it is. Values under secret names (`api_key`,
+`Authorization`, `password` and the like) and in text such as `password=…` are replaced by
+`[redacted]`, as is the same secret wherever else the pair repeats it. A secret that nothing
+names is not recognised, so read an export before sharing it.
+
+### Filtering, sharing and exporting comparisons (#126)
+
+`nimbus.agentjobs.trajectory_export` reads a comparison document and
+returns new ones, never mutating its input. `filter_comparison` narrows
+both lanes by action type, file and errors — all given criteria must
+match — and reports `counts`, the filtered count beside the full total
+for each side, plus the `filters` applied; a metric's supporting event
+ids are pruned to the surviving events with `supporting_counts` keeping
+the filtered and full counts apart, and no criteria means a reset that
+returns the full comparison. `swap_comparison` exchanges the two sides —
+attempts, metric values, supporting ids, source and coverage — and
+recomputes each delta against the new baseline, the percent `None` on a
+zero baseline. `share_link` builds a URL carrying only the stored
+`left_id`/`right_id`/`left_source`/`right_source`; local attachment
+content and names never enter the URL, their presence sets
+`requires_reattachment` so the recipient knows to attach the trace
+again, and a side the viewer may not see refuses the link with error
+code `trajectory_restricted`, naming the side and no identity.
+`export_json` and `export_html` write the comparison redacted — tool
+input/output, arguments and raw payloads dropped, secret keys and
+secret-looking strings replaced with `[redacted]` — as deterministic
+sorted-key JSON that round-trips, or as a standalone offline HTML
+document with no remote resources, no script and all untrusted text
+escaped. Run as `python -m nimbus.agentjobs.trajectory_export`, the
+module reads `{comparison, filters?, swap?}` as JSON on stdin and writes
+the same engine's filtered/swapped comparison as redacted JSON on
+stdout, so the CLI and the UI apply identical rules. The comparison
+panel exposes the same controls: filter by action type, file and errors
+with a reset, swap sides, copy a share link with its reattachment note,
+and download the JSON or HTML export.

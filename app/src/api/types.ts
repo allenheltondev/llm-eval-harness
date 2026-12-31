@@ -289,6 +289,10 @@ export interface RunStoredConfig {
   max_tool_iterations: number
   guardrail: Required<RunGuardrailConfig> | null
   stream: boolean
+  /** The signed-in user (their opaque id) whose run it is; absent with sign-in off. */
+  user?: string
+  /** The suite case the run answered; absent outside a suite. */
+  case_id?: string
   [key: string]: unknown
 }
 
@@ -1717,6 +1721,154 @@ export interface BenchmarkComparison {
 }
 
 /* -------------------------------------------------------------------------- */
+/* Two attempts side by side (`/attempts/compare`, #122) — trajectory.py       */
+/* -------------------------------------------------------------------------- */
+
+/** Where an attempt was recorded: a run Nimbus made, or a finished Updraft job. */
+export type AttemptSource = 'native_run' | 'updraft_job'
+
+/** One attempt to compare: a run's id, or a job's `{stack}#{jobId}` id. */
+export interface AttemptRef {
+  source: AttemptSource
+  id: string
+}
+
+/**
+ * How much an attempt recorded: every tool call, a summary per step, its totals, or only what
+ * it was. Only two `detailed` attempts can be set against each other in full.
+ */
+export type EvidenceLevel = 'detailed' | 'step_summary' | 'aggregate' | 'identity_only'
+
+/** What an attempt, or one step of a job, used, as its source recorded it. */
+export interface AttemptUsage {
+  /** Always present: `null` when nobody reported a cost, which is unknown and not free. */
+  cost_usd: number | null
+  input_tokens?: number | null
+  output_tokens?: number | null
+  /** A run's time in the model. */
+  latency_ms?: number | null
+  /** A job's time, over its steps. */
+  duration_ms?: number | null
+  [key: string]: unknown
+}
+
+/** Every field an attempt or a step does not have is `null` and named here. */
+interface MissingFields {
+  missing_fields: string[]
+}
+
+/** One tool call of a run, in the order it was recorded. */
+export interface NativeAttemptStep extends MissingFields {
+  /** The call's `tool_use_id`. */
+  source_id: string | null
+  name: string | null
+  input: unknown
+  output: unknown
+  duration_ms: number | null
+  /** `null` for a call that worked. */
+  error: unknown
+  credited: false
+}
+
+/** One step of an Updraft job: a summary of one agent run, not of what it called. */
+export interface UpdraftAttemptStep extends MissingFields {
+  /** The agent run's `run_id`. */
+  source_id: string | null
+  kind: string | null
+  agent: string | null
+  adapter: string | null
+  model: string | null
+  effort: string | null
+  model_source: string | null
+  usage: AttemptUsage | null
+  outcome: string | null
+  verification_passed: boolean | null
+  publication: string | null
+  review: Record<string, unknown> | null
+  /** Whether the job is credited to this step. */
+  credited: boolean
+}
+
+interface AttemptBase extends MissingFields {
+  evidence_level: EvidenceLevel
+  identity: {
+    attempt_id: string | null
+    /** A benchmark's task, or the suite case a run answered. */
+    task_id: string | null
+    benchmark_id: string | null
+    /** A benchmark's team, or a run's model. */
+    arm: string | null
+    trial: number | null
+    repository: string | null
+    issue: number | null
+    kind: string | null
+  }
+  starting_revision: string | null
+  task_fingerprint: string | null
+  task_fingerprint_kind: 'prompt' | 'issue'
+  outcome: {
+    status: string | null
+    outcome: string | null
+    verification_passed: boolean | null
+    /** `not_attributable`: the job ended for a reason that was not its agent's. */
+    outcome_class: 'success' | 'failure' | 'unresolved' | 'not_attributable'
+  }
+  usage: AttemptUsage | null
+}
+
+export interface NativeAttempt extends AttemptBase {
+  source: 'native_run'
+  credited_step: null
+  steps: NativeAttemptStep[]
+}
+
+export interface UpdraftAttempt extends AttemptBase {
+  source: 'updraft_job'
+  /** The step that did the job's work, and who ran it. */
+  credited_step: {
+    index: number
+    source_id: string | null
+    kind: string | null
+    agent: string | null
+    model: string | null
+    effort: string | null
+  } | null
+  steps: UpdraftAttemptStep[]
+}
+
+export type Attempt = NativeAttempt | UpdraftAttempt
+
+export type AttemptFlagCode =
+  | 'same_attempt'
+  | 'different_task'
+  | 'unverifiable_task'
+  | 'different_starting_revision'
+  | 'unverifiable_starting_revision'
+  | 'mixed_evidence_levels'
+  | 'outcome_unresolved'
+
+/** Something mismatched (`error`), or that cannot be shown to match (`warning`). */
+export interface AttemptFlag {
+  code: AttemptFlagCode
+  severity: 'error' | 'warning'
+  message: string
+}
+
+/** `GET /attempts/compare`. Also the export document, exactly as answered. */
+export interface AttemptComparison {
+  /** Left, then right. */
+  attempts: [Attempt, Attempt]
+  flags: AttemptFlag[]
+  paired_conclusion: {
+    /** The most the pair supports: everything recorded, only how the two ended, or nothing. */
+    level: 'detailed' | 'outcome_only' | 'none'
+    allowed: boolean
+    /** The codes of the flags that refused a conclusion; empty when one is allowed. */
+    reasons: AttemptFlagCode[]
+  }
+}
+
+/* -------------------------------------------------------------------------- */
 /* Benchmark vs production (`/agent-jobs/benchmarks/{id}/production`, #98)     */
 /* -------------------------------------------------------------------------- */
 
@@ -2147,4 +2299,26 @@ export interface McpKeyCreate {
 export interface MintedMcpKey {
   key: string
   info: McpKey
+}
+
+/** Result of `backtest_selection` (`evals/optimize_backtest.py`, #118). A historical estimate. */
+export interface OptimizeBacktest {
+  split_at: string
+  training: { count: number; comparison_ids: string[]; from: string | null; to: string | null }
+  heldout: { count: number; comparison_ids: string[]; from: string | null; to: string | null }
+  feasible: boolean
+  selection: { selected_ids: string[] }
+  reasons: Array<{ code: string; message: string }>
+  exclusions: Array<{ evaluation_id: string | null; reason: string; link: string | null }>
+  heldout_results: {
+    regressions_total: number
+    detected: number
+    missed: number
+    detection_rate: number | null
+    detected_comparison_ids: string[]
+    missed_comparison_ids: string[]
+    missed_links: Array<{ evaluation_id: string; link: string }>
+  }
+  label: 'historical estimate'
+  is_estimate: true
 }

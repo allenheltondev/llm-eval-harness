@@ -13,9 +13,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { ToastProvider } from '@readysetcloud/ui'
 import type { RunDetail, RunSummary } from '../../../api'
+import { comparison } from '../../../components/__tests__/attemptFixture'
 
 const exportAllMock = vi.fn()
 const runsListMock = vi.fn()
+const compareMock = vi.fn()
 
 vi.mock('../../../api', async importOriginal => {
   const actual = await importOriginal<typeof import('../../../api')>()
@@ -23,6 +25,7 @@ vi.mock('../../../api', async importOriginal => {
     ...actual,
     api: {
       ...actual.api,
+      attempts: { compare: compareMock },
       runs: { ...actual.api.runs, exportAll: exportAllMock, list: runsListMock }
     }
   }
@@ -83,6 +86,9 @@ beforeEach(() => {
   exportAllMock.mockReset()
   runsListMock.mockReset()
   runsListMock.mockResolvedValue({ items: [], next_cursor: null })
+  // Unanswered unless a test is about the answer: the comparison is its own component's to test.
+  compareMock.mockReset()
+  compareMock.mockReturnValue(new Promise(() => {}))
   setFilters.mockClear()
   loadFirstPage.mockClear()
   loadMore.mockClear()
@@ -402,6 +408,46 @@ describe('HistoryPage: compare', () => {
     const compareView = screen.getByTestId('compare-view')
     const runDetails = within(compareView).getAllByTestId('run-detail-view')
     expect(runDetails.map(el => el.getAttribute('data-run-id'))).toEqual(['r2', 'r3'])
+  })
+})
+
+describe('HistoryPage: comparing two attempts', () => {
+  const run = (id: string) => ({ source: 'native_run', id })
+
+  it('compares the two runs picked, in the order picked, above each in full', async () => {
+    compareMock.mockResolvedValueOnce(comparison())
+    render(<HistoryPage />)
+    const checkboxes = screen.getAllByTestId('history-compare-checkbox')
+
+    fireEvent.click(checkboxes[1])
+    expect(screen.getByTestId('history-compare-hint')).toHaveTextContent('One attempt picked')
+    expect(compareMock).not.toHaveBeenCalled()
+    fireEvent.click(checkboxes[0])
+
+    expect(await screen.findByTestId('attempt-verdict')).toBeInTheDocument()
+    expect(compareMock.mock.calls.map(asked => asked.slice(0, 2))).toEqual([[run('r2'), run('r1')]])
+    expect(screen.queryByTestId('history-compare-hint')).not.toBeInTheDocument()
+    expect(screen.getByTestId('compare-view')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByTestId('compare-close-btn'))
+    expect(screen.queryByTestId('attempt-comparison')).not.toBeInTheDocument()
+  })
+
+  it('can pick, and unpick, a run opened by its link, which has no row to tick', () => {
+    render(<HistoryPage runId="run-from-an-evaluation" />)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Compare this attempt' }))
+    expect(screen.getByRole('button', { name: 'Picked to compare' })).toBeDisabled()
+    fireEvent.click(screen.getByRole('button', { name: 'Clear the attempt picked to compare' }))
+    expect(screen.queryByTestId('history-compare-hint')).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Compare this attempt' }))
+    fireEvent.click(screen.getAllByTestId('history-compare-checkbox')[0])
+
+    expect(compareMock.mock.calls[0].slice(0, 2)).toEqual([
+      run('run-from-an-evaluation'),
+      run('r1')
+    ])
   })
 })
 

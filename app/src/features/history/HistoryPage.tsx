@@ -1,6 +1,8 @@
 /**
  * The History tab: a filterable, paged list of past runs with a detail panel,
- * a two-run compare mode and an NDJSON export.
+ * a two-run compare mode and an NDJSON export. Two runs compare as attempts at
+ * a task: their recorded trajectories and what the pair supports first, then
+ * each run in full.
  *
  * Row selection state (detail vs. compare) lives here rather than in the
  * store — it is purely a view concern, and keeping it local means switching
@@ -21,7 +23,9 @@ import {
   SkeletonLoader,
   StatusBadge
 } from '@readysetcloud/ui'
+import AttemptComparisonView from '../../components/AttemptComparisonView'
 import { statusTone } from '../../components/status'
+import { downloadText } from '../../components/download'
 import { useNotify } from '../../components/notify'
 import { COST_ESTIMATE_NOTE, formatUsd } from '../../components/cost'
 import { api } from '../../api'
@@ -247,15 +251,7 @@ function ExportButton({ filters }: { filters: HistoryFilters }) {
     try {
       await api.runs.exportAll(filters, { onEvent: run => rows.push(run) })
       const ndjson = rows.map(run => JSON.stringify(run)).join('\n') + (rows.length > 0 ? '\n' : '')
-      const blob = new Blob([ndjson], { type: 'application/x-ndjson' })
-      const url = URL.createObjectURL(blob)
-      const anchor = document.createElement('a')
-      anchor.href = url
-      anchor.download = 'llm-eval-harness-runs.ndjson'
-      document.body.appendChild(anchor)
-      anchor.click()
-      anchor.remove()
-      URL.revokeObjectURL(url)
+      downloadText('llm-eval-harness-runs.ndjson', ndjson, 'application/x-ndjson')
       notify(`Exported ${rows.length.toLocaleString()} ${rows.length === 1 ? 'run' : 'runs'}`, {
         variant: 'success'
       })
@@ -580,6 +576,26 @@ export default function HistoryPage({ runId = null, onSelectRun }: HistoryPagePr
               </div>
             )}
 
+            {compareIds.length === 1 && (
+              <div
+                className="mb-3 flex flex-wrap items-center gap-2 text-sm text-muted-foreground"
+                data-testid="history-compare-hint"
+              >
+                <p role="status">
+                  One attempt picked to compare. Pick another: a second trial of the same case, or
+                  the same case with another model.
+                </p>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  aria-label="Clear the attempt picked to compare"
+                  onClick={() => setCompareIds([])}
+                >
+                  Clear
+                </Button>
+              </div>
+            )}
+
             {items.length > 0 && (
               <>
                 <div className="overflow-x-auto">
@@ -641,9 +657,31 @@ export default function HistoryPage({ runId = null, onSelectRun }: HistoryPagePr
       )}
 
       {comparing ? (
-        <CompareView runIds={[compareIds[0], compareIds[1]]} onClose={() => setCompareIds([])} />
+        <>
+          <AttemptComparisonView
+            left={{ source: 'native_run', id: compareIds[0] }}
+            right={{ source: 'native_run', id: compareIds[1] }}
+          />
+          <CompareView runIds={[compareIds[0], compareIds[1]]} onClose={() => setCompareIds([])} />
+        </>
       ) : (
-        selectedRunId && <RunDetailView key={selectedRunId} runId={selectedRunId} />
+        selectedRunId && (
+          <>
+            {/* A run opened by its link may not be in the list above, and so have no checkbox. */}
+            <div className="flex justify-end">
+              <Button
+                variant="secondary"
+                size="sm"
+                data-testid="history-compare-open-run"
+                disabled={compareIds.includes(selectedRunId)}
+                onClick={() => toggleCompare(selectedRunId, true)}
+              >
+                {compareIds.includes(selectedRunId) ? 'Picked to compare' : 'Compare this attempt'}
+              </Button>
+            </div>
+            <RunDetailView key={selectedRunId} runId={selectedRunId} />
+          </>
+        )
       )}
     </div>
   )
