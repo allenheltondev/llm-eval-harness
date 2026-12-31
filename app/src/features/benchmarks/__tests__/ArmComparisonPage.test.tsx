@@ -328,6 +328,17 @@ describe('ArmComparisonPage', () => {
     expect(benchGroupings.tag).toHaveBeenLastCalledWith([{ task_id: 'a-1', clear: ['tier'] }])
   })
 
+  it('shows a cleared type as untagged and counts it', async () => {
+    const base = comparison()
+    const [first, second] = base.tasks
+    await open({
+      ...base,
+      tasks: [{ ...first, issue_type: { value: null, source: 'manual' } }, second]
+    })
+    expect(screen.getByLabelText('a-1 type')).toHaveDisplayValue('untagged')
+    expect(card('arm-by-issue_type')).toHaveTextContent('1 issues are untagged.')
+  })
+
   it('saves a repository when it changed, and only then', async () => {
     await open()
     const input = screen.getByLabelText('a-2 repository')

@@ -25,7 +25,7 @@ from nimbus.agentjobs.groupings import (
     task_metadata,
 )
 from nimbus.agentjobs.store import AgentJobStore
-from nimbus.errors import BadRequestError
+from nimbus.errors import BadRequestError, ConflictError
 from tests import arm_fixture
 from tests.fake_table import FakeTable
 from tests.test_mcpserver_reads import (  # noqa: F401 - fixtures
@@ -519,6 +519,88 @@ def test_untagged_fields_come_from_the_bench_or_stay_untagged():
     assert of(None, []) == [None, None, None]
     assert of({"difficulty": "hard", "tags": ["api"]}, ["easy"]) == [None, "hard", "backend"]
     assert of({"tags": ["ui", "e2e"]}, ["easy", "hard"]) == [None, None, None]
+
+
+def test_a_cleared_field_stays_untagged_whatever_the_bench_says():
+    store = GroupingStore(FakeTable())
+    bench = {"repository": "a/b", "task": {"tags": ["api"]}, "arm_tiers": ["easy"]}
+    assert task_metadata(None, **bench)["issue_type"]["value"] == "backend"
+
+    store.save_tags(TagBatch(tasks=[{"task_id": "t", "clear": ["issue_type", "tier"]}]))
+    found = task_metadata(store.tags()["t"], **bench)
+    assert found["issue_type"] == {"value": None, "source": "manual"}
+    assert found["tier"] == {"value": None, "source": "manual"}
+
+    backfill = TagBatch(source="backfill", tasks=[{"task_id": "t", "issue_type": "ui"}])
+    assert store.save_tags(backfill)["kept_manual"] == [{"task_id": "t", "field": "issue_type"}]
+    store.save_tags(TagBatch(tasks=[{"task_id": "t", "issue_type": "ui"}]))
+    assert task_metadata(store.tags()["t"], **bench)["issue_type"]["value"] == "ui"
+
+
+class _Interleaved(FakeTable):
+    """Runs ``between`` once, after the next read and before the write that follows it."""
+
+    between: Any = None
+
+    def _then(self, answer: dict[str, Any]) -> dict[str, Any]:
+        run, self.between = self.between, None
+        if run:
+            run()
+        return answer
+
+    def get_item(self, **query: Any) -> dict[str, Any]:
+        return self._then(super().get_item(**query))
+
+    def query(self, **query: Any) -> dict[str, Any]:
+        return self._then(super().query(**query))
+
+
+@pytest.mark.parametrize("tagged", [False, True])
+def test_a_backfill_keeps_a_correction_made_while_it_ran(tagged):
+    table = _Interleaved()
+    store = GroupingStore(table)
+    if tagged:
+        store.save_tags(TagBatch(source="backfill", tasks=[{"task_id": "t", "tier": "easy"}]))
+    correction = TagBatch(tasks=[{"task_id": "t", "tier": "hard"}])
+    table.between = lambda: store.save_tags(correction)
+    fields = {"task_id": "t", "tier": "medium", "issue_type": "ui"}
+    answer = store.save_tags(TagBatch(source="backfill", tasks=[fields]))
+
+    record = store.tags()["t"]
+    assert answer == {"tasks": [record], "kept_manual": [{"task_id": "t", "field": "tier"}]}
+    assert {f: (v["value"], v["source"]) for f, v in record["fields"].items()} == {
+        "tier": ("hard", "manual"),
+        "issue_type": ("ui", "backfill"),
+    }
+    assert [(h["field"], h["to"]) for h in record["history"]][-2:] == [
+        ("tier", "hard"),
+        ("issue_type", "ui"),
+    ]
+
+
+def test_arms_saved_at_once_are_both_kept():
+    table = _Interleaved()
+    store = GroupingStore(table)
+    one, two = (
+        ArmGroup(id=id_, label=id_, family="f", family_label="F", teams=[id_]) for id_ in "ab"
+    )
+    table.between = lambda: store.save_arms([one])
+    store.save_arms([two])
+    assert {"a", "b"} <= set(store.arms().arms)
+
+
+def test_a_record_others_never_stop_writing_is_a_conflict():
+    table = _Interleaved()
+    store = GroupingStore(table)
+    tiers = ["easy", "hard"] * 20
+
+    def again() -> None:
+        store.save_tags(TagBatch(tasks=[{"task_id": "t", "tier": tiers.pop()}]))
+        table.between = again
+
+    table.between = again
+    with pytest.raises(ConflictError):
+        store.save_tags(TagBatch(tasks=[{"task_id": "t", "issue_type": "ui"}]))
 
 
 def test_groupings_are_one_tenants_and_an_unchanged_tag_is_not_written():

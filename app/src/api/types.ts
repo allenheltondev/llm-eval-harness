@@ -2362,7 +2362,7 @@ export interface BenchGroupings {
   issue_types: Record<string, string>
 }
 
-/** What to set on a task; `clear` takes fields back to untagged. */
+/** What to set on a task; `clear` leaves fields untagged, with nothing inferred in their place. */
 export interface TaskTagChange {
   task_id: string
   repo?: string

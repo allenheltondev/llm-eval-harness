@@ -499,7 +499,7 @@ function SlicesCard({
   const slices = comparison.slices[field]
   const families = comparison.families
   const inferred = comparison.tasks.filter(task => task[field].source === 'inferred').length
-  const untagged = comparison.tasks.filter(task => task[field].source === 'untagged').length
+  const untagged = comparison.tasks.filter(task => task[field].value === null).length
   return (
     <ChartCard
       id={`arm-by-${field}`}

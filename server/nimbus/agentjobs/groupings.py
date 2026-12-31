@@ -25,16 +25,17 @@ Nothing here changes a bench, a job, a grade or a merge decision.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal, Self
 
-from boto3.dynamodb.conditions import Key
+from boto3.dynamodb.conditions import Attr, Key
+from botocore.exceptions import ClientError
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from nimbus.agentjobs.grades import TASK_ID
 from nimbus.agentjobs.merges import BenchmarkId
-from nimbus.errors import BadRequestError, NotFoundError
+from nimbus.errors import BadRequestError, ConflictError, NotFoundError
 from nimbus.store import ddb_items
 from nimbus.tenants import DEFAULT_TENANT, listing
 
@@ -57,6 +58,8 @@ TAG_FIELDS = ("repo", "tier", "issue_type")
 #: The changes of a task's tags kept with it, newest last.
 MAX_TAG_HISTORY = 20
 MAX_TAGGED = 500
+#: Tries at one record that others keep writing before giving up.
+MAX_WRITE_TRIES = 10
 
 GroupId = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")]
 Text = Annotated[str, Field(min_length=1, max_length=500)]
@@ -217,7 +220,8 @@ class ArmMap:
 
 
 class TaskTags(_Model):
-    """What to set on one task: the fields given; ``clear`` takes fields back to untagged."""
+    """What to set on one task: the fields given. ``clear`` says a field has no value, which
+    is kept like one: it stands in place of what the bench would have it inferred as."""
 
     task_id: TaskId
     repo: Annotated[str, Field(pattern=r"^[\w.-]{1,100}(/[\w.-]{1,100})?$")] | None = None
@@ -264,7 +268,7 @@ def apply_tags(
             if before["value"] != value:
                 kept.append(field)
             continue
-        if (before or {}).get("value") == value and (before or {}).get("source") == source:
+        if before and (before["value"], before["source"]) == (value, source):
             continue
         history.append(
             {
@@ -275,10 +279,7 @@ def apply_tags(
                 "at": at,
             }
         )
-        if value is None:
-            fields.pop(field, None)
-        else:
-            fields[field] = {"value": value, "source": source, "at": at}
+        fields[field] = {"value": value, "source": source, "at": at}
     record = {"task_id": change.task_id, "fields": fields, "history": history[-MAX_TAG_HISTORY:]}
     return record, kept
 
@@ -302,7 +303,8 @@ def task_metadata(
 ) -> dict[str, dict[str, Any]]:
     """Each field's value and source for one task. Untagged fields come from the bench: its
     repository, the task's difficulty or else the one tier its arms were paired in, and an
-    issue type among the task's own tags. ``value`` is ``None`` when nothing says."""
+    issue type when the task's own tags name exactly one. ``value`` is ``None`` when
+    nothing says, or when somebody cleared the field (its ``source`` then says who)."""
     fields = (record or {}).get("fields") or {}
     task = task or {}
     tiers = set(arm_tiers)
@@ -337,6 +339,10 @@ def _now() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def _arms(record: Mapping[str, Any] | None) -> list[ArmGroup]:
+    return [ArmGroup.model_validate(arm) for arm in (record or {}).get("arms", [])]
+
+
 class GroupingStore:
     """One tenant's groupings on the shared table."""
 
@@ -344,14 +350,48 @@ class GroupingStore:
         self._table = table
         self._pk = listing(PARTITION, tenant)
 
+    def _item(self, sk: str) -> dict[str, Any]:
+        key = {"pk": self._pk, "sk": sk}
+        return self._table.get_item(Key=key, ConsistentRead=True).get("Item") or {}
+
     def _get(self, sk: str) -> dict[str, Any] | None:
-        item = self._table.get_item(Key={"pk": self._pk, "sk": sk}, ConsistentRead=True).get("Item")
-        return ddb_items.parse_json(item.get("group"), default=None) if item else None
+        return ddb_items.parse_json(self._item(sk).get("group"), default=None)
 
     def _put(self, sk: str, value: Mapping[str, Any]) -> None:
         self._table.put_item(
             Item={"pk": self._pk, "sk": sk, "group": ddb_items.dump_json(dict(value))}
         )
+
+    def _update(
+        self, sk: str, change: Callable[[dict[str, Any] | None], dict[str, Any]]
+    ) -> dict[str, Any]:
+        """Store what ``change`` makes of the record, unless another write came between the
+        read and this one: then ``change`` is made again, of what that write left."""
+        for _ in range(MAX_WRITE_TRIES):
+            item = self._item(sk)
+            before = ddb_items.parse_json(item.get("group"), default=None)
+            after = change(before)
+            if after == before:
+                return after
+            version = item.get("version")
+            try:
+                self._table.put_item(
+                    Item={
+                        "pk": self._pk,
+                        "sk": sk,
+                        "group": ddb_items.dump_json(after),
+                        "version": (version or 0) + 1,
+                    },
+                    ConditionExpression=Attr("version").not_exists()
+                    if version is None
+                    else Attr("version").eq(version),
+                )
+            except ClientError as exc:
+                if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                    raise
+                continue
+            return after
+        raise ConflictError("Others kept changing this grouping. Try again.", detail={"key": sk})
 
     def _all(self, prefix: str) -> list[dict[str, Any]]:
         query: dict[str, Any] = {
@@ -386,28 +426,34 @@ class GroupingStore:
         return value
 
     def arms(self) -> ArmMap:
-        return ArmMap(
-            ArmGroup.model_validate(arm) for arm in (self._get(ARMS_SK) or {}).get("arms", [])
-        )
+        return ArmMap(_arms(self._get(ARMS_SK)))
 
     def save_arms(self, arms: Iterable[ArmGroup]) -> ArmMap:
         """Add these arms, each replacing the one with its id; refused when a team would be
         in two."""
-        changed = ArmMap([*self.arms().arms.values(), *arms])
-        self._put(ARMS_SK, {"arms": changed.view(), "updated_at": _now()})
-        return changed
+        added, at = list(arms), _now()
+
+        def change(before: dict[str, Any] | None) -> dict[str, Any]:
+            return {"arms": ArmMap([*_arms(before), *added]).view(), "updated_at": at}
+
+        return ArmMap(_arms(self._update(ARMS_SK, change)))
 
     def tags(self) -> dict[str, dict[str, Any]]:
         return {record["task_id"]: record for record in self._all(TASK_PREFIX)}
 
     def save_tags(self, batch: TagBatch) -> dict[str, Any]:
         at = _now()
-        current = self.tags()
-        records, kept = [], []
-        for change in batch.tasks:
-            record, left = apply_tags(current.get(change.task_id), change, batch.source, at)
-            if record != current.get(change.task_id):
-                self._put(TASK_PREFIX + change.task_id, record)
-            records.append(record)
-            kept += [{"task_id": change.task_id, "field": field} for field in left]
+        records: list[dict[str, Any]] = []
+        kept: list[dict[str, str]] = []
+        for tags in batch.tasks:
+            left: list[str] = []
+
+            def change(
+                before: dict[str, Any] | None, tags: TaskTags = tags, left: list[str] = left
+            ) -> dict[str, Any]:
+                record, left[:] = apply_tags(before, tags, batch.source, at)
+                return record
+
+            records.append(self._update(TASK_PREFIX + tags.task_id, change))
+            kept += [{"task_id": tags.task_id, "field": field} for field in left]
         return {"tasks": records, "kept_manual": kept}

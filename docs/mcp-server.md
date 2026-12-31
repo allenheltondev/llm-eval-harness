@@ -293,8 +293,13 @@ Three groupings, all editable, decide what is compared:
   medium and hard; Kiro+Ergo ran in all three. A team named after its model is recognized and
   marked `inferred`.
 * **Task tags** (`tag_bench_tasks`): `repo`, `tier` and `issue_type` (`ui`, `algorithm`,
-  `backend` or `integration`). An untagged repo or tier is inferred from the benchmark and
-  marked so. An issue type never is: it stays `untagged` until somebody says.
+  `backend` or `integration`). A field nobody set is inferred from the benchmark and
+  marked `inferred`: the repo from its repository, the tier from the task's difficulty or the
+  tier its arms were paired in, and the issue type from the task's own tags. Tags that name
+  exactly one type set it (`api` gives `backend`); tags that name none, or several, leave the
+  issue `untagged`. Check the `inferred` types before reading slices ahead of a backfill.
+  `clear` leaves a field untagged and is itself a correction: nothing is inferred in its
+  place, and a backfill does not fill it.
 
 To load a classification made elsewhere, send it once as a backfill. Corrections made in the
 app or with `source: "manual"` survive any later one:

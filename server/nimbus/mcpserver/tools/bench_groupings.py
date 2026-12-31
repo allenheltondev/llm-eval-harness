@@ -179,7 +179,8 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             "Set or correct tasks' repo, tier (easy, medium, hard) and issue_type (ui; "
             "algorithm: algorithm or data logic; backend: backend, API or persistence; "
             "integration: integration, E2E or full-stack). Only the fields given change; clear "
-            "takes one back to untagged. Use a classification the user gave you, never one "
+            "leaves one untagged, whatever the benchmark would have it inferred as. Use a "
+            "classification the user gave you, never one "
             "guessed from titles. Changes no benchmark, grade or merge decision."
         ),
         annotations=WRITE,
