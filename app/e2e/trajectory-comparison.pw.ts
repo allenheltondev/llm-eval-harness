@@ -15,7 +15,7 @@ import { configureWorkbench, gotoTab } from './helpers'
  * behaviour, verified by `server/tests/test_trajectory_verification.py`; the
  * panel only renders their controls so far.
  */
-const MODEL_ID = 'fake.model-v1-traj'
+let modelCounter = 0
 const SENTINEL = 'SENTINEL-SECRET-d41d8cd98f00b204'
 
 function attempt(over: Record<string, unknown>) {
@@ -68,12 +68,15 @@ async function mockCompare(page: Page, body: unknown, status = 200) {
 
 /** Two native runs from the fake model, both ticked in History. */
 async function openComparePanel(page: Page) {
+  const MODEL_ID = `fake.model-v1-traj-${++modelCounter}`
   await page.goto('/')
   for (const prompt of ['Synthetic trajectory run one.', 'Synthetic trajectory run two.']) {
     await configureWorkbench(page, { modelId: MODEL_ID, userPrompt: prompt })
     await page.getByRole('button', { name: 'Run' }).click()
     await expect(page.getByTestId('run-status-badge')).toHaveText('Completed', { timeout: 15000 })
   }
+  const toggle = page.getByRole('button', { name: 'Toggle navigation' })
+  if (await toggle.isVisible()) await toggle.click()
   await gotoTab(page, 'History')
   await page.getByTestId('history-filter-model').fill(MODEL_ID)
   const rows = page.getByTestId('history-row').filter({ hasText: MODEL_ID })
