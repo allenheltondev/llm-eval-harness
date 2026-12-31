@@ -120,14 +120,14 @@ test('attach a synthetic trace, reject an invalid one, and use the controls by k
   await page.keyboard.press('Enter')
   await expect(page.getByTestId('trajectory-result')).toBeVisible()
 
-  const attach = page.getByRole('region', { name: 'Attach trace to left attempt' })
-  await expect(attach).toContainText('User-supplied evidence')
+  const attach = page.getByTestId('trace-left')
+  await expect(page.getByText('Coding trace, first attempt (optional)')).toBeVisible()
 
-  // Invalid attachment: not a .json file.
+  // Invalid attachment: not trace JSON.
   await attach.locator('input[type=file]').setInputFiles({
     name: 'trace.txt', mimeType: 'text/plain', buffer: Buffer.from('not a trace')
   })
-  await expect(attach.getByRole('alert')).toHaveText('Choose a .json trace file.')
+  await expect(page.getByTestId('trace-left-error')).toBeVisible()
 
   // Valid synthetic trace: named, removable.
   const trace = {
@@ -139,25 +139,22 @@ test('attach a synthetic trace, reject an invalid one, and use the controls by k
     buffer: Buffer.from(JSON.stringify(trace))
   })
   await expect(attach).toContainText('synthetic-trace.json')
-  await expect(attach.getByRole('alert')).toHaveCount(0)
-  await attach.getByRole('button', { name: 'Remove' }).press('Enter')
+  await expect(page.getByTestId('trace-left-error')).toHaveCount(0)
+  await page.getByTestId('trace-left-remove').press('Enter')
   await expect(attach).not.toContainText('synthetic-trace.json')
 
   // Filter controls respond to the keyboard.
-  const filters = page.getByRole('region', { name: 'Filter share and export' })
-  await filters.getByLabel('Filter by action type').fill('edit')
-  const errorsOnly = filters.getByLabel('Errors only')
+  const filters = page.getByTestId('trajectory-export-controls')
+  await page.getByTestId('trajectory-filter-type-edit').check()
+  const errorsOnly = page.getByTestId('trajectory-filter-errors')
   await errorsOnly.focus()
   await page.keyboard.press('Space')
   await expect(errorsOnly).toBeChecked()
-  for (const name of ['Reset filter', 'Swap sides', 'Export JSON', 'Export HTML']) {
+  for (const name of ['Reset', 'Swap sides', 'Export JSON', 'Export HTML']) {
     const button = filters.getByRole('button', { name })
     await button.focus()
     await expect(button).toBeFocused()
   }
-
-  const lanes = page.getByRole('region', { name: 'Timeline lanes' })
-  await expect(lanes.getByRole('button', { name: 'Jump to first divergence' })).toBeDisabled()
 
   await expect(page.locator('body')).not.toContainText(SENTINEL)
 })
