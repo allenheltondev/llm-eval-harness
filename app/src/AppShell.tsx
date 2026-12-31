@@ -29,6 +29,7 @@ import HistoryPage from './features/history/HistoryPage'
 import SettingsPage from './features/settings/SettingsPage'
 import ToolsPage from './features/tools/ToolsPage'
 import WorkbenchPage from './features/workbench/WorkbenchPage'
+import ArmComparisonPage from './features/benchmarks/ArmComparisonPage'
 import BenchmarksPage from './features/benchmarks/BenchmarksPage'
 import { parseRoute, routeHash, useHashRoute, type Route, type TabId } from './routing'
 
@@ -206,6 +207,14 @@ function TabPage({ route, navigate }: { route: Route; navigate: (next: Route) =>
         />
       )
     case 'benchmarks':
+      if (route.armSetId !== undefined) {
+        return (
+          <ArmComparisonPage
+            setId={route.armSetId || null}
+            onSelectSet={id => navigate({ tab: 'benchmarks', armSetId: id })}
+          />
+        )
+      }
       return (
         <BenchmarksPage
           benchmarkId={route.benchmarkId ?? null}

@@ -179,3 +179,11 @@ export {
   type McpKeyActions,
   type McpKeyStore
 } from './mcpKeyStore'
+
+export {
+  useArmComparisonStore,
+  INITIAL_ARM_COMPARISON_STATE,
+  type ArmComparisonStateData,
+  type ArmComparisonActions,
+  type ArmComparisonStore
+} from './armComparisonStore'

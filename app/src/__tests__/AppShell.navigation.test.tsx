@@ -48,6 +48,20 @@ vi.mock('../features/history/HistoryPage', () => ({
   )
 }))
 
+vi.mock('../features/benchmarks/ArmComparisonPage', () => ({
+  default: ({
+    setId,
+    onSelectSet
+  }: {
+    setId: string | null
+    onSelectSet: (id: string) => void
+  }) => (
+    <button type="button" onClick={() => onSelectSet('m-5')}>
+      arms of {setId ?? 'no set'}
+    </button>
+  )
+}))
+
 const { default: AppShell } = await import('../AppShell')
 
 beforeEach(() => {
@@ -179,5 +193,13 @@ describe('AppShell mobile menu', () => {
     fireEvent.click(screen.getByRole('button', { name: 'pick evaluation' }))
 
     expectMenuClosed()
+  })
+
+  it('opens the arm comparison, and a set picked there', () => {
+    render(<AppShell />)
+    go('#/bench-arms')
+    fireEvent.click(screen.getByRole('button', { name: 'arms of no set' }))
+    expect(window.location.hash).toBe('#/bench-arms/m-5')
+    expect(screen.getByRole('button', { name: 'arms of m-5' })).toBeInTheDocument()
   })
 })

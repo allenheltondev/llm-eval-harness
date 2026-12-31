@@ -166,6 +166,11 @@ benchmark or record what its ranking rests on.
 | `grade_bench` | `bench:write` | Grade a bench's finished jobs (or one task's) by their hidden tests on this stack, on a MicroVM per job. Answers at once; call again to follow it and to record the grades that are ready. Replaces a grade only when it is stale and `regrade_reason` says why. See [Grading finished jobs on the stack](agent-jobs.md#grading-finished-jobs-on-the-stack). |
 | `list_bench_suites` / `get_bench_suite` | `suites:read` | Stored benchmark suites; one suite's revisions, or one version whole. |
 | `compare_benchmarks` | `suites:read` | Whether benchmarks can be compared, decided from what their jobs ran: each task on the same base commit and issue text everywhere, and one reviewer. |
+| `compare_bench_arms` | `bench:read` | Every arm and model family over a canonical set, or over `benchmark_ids`, as one result: submitted mean, reliability-adjusted mean, full passes, cell states with reasons, cost coverage, duration, merge wins, slices by tier, repo and issue type, and paired differences with bootstrap intervals. See [Several benchmarks as one](#several-benchmarks-as-one). |
+| `list_bench_groupings` | `bench:read` | What `compare_bench_arms` groups by: canonical sets, arms and tagged tasks, with where each tag came from. |
+| `save_bench_set` | `bench:write` | Name the benchmarks that are one result, which supersedes which, and those left out (a pilot) with why. Replaces the whole set. |
+| `save_bench_arms` | `bench:write` | Say which teams are one arm, its model family and its paired tier. |
+| `tag_bench_tasks` | `bench:write` | Set or correct tasks' repo, tier and issue type. A `backfill` never replaces a manual correction. |
 | `list_suite_runs` | `suites:read` | The benchmarks launched from a suite version. |
 | `save_bench_suite` | `suites:write` | A new suite version from a stored bench, an earlier version (next revision or clone) or an exported document. Its hash covers each task's grading fixture and the version's `grading`: changing any fixture field is a new version. Never changes a version; spends nothing. |
 
@@ -271,6 +276,52 @@ reported count independently, returning null when none were supplied. The existi
 `tool_error_rate` uses only primary steps reporting both counts, so check its `jobs`
 before interpreting its denominator. A current hidden-test grade
 determines a decided trial's `outcome`. Excluded and pending trials keep their status.
+
+## Several benchmarks as one
+
+`compare_bench_arms` (`GET /bench-arm-comparison`) reads several finished benchmarks as one
+result. The app draws it at `#/bench-arms`. It changes no bench, job, grade or merge decision.
+Three groupings, all editable, decide what is compared:
+
+* **Canonical sets** (`save_bench_set`): the benchmarks that count, those left out with a
+  reason, and `supersedes`, which says whose cells count when two benchmarks ran the same
+  task. Without it the benchmark created last counts, and `warnings` says so. The cells that
+  gave way are counted in `duplicates`. A set is not a [suite](#tools), which is one
+  repository's tasks before they run.
+* **Arms** (`save_bench_arms`): which teams are one arm, its family and the tier it was paired
+  in. Mistral Nano, Flash and Flash-max are paired with Claude Haiku, Sonnet and Opus on easy,
+  medium and hard; Kiro+Ergo ran in all three. A team named after its model is recognized and
+  marked `inferred`.
+* **Task tags** (`tag_bench_tasks`): `repo`, `tier` and `issue_type` (`ui`, `algorithm`,
+  `backend` or `integration`). A field nobody set is inferred from the benchmark and
+  marked `inferred`: the repo from its repository, the tier from the task's difficulty or the
+  tier its arms were paired in, and the issue type from the task's own tags. Tags that name
+  exactly one type set it (`api` gives `backend`); tags that name none, or several, leave the
+  issue `untagged`. Check the `inferred` types before reading slices ahead of a backfill.
+  `clear` leaves a field untagged and is itself a correction: nothing is inferred in its
+  place, and a backfill does not fill it.
+
+To load a classification made elsewhere, send it once as a backfill. Corrections made in the
+app or with `source: "manual"` survive any later one:
+
+```json
+{"source": "backfill", "tasks": [{"task_id": "acme-12", "tier": "easy", "issue_type": "ui"}]}
+```
+
+**Scores.** A cell's score is the share of its task's hidden tests that passed.
+`submitted_mean` averages graded submissions only. `reliability_adjusted` also counts every
+cell with no submission as 0, whatever the cause; `attributable_adjusted` does so only for
+those the arm itself failed. Pending and ungraded cells are in neither, and `left_out` counts
+them.
+
+**States.** Each cell is `submitted`, `failed`, `not_run`, `not_attributable` (the
+infrastructure stopped it), `unresolved` or `pending`, and `reasons` says why. An arm has
+`ranking_eligible: false` while any of its jobs did not report a model or an effort, or
+remains ungraded: show its numbers, and do not rank it.
+
+**Pairs.** A difference is taken issue by issue, between arms that ran the same base commit
+and issue text; the rest are counted in `not_comparable_tasks`. The 95% interval resamples
+issues, not trials, and is not adjusted for the number of pairs.
 
 ## Grading evidence
 

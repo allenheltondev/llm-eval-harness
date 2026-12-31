@@ -655,6 +655,27 @@ describe('api.benches', () => {
   })
 })
 
+describe('api.benchGroupings', () => {
+  it('reads and writes the groupings and compares a set', async () => {
+    const spy = mockFetch(
+      jsonResponse({ sets: [] }),
+      jsonResponse({ set_id: 'm5' }),
+      jsonResponse({}),
+      jsonResponse({ type: 'arm_comparison' })
+    )
+
+    await api.benchGroupings.get()
+    await api.benchGroupings.saveSet({ set_id: 'm5', benchmark_ids: ['a'] })
+    await api.benchGroupings.tag([{ task_id: 't', tier: 'easy' }])
+    await api.benchGroupings.compare('m5')
+
+    expect(methodsOf(spy)).toEqual(['GET', 'PUT', 'POST', 'GET'])
+    expect(urlOf(spy, 1)).toBe(`${BASE}/bench-groupings/set`)
+    expect(urlOf(spy, 2)).toBe(`${BASE}/bench-groupings/tasks`)
+    expect(urlOf(spy, 3)).toBe(`${BASE}/bench-arm-comparison?set=m5`)
+  })
+})
+
 describe('api.suites', () => {
   it('lists, reads, saves, lists benchmarks of and launches suite versions', async () => {
     const spy = mockFetch(

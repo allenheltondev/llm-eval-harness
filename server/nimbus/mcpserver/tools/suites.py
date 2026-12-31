@@ -176,7 +176,8 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
         title="List benchmark suites",
         description=(
             "Every benchmark suite's latest version (id, revision, hash, task count; no "
-            "tasks), most recently revised first. Use get_bench_suite for one suite."
+            "tasks), most recently revised first. Use get_bench_suite for one suite. Finished "
+            "benchmarks grouped to be read together are canonical sets: list_bench_groupings."
         ),
         annotations=READ,
         requires=deployed_table,

@@ -358,6 +358,139 @@ function barPath(x: number, y: number, w: number, h: number): string {
 }
 
 /* -------------------------------------------------------------------------- */
+/* Two bars a row: what was submitted, and what asking got you                */
+/* -------------------------------------------------------------------------- */
+
+export interface GroupedBarRow {
+  key: string
+  label: string
+  /** Drawn solid. */
+  first: number | null
+  /** Drawn pale with an outline, under the first. */
+  second: number | null
+  slot: number | null
+  annotation: string
+  /** Under the bars: what they rest on, and what did not run. */
+  note: string
+  tooltip: ReactNode
+}
+
+/** Pairs of horizontal bars on a shared [0, 1] axis, each row saying what it rests on. */
+export function GroupedBarChart({ rows, ariaLabel }: { rows: GroupedBarRow[]; ariaLabel: string }) {
+  const { ref, width } = useWidth()
+  const { handlers, layer } = useTooltip()
+  const rowHeight = 50
+  const bar = 10
+  const top = 8
+  const axis = 22
+  const left = labelWidth(
+    rows.map(row => row.label),
+    width
+  )
+  const right = annotationWidth(
+    rows.map(row => row.annotation),
+    width
+  )
+  const plot = Math.max(40, width - left - right)
+  const x = (value: number) => left + value * plot
+  const height = top + rows.length * rowHeight + axis
+  return (
+    <div ref={ref} className="relative">
+      <svg width={width} height={height} role="img" aria-label={ariaLabel} className="block">
+        {(plot < 220 ? [0, 0.5, 1] : [0, 0.25, 0.5, 0.75, 1]).map(tick => (
+          <g key={tick}>
+            <line x1={x(tick)} x2={x(tick)} y1={top} y2={height - axis} stroke={GRID} />
+            <text x={x(tick)} y={height - 6} textAnchor="middle" fontSize={11} fill={INK_2}>
+              {pct(tick)}
+            </text>
+          </g>
+        ))}
+        {rows.map((row, index) => {
+          const y = top + index * rowHeight + 4
+          const color = familyColor(row.slot)
+          const bars = [
+            { value: row.first, y, props: { fill: color } },
+            {
+              value: row.second,
+              y: y + bar + 2,
+              props: { fill: color, fillOpacity: 0.3, stroke: color, strokeWidth: 1 }
+            }
+          ]
+          return (
+            <g
+              key={row.key}
+              {...handlers(x(row.first ?? 0), y, row.tooltip)}
+              aria-label={`${row.label}: ${row.annotation}, ${row.note}`}
+            >
+              <rect x={0} y={y - 4} width={width} height={rowHeight} fill="transparent" />
+              <text x={left - 8} y={y + bar + 5} textAnchor="end" fontSize={12} fill={INK}>
+                {row.label}
+              </text>
+              {bars.map(
+                (each, position) =>
+                  each.value !== null &&
+                  each.value > 0 && (
+                    <path
+                      key={position}
+                      d={barPath(left, each.y, x(each.value) - left, bar)}
+                      {...each.props}
+                    />
+                  )
+              )}
+              <text
+                x={left + plot + 10}
+                y={y + bar + 5}
+                fontSize={12}
+                fill={INK}
+                style={{ fontVariantNumeric: 'tabular-nums' }}
+              >
+                {row.annotation}
+              </text>
+              <text
+                x={left + 4}
+                y={y + 2 * bar + 15}
+                fontSize={11}
+                fill={INK_2}
+                paintOrder="stroke"
+                stroke={SURFACE}
+                strokeWidth={3}
+              >
+                {row.note}
+              </text>
+            </g>
+          )
+        })}
+        <line x1={left} x2={left} y1={top} y2={height - axis} stroke={INK_2} />
+      </svg>
+      {layer}
+    </div>
+  )
+}
+
+/** What the two bars are, in a neutral ink: the color beside a row is its family. */
+export function GroupedBarLegend({ first, second }: { first: string; second: string }) {
+  return (
+    <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
+      {[
+        { label: first, style: { background: INK_2 } },
+        {
+          label: second,
+          style: {
+            border: `1px solid ${INK_2}`,
+            background: 'rgb(var(--muted-foreground) / 0.3)'
+          }
+        }
+      ].map(item => (
+        <span key={item.label} className="inline-flex items-center gap-1.5">
+          <span aria-hidden className="inline-block h-2.5 w-4 rounded-sm" style={item.style} />
+          {item.label}
+        </span>
+      ))}
+    </div>
+  )
+}
+
+/* -------------------------------------------------------------------------- */
 /* Range rows (p50 to p90)                                                    */
 /* -------------------------------------------------------------------------- */
 

@@ -41,6 +41,7 @@ from nimbus.mcpserver.shared import (
 from nimbus.mcpserver.tools import (
     agent_jobs,
     bench_dispatch,
+    bench_groupings,
     bench_reports,
     evals,
     history,
@@ -70,7 +71,8 @@ INSTRUCTIONS = (
     "or compared by model over a window. Nimbus measures and never configures Updraft: "
     "change agents, teams, workflows and routing with Updraft's own tools, then measure the "
     "change here, with compare_agent_jobs over the windows before and after it or a "
-    "benchmark. "
+    "benchmark. compare_bench_arms reads several benchmarks as one result, through the canonical "
+    "sets, arm groups and task tags list_bench_groupings shows. "
     "Dispatching spends money on Updraft: run preflight_bench first, show the user its "
     "cost, blockers and warnings, and dispatch only with their confirmation. Starting runs "
     "and evaluations spends money on model calls. Every change goes through the same API "
@@ -86,6 +88,7 @@ TOOL_MODULES: list[tuple[str, ModuleType]] = [
     ("evals", evals),
     ("history", history),
     ("bench", bench_reports),
+    ("bench", bench_groupings),
     ("bench", bench_dispatch),
     ("bench", agent_jobs),
     ("suites", suites),
