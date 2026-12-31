@@ -575,6 +575,23 @@ describe('api.guardrails', () => {
   })
 })
 
+describe('api.attempts', () => {
+  it('names each side and where it was recorded, encoding a job’s id', async () => {
+    const spy = mockFetch(jsonResponse({ attempts: [], flags: [] }))
+
+    await api.attempts.compare(
+      { source: 'native_run', id: 'run 1' },
+      { source: 'updraft_job', id: 'updraft-prod#job-1' }
+    )
+
+    expect(urlOf(spy)).toBe(
+      `${BASE}/attempts/compare?left_source=native_run&left=run+1` +
+        '&right_source=updraft_job&right=updraft-prod%23job-1'
+    )
+    expect(methodsOf(spy)).toEqual(['GET'])
+  })
+})
+
 describe('api.benchmarks', () => {
   it('lists benchmarks and fetches one report, the benchmark id escaped', async () => {
     const spy = mockFetch(

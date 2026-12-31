@@ -6,13 +6,15 @@
  * offered for them.
  */
 
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Alert, Button, Card, CardBody, CardHeader } from '@readysetcloud/ui'
 import { api } from '../api'
 import type { TrajectoryAttempt, TrajectoryComparison, TrajectorySource } from '../api'
 import TrajectoryMetricsTable from './TrajectoryMetricsTable'
 import { exampleTrace, validateTraceText } from './trajectoryTrace'
 import type { TraceAttachment, TraceError } from './trajectoryTrace'
+import TrajectoryExportControls, { type TrajectoryFilterState } from './TrajectoryExportControls'
+import { filterComparison, swapComparison } from './trajectoryExport'
 
 export interface TrajectorySideSelection {
   source: TrajectorySource
@@ -275,6 +277,31 @@ export default function TrajectoryComparePanel({
     right: null
   })
   const [error, setError] = useState<string | null>(null)
+  const [filters, setFilters] = useState<TrajectoryFilterState>({
+    actionTypes: [],
+    file: '',
+    errorsOnly: false
+  })
+  const [swapped, setSwapped] = useState(false)
+
+  // The displayed comparison applies the same engine as the CLI (#126):
+  // filter first, then swap, so the UI and
+  // `python -m nimbus.agentjobs.trajectory_export` agree on any document.
+  const displayed = useMemo(() => {
+    if (!result) return null
+    let doc: unknown = filterComparison(result, {
+      action_types: filters.actionTypes,
+      file: filters.file,
+      errors_only: filters.errorsOnly
+    })
+    if (swapped) doc = swapComparison(doc)
+    return doc as TrajectoryComparison
+  }, [result, filters, swapped])
+
+  function resetView() {
+    setFilters({ actionTypes: [], file: '', errorsOnly: false })
+    setSwapped(false)
+  }
 
   // A new prefilled selection (two runs ticked in History) replaces the old.
   const initialKey = JSON.stringify([initialLeft, initialRight])
@@ -370,9 +397,9 @@ export default function TrajectoryComparePanel({
             {error}
           </Alert>
         )}
-        {result && (
+        {displayed && (
           <div className="space-y-4" data-testid="trajectory-result">
-            {result.flags.map(flag => (
+            {displayed.flags.map(flag => (
               <Alert
                 key={flag.code + flag.message}
                 variant={flag.severity === 'mismatch' ? 'error' : 'info'}
@@ -381,14 +408,22 @@ export default function TrajectoryComparePanel({
               </Alert>
             ))}
             <p className="text-sm" data-testid="trajectory-conclusion">
-              {result.paired_conclusion.allowed
-                ? `Paired conclusion supported: ${result.paired_conclusion.level.replace('_', ' ')}.`
+              {displayed.paired_conclusion.allowed
+                ? `Paired conclusion supported: ${displayed.paired_conclusion.level.replace('_', ' ')}.`
                 : 'No paired conclusion is supported for this pair.'}
             </p>
-            {result.metrics && <TrajectoryMetricsTable metrics={result.metrics} />}
+            <TrajectoryExportControls
+              comparison={displayed}
+              filters={filters}
+              swapped={swapped}
+              onFiltersChange={setFilters}
+              onToggleSwap={() => setSwapped(current => !current)}
+              onReset={resetView}
+            />
+            {displayed.metrics?.rows && <TrajectoryMetricsTable metrics={displayed.metrics} />}
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-              <AttemptView attempt={result.attempts[0]} />
-              <AttemptView attempt={result.attempts[1]} />
+              <AttemptView attempt={displayed.attempts[0]} />
+              <AttemptView attempt={displayed.attempts[1]} />
             </div>
           </div>
         )}

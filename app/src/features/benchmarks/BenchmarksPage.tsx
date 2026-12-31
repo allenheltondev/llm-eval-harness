@@ -5,7 +5,8 @@
  * weighs them: is it as good (quality, and against the baseline), what does it
  * cost and how long does it take, can it be trusted with tools, does it hold up
  * on big inputs and hard tasks, and where exactly did each arm pass or fail.
- * Every chart can be swapped for the same numbers as a table.
+ * Every chart can be swapped for the same numbers as a table. From a task, any two
+ * attempts at it can be compared: what each one's trajectory recorded, side by side.
  */
 
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
@@ -25,6 +26,7 @@ import {
 } from '@readysetcloud/ui'
 import type { BenchmarkReport, BenchmarkTaskRan } from '../../api'
 import { selectBaseline, useBenchmarkStore } from '../../stores'
+import AttemptPicker from './AttemptPicker'
 import { BenchEditor, NewBenchForm } from './BenchBuilder'
 import ProductionCard from './ProductionCard'
 import { SuitesPanel } from './SuitesPanel'
@@ -35,6 +37,7 @@ import {
   basisText,
   duration,
   familySlots,
+  firstPair,
   frontier,
   headlineLabel,
   headlineOf,
@@ -858,6 +861,31 @@ function TierCard({ report, label }: { report: BenchmarkReport; label: string })
 const STATUSES: CellStatus[] = ['pass', 'fail', 'tie', 'error', 'pending', 'excluded']
 
 function TasksCard({ report }: { report: BenchmarkReport }) {
+  /** The task whose attempts are being compared, if any. */
+  const [comparing, setComparing] = useState<string | null>(null)
+  const pair = comparing === null ? null : firstPair(report, comparing)
+  return (
+    <>
+      <TasksTable report={report} onCompare={setComparing} />
+      {pair && (
+        <AttemptPicker
+          key={comparing}
+          report={report}
+          first={pair}
+          onClose={() => setComparing(null)}
+        />
+      )}
+    </>
+  )
+}
+
+function TasksTable({
+  report,
+  onCompare
+}: {
+  report: BenchmarkReport
+  onCompare: (taskId: string) => void
+}) {
   const rows = taskRows(report)
   const shown = STATUSES.filter(status =>
     rows.some(row => row.cells.some(cell => cell.status === status))
@@ -900,6 +928,9 @@ function TasksCard({ report }: { report: BenchmarkReport }) {
                     {arm}
                   </th>
                 ))}
+                <th scope="col">
+                  <span className="sr-only">Compare attempts</span>
+                </th>
               </tr>
             </thead>
             <tbody>
@@ -910,7 +941,7 @@ function TasksCard({ report }: { report: BenchmarkReport }) {
                   out.push(
                     <tr key={`tier-${row.tier ?? 'none'}`}>
                       <th
-                        colSpan={report.arms.length + 1}
+                        colSpan={report.arms.length + 2}
                         scope="colgroup"
                         className="pt-2 text-left text-[11px] font-semibold uppercase tracking-wide text-muted-foreground"
                       >
@@ -937,6 +968,19 @@ function TasksCard({ report }: { report: BenchmarkReport }) {
                         </span>
                       </td>
                     ))}
+                    <td className="py-0.5 pl-2">
+                      {firstPair(report, row.taskId) && (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          aria-label={`Compare attempts at ${row.taskId}`}
+                          data-testid={`compare-attempts-${row.taskId}`}
+                          onClick={() => onCompare(row.taskId)}
+                        >
+                          Compare
+                        </Button>
+                      )}
+                    </td>
                   </tr>
                 )
                 return out

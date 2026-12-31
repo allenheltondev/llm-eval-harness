@@ -9,6 +9,8 @@
 import { http } from './http'
 import { getNdjson, streamNdjson, type StreamOptions } from './stream'
 import type {
+  AttemptComparison,
+  AttemptRef,
   BenchCreate,
   BenchDispatchResult,
   BenchmarkCatalog,
@@ -413,6 +415,32 @@ const benchmarks = {
 }
 
 /* -------------------------------------------------------------------------- */
+/* Two attempts side by side (#122)                                           */
+/* -------------------------------------------------------------------------- */
+
+const attempts = {
+  /**
+   * `GET /attempts/compare` -> what two attempts recorded, how they match, and what the pair
+   * supports. Either side may be a run or an agent job. Mismatched attempts are an answer, not
+   * an error; one the signed-in user may not see is a 403 `trajectory_restricted`.
+   */
+  compare: (
+    left: AttemptRef,
+    right: AttemptRef,
+    options: CallOptions = {}
+  ): Promise<AttemptComparison> =>
+    http.get<AttemptComparison>('/attempts/compare', {
+      query: {
+        left_source: left.source,
+        left: left.id,
+        right_source: right.source,
+        right: right.id
+      },
+      signal: options.signal
+    })
+}
+
+/* -------------------------------------------------------------------------- */
 /* Benches: benchmarks built in the app                                       */
 /* -------------------------------------------------------------------------- */
 
@@ -575,6 +603,7 @@ export const api = {
   runs,
   evaluations,
   guardrails,
+  attempts,
   benchmarks,
   benches,
   suites,
