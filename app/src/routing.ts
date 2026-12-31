@@ -12,6 +12,7 @@
  *   #/evals/compare/<id>,<id>[,<id>...]   (suite evaluations of different models, side by side)
  *   #/runs/<run id>          (the History tab, with that run open)
  *   #/benchmarks/<benchmark id>  (the Benchmarks tab, with that benchmark open)
+ *   #/bench-arms[/<canonical set id>]  (the Benchmarks tab, every arm across a set's benchmarks)
  */
 
 import { useCallback, useEffect, useState } from 'react'
@@ -40,6 +41,8 @@ export interface Route {
   runId?: string
   /** With `tab: 'benchmarks'` — the benchmark to open. */
   benchmarkId?: string
+  /** With `tab: 'benchmarks'` — the canonical set whose arms to compare; `''` for none yet. */
+  armSetId?: string
 }
 
 export const DEFAULT_ROUTE: Route = { tab: 'workbench' }
@@ -71,6 +74,7 @@ export function parseRoute(hash: string): Route {
       .filter((id): id is string => id !== undefined)
     return compareIds.length >= 2 ? { tab: 'evals', compareIds } : { tab: 'evals' }
   }
+  if (first === 'bench-arms') return { tab: 'benchmarks', armSetId: decode(second) ?? '' }
   if (first === 'benchmarks') {
     const benchmarkId = decode(second)
     return benchmarkId ? { tab: 'benchmarks', benchmarkId } : { tab: 'benchmarks' }
@@ -89,6 +93,9 @@ export function routeHash(route: Route): string {
   }
   if (route.tab === 'evals' && route.evaluationId) return evaluationHref(route.evaluationId)
   if (route.tab === 'history' && route.runId) return runHref(route.runId)
+  if (route.tab === 'benchmarks' && route.armSetId !== undefined) {
+    return armComparisonHref(route.armSetId)
+  }
   if (route.tab === 'benchmarks' && route.benchmarkId) {
     return benchmarkHref(route.benchmarkId)
   }
@@ -110,6 +117,10 @@ export function runHref(runId: string): string {
 
 export function benchmarkHref(benchmarkId: string): string {
   return `#/benchmarks/${encodeURIComponent(benchmarkId)}`
+}
+
+export function armComparisonHref(setId = ''): string {
+  return setId ? `#/bench-arms/${encodeURIComponent(setId)}` : '#/bench-arms'
 }
 
 /**

@@ -38,6 +38,10 @@ describe('routing', () => {
     expect(routeHash({ tab: 'benchmarks', benchmarkId: 'r1' })).toBe('#/benchmarks/r1')
     expect(routeHash({ tab: 'benchmarks' })).toBe('#/benchmarks')
     expect(parseRoute('#/benchmarks/%E0%A4%A')).toEqual({ tab: 'benchmarks' })
+    expect(parseRoute('#/bench-arms')).toEqual({ tab: 'benchmarks', armSetId: '' })
+    expect(parseRoute('#/bench-arms/m%205')).toEqual({ tab: 'benchmarks', armSetId: 'm 5' })
+    expect(routeHash({ tab: 'benchmarks', armSetId: 'm 5' })).toBe('#/bench-arms/m%205')
+    expect(routeHash({ tab: 'benchmarks', armSetId: '' })).toBe('#/bench-arms')
   })
 
   it('maps every tab to itself', () => {

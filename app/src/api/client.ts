@@ -9,6 +9,11 @@
 import { http } from './http'
 import { getNdjson, streamNdjson, type StreamOptions } from './stream'
 import type {
+  ArmComparison,
+  BenchGroupings,
+  BenchSet,
+  BenchSetSave,
+  TaskTagChange,
   AttemptComparison,
   AttemptRef,
   BenchCreate,
@@ -503,6 +508,31 @@ const benches = {
 }
 
 /* -------------------------------------------------------------------------- */
+/* Benchmarks read together                                                   */
+/* -------------------------------------------------------------------------- */
+
+const benchGroupings = {
+  /** `GET /bench-groupings` -> the canonical sets, the arms and the tagged tasks. */
+  get: (options: CallOptions = {}): Promise<BenchGroupings> =>
+    http.get<BenchGroupings>('/bench-groupings', { signal: options.signal }),
+
+  /** `PUT /bench-groupings/set` -> the set as stored; `not_stored` names unknown members. */
+  saveSet: (body: BenchSetSave, options: CallOptions = {}): Promise<BenchSet> =>
+    http.put<BenchSet>('/bench-groupings/set', body, { signal: options.signal }),
+
+  /** `POST /bench-groupings/tasks` -> a person's corrections of tasks' tags. */
+  tag: (tasks: TaskTagChange[], options: CallOptions = {}): Promise<unknown> =>
+    http.post<unknown>('/bench-groupings/tasks', { tasks }, { signal: options.signal }),
+
+  /** `GET /bench-arm-comparison?set=` -> every arm over the set's benchmarks. */
+  compare: (setId: string, options: CallOptions = {}): Promise<ArmComparison> =>
+    http.get<ArmComparison>('/bench-arm-comparison', {
+      query: { set: setId },
+      signal: options.signal
+    })
+}
+
+/* -------------------------------------------------------------------------- */
 /* Suite versions: immutable, launched from (#96)                             */
 /* -------------------------------------------------------------------------- */
 
@@ -606,6 +636,7 @@ export const api = {
   attempts,
   benchmarks,
   benches,
+  benchGroupings,
   suites,
   settings
 }

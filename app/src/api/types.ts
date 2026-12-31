@@ -2322,3 +2322,190 @@ export interface OptimizeBacktest {
   label: 'historical estimate'
   is_estimate: true
 }
+
+/* -------------------------------------------------------------------------- */
+/* Benchmarks read together (`/bench-groupings`, `/bench-arm-comparison`)     */
+/* -------------------------------------------------------------------------- */
+
+export type BenchTier = 'easy' | 'medium' | 'hard'
+export type BenchTagField = 'repo' | 'tier' | 'issue_type'
+
+/** A canonical set: the finished benchmarks that are one result. */
+export interface BenchSet {
+  set_id: string
+  label: string | null
+  description: string | null
+  benchmark_ids: string[]
+  supersedes: {
+    benchmark_id: string
+    by: string
+    task_ids: string[] | null
+    reason: string | null
+  }[]
+  excluded: { benchmark_id: string; reason: string }[]
+  updated_at: string
+  /** On the answer to a save: members that are no bench built in the app. */
+  not_stored?: string[]
+}
+
+export interface BenchSetSave {
+  set_id: string
+  label?: string
+  benchmark_ids: string[]
+  excluded?: { benchmark_id: string; reason: string }[]
+}
+
+export interface BenchGroupings {
+  sets: BenchSet[]
+  tiers: BenchTier[]
+  /** Issue type id -> its name. */
+  issue_types: Record<string, string>
+}
+
+/** What to set on a task; `clear` takes fields back to untagged. */
+export interface TaskTagChange {
+  task_id: string
+  repo?: string
+  tier?: string
+  issue_type?: string
+  clear?: BenchTagField[]
+}
+
+export interface ArmMean {
+  value: number | null
+  n: number
+}
+
+/** A mean that counts cells with no submission as 0. */
+export interface ArmAdjustedMean extends ArmMean {
+  zero_filled: number
+  /** Pending or ungraded cells, in neither the sum nor `n`. */
+  left_out: number
+}
+
+export type ArmCellState =
+  'submitted' | 'failed' | 'not_run' | 'not_attributable' | 'unresolved' | 'pending'
+
+export interface ArmSummary {
+  tasks: number
+  cells: number
+  states: Record<ArmCellState, number>
+  /** Per state but `submitted`: why, with how many. */
+  reasons: Partial<Record<ArmCellState, Record<string, number>>>
+  outcomes: {
+    full_pass: number
+    partial: number
+    no_submission: number
+    ungraded: number
+    pending: number
+  }
+  submitted_mean: ArmMean
+  reliability_adjusted: ArmAdjustedMean
+  attributable_adjusted: ArmAdjustedMean
+  full_pass: ArmMean & { passes: number; of_submitted: number | null }
+  cost: {
+    mean_usd: number | null
+    total_usd: number | null
+    reported: number
+    jobs: number
+    coverage: number | null
+  }
+  duration: { median_ms: number | null; mean_ms: number | null; reported: number; jobs: number }
+  merge_wins: number
+}
+
+export interface ComparedArm extends ArmSummary {
+  id: string
+  label: string
+  family: string
+  paired_tier: BenchTier | null
+  teams: Record<string, 'mapped' | 'inferred' | 'unmapped'>
+  ranking_eligible: boolean
+  ineligible_reasons: { code: string; cells: number }[]
+  models: string[]
+  efforts: string[]
+}
+
+export interface ComparedFamily extends ArmSummary {
+  id: string
+  label: string
+  arms: string[]
+  ranking_eligible: boolean
+}
+
+export interface ArmSlice {
+  key: string
+  label: string
+  tasks: number
+  cells: number
+  families: Record<string, ArmSummary>
+}
+
+export interface ArmPairMetric {
+  mean_difference: number | null
+  interval: [number, number] | null
+  tasks: number
+  left_out: number
+  a_better: number
+  b_better: number
+  tied: number
+  small_sample: boolean
+}
+
+export interface ArmPair {
+  a: string
+  b: string
+  shared_tasks: number
+  not_comparable_tasks: number
+  ranking_eligible: boolean
+  metrics: Record<'reliability_adjusted' | 'submitted_mean' | 'full_pass', ArmPairMetric>
+}
+
+export interface TaggedValue {
+  value: string | null
+  source: 'manual' | 'backfill' | 'inferred' | 'untagged'
+}
+
+export interface ComparedTask {
+  task_id: string
+  benchmark_ids: string[]
+  issue: number | null
+  repo: TaggedValue
+  tier: TaggedValue
+  issue_type: TaggedValue
+  comparable: boolean
+  winner: string | null
+}
+
+export interface ArmComparison {
+  type: 'arm_comparison'
+  benchmark_ids: string[]
+  set: Pick<BenchSet, 'set_id' | 'label' | 'description' | 'excluded'> | null
+  totals: Omit<ArmSummary, 'merge_wins'> & { all_cells: number }
+  duplicates: {
+    superseded_cells: number
+    superseded: {
+      benchmark_id: string
+      by: string
+      basis: 'declared' | 'latest_bench'
+      reason: string | null
+      cells: number
+      task_ids: string[]
+    }[]
+  }
+  arms: ComparedArm[]
+  families: ComparedFamily[]
+  slices: Record<BenchTagField, ArmSlice[]>
+  merges: {
+    tasks: number
+    merged: number
+    all_failed: number
+    undecided: string[]
+    by_arm: Record<string, number>
+    by_family: Record<string, number>
+    unattributed: { task_id: string; arm: string | null }[]
+  }
+  pairs: { arms: ArmPair[]; families: ArmPair[]; method: string }
+  tasks: ComparedTask[]
+  warnings: string[]
+}
