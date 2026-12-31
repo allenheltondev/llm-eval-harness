@@ -51,6 +51,7 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 from nimbus.agentjobs import attributions
+from nimbus.agentjobs.benches import decided_on_replaced, fixture_replacements
 from nimbus.agentjobs.benchmark import BOOTSTRAP_RESAMPLES, bootstrap_mean_interval
 from nimbus.agentjobs.compare import MIN_SAMPLE
 from nimbus.agentjobs.groupings import ISSUE_TYPES, TIERS, ArmMap, task_metadata
@@ -588,7 +589,17 @@ def compare_arms(
                 "comparable": comparable[task_id],
             }
         )
+    decisions = list(decisions)
     wins = merge_wins(decisions, counted_in, arms)
+    replaced = [
+        {"benchmark_id": name, **entry}
+        for name in order
+        for entry in fixture_replacements(by_id[name].get("bench"))
+        if name in counted_in.get(entry["task_id"], ())
+    ]
+    wins["decided_on_replaced_tests"] = decided_on_replaced(
+        replaced, [row for row in decisions if row["task_id"] in counted_in]
+    )
     winners = wins.pop("winners")
     for task in tasks:
         task["winner"] = winners.get(task["task_id"])
@@ -669,6 +680,7 @@ def compare_arms(
         "totals": {**summarize(cells), "all_cells": len(raw)},
         "duplicates": duplicates,
         "attribution": attribution,
+        "fixture_replacements": replaced,
         "arms": arm_rows,
         "families": family_rows,
         "slices": slices,
@@ -727,6 +739,18 @@ def _warnings(result: Mapping[str, Any], mapping: Mapping[str, Mapping[str, Any]
         found.append(f"{len(manual)} cell(s) were reclassified by hand; attribution says why.")
     if stale := attribution["not_applied"]:
         found.append(f"{len(stale)} reclassification(s) on record no longer apply to their cell.")
+    if replaced := result["fixture_replacements"]:
+        found.append(
+            "Hidden tests found at fault were replaced after the jobs ran, for every arm alike, "
+            "and only grades under the new ones count: "
+            + ", ".join(dict.fromkeys(entry["task_id"] for entry in replaced))
+            + "."
+        )
+    if undone := result["merges"]["decided_on_replaced_tests"]:
+        found.append(
+            "These merge decisions were made on grades by hidden tests since replaced, and are "
+            "counted as recorded: " + ", ".join(undone) + "."
+        )
     if unmapped := sorted(team for team, m in mapping.items() if m["mapping"] == UNMAPPED):
         found.append("These teams are in no arm group: " + ", ".join(unmapped) + ".")
     if totals["states"]["pending"] or totals["outcomes"]["ungraded"]:

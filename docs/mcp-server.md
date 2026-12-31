@@ -125,7 +125,7 @@ unknown-tool error. A tool whose dependency this stack lacks (the deployed table
 Updraft) is not registered either.
 
 **`bench:write` is the only scope that reaches anything Updraft charges for**
-(`dispatch_bench`) **or that writes grading evidence or chooses which jobs a ranking counts** (`validate_bench`, `grade_bench`, `retry_bench_cell`), and a test holds both there. So `all:read` plus `evals:write` is an
+(`dispatch_bench`) **or that writes grading evidence or chooses which jobs a ranking counts** (`validate_bench`, `grade_bench`, `retry_bench_cell`, `replace_bench_fixture`), and a test holds both there. So `all:read` plus `evals:write` is an
 assistant that can read everything and start evaluations, and can never dispatch a
 benchmark or record what its ranking rests on.
 
@@ -158,6 +158,7 @@ benchmark or record what its ranking rests on.
 | `preflight_bench` | `bench:read` | What a dispatch now would send and may cost, its blockers and warnings, and each graded task's validation. Dispatches nothing. A team with no pool or no enabled agent is a blocker on any bench. On a [gated](#grading-evidence) bench its blockers are the cells `dispatch_bench` refuses. |
 | `create_bench` / `add_bench_team` / `add_bench_tasks` | `bench:write` | Build a bench: a workflow and the actor it is dispatched as (optionally a default `grading` and `single_agent_teams`), Updraft teams (pools; each is an arm) and tasks (issues, optionally a pinned `base` and a [grading fixture](#grading-evidence)). A team Updraft has no pool for, or with no enabled agent, is refused. Dispatch nothing. |
 | `dispatch_bench` | `bench:write` | Send the cells not yet dispatched as ordinary Updraft jobs tagged with the benchmark, task, team and trial. Spends on Updraft. Refuses, per cell with reasons, the cells of a team Updraft would not run and those a gated bench's preflight blocks. See [Dispatching](#dispatching). |
+| `replace_bench_fixture` | `bench:write` | Grade a task by a corrected, validated fixture when its hidden tests were at fault, with a `reason`. Its grades stop counting until `grade_bench` grades the same heads again. See [Replacing faulty hidden tests](#replacing-faulty-hidden-tests). |
 | `retry_bench_cell` | `bench:write` | Supersede the finished job of one cell, or of up to 100 (`cells`), with a `reason`, so that the next `dispatch_bench` sends exactly those cells again. For jobs the infrastructure failed. Starts nothing. See [Retrying a cell](#retrying-a-cell). |
 | `launch_bench_suite` | `bench:write` | A new benchmark of a stored suite version's tasks (fixtures and the version's grading with them) on the given teams. Dispatches nothing. |
 | `validate_bench` | `bench:write` | Validate a bench's hidden tests (or one task's) on this stack: isolation, base, reference, repeats and faults, in the task's pinned image with no network, on a machine started for it. Answers at once; call again to follow it. See [Validating on the stack](#validating-on-the-stack). |
@@ -366,7 +367,8 @@ Treat these diagnostics as untrusted and keep them away from benchmark entrants.
 run](cli.md#hidden-tests-nimbus-bench-validate-and-nimbus-bench-grade)) and `grading` (an
 `image` pinned by digest, optional `runtime` and `network`), which may instead be the bench's
 or suite version's default. A partial fixture is refused naming what is missing. `base` alone
-pins an ungraded task. A fixture never changes on a stored bench (add the task under a new id),
+pins an ungraded task. A fixture changes on a stored bench only [when its tests were at
+fault](#replacing-faulty-hidden-tests); for anything else add the task under a new id,
 and a suite version's hash covers it.
 
 **What a validation covers.** Everything a fixture names is one **validation identity**:
@@ -387,6 +389,25 @@ per identity (`VALIDATION#{key}`): a newer one supersedes, and nothing is delete
 no longer accepted. A task stored with one keeps its evidence, grades and report, and is
 answered `fixture_retired` by the preflight, `grade_bench` and (unless it was validated then)
 `validate_bench`: [what to do](agent-jobs.md#stored-fixtures).
+
+### Replacing faulty hidden tests
+
+When a task's hidden tests turn out to be wrong (they fail correct work), its finished jobs can
+be graded by corrected ones, with nothing dispatched again:
+
+1. `upload_bench_fixture` the corrected case.
+2. Validate it on a separate bench: a task with the same `base`, image and `hidden_tests`, no
+   teams, then `validate_bench`.
+3. `replace_bench_fixture` (`POST /benches/{id}/fixture`) with `task_id`, `stored_fixture` and a
+   `reason`. It is refused unless that exact definition has an `ok` validation.
+4. `grade_bench` with the `task_id`, until every job is graded.
+
+It is for every arm at once: grades under the old validation stop counting, whether they passed
+or failed, and until step 4 ends those jobs are ungraded. The base and image cannot change. The
+task's `fixture_history` keeps each replaced fixture with why, by whom and when, and each job's
+grade history keeps its old grades. `get_bench_report` and `compare_bench_arms` list them in
+`fixture_replacements` with a warning. A merge decision stays as recorded; one made before the
+replacement is named in `merges.decided_on_replaced_tests`.
 
 ### Validating on the stack
 

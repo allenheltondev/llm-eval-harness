@@ -137,12 +137,14 @@ def test_every_tool_is_bench_write_but_the_preflight():
         "confirm_bench_source",
         "grade_bench",
         "retry_bench_cell",
+        "replace_bench_fixture",
     }
     assert bench_dispatch.SPENDING_TOOLS == ("dispatch_bench",)
     assert bench_dispatch.EVIDENCE_TOOLS == (
         "validate_bench",
         "grade_bench",
         "retry_bench_cell",
+        "replace_bench_fixture",
     )
     assert tools.pop("preflight_bench").annotations == READ
     assert all(tool.annotations == WRITE for tool in tools.values())

@@ -16,7 +16,14 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, Query
 
 from nimbus.agentjobs import merges
-from nimbus.agentjobs.benches import BenchStore, pinned_base, progress, tag_summary
+from nimbus.agentjobs.benches import (
+    BenchStore,
+    decided_on_replaced,
+    fixture_replacements,
+    pinned_base,
+    progress,
+    tag_summary,
+)
 from nimbus.agentjobs.benchmark import MAX_TRIALS, benchmark_report, comparability, list_runs
 from nimbus.agentjobs.compare import DEFAULT_KIND, GroupBy, compare_jobs
 from nimbus.agentjobs.dispatches import Dispatches
@@ -358,6 +365,16 @@ def get_benchmark_report(
         for row in merges.decisions(store.table, tenant.id, benchmark_id)
         if not task or row["task_id"] in task
     )
+    if replaced := fixture_replacements(bench):
+        report["fixture_replacements"] = replaced
+        report["warnings"].append(
+            "Hidden tests were replaced after jobs ran, and only grades under the new ones "
+            "count: "
+            + ", ".join(dict.fromkeys(entry["task_id"] for entry in replaced))
+            + ". fixture_replacements says why."
+        )
+        if undone := decided_on_replaced(replaced, report["merges"]["issues"]):
+            report["merges"]["decided_on_replaced_tests"] = undone
     report["window"] = {"since": start.isoformat(), "until": end.isoformat()}
     report["truncated"] = truncated
     if truncated:

@@ -2552,6 +2552,8 @@ export interface ArmComparison {
     by_arm: Record<string, number>
     by_family: Record<string, number>
     unattributed: { task_id: string; arm: string | null }[]
+    /** Decided on grades by hidden tests that were replaced since. */
+    decided_on_replaced_tests?: string[]
   }
   pairs: { arms: ArmPair[]; families: ArmPair[]; method: string }
   tasks: ComparedTask[]

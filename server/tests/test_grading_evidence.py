@@ -232,7 +232,7 @@ def test_a_fixture_never_changes_but_tags_still_do():
     retagged = add_task(b, {"id": "retry", "issue": 17, "tags": ["ui"]})
     assert retagged["tasks"][0]["tags"] == ["ui"] and retagged["tasks"][0]["base"] == BASE
     assert add_task(b, graded_task(tags=["ui"]))["tasks"][0]["tags"] == ["ui"]
-    with pytest.raises(ConflictError, match="never changes"):
+    with pytest.raises(ConflictError, match="only by replacing one found at fault"):
         add_task(b, graded_task(base="c" * 40))
 
 

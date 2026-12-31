@@ -29,6 +29,7 @@ from nimbus.agentjobs.benches import (
     add_team,
     new_bench,
     progress,
+    replace_fixture,
     run_bench,
 )
 from nimbus.agentjobs.dispatches import Dispatches, confirm_source
@@ -244,7 +245,7 @@ def post_task(
 ) -> dict[str, Any]:
     """Add a task (every arm runs it on the next dispatch), or change a task's tags. A task
     may carry a grading fixture (base, hidden tests by ref and commit, reference, faults,
-    grading); a fixture never changes once added."""
+    grading), which changes later only as :func:`post_fixture` does."""
     bench = store.require(benchmark_id)
     changed = add_task(bench, spec)
     return _view(store.save(changed, expected_version=bench["version"]), store, validations)
@@ -410,6 +411,55 @@ def retry_cells(
         requested_by=recorder(getattr(request.state, "user", None)),
         idempotency_key=idempotency_key,
     )
+
+
+class FixtureBody(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    task_id: str = Field(min_length=1, max_length=64)
+    stored_fixture: str = Field(pattern=r"^[0-9a-f]{64}$")
+    hidden_tests: dict[str, Any] | None = None
+    reason: str = Field(min_length=1, max_length=MAX_JUSTIFICATION)
+
+
+@router.post("/benches/{benchmark_id}/fixture")
+def post_fixture(
+    benchmark_id: str,
+    body: FixtureBody,
+    request: Request,
+    store: BenchStore = Depends(get_bench_store),
+    validations: ValidationStore = Depends(get_validation_store),
+) -> dict[str, Any]:
+    """Grade a task by a corrected fixture, when its hidden tests were at fault. The new one must
+    already be validated for this task: same repository, base and image. The task's earlier
+    grades stop counting at once and stay in its jobs' history; ``POST .../grade`` then grades
+    the same heads again. Changes no job and no merge decision, and grades nothing itself."""
+    bench = store.require(benchmark_id)
+    changed, task = replace_fixture(
+        bench,
+        body.task_id,
+        stored_fixture=body.stored_fixture,
+        hidden_tests=body.hidden_tests,
+        reason=body.reason,
+        by=recorder(getattr(request.state, "user", None)),
+    )
+    key = fixtures.validation_key(bench["repository"], task, bench.get("grading"))
+    if key is None or not is_ok(validations.current(key)):
+        raise BadRequestError(
+            "Nothing was replaced: that fixture has no ok validation on this task's repository, "
+            "base commit, image and command. Validate it on another bench first (validate_bench)",
+            detail={"task_id": body.task_id, "validation": key},
+        )
+    saved = store.save(changed, expected_version=bench["version"])
+    return {
+        "benchmark_id": benchmark_id,
+        "task_id": body.task_id,
+        "stored_fixture": task["stored_fixture"],
+        "validation": key,
+        "replaced": saved["tasks"][[t["id"] for t in saved["tasks"]].index(body.task_id)][
+            "fixture_history"
+        ][-1],
+    }
 
 
 class ValidateBody(BaseModel):

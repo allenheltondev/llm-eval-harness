@@ -66,7 +66,12 @@ API = "/api/v1"
 SPENDING_TOOLS: tuple[str, ...] = ("dispatch_bench",)
 #: The tools that write the evidence a ranking rests on, or choose which jobs it counts. Only
 #: ``bench:write`` too.
-EVIDENCE_TOOLS: tuple[str, ...] = ("validate_bench", "grade_bench", "retry_bench_cell")
+EVIDENCE_TOOLS: tuple[str, ...] = (
+    "validate_bench",
+    "grade_bench",
+    "retry_bench_cell",
+    "replace_bench_fixture",
+)
 
 #: How long one MCP request may take in all: the Lambda behind CloudFront and API Gateway
 #: is cut off at about 30 seconds; this leaves room for the MCP exchange around the tool.
@@ -354,8 +359,8 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             "on the next dispatch. Sending a task that is already there only updates its "
             "tags. A task may pin its base commit and carry a grading fixture (base, "
             "stored_fixture, hidden_tests, grading): ids, SHAs and commands only, never test "
-            "content; a partial fixture is refused naming what is missing, and a fixture never "
-            "changes once added. A graded task is dispatched "
+            "content; a partial fixture is refused naming what is missing, and a fixture is "
+            "changed later only by replace_bench_fixture. A graded task is dispatched "
             "only once validate_bench has an ok validation of "
             "exactly its fixture. If one is "
             "refused, the ones before it are kept and the error says which. Dispatches nothing."
@@ -391,7 +396,7 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             "fail). At most 3.5 MB in all. Returns the fixture's id, which a task names as "
             "stored_fixture, with counts and each file's SHA-256: compare those with the "
             "originals', since one changed character is another fixture. The same files again are "
-            "the same fixture; a fixture never changes. No tool reads the content back. You see "
+            "the same fixture. No tool reads the content back. You see "
             "the hidden tests by sending them, so do not use this from an agent or model session "
             "that takes part in the benchmark. `nimbus bench fixture push` uploads a directory "
             "without that. Runs and dispatches nothing."
@@ -781,9 +786,10 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             )
         elif counts.get("failed"):
             answer["next"] = (
-                "Each failed task names its failing_gate and error. A fixture never changes: "
+                "Each failed task names its failing_gate and error. Fixtures are not edited: "
                 "one that is wrong is corrected, uploaded with upload_bench_fixture and named "
-                "as stored_fixture by a new task or bench (fixture_retired: the fixture was in "
+                "as stored_fixture by a new task or bench, or by replace_bench_fixture when "
+                "jobs already ran (fixture_retired: the fixture was in "
                 "a git repository, which is no longer supported, and is uploaded too). When "
                 "the cause was not the fixture (a credential, an image pull, a runner that "
                 "stopped), fix it and call this tool again with rerun true."
@@ -958,6 +964,64 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
                 )
         return answer
 
+    async def replace_bench_fixture(
+        benchmark_id: BenchmarkId,
+        task_id: Annotated[str, Field(min_length=1, max_length=64)],
+        stored_fixture: Annotated[
+            str,
+            Field(
+                pattern=r"^[0-9a-f]{64}$",
+                description="The corrected fixture's id, from upload_bench_fixture.",
+            ),
+        ],
+        reason: Annotated[
+            str,
+            Field(
+                min_length=1,
+                max_length=2000,
+                description="What was wrong with the old tests. Kept and shown in every report.",
+            ),
+        ],
+        hidden_tests: Annotated[
+            HiddenTestsSpec | None,
+            Field(
+                default=None,
+                description="Only when the command, report or test count changed too "
+                "(default: the task's own).",
+            ),
+        ] = None,
+    ) -> Any:
+        body: dict[str, Any] = {
+            "task_id": task_id,
+            "stored_fixture": stored_fixture,
+            "reason": reason,
+        }
+        if hidden_tests is not None:
+            body["hidden_tests"] = hidden_tests.model_dump(exclude_none=True)
+        answer = await backend.request("POST", _path("benches", benchmark_id, "fixture"), json=body)
+        answer["next"] = (
+            "This task's earlier grades no longer count. Call grade_bench with this task_id until "
+            "every job is graded, then get_bench_report. A merge decided on the old grades stays "
+            "as recorded: tell the user, and record another only as they decide."
+        )
+        return answer
+
+    registrar.register(
+        "replace_bench_fixture",
+        replace_bench_fixture,
+        title="Replace a task's faulty hidden tests",
+        description=(
+            "Grade a task of a bench by a corrected fixture, when its hidden tests were at fault. "
+            "Only when the user asks for it. For every arm alike, on the same base commit and "
+            "image. The new fixture must already have an ok validation for them: validate it on "
+            "another bench first. The task's grades stop counting until grade_bench grades the "
+            "same heads again. The old fixture, the reason and every old grade are kept, and "
+            "reports say the tests were replaced. Dispatches nothing, and changes no job or "
+            "merge decision."
+        ),
+        annotations=WRITE,
+        requires=_requires_bench_stack,
+    )
     registrar.register(
         "sync_bench",
         sync_bench,

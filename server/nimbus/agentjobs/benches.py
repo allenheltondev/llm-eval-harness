@@ -51,7 +51,9 @@ and, when it is on record, on the config version the trial first ran on.
 
 Appending may add teams and tasks and change a task's tags (they only group tasks in the
 report). A task's issue may not change: the cells already sent under its id would mean
-something else.
+something else. Its hidden tests change only when they were at fault, by naming a fixture that
+corrects them (:func:`replace_fixture`): for every arm at once, on the same base and image, with
+the one replaced and why kept on the task (``fixture_history``).
 
 One dispatch call sends at most :data:`DISPATCH_BATCH` requests and starts none after
 :data:`DISPATCH_BUDGET_SECONDS`, each result stored as soon as it is known, so it returns
@@ -371,8 +373,8 @@ def add_task(bench: dict[str, Any], raw: Mapping[str, Any]) -> dict[str, Any]:
         if named and fixture != fixtures.fixture_view(existing):
             # Its cells and evidence are of the fixture it was added with.
             raise ConflictError(
-                "That task has another grading fixture; a fixture never changes: add the "
-                "task under a new id",
+                "That task has another grading fixture, which changes only by replacing one "
+                "found at fault: add the task under a new id",
                 detail={"task": task_id},
             )
         existing["tags"] = tags
@@ -382,6 +384,83 @@ def add_task(bench: dict[str, Any], raw: Mapping[str, Any]) -> dict[str, Any]:
     _check_cells(len(bench["teams"]), len(tasks) + 1, bench["trials"])
     tasks.append({"id": task_id, "issue": issue, "tags": tags, **fixture})
     return {**bench, "tasks": tasks}
+
+
+def replace_fixture(
+    bench: Mapping[str, Any],
+    task_id: str,
+    *,
+    stored_fixture: str,
+    hidden_tests: Mapping[str, Any] | None,
+    reason: str,
+    by: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The bench with ``task_id`` graded by another stored fixture, and that task. The base and
+    the image stay: the jobs ran on that commit. Each grade on record names the validation it
+    was made under, so none made under the old one counts any more, whatever it said."""
+    tasks = [dict(task) for task in bench["tasks"]]
+    task = next((task for task in tasks if task["id"] == task_id), None)
+    if task is None:
+        raise NotFoundError("No task with that id", detail={"task_id": task_id})
+    if not fixtures.graded(task):
+        raise BadRequestError("That task has no hidden tests to replace")
+    if fixtures.retired(task):
+        raise BadRequestError(
+            "That task's fixture was in a git repository, which is no longer supported: "
+            "it cannot be graded again"
+        )
+    before = fixtures.fixture_view(task)
+    after = checked_fixture(
+        {
+            **before,
+            "stored_fixture": stored_fixture,
+            "hidden_tests": dict(hidden_tests or before["hidden_tests"]),
+        },
+        task_id,
+        bench.get("grading"),
+    )
+    if after == before:
+        raise BadRequestError("That task is already graded by exactly that fixture")
+    history = [
+        *task.get("fixture_history", []),
+        {
+            "stored_fixture": before["stored_fixture"],
+            "hidden_tests": before["hidden_tests"],
+            "validation": fixtures.validation_key(bench["repository"], task, bench.get("grading")),
+            "replaced_by": after["stored_fixture"],
+            "reason": reason,
+            "by": by,
+            "at": _now(),
+        },
+    ]
+    task.update(after, fixture_history=history)
+    return {**bench, "tasks": tasks}, task
+
+
+def fixture_replacements(bench: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+    """Every time a task's hidden tests were replaced, oldest first for each task."""
+    return [
+        {"task_id": task["id"], **entry}
+        for task in (bench or {}).get("tasks") or []
+        for entry in task.get("fixture_history") or []
+    ]
+
+
+def decided_on_replaced(
+    replacements: Iterable[Mapping[str, Any]], decisions: Iterable[Mapping[str, Any]]
+) -> list[str]:
+    """The tasks whose merge was decided before their hidden tests were replaced, on grades
+    that no longer count."""
+    latest: dict[str, datetime] = {}
+    for entry in replacements:
+        at = datetime.fromisoformat(entry["at"])
+        latest[entry["task_id"]] = max(at, latest.get(entry["task_id"], at))
+    return sorted(
+        row["task_id"]
+        for row in decisions
+        if row["task_id"] in latest
+        and datetime.fromisoformat(row["decided_at"]) < latest[row["task_id"]]
+    )
 
 
 def pinned_base(task: Mapping[str, Any]) -> str | None:
