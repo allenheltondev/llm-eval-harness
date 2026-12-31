@@ -25,7 +25,7 @@ import asyncio
 import json
 import logging
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import AbstractContextManager
 from typing import Any
 
@@ -203,6 +203,7 @@ async def execute_run(
     model_factory: ModelFactory | None = None,
     repo: HistoryRepo | None = None,
     mcp_store: McpServerStore | None = None,
+    attribution: Mapping[str, str | None] | None = None,
 ) -> AsyncIterator[RunEvent]:
     """Run ``request`` through a Strands Agent, yielding the run's event stream.
 
@@ -214,6 +215,12 @@ async def execute_run(
     ``request.mcp_servers`` are resolved through ``mcp_store`` (by default the
     store these settings resolve to) before the run row exists, so an unknown
     id is an ordinary 400; connecting to them happens in-band.
+
+    ``attribution`` is who the run is for and what it answers, as the server
+    knows it: the signed-in ``user`` and the suite's ``case_id``. Whatever is
+    known is kept in the row's ``config``, where comparing two attempts reads it
+    (:mod:`nimbus.trajectory`). Neither is part of the run request, which so
+    cannot claim them.
     """
     resolved_settings = settings or get_settings()
     if repo is None:
@@ -242,7 +249,7 @@ async def execute_run(
         model_id=request.model_id,
         system_prompt=request.system_prompt,
         user_prompt=request.user_prompt,
-        config=request.stored_config(),
+        config=request.stored_config() | {k: v for k, v in (attribution or {}).items() if v},
         status="running",
     )
     run_id = record.id

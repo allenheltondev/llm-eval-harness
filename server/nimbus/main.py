@@ -12,6 +12,7 @@ from nimbus.errors import register_exception_handlers
 from nimbus.mcpserver.endpoint import McpEndpoint
 from nimbus.routers import (
     agent_jobs,
+    attempts,
     benches,
     guardrails,
     health,
@@ -75,6 +76,7 @@ def create_app() -> FastAPI:
     app.include_router(guardrails.router, prefix=API_PREFIX, dependencies=protected)
     app.include_router(mcp.router, prefix=API_PREFIX, dependencies=protected)
     app.include_router(agent_jobs.router, prefix=API_PREFIX, dependencies=protected)
+    app.include_router(attempts.router, prefix=API_PREFIX, dependencies=protected)
     app.include_router(benches.router, prefix=API_PREFIX, dependencies=protected)
     app.include_router(suites.router, prefix=API_PREFIX, dependencies=protected)
     app.include_router(installation_settings.router, prefix=API_PREFIX, dependencies=protected)
