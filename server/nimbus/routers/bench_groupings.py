@@ -67,14 +67,11 @@ def get_grouping_store(
 def get_groupings(groups: GroupingStore = Depends(get_grouping_store)) -> dict[str, Any]:
     """Every grouping: the canonical sets, the arms, the tagged tasks and the reclassified
     cells, each with its history."""
-    changes = groups.changes()
     return {
         "sets": groups.sets(),
         "arms": groups.arms().view(),
         "tasks": list(groups.tags().values()),
-        "cells": [
-            {**record, "history": changes.get(key, [])} for key, record in groups.given().items()
-        ],
+        "cells": groups.given_with_history(),
         "tiers": list(TIERS),
         "issue_types": ISSUE_TYPES,
     }

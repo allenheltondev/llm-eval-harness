@@ -399,15 +399,19 @@ class GroupingStore:
         raise ConflictError("Others kept changing this grouping. Try again.", detail={"key": sk})
 
     def _all(self, prefix: str) -> list[dict[str, Any]]:
+        return [value for value, _ in self._all_versioned(prefix)]
+
+    def _all_versioned(self, prefix: str) -> list[tuple[dict[str, Any], int]]:
+        """Each record with the version it was read at (0: written without one)."""
         query: dict[str, Any] = {
             "KeyConditionExpression": Key("pk").eq(self._pk) & Key("sk").begins_with(prefix),
             "ConsistentRead": True,
         }
-        found: list[dict[str, Any]] = []
+        found: list[tuple[dict[str, Any], int]] = []
         while True:
             page = self._table.query(**query)
             found += [
-                value
+                (value, int(item.get("version") or 0))
                 for item in page.get("Items") or []
                 if (value := ddb_items.parse_json(item.get("group"), default=None))
             ]
@@ -473,6 +477,16 @@ class GroupingStore:
         for change in self._all(CHANGE_PREFIX):
             found.setdefault(attributions.cell_key(change), []).append(change)
         return found
+
+    def given_with_history(self) -> list[dict[str, Any]]:
+        """Every reclassified cell with the changes that made it what it is. A record's
+        version is how many there were, so one made after it was read is left out."""
+        records = self._all_versioned(CELL_PREFIX)
+        changes = self.changes()  # after the records: each one's own changes are then there
+        return [
+            {**record, "history": changes.get(attributions.cell_key(record), [])[:version]}
+            for record, version in records
+        ]
 
     def reclassify(
         self, cells: Iterable[Mapping[str, Any]], *, state: str, reason: str, by: str | None

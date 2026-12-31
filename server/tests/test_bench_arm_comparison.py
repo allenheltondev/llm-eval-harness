@@ -340,6 +340,34 @@ def test_a_change_starts_from_what_a_racing_one_left():
     assert _history(store, 1) == [("failed", "not_run"), ("not_run", "unresolved")]
 
 
+@pytest.mark.parametrize("earlier", [[], ["not_run"]])
+def test_a_change_made_while_listing_is_in_the_state_and_history_or_in_neither(
+    monkeypatch, earlier
+):
+    store = GroupingStore(FakeTable())
+    for state in earlier:
+        _give(store, state, 1)
+    query, reads = store._table.query, []
+
+    def between(**asked: Any) -> dict[str, Any]:
+        page = query(**asked)
+        reads.append(page)
+        if len(reads) == 1:
+            _give(store, "unresolved", 1, 2)
+        return page
+
+    monkeypatch.setattr(store._table, "query", between)
+    listed = store.given_with_history()
+    assert len(reads) == 2
+    assert [(c["state"], [h["to"] for h in c["history"]]) for c in listed] == [
+        (state, [state]) for state in earlier
+    ]
+    assert [(c["trial"], c["state"], len(c["history"])) for c in store.given_with_history()] == [
+        (1, "unresolved", len(earlier) + 1),
+        (2, "unresolved", 1),
+    ]
+
+
 def test_no_change_is_ever_dropped_from_the_record():
     store = GroupingStore(FakeTable())
     for n in range(60):
