@@ -24,6 +24,7 @@ import {
 import type {
   ArmComparison,
   ArmSummary,
+  AttributedCell,
   BenchGroupings,
   BenchTagField,
   ComparedArm,
@@ -32,6 +33,7 @@ import type {
 } from '../../api'
 import { useArmComparisonStore, useBenchmarkStore } from '../../stores'
 import {
+  STATE_LABELS,
   coverageNote,
   familySlot,
   ineligibleText,
@@ -41,6 +43,7 @@ import {
   shownPairs
 } from './armComparisonView'
 import { duration, pct, signedPoints, usd } from './benchmarkView'
+import CellsDrilldown from './CellsDrilldown'
 import { ChartCard, DataTable } from './cards'
 import {
   BarChart,
@@ -179,6 +182,7 @@ function Comparison({
       <SlicesCard field="tier" title="By difficulty tier" comparison={comparison} />
       <SlicesCard field="repo" title="By repository" comparison={comparison} />
       <SlicesCard field="issue_type" title="By issue type" comparison={comparison} />
+      <CellsDrilldown comparison={comparison} issueTypes={groupings.issue_types} />
       <TasksCard comparison={comparison} groupings={groupings} />
     </>
   )
@@ -325,6 +329,9 @@ function CostCard({ comparison }: { comparison: ArmComparison }) {
     arm => arm.cost.mean_usd !== null && arm.reliability_adjusted.value !== null
   )
   const missing = arms.filter(arm => !drawn.includes(arm))
+  const costs = drawn.map(arm => arm.cost.mean_usd!)
+  // One arm many times dearer than another would press the rest into a corner.
+  const logX = Math.min(...costs) > 0 && Math.max(...costs) / Math.min(...costs) > 20
   return (
     <ChartCard
       id="arm-cost"
@@ -336,7 +343,8 @@ function CostCard({ comparison }: { comparison: ArmComparison }) {
         ) : (
           <ScatterChart
             ariaLabel="Mean cost per job against reliability-adjusted score"
-            xTitle="mean cost per priced job"
+            logX={logX}
+            xTitle={`mean cost per priced job${logX ? ' (log scale)' : ''}`}
             yTitle="reliability-adjusted score"
             formatX={value => `$${value.toFixed(2)}`}
             points={drawn.map(arm => ({
@@ -434,8 +442,40 @@ function CellsCard({ comparison }: { comparison: ArmComparison }) {
             ]
           )}
         />
+        <AttributionNotes comparison={comparison} />
       </CardBody>
     </Card>
+  )
+}
+
+/** The cells that are not what their job reported, each named with why. */
+function AttributionNotes({ comparison }: { comparison: ArmComparison }) {
+  const { by_grade: byGrade, manual, not_applied: left } = comparison.attribution
+  const labels = new Map(comparison.arms.map(arm => [arm.id, arm.label]))
+  const name = (cell: AttributedCell) =>
+    `${cell.task_id} ${labels.get(cell.arm) ?? cell.arm} trial ${cell.trial}`
+  if (byGrade.length + manual.length + left.length === 0) return null
+  return (
+    <div className="mt-2 space-y-1 text-xs text-muted-foreground" data-testid="arm-attribution">
+      {byGrade.length > 0 && (
+        <p>
+          ‡ {byGrade.length} counted as submitted on their grade. The agent had published its work
+          when the job ended without a review:{' '}
+          {byGrade.map(cell => `${name(cell)} (${cell.job_outcomes.join(', ')})`).join('; ')}.
+        </p>
+      )}
+      {manual.map(cell => (
+        <p key={name(cell)}>
+          ✎ {name(cell)}: {STATE_LABELS[cell.from]} → {STATE_LABELS[cell.to]}, by{' '}
+          {cell.by ?? 'unknown'} on {cell.at.slice(0, 10)}. {cell.reason}
+        </p>
+      ))}
+      {left.map(cell => (
+        <p key={name(cell)}>
+          {name(cell)}: a reclassification on record is not applied, because {cell.why}.
+        </p>
+      ))}
+    </div>
   )
 }
 

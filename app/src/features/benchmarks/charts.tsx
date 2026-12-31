@@ -564,13 +564,16 @@ export function ScatterChart({
   formatX,
   ariaLabel,
   xTitle,
-  yTitle
+  yTitle,
+  logX = false
 }: {
   points: ScatterPoint[]
   formatX: (value: number) => string
   ariaLabel: string
   xTitle: string
   yTitle: string
+  /** A logarithmic x, in powers of ten. Only for points all above 0. */
+  logX?: boolean
 }) {
   const { ref, width } = useWidth()
   const { handlers, layer } = useTooltip()
@@ -578,10 +581,15 @@ export function ScatterChart({
   const margin = { top: 28, right: 24, bottom: 40, left: 48 }
   const plotW = Math.max(60, width - margin.left - margin.right)
   const plotH = height - margin.top - margin.bottom
-  const xTicks = ticks(Math.max(0, ...points.map(p => p.x)) * 1.1, 4)
+  const xs = points.map(p => p.x)
+  const xTicks = logX ? decades(xs) : ticks(Math.max(0, ...xs) * 1.1, 4)
   const xMax = xTicks[xTicks.length - 1] || 1
+  // On a log scale the ends are the data's, with room either side, not the outer ticks.
+  const [low, high] = [Math.min(...xs) / 2, Math.max(...xs) * 3]
+  const share = (value: number) =>
+    logX ? Math.log(value / low) / Math.log(high / low) : value / xMax
   const yTicks = [0, 0.25, 0.5, 0.75, 1]
-  const sx = (value: number) => margin.left + (value / xMax) * plotW
+  const sx = (value: number) => margin.left + share(value) * plotW
   const sy = (value: number) => margin.top + (1 - value) * plotH
   const line = points
     .filter(point => point.frontier)
@@ -613,19 +621,21 @@ export function ScatterChart({
             </text>
           </g>
         ))}
-        {xTicks.map(tick => (
-          <text
-            key={`x${tick}`}
-            x={sx(tick)}
-            y={margin.top + plotH + 16}
-            textAnchor="middle"
-            fontSize={11}
-            fill={INK_2}
-            style={{ fontVariantNumeric: 'tabular-nums' }}
-          >
-            {formatX(tick)}
-          </text>
-        ))}
+        {xTicks
+          .filter(tick => !logX || (tick >= low && tick <= high))
+          .map(tick => (
+            <text
+              key={`x${tick}`}
+              x={sx(tick)}
+              y={margin.top + plotH + 16}
+              textAnchor="middle"
+              fontSize={11}
+              fill={INK_2}
+              style={{ fontVariantNumeric: 'tabular-nums' }}
+            >
+              {formatX(tick)}
+            </text>
+          ))}
         <line x1={margin.left} x2={margin.left + plotW} y1={sy(0)} y2={sy(0)} stroke={INK_2} />
         <text x={margin.left + plotW} y={height - 4} textAnchor="end" fontSize={11} fill={INK_2}>
           {xTitle} →
@@ -635,10 +645,13 @@ export function ScatterChart({
         </text>
         {line && <path d={line} fill="none" stroke={INK_2} strokeWidth={1} />}
         {placeLabels(points, sx, sy, margin.left + plotW * 0.7).map(
-          ({ point, cx, cy, ly, leftSide }) => {
+          ({ point, cx, cy, ly, leftSide, apart }) => {
             return (
               <g key={point.key} {...handlers(cx, cy - 6, point.tooltip)} aria-label={point.label}>
                 <circle cx={cx} cy={cy} r={14} fill="transparent" />
+                {apart && (
+                  <line x1={cx} y1={cy} x2={cx + (leftSide ? -7 : 7)} y2={ly - 5} stroke={INK_2} />
+                )}
                 <circle
                   cx={cx}
                   cy={cy}
@@ -669,6 +682,15 @@ export function ScatterChart({
   )
 }
 
+/** The powers of ten around some values, at least two. */
+function decades(values: number[]): number[] {
+  const low = Math.floor(Math.log10(Math.min(...values)))
+  const high = Math.max(low + 1, Math.ceil(Math.log10(Math.max(...values))))
+  return Array.from({ length: high - low + 1 }, (_, index) =>
+    Number((10 ** (low + index)).toPrecision(1))
+  )
+}
+
 /**
  * Where each point's label goes: beside the point, nudged down past any label
  * already placed on the same side that it would overlap (points with equal
@@ -681,7 +703,12 @@ function placeLabels(
   flipAt: number
 ) {
   const lineHeight = 14
-  const placed: { x0: number; x1: number; y: number }[] = []
+  // The dots are in the way of every label too. A label's y is its baseline, a dot's its middle.
+  const placed = points.map(point => ({
+    x0: sx(point.x) - 6,
+    x1: sx(point.x) + 6,
+    y: sy(point.y) + 4
+  }))
   return [...points]
     .sort((a, b) => b.y - a.y || a.x - b.x)
     .map(point => {
@@ -696,7 +723,9 @@ function placeLabels(
         ly += lineHeight
       }
       placed.push({ x0, x1, y: ly })
-      return { point, cx, cy, ly, leftSide }
+      // Away from its dot, a label is tied to it by a line.
+      const apart = ly - cy > lineHeight
+      return { point, cx, cy, ly, leftSide, apart }
     })
 }
 

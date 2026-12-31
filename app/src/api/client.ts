@@ -524,10 +524,10 @@ const benchGroupings = {
   tag: (tasks: TaskTagChange[], options: CallOptions = {}): Promise<unknown> =>
     http.post<unknown>('/bench-groupings/tasks', { tasks }, { signal: options.signal }),
 
-  /** `GET /bench-arm-comparison?set=` -> every arm over the set's benchmarks. */
+  /** `GET /bench-arm-comparison?set=` -> every arm over the set's benchmarks, and each cell. */
   compare: (setId: string, options: CallOptions = {}): Promise<ArmComparison> =>
     http.get<ArmComparison>('/bench-arm-comparison', {
-      query: { set: setId },
+      query: { set: setId, include_cells: true },
       signal: options.signal
     })
 }

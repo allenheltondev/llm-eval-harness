@@ -1,6 +1,6 @@
 /** What the all-arms page says of a summary: what each number rests on, in words. */
 
-import type { ArmCellState, ArmComparison, ArmPair, ArmSummary } from '../../api'
+import type { ArmCellState, ArmComparison, ArmPair, ArmSummary, ComparedCell } from '../../api'
 import { pct } from './benchmarkView'
 
 /** A family's color slot, by who it is and never by its place: Mistral, Claude, Kiro+Ergo. */
@@ -29,7 +29,8 @@ const REASONS: Record<string, string> = {
   no_job_on_record: 'no job on record',
   no_event: 'no result arrived',
   event_rejected: 'result could not be read',
-  unresolved_outcome: 'outcome unknown'
+  unresolved_outcome: 'outcome unknown',
+  reclassified: 'reclassified by hand'
 }
 
 export function reasonText(reason: string): string {
@@ -105,4 +106,32 @@ export function shownPairs(comparison: ArmComparison): { pair: ArmPair; label: s
         label: `${arms.get(pair.a)!.label} − ${arms.get(pair.b)!.label}`
       }))
   ]
+}
+
+/** A cell in a few characters: `✓ 10/10`, `11/12`, or how it ended with nothing. */
+export function cellText(cell: ComparedCell): string {
+  if (cell.state !== 'submitted') return CELL_ENDS[cell.state]
+  if (!cell.graded) return 'ungraded'
+  return `${cell.full_pass ? '✓ ' : ''}${cell.tests_passed}/${cell.tests_total}`
+}
+
+const CELL_ENDS: Record<Exclude<ArmCellState, 'submitted'>, string> = {
+  failed: '✕ failed',
+  not_run: '✕ not run',
+  not_attributable: '✕ infra',
+  unresolved: '✕ unknown',
+  pending: '… pending'
+}
+
+/** The same in a sentence, with why and what decided it. */
+export function cellExplained(cell: ComparedCell): string {
+  const parts = [STATE_LABELS[cell.state]]
+  if (cell.reason) parts.push(reasonText(cell.reason))
+  if (cell.attribution === 'grade') {
+    parts.push(`counted on its grade; its job ended ${cell.job_outcomes.join(', ')}`)
+  }
+  if (cell.attribution === 'manual') {
+    parts.push(`reclassified by hand from ${STATE_LABELS[cell.reported_state]}`)
+  }
+  return parts.join(' · ')
 }

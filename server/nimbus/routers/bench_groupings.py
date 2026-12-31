@@ -7,15 +7,23 @@ cell means here exactly what it means there.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from fastapi import APIRouter, Body, Depends, Query
+from fastapi import APIRouter, Body, Depends, Query, Request
 
-from nimbus.agentjobs.arm_compare import compare_arms
-from nimbus.agentjobs.benches import BenchStore, cell_key, cells, dispatched, superseded
+from nimbus.agentjobs.arm_compare import bench_cells, compare_arms
+from nimbus.agentjobs.attributions import (
+    CellKey,
+    Reclassification,
+    cell_key,
+    refusal,
+)
+from nimbus.agentjobs.benches import BenchStore, cells, dispatched, superseded
+from nimbus.agentjobs.benches import cell_key as grid_key
 from nimbus.agentjobs.dispatches import RUNNING
+from nimbus.agentjobs.evidence import recorder
 from nimbus.agentjobs.grades import GradeStore
 from nimbus.agentjobs.groupings import (
     ISSUE_TYPES,
@@ -26,7 +34,7 @@ from nimbus.agentjobs.groupings import (
     TagBatch,
 )
 from nimbus.agentjobs.store import AgentJobStore
-from nimbus.errors import BadRequestError
+from nimbus.errors import BadRequestError, ConflictError, NotFoundError
 from nimbus.routers.agent_jobs import (
     DEFAULT_WINDOW_DAYS,
     MAX_WINDOW_DAYS,
@@ -57,11 +65,13 @@ def get_grouping_store(
 
 @router.get("/bench-groupings")
 def get_groupings(groups: GroupingStore = Depends(get_grouping_store)) -> dict[str, Any]:
-    """Every grouping: the canonical sets, the arms and the tagged tasks."""
+    """Every grouping: the canonical sets, the arms, the tagged tasks and the reclassified
+    cells, each with its history."""
     return {
         "sets": groups.sets(),
         "arms": groups.arms().view(),
         "tasks": list(groups.tags().values()),
+        "cells": groups.given_with_history(),
         "tiers": list(TIERS),
         "issue_types": ISSUE_TYPES,
     }
@@ -132,7 +142,7 @@ def _undelivered(
     asked = benches.syncs(bench["benchmark_id"])
     found: dict[tuple[str, str, int], str] = {}
     for task, team, trial in cells(bench):
-        result = done.get(cell_key(task["id"], team, trial))
+        result = done.get(grid_key(task["id"], team, trial))
         if result is None:
             retried = superseded(done, task["id"], team, trial)
             reason = "retry_not_dispatched" if retried else "not_dispatched"
@@ -148,6 +158,112 @@ def _undelivered(
     return found
 
 
+class ComparisonReads:
+    """What a comparison is made from, for some benchmarks."""
+
+    def __init__(
+        self,
+        store: AgentJobStore | None = Depends(get_agent_job_store),
+        groups: GroupingStore = Depends(get_grouping_store),
+        benches: BenchStore | None = Depends(get_optional_bench_store),
+        grades: GradeStore | None = Depends(get_grade_store),
+        tenant: Tenant = Depends(get_tenant),
+    ) -> None:
+        assert store is not None  # get_grouping_store refused already
+        self._store, self.groups = store, groups
+        self._benches, self._grades, self._tenant = benches, grades, tenant
+
+    def compare(
+        self,
+        ids: list[str],
+        *,
+        stack: str | None = None,
+        supersedes: Iterable[Mapping[str, Any]] = (),
+        include_cells: bool = False,
+    ) -> dict[str, Any]:
+        """:func:`compare_arms` over these benchmarks, as they are now."""
+        sources, decided, truncated = self._sources(ids, stack)
+        result = compare_arms(
+            sources,
+            arms=self.groups.arms(),
+            tags=self.groups.tags(),
+            decisions=decided,
+            supersedes=supersedes,
+            given=self.groups.given(),
+            include_cells=include_cells,
+        )
+        if truncated:
+            result["warnings"].insert(
+                0,
+                "These benchmarks' windows held more jobs than one read takes, so some of their "
+                "cells may show as not run: " + ", ".join(truncated),
+            )
+        return result
+
+    def cells(self, id_: str) -> dict[CellKey, dict[str, Any]]:
+        """Every cell of one benchmark, before anything supersedes it, as its job reports it."""
+        [source], _, truncated = self._sources([id_], None)
+        if truncated:
+            raise ConflictError(f"{id_} has more jobs in its window than one read takes")
+        found = bench_cells(source["report"], source["jobs"], source["undelivered"])
+        return {cell_key(cell): cell for cell in found}
+
+    def _sources(
+        self, ids: list[str], stack: str | None
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+        benches = self._benches
+        stored = {id_: benches.get(id_) if benches is not None else None for id_ in ids}
+        now = datetime.now(UTC)
+        starts = [
+            datetime.fromisoformat(bench["created_at"]) - timedelta(days=1)
+            if bench
+            else now - timedelta(days=DEFAULT_WINDOW_DAYS, minutes=1)
+            for bench in stored.values()
+        ]
+        since = max(min(starts), now - timedelta(days=MAX_WINDOW_DAYS))
+        shared: Any = _SharedReads(self._store, since, now)
+        sources, truncated = [], []
+        decided: dict[str, dict[str, Any]] = {}
+        for id_ in ids:
+            report = get_benchmark_report(
+                id_,
+                since=None,
+                until=None,
+                stack=stack,
+                arm=[],
+                task=[],
+                trials=None,
+                store=shared,
+                benches=benches,
+                grades=self._grades,
+                tenant=self._tenant,
+            )
+            window = report["window"]
+            start, end = (datetime.fromisoformat(window[key]) for key in ("since", "until"))
+            jobs, _ = shared.between(start, end)
+            bench = stored[id_]
+            if report["truncated"]:
+                truncated.append(id_)
+            for row in report["merges"]["issues"]:
+                decided[row["task_id"]] = row
+            mine = [j for j in jobs if (j.get("tags") or {}).get("benchmark_id") == id_]
+            sources.append(
+                {
+                    "report": report,
+                    "bench": bench,
+                    "jobs": {str(job.get("id")): job for job in jobs},
+                    "undelivered": _undelivered(bench, benches, report)
+                    if bench and benches
+                    else {},
+                    "at": (bench or {}).get("created_at")
+                    or min((str(job.get("created_at") or "") for job in mine), default=""),
+                }
+            )
+        # The oldest first: of two that share a task, the last created counts (arm_compare).
+        sources.sort(key=lambda source: source["at"])
+        return sources, list(decided.values()), truncated
+
+
 @router.get("/bench-arm-comparison")
 def compare_bench_arms(
     set_id: str | None = Query(default=None, alias="set", description="A canonical set's id."),
@@ -156,71 +272,18 @@ def compare_bench_arms(
     ),
     stack: str | None = None,
     include_cells: bool = Query(default=False, description="Also list every counted cell."),
-    store: AgentJobStore | None = Depends(get_agent_job_store),
-    groups: GroupingStore = Depends(get_grouping_store),
-    benches: BenchStore | None = Depends(get_optional_bench_store),
-    grades: GradeStore | None = Depends(get_grade_store),
-    tenant: Tenant = Depends(get_tenant),
+    reads: ComparisonReads = Depends(),
 ) -> dict[str, Any]:
     """Every arm over a canonical set, or over named benchmarks, as one result."""
     if (set_id is None) == (not benchmark):
         raise BadRequestError("Name a set or at least one benchmark, not both")
-    assert store is not None  # get_grouping_store refused already
-    bench_set = groups.require_set(set_id) if set_id is not None else None
+    bench_set = reads.groups.require_set(set_id) if set_id is not None else None
     ids = list(dict.fromkeys(bench_set["benchmark_ids"] if bench_set else benchmark))
     if len(ids) > MAX_COMPARED:
         raise BadRequestError(f"At most {MAX_COMPARED} benchmarks are compared at once")
-    stored = {id_: benches.get(id_) if benches is not None else None for id_ in ids}
-    now = datetime.now(UTC)
-    starts = [
-        datetime.fromisoformat(bench["created_at"]) - timedelta(days=1)
-        if bench
-        else now - timedelta(days=DEFAULT_WINDOW_DAYS, minutes=1)
-        for bench in stored.values()
-    ]
-    since = max(min(starts), now - timedelta(days=MAX_WINDOW_DAYS))
-    shared: Any = _SharedReads(store, since, now)
-    sources, truncated = [], []
-    decided: dict[str, dict[str, Any]] = {}
-    for id_ in ids:
-        report = get_benchmark_report(
-            id_,
-            since=None,
-            until=None,
-            stack=stack,
-            arm=[],
-            task=[],
-            trials=None,
-            store=shared,
-            benches=benches,
-            grades=grades,
-            tenant=tenant,
-        )
-        start, end = (datetime.fromisoformat(report["window"][key]) for key in ("since", "until"))
-        jobs, _ = shared.between(start, end)
-        bench = stored[id_]
-        if report["truncated"]:
-            truncated.append(id_)
-        for row in report["merges"]["issues"]:
-            decided[row["task_id"]] = row
-        sources.append(
-            {
-                "report": report,
-                "bench": bench,
-                "jobs": {str(job.get("id")): job for job in jobs},
-                "undelivered": _undelivered(bench, benches, report) if bench and benches else {},
-                "at": (bench or {}).get("created_at")
-                or min((str(job.get("created_at") or "") for job in jobs
-                        if (job.get("tags") or {}).get("benchmark_id") == id_), default=""),
-            }
-        )  # fmt: skip
-    # The oldest first: of two that share a task, the last created counts (arm_compare).
-    sources.sort(key=lambda source: source["at"])
-    result = compare_arms(
-        sources,
-        arms=groups.arms(),
-        tags=groups.tags(),
-        decisions=decided.values(),
+    result = reads.compare(
+        ids,
+        stack=stack,
         supersedes=bench_set["supersedes"] if bench_set else (),
         include_cells=include_cells,
     )
@@ -229,10 +292,30 @@ def compare_bench_arms(
         if bench_set
         else None
     )
-    if truncated:
-        result["warnings"].insert(
-            0,
-            "These benchmarks' windows held more jobs than one read takes, so some of their "
-            "cells may show as not run: " + ", ".join(truncated),
-        )
     return result
+
+
+@router.post("/bench-groupings/cells")
+def reclassify_cells(
+    body: Reclassification, request: Request, reads: ComparisonReads = Depends()
+) -> dict[str, Any]:
+    """Say what some cells were, over what their jobs reported, with a reason kept on record
+    (:mod:`nimbus.agentjobs.attributions`). All of them or none: one that cannot be given
+    the state refuses the rest. Changes no job, grade, dispatch or merge decision."""
+    known: dict[CellKey, dict[str, Any]] = {}
+    for id_ in dict.fromkeys(ref.benchmark_id for ref in body.cells):
+        known |= reads.cells(id_)
+    if missing := [ref.key for ref in body.cells if ref.key not in known]:
+        raise NotFoundError(
+            "No such cell: " + "; ".join(" ".join(map(str, key)) for key in missing),
+        )
+    cells = [known[ref.key] for ref in body.cells]
+    refused = [
+        f"{cell['task_id']} {cell['team']} trial {cell['trial']}: {why}"
+        for cell in cells
+        if (why := refusal(cell, body.state))
+    ]
+    if refused:
+        raise BadRequestError("Nothing was reclassified. " + "; ".join(refused))
+    by = recorder(getattr(request.state, "user", None))
+    return {"cells": reads.groups.reclassify(cells, state=body.state, reason=body.reason, by=by)}

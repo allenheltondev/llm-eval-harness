@@ -44,7 +44,9 @@ until that finishes.
 hidden tests (:mod:`nimbus.agentjobs.hidden_tests`) against each job's pull request head
 and stores the result beside the bench; the router attaches it to the job as ``grade``.
 A trial ``hidden_tests_passed`` when its grade says so for the job's own head; a job that
-left no head did not pass; a grader error, or no grade, is unknown (``None``).
+left no head did not pass; a grader error, or no grade, is unknown (``None``). An excluded
+job's is ``None`` too. ``grade_passed`` is the grade of the head a job left whether or not
+it is excluded: a job whose review was deferred is, with its agent's work done and graded.
 
 A grade counts only if it was made under the task's grading definition (``validation``):
 the one recorded for the task when the benchmark was dispatched or graded, else the one
@@ -377,6 +379,7 @@ def _pending() -> dict[str, Any]:
         "head_sha": None,
         "hidden_tests": None,
         "hidden_tests_passed": None,
+        "grade_passed": None,
         "pull_request": None,
         "reviewer": None,
         "base_sha": None,
@@ -437,10 +440,8 @@ def task_result(
     head_sha = (job.get("pr") or {}).get("head_sha")
     pull_request = (job.get("pr") or {}).get("number")
     grade = (job.get("grade") or {}).get("hidden_tests")
-    passed = (
-        hidden_tests.passed(grade, head_sha, pull_request=pull_request, validation=validation)
-        if decided
-        else None
+    passed = hidden_tests.passed(
+        grade, head_sha, pull_request=pull_request, validation=validation
     )
     definition = definition or {}
     stale = False
@@ -452,6 +453,10 @@ def task_result(
         and grade.get("tests_digest") != definition["tests_digest"]
     ):
         stale = True
+        passed = None
+    # What the tests said of the head it left, whatever became of the job afterwards.
+    grade_passed = passed if head_sha is not None else None
+    if not decided:
         passed = None
     if passed is not None:
         outcome = "success" if passed else "failure"
@@ -481,7 +486,8 @@ def task_result(
         "pull_request": pull_request,
         "hidden_tests": grade,
         "hidden_tests_passed": passed,
-        **({"hidden_tests_stale": "tests_digest"} if stale else {}),
+        "grade_passed": grade_passed,
+        **({"hidden_tests_stale": "tests_digest"} if stale and decided else {}),
         **_metrics(job),
         "reviewer": job_reviewer(job),
         "base_sha": ran.get("base_sha"),

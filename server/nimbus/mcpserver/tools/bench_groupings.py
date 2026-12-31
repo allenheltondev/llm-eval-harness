@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from pydantic import Field
 
+from nimbus.agentjobs.attributions import MAX_RECLASSIFIED, CellRef, GivenState
 from nimbus.agentjobs.groupings import ArmGroup, Excluded, Supersedes, TaskTags
 from nimbus.mcpserver.shared import READ, WRITE, ToolContext, ToolError, deployed_table
 from nimbus.mcpserver.tools._reads import API, RecordId, Stack
@@ -60,7 +61,10 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             "that submitted nothing as 0 (reliability_adjusted), full passes, every cell's state "
             "with why it did not run, cost coverage, duration and merge wins; slices by tier, "
             "repo and issue type; and issue-by-issue differences with bootstrap 95% intervals. "
-            "A task in several benchmarks counts once (duplicates says which gave way). An arm "
+            "A cell whose submission has a grade that counts is submitted whatever its job's "
+            "outcome (attribution.by_grade lists those; attribution.manual those a person "
+            "reclassified). A task in several benchmarks counts once (duplicates says which gave "
+            "way). An arm "
             "with ranking_eligible false (its jobs did not all report a model and effort, or "
             "some are ungraded) must not be called better or worse. Report n, cost coverage "
             "and the cells that did not run beside any mean, and read warnings."
@@ -79,7 +83,8 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
         description=(
             "What compare_bench_arms groups by: the canonical sets of benchmarks, the arms "
             "(their teams, model family and paired tier) and each tagged task's repo, tier and "
-            "issue type, with where each value came from and its history."
+            "issue type, with where each value came from and its history. Also the cells somebody "
+            "reclassified, with who, when and why."
         ),
         annotations=READ,
         requires=deployed_table,
@@ -182,6 +187,50 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             "leaves one untagged, whatever the benchmark would have it inferred as. Use a "
             "classification the user gave you, never one "
             "guessed from titles. Changes no benchmark, grade or merge decision."
+        ),
+        annotations=WRITE,
+        requires=deployed_table,
+    )
+
+    async def reclassify_bench_cell(
+        cells: Annotated[
+            list[CellRef],
+            Field(
+                min_length=1,
+                max_length=MAX_RECLASSIFIED,
+                description="Each by benchmark_id, task_id, team (the Updraft team, not the "
+                "arm) and trial, as compare_bench_arms with include_cells gives them.",
+            ),
+        ],
+        state: Annotated[
+            GivenState,
+            Field(description="What the cell was. reported withdraws an earlier change."),
+        ],
+        reason: Annotated[
+            str, Field(min_length=1, max_length=2000, description="Why. Kept on record.")
+        ],
+    ) -> Any:
+        return await backend.request(
+            "POST",
+            f"{API}/bench-groupings/cells",
+            json={
+                "cells": [cell.model_dump() for cell in cells],
+                "state": state,
+                "reason": reason,
+            },
+        )
+
+    registrar.register(
+        "reclassify_bench_cell",
+        reclassify_bench_cell,
+        title="Reclassify benchmark cells",
+        description=(
+            "Correct what compare_bench_arms counts a cell as when its job's outcome is wrong "
+            "about its agent. Rarely needed: a graded submission already counts. Only when the "
+            "user asked for it, with their reason. submitted is refused for a cell with no "
+            "grade that counts. Keeps who, when, why and every earlier change, applies only "
+            "while the cell has the same job, and all the cells change or none. Changes no "
+            "job, grade, dispatch or merge decision, and not the benchmark's own report."
         ),
         annotations=WRITE,
         requires=deployed_table,

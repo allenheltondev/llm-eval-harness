@@ -672,7 +672,7 @@ describe('api.benchGroupings', () => {
     expect(methodsOf(spy)).toEqual(['GET', 'PUT', 'POST', 'GET'])
     expect(urlOf(spy, 1)).toBe(`${BASE}/bench-groupings/set`)
     expect(urlOf(spy, 2)).toBe(`${BASE}/bench-groupings/tasks`)
-    expect(urlOf(spy, 3)).toBe(`${BASE}/bench-arm-comparison?set=m5`)
+    expect(urlOf(spy, 3)).toBe(`${BASE}/bench-arm-comparison?set=m5&include_cells=true`)
   })
 })
 
