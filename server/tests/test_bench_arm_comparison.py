@@ -7,6 +7,7 @@ import json
 from typing import Any
 
 import pytest
+from botocore.exceptions import ClientError
 
 from nimbus.agentjobs.arm_compare import (
     cell_state,
@@ -280,6 +281,102 @@ async def test_a_reclassification_is_of_one_job_and_says_when_it_no_longer_appli
     [left] = found["attribution"]["not_applied"]
     assert left["why"] == "the cell has another job now"
     assert any("no longer apply" in w for w in found["warnings"])
+
+
+class _Racing(FakeTable):
+    """Another writer gets in just before each transaction ``between`` is set for."""
+
+    between: Any = None
+
+    def _transact(self, TransactItems: list[dict[str, Any]]) -> dict[str, Any]:  # noqa: N803
+        between, self.between = self.between, None
+        if between:
+            between()
+        return super()._transact(TransactItems)
+
+
+def _reported(trial: int) -> dict[str, Any]:
+    ref = {"benchmark_id": "b", "task_id": "t", "team": "a", "trial": trial, "job": f"j{trial}"}
+    return {**ref, "state": "failed", "reported_state": "failed", "verdict": None}
+
+
+def _give(store: GroupingStore, state: str, *trials: int, reason: str = "x") -> None:
+    store.reclassify([_reported(t) for t in trials], state=state, reason=reason, by="p")
+
+
+def _history(store: GroupingStore, trial: int) -> list[tuple[str, str]]:
+    return [(c["from"], c["to"]) for c in store.changes().get(("b", "t", "a", trial), [])]
+
+
+def test_a_conflict_on_the_second_cell_changes_neither():
+    table = _Racing()
+    store = GroupingStore(table)
+    _give(store, "unresolved", 1, 2)
+    states = ["failed", "not_attributable"] * 10
+
+    def again() -> None:
+        _give(store, states.pop(), 2)
+        table.between = again
+
+    table.between = again
+    with pytest.raises(ConflictError):
+        _give(store, "not_run", 1, 2)
+    table.between = None
+    assert store.given()[("b", "t", "a", 1)]["state"] == "unresolved"
+    assert _history(store, 1) == [("failed", "unresolved")]
+    assert "not_run" not in {to for _, to in _history(store, 2)}
+
+    # Asked again, each cell gets the one entry.
+    _give(store, "not_run", 1, 2)
+    assert _history(store, 1) == [("failed", "unresolved"), ("unresolved", "not_run")]
+    assert [to for _, to in _history(store, 2)].count("not_run") == 1
+
+
+def test_a_change_starts_from_what_a_racing_one_left():
+    table = _Racing()
+    store = GroupingStore(table)
+    table.between = lambda: _give(store, "not_run", 1)
+    _give(store, "unresolved", 1)
+    assert _history(store, 1) == [("failed", "not_run"), ("not_run", "unresolved")]
+
+
+def test_no_change_is_ever_dropped_from_the_record():
+    store = GroupingStore(FakeTable())
+    for n in range(60):
+        _give(store, "not_run" if n % 2 else "unresolved", 1, reason=f"change {n}")
+    [changes] = store.changes().values()
+    assert [c["reason"] for c in changes] == [f"change {n}" for n in range(60)]
+
+
+def test_a_batch_fits_one_transaction_or_writes_nothing():
+    table = FakeTable()
+    store = GroupingStore(table)
+    with pytest.raises(BadRequestError):
+        _give(store, "not_run", *range(1, 52))
+    assert table.transactions == [] and table.items == []
+    _give(store, "not_run", *range(1, 51))
+    [sent] = table.transactions
+    assert len(sent) == 100 and len(store.given()) == 50
+
+
+@pytest.mark.parametrize(
+    ("codes", "retried"),
+    [
+        (["TransactionConflict", "None"], True),
+        (["ConditionalCheckFailed", "ValidationError"], False),
+        ([], False),
+    ],
+)
+def test_only_a_lost_race_is_tried_again(codes, retried):
+    table = FakeTable()
+    table.cancel_next = [codes]
+    store = GroupingStore(table)
+    if retried:
+        _give(store, "not_run", 1)
+    else:
+        with pytest.raises(ClientError):
+            _give(store, "not_run", 1)
+    assert len(table.transactions) == 1 + retried and len(store.given()) == retried
 
 
 def test_a_reclassification_names_each_cell_once_and_never_one_still_running():

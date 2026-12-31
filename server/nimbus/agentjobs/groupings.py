@@ -6,6 +6,7 @@ Editable groupings, one tenant's, beside its benches on the shared table::
     pk  BENCHGROUPS   sk  ARMS              which teams are which arm, family and tier
     pk  BENCHGROUPS   sk  TASK#{task_id}    a task's repo, tier and issue type
     pk  BENCHGROUPS   sk  CELL#...          a cell's state as a person gave it (``attributions``)
+    pk  BENCHGROUPS   sk  CHANGE#...#{n}    the nth change of that state, never rewritten
 
 **A canonical set** names the benchmarks that are one result, those left out (a pilot) and
 why, and which of them supersedes another for the tasks both ran. It is not a suite version
@@ -46,6 +47,7 @@ SET_PREFIX = "SET#"
 ARMS_SK = "ARMS"
 TASK_PREFIX = "TASK#"
 CELL_PREFIX = "CELL#"
+CHANGE_PREFIX = "CHANGE#"
 
 Tier = Literal["easy", "medium", "hard"]
 IssueType = Literal["ui", "algorithm", "backend", "integration"]
@@ -462,23 +464,77 @@ class GroupingStore:
         return {"tasks": records, "kept_manual": kept}
 
     def given(self) -> dict[attributions.CellKey, dict[str, Any]]:
-        """Every cell somebody reclassified, withdrawn ones too, with its history."""
+        """Every cell somebody reclassified, withdrawn ones too."""
         return {attributions.cell_key(record): record for record in self._all(CELL_PREFIX)}
+
+    def changes(self) -> dict[attributions.CellKey, list[dict[str, Any]]]:
+        """Every change ever made to each of those cells, the first one first."""
+        found: dict[attributions.CellKey, list[dict[str, Any]]] = {}
+        for change in self._all(CHANGE_PREFIX):
+            found.setdefault(attributions.cell_key(change), []).append(change)
+        return found
 
     def reclassify(
         self, cells: Iterable[Mapping[str, Any]], *, state: str, reason: str, by: str | None
     ) -> list[dict[str, Any]]:
-        """Record ``state`` for each cell, checked by the caller (``attributions.refusal``)."""
-        at, records = _now(), []
-        for cell in cells:
-            benchmark, task, team, trial = attributions.cell_key(cell)
-
-            def change(
-                before: dict[str, Any] | None, cell: Mapping[str, Any] = cell
-            ) -> dict[str, Any]:
-                return attributions.reclassified(
-                    before, cell, state=state, reason=reason, by=by, at=at
+        """Record ``state`` for each cell, all of them or none. Each is as its job reports it,
+        and checked by the caller (``attributions.refusal``)."""
+        cells = list(cells)
+        if len(cells) > attributions.MAX_RECLASSIFIED:
+            raise BadRequestError(
+                f"At most {attributions.MAX_RECLASSIFIED} cells are reclassified at once"
+            )
+        for _ in range(MAX_WRITE_TRIES):
+            # Made again of what is stored on every try: another change may have come between.
+            at, records, writes = _now(), [], []
+            for cell in cells:
+                benchmark, task, team, trial = attributions.cell_key(cell)
+                name = f"{benchmark}#{task}#{trial}#{team}"
+                item = self._item(CELL_PREFIX + name)
+                version = int(item.get("version") or 0)
+                record, change = attributions.reclassified(
+                    cell,
+                    ddb_items.parse_json(item.get("group"), default=None),
+                    state=state,
+                    reason=reason,
+                    by=by,
+                    at=at,
                 )
+                records.append(record)
+                writes += [
+                    self._versioned(CELL_PREFIX + name, record, version),
+                    self._versioned(f"{CHANGE_PREFIX}{name}#{version + 1:08d}", change, 0),
+                ]
+            try:
+                self._table.meta.client.transact_write_items(TransactItems=writes)
+            except ClientError as exc:
+                if not _lost_a_race(exc):
+                    raise
+                continue
+            return records
+        raise ConflictError("Others kept changing these cells. Nothing was changed. Try again.")
 
-            records.append(self._update(f"{CELL_PREFIX}{benchmark}#{task}#{trial}#{team}", change))
-        return records
+    def _versioned(self, sk: str, value: Mapping[str, Any], version: int) -> dict[str, Any]:
+        """A transaction's write of ``value``, held to the version it was made from (0: none).
+        A string condition: ``Attr`` cannot be used inside a transaction."""
+        item = {"pk": self._pk, "sk": sk, "group": ddb_items.dump_json(dict(value))}
+        put: dict[str, Any] = {
+            "TableName": self._table.name,
+            "Item": {**item, "version": version + 1},
+            "ConditionExpression": "#version = :version"
+            if version
+            else "attribute_not_exists(#version)",
+            "ExpressionAttributeNames": {"#version": "version"},
+        }
+        if version:
+            put["ExpressionAttributeValues"] = {":version": version}
+        return {"Put": put}
+
+
+def _lost_a_race(error: ClientError) -> bool:
+    """Whether a transaction was cancelled only because others wrote the same items."""
+    if error.response.get("Error", {}).get("Code") != "TransactionCanceledException":
+        return False
+    reasons: list[Mapping[str, Any]] = error.response.get("CancellationReasons") or []
+    codes = {reason.get("Code") for reason in reasons} - {None, "None"}
+    return bool(codes) and codes <= {"ConditionalCheckFailed", "TransactionConflict"}

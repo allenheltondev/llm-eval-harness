@@ -345,9 +345,9 @@ outcome is wrong about the agent and the grade does not already settle it:
 * `state` is `submitted`, `failed`, `not_run`, `not_attributable` or `unresolved`; `reported`
   withdraws an earlier change.
 * `submitted` is refused for a cell with no grade that counts. A pending cell takes no state.
-* Either every cell named changes or none does.
-* Who, when, why and every earlier change are kept: `list_bench_groupings` returns them in
-  `cells`, and each comparison lists those in effect in `attribution.manual`.
+* Up to 50 cells a call. Either every cell named changes or none does.
+* Who, when, why and every earlier change are kept, with no limit: `list_bench_groupings`
+  returns them in each cell's `history`, and each comparison lists those in effect in `attribution.manual`.
 * It holds for the job the cell had. After a retry it is listed in `attribution.not_applied`
   and counts for nothing.
 

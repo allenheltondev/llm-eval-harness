@@ -6,8 +6,9 @@ whose submission has a grade that counts. For what it still gets wrong, a cell i
 reclassified, with a reason.
 
 One record per cell is kept with the groupings (``sk CELL#...``): the state given, why, by
-whom and when, and every change before it. It is held to the job it was made about, so a
-retry of the cell leaves it behind. ``reported`` withdraws it and keeps the history.
+whom and when. It is held to the job it was made about, so a retry of the cell leaves it
+behind. ``reported`` withdraws it. Each change is also an entry of its own (``sk CHANGE#...``),
+written in the same transaction and never changed or dropped after.
 
 ``submitted`` is only for a cell with a grade that counts. Nothing here makes or changes a
 grade, a job, a dispatch or a merge decision, and the benchmark's own report keeps saying
@@ -27,8 +28,8 @@ from nimbus.agentjobs.merges import BenchmarkId
 #: The states a cell may be given; ``reported`` is none, going back to what its job says.
 GivenState = Literal["submitted", "failed", "not_run", "not_attributable", "unresolved", "reported"]
 REPORTED = "reported"
-MAX_RECLASSIFIED = 100
-MAX_HISTORY = 50
+#: A change writes a record and an entry for each cell, in one transaction of at most 100.
+MAX_RECLASSIFIED = 50
 
 CellKey = tuple[str, str, str, int]
 
@@ -78,31 +79,21 @@ def refusal(cell: Mapping[str, Any], state: str) -> str | None:
 
 
 def reclassified(
-    before: Mapping[str, Any] | None,
     cell: Mapping[str, Any],
+    before: Mapping[str, Any] | None,
     *,
     state: str,
     reason: str,
     by: str | None,
     at: str,
-) -> dict[str, Any]:
-    """The cell's record with this change made, the one before it in ``history``."""
-    change = {
-        "from": cell["state"],
-        "to": state,
-        "job": cell["job"],
-        "reason": reason,
-        "by": by,
-        "at": at,
-    }
-    return {
-        **{field: cell[field] for field in ("benchmark_id", "task_id", "team", "trial", "job")},
-        "state": state,
-        "reason": reason,
-        "by": by,
-        "at": at,
-        "history": [*(before or {}).get("history", []), change][-MAX_HISTORY:],
-    }
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The cell's record with this change made, and the change's entry. ``cell`` is as its job
+    reports it; what it changes from is that with ``before``, the record now stored, applied."""
+    current = dict(cell)
+    apply(current, before)
+    of = {field: cell[field] for field in ("benchmark_id", "task_id", "team", "trial", "job")}
+    said = {"reason": reason, "by": by, "at": at}
+    return {**of, "state": state, **said}, {**of, "from": current["state"], "to": state, **said}
 
 
 def apply(cell: dict[str, Any], record: Mapping[str, Any] | None) -> str | None:

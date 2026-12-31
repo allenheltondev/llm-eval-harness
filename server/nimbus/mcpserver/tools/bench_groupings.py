@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from pydantic import Field
 
-from nimbus.agentjobs.attributions import CellRef, GivenState
+from nimbus.agentjobs.attributions import MAX_RECLASSIFIED, CellRef, GivenState
 from nimbus.agentjobs.groupings import ArmGroup, Excluded, Supersedes, TaskTags
 from nimbus.mcpserver.shared import READ, WRITE, ToolContext, ToolError, deployed_table
 from nimbus.mcpserver.tools._reads import API, RecordId, Stack
@@ -197,7 +197,7 @@ def register(registrar: ScopedRegistrar, ctx: ToolContext) -> None:
             list[CellRef],
             Field(
                 min_length=1,
-                max_length=100,
+                max_length=MAX_RECLASSIFIED,
                 description="Each by benchmark_id, task_id, team (the Updraft team, not the "
                 "arm) and trial, as compare_bench_arms with include_cells gives them.",
             ),

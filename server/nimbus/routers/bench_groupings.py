@@ -17,7 +17,6 @@ from nimbus.agentjobs.arm_compare import bench_cells, compare_arms
 from nimbus.agentjobs.attributions import (
     CellKey,
     Reclassification,
-    apply,
     cell_key,
     refusal,
 )
@@ -68,11 +67,14 @@ def get_grouping_store(
 def get_groupings(groups: GroupingStore = Depends(get_grouping_store)) -> dict[str, Any]:
     """Every grouping: the canonical sets, the arms, the tagged tasks and the reclassified
     cells, each with its history."""
+    changes = groups.changes()
     return {
         "sets": groups.sets(),
         "arms": groups.arms().view(),
         "tasks": list(groups.tags().values()),
-        "cells": list(groups.given().values()),
+        "cells": [
+            {**record, "history": changes.get(key, [])} for key, record in groups.given().items()
+        ],
         "tiers": list(TIERS),
         "issue_types": ISSUE_TYPES,
     }
@@ -202,14 +204,11 @@ class ComparisonReads:
         return result
 
     def cells(self, id_: str) -> dict[CellKey, dict[str, Any]]:
-        """Every cell of one benchmark, before anything supersedes it, as last classified."""
+        """Every cell of one benchmark, before anything supersedes it, as its job reports it."""
         [source], _, truncated = self._sources([id_], None)
         if truncated:
             raise ConflictError(f"{id_} has more jobs in its window than one read takes")
         found = bench_cells(source["report"], source["jobs"], source["undelivered"])
-        given = self.groups.given()
-        for cell in found:
-            apply(cell, given.get(cell_key(cell)))
         return {cell_key(cell): cell for cell in found}
 
     def _sources(
