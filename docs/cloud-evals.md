@@ -49,7 +49,7 @@ TTL (`expiresAt`, epoch seconds) depends on what the item is:
 | Eval meta | `EVAL#{evaluation_id}` | `META` | `id, ts (ISO), kind, status (pending\|running\|completed\|error\|cancelled), config (JSON string: stored_config incl. grader/rubric/n), run_ids (JSON list), result (JSON string \| null), error (JSON string \| null), seq_count (number), GSI1PK="EVAL", GSI1SK={ts}` |
 | Progress event | `EVAL#{evaluation_id}` | `EVENT#{seq:08d}` | `seq (number), ts, event (JSON string — exactly the existing EvalStreamEvent wire shapes)` |
 | Cancel flag | `EVAL#{evaluation_id}` | `CANCEL` | `ts` — presence means cancel requested; worker checks between runs and before grading |
-| Run record | `RUN#{run_id}` | `META` | same fields as the SQLite `runs` table (id, ts, model_id, system_prompt, user_prompt, config, output, tool_transcript, metrics, guardrail_trace, status, error — JSON columns as JSON strings), plus `evaluation_id`, `GSI1PK="RUN", GSI1SK={ts}` |
+| Run record | `RUN#{run_id}` | `META` | same fields as the SQLite `runs` table (id, ts, model_id, system_prompt, user_prompt, config, output, tool_transcript, metrics, guardrail_trace, status, error — JSON columns as JSON strings; `config` also keeps the evaluation's signed-in `user` and, in a suite, the run's `case_id`), plus `evaluation_id`, `GSI1PK="RUN", GSI1SK={ts}` |
 | Agent job | `AGENTJOB#{stack}#{jobId}` | `META` | an Updraft `Job Finished` event, written by `AgentJobIngestFunction`, not the worker: `id, ts (finished-at, UTC ISO), received_at, stack, tenant_id, job_id, kind, repository, outcome, model, agent, job (JSON string), GSI1PK="AGENTJOB", GSI1SK={ts}` — see [agent-jobs.md](agent-jobs.md) |
 
 Writer rules (worker):

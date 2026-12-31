@@ -114,6 +114,7 @@ answers `400 agent_jobs_unavailable`.
 | `PUT /agent-jobs/benchmarks/{benchmarkId}/grading` | Record which tasks hidden tests grade and the validation each is held to. With `/grades`, the only writes under `/agent-jobs`. |
 | `GET /agent-jobs/benchmark-comparison?benchmark=A&benchmark=B` | Whether benchmarks are comparable. |
 | `GET /agent-jobs/benchmarks/{benchmarkId}/production` | The benchmark's tier routes beside production outcomes (see [Benchmark vs production](#benchmark-vs-production)). |
+| `GET /attempts/compare?left_source=&left=&right_source=&right=` | Two attempts side by side, jobs or runs (see [Comparing two attempts](#comparing-two-attempts)). |
 
 `compare` takes these query parameters:
 
@@ -405,3 +406,50 @@ false approvals and rejections, and IDs for adjudication. Kappa is null when
 both raters always give the same constant label. Repeat with a second judge
 or a second review of the same patches to measure consistency. Keep calibration
 samples separate from final evaluation cases.
+
+## Comparing two attempts
+
+The reports above are about arms. This is about two single attempts: what each one's
+trajectory recorded, whether they are attempts at the same thing, and what the pair can
+support. In the app, press **Compare** beside a task on the Benchmarks tab and pick each side
+by task, arm and trial, or tick two runs on the History tab. The API is
+`GET /attempts/compare` with, for each side, a source and an id:
+
+| Source | Id | Its steps |
+|---|---|---|
+| `native_run` | A run's id | Every tool call the run recorded, in order: input, output, time and error. |
+| `updraft_job` | A job's `{stack}#{jobId}` | The job's steps, in order. Each is a summary of one agent run: who ran, on which model, what it used, how it ended. The step the job is [credited to](#the-api) is marked. |
+
+The two are read by separate rules and either may be on either side. Whatever an attempt did
+not record is `null` and named in `missing_fields`: a cost nobody reported is never `0`, and a
+model nobody named is never filled in from another step.
+
+**Flags** say where the two do not match, or cannot be shown to:
+
+| Flag | Meaning |
+|---|---|
+| `same_attempt` | Both sides are one attempt. |
+| `different_task` | Their task ids (for a run, the suite case it answered), issues, or issue texts (for two runs, prompts) differ. Any one that differs is enough, whatever else agrees. |
+| `unverifiable_task` | Nothing that identifies the task was recorded on both sides. |
+| `different_starting_revision` | They started from different commits. |
+| `unverifiable_starting_revision` | A job is on one side, and a side has no starting commit. Runs never have one, so a run beside a job always carries this. |
+| `mixed_evidence_levels` | One recorded more than the other: every call, step summaries, totals only, or the outcome only. |
+| `outcome_unresolved` | A side did not end in a known success or failure. Jobs are judged as in every report above. |
+
+**`paired_conclusion`** is what the pair supports, and nothing in the app goes past it:
+
+- `none`: any flag but `mixed_evidence_levels` refuses a conclusion. `reasons` lists which.
+- `outcome_only`: how the two ended compares, and nothing else. This is the most that mixed
+  evidence, or two jobs, can support.
+- `detailed`: both recorded every tool call, so what they did, used and took compares too. It is
+  still one pair, and says nothing about the arms: that is what a benchmark's report is for.
+
+**Who may compare what.** On a stack with sign-in, a run is compared only by the person who made
+it: anyone else gets `403 trajectory_restricted`, naming the side and nothing else. Jobs, and
+runs from before runs kept their user, belong to the stack, so anyone granted it may compare
+them.
+
+**Export JSON** saves the API's answer as it is. Values under secret names (`api_key`,
+`Authorization`, `password` and the like) and in text such as `password=…` are replaced by
+`[redacted]`, as is the same secret wherever else the pair repeats it. A secret that nothing
+names is not recognised, so read an export before sharing it.
