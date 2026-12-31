@@ -341,6 +341,11 @@ export interface CellView {
   total: number
 }
 
+/** A cell's trials, in order. A report from before trials has one: the cell itself. */
+function trialsIn(cell: BenchmarkCellResult): BenchmarkTrialResult[] {
+  return cell.trials && cell.trials.length > 0 ? cell.trials : [cell]
+}
+
 /** How one trial went on the headline: `true`/`false`, or `null` when ungraded. */
 function vote(trial: BenchmarkTrialResult, headline: Headline): boolean | null {
   if (trial.outcome !== 'success' && trial.outcome !== 'failure') return null
@@ -366,7 +371,7 @@ function unvoted(trial: BenchmarkTrialResult): CellStatus {
  */
 export function cellStatus(cell: BenchmarkCellResult | undefined, headline: Headline): CellView {
   if (!cell) return { status: 'missing', label: null, graded: 0, total: 0 }
-  const trials = cell.trials && cell.trials.length > 0 ? cell.trials : [cell]
+  const trials = trialsIn(cell)
   const votes = trials.map(trial => vote(trial, headline))
   const graded = votes.filter((v): v is boolean => v !== null)
   const view = { graded: graded.length, total: trials.length }
@@ -417,6 +422,46 @@ export function taskRows(report: BenchmarkReport): TaskRow[] {
       ran: row.ran ?? null,
       cells: report.arms.map(arm => ({ arm, ...cellStatus(row.results[arm], headline) }))
     }))
+}
+
+/** One attempt at a benchmark's task, as a reader picks it. `trial` counts from 1. */
+export interface AttemptPick {
+  taskId: string
+  arm: string
+  trial: number
+}
+
+/** Every trial of a task by one arm, in order; none when the report has no such cell. */
+export function trialsOf(
+  report: BenchmarkReport,
+  taskId: string,
+  arm: string
+): BenchmarkTrialResult[] {
+  const cell = report.tasks.find(task => task.task_id === taskId)?.results[arm]
+  return cell ? trialsIn(cell) : []
+}
+
+/** The job behind a pick (`{stack}#{jobId}`), or `null` while it has none that finished. */
+export function pickedJob(report: BenchmarkReport, pick: AttemptPick): string | null {
+  return trialsOf(report, pick.taskId, pick.arm)[pick.trial - 1]?.id ?? null
+}
+
+/**
+ * The pair a task opens on: its first finished attempt beside the first by another arm or, with
+ * no other arm finished, beside the next trial. `null` until the task has two to compare.
+ */
+export function firstPair(
+  report: BenchmarkReport,
+  taskId: string
+): [AttemptPick, AttemptPick] | null {
+  const results = report.tasks.find(task => task.task_id === taskId)?.results ?? {}
+  const [left, ...rest] = report.arms.flatMap(arm =>
+    (results[arm] ? trialsIn(results[arm]) : []).flatMap((trial, index) =>
+      trial.id ? [{ taskId, arm, trial: index + 1 }] : []
+    )
+  )
+  const right = rest.find(pick => pick.arm !== left.arm) ?? rest[0]
+  return right ? [left, right] : null
 }
 
 /** A commit as people read it: its first 7 characters. */
